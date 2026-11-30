@@ -69,6 +69,7 @@ add_library(dc
     src/gdbrsp.cpp
     src/gdbtcp.cpp
     src/win32_debugger.cpp
+    src/ptrace_debugger.cpp
 )
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)

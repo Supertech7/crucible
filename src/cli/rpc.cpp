@@ -405,23 +405,91 @@ Json emuOpenMethod(ElfSession& sess, const std::string& elf,
     return emuFinishOpen(sess, elf, params, std::move(opened.value), info);
 }
 
-// emuOpenNative {elf, pid?|exe?|target?|path?, args?}: opens a REAL
-// process through Win32DebuggerBackend (src/win32_debugger.cpp,
-// include/dc/debugger.hpp) and stores it in the same per-elf emu slot,
-// so every emu* verb (emuStep/emuRun/emuRegs/emuMemRead/emuBreak/...)
-// works on the live process unchanged. `elf` is only the session key —
-// any label works (e.g. "dbg-notepad"); it is NOT loaded as an image.
-//   pid (number)            -> DebugActiveProcess attach
-//   exe|target|path (str)   -> CreateProcess DEBUG_ONLY_THIS_PROCESS
+// emuOpenNative {elf, pid?|exe?|target?|path?, args?, backend?}:
+// opens a REAL process through a native debugger backend and stores
+// it in the same per-elf emu slot, so every emu* verb
+// (emuStep/emuRun/emuRegs/emuMemRead/emuBreak/...) works on the live
+// process unchanged. `elf` is only the session key — any label works
+// (e.g. "dbg-notepad"); it is NOT loaded as an image.
+//   pid (number)            -> attach
+//   exe|target|path (str)   -> launch
 //   args (string array)     -> extra command-line arguments (launch)
-// Honest limits (guest arch auto-detected: "x86-64" native, "x86-32"
-// WOW64, "aarch64" on ARM64 hosts): no reverse, ARM64 guests also
-// lack watchpoints, run() cannot count instructions (maxSteps
-// unenforceable). ARM64EC and x64-emulated (Prism) guests are refused
-// at open with a clear error.
+//   backend (string)        -> "win32" | "ptrace" | "auto" (default)
+// Backends: Win32DebuggerBackend (src/win32_debugger.cpp — native
+// Win32 Debug API, guests x86-64/WOW64-x86/ARM64) and
+// PtraceDebuggerBackend (src/ptrace_debugger.cpp — Linux ptrace,
+// same-arch ELF64 guests: x86-64 or aarch64). "auto" picks win32 on
+// _WIN32 builds and ptrace on Linux; an explicit backend that the
+// platform cannot provide fails with a clear error from open().
+// Honest limits (guest arch auto-detected): no reverse on either
+// native backend; win32 aarch64 guests lack watchpoints; ptrace
+// aarch64 guests lack watchpoints too (no user debug registers via
+// ptrace) and ELF32/cross-arch guests are refused at open; run()
+// cannot count instructions (maxSteps unenforceable); ptrace traces
+// a single thread (no clone following) while win32 freezes all
+// threads at each debug event.
 Json emuOpenNativeMethod(ElfSession& sess, const std::string& elf,
                          const Json& params) {
     sess.emu.reset();  // one emu session per elf; open replaces it
+    const std::string backendName = rpcParamString(params, "backend");
+    if (!backendName.empty() && backendName != "auto" &&
+        backendName != "win32" && backendName != "ptrace") {
+        throw RpcError("emuOpenNative: backend must be "
+                       "auto|win32|ptrace");
+    }
+    // "auto" (or absent): the platform-native backend.
+#if defined(_WIN32)
+    const bool usePtrace = backendName == "ptrace";
+#elif defined(__linux__)
+    const bool usePtrace = backendName != "win32";
+#else
+    const bool usePtrace = backendName == "ptrace";
+#endif
+    if (usePtrace) {
+        PtraceOpenParams pp;
+        const Json* pidJ = rpcParam(params, "pid");
+        if (pidJ) {
+            const std::string t = rpcJsonScalar(*pidJ);
+            Addr p = 0;
+            if (!parseAddress(t, p) || p == 0 || p > 0xffffffffull) {
+                throw RpcError("emuOpenNative: bad pid '" + t + "'");
+            }
+            pp.pid = static_cast<uint32_t>(p);
+        }
+        for (const char* key : {"exe", "target", "path"}) {
+            const std::string t = rpcParamString(params, key);
+            if (!t.empty()) {
+                pp.exePath = t;
+                break;
+            }
+        }
+        const Json* argsJ = rpcParam(params, "args");
+        if (argsJ && argsJ->type == Json::Type::Arr) {
+            for (const Json& v : argsJ->arr)
+                pp.cmdArgs.push_back(rpcJsonScalar(v));
+        }
+        PtraceImageInfo pinfo;
+        auto opened = PtraceDebuggerBackend::open(pp, pinfo);
+        if (!opened)
+            throw RpcError("emuOpenNative(ptrace): " + opened.error);
+        Json r = Json::objectV();
+        r.set("ok", Json::booleanV(true));
+        r.set("session", Json::stringV(elf));
+        r.set("backend", Json::stringV(opened.value->name()));
+        r.set("arch", Json::stringV(opened.value->archName()));
+        r.set("pid", Json::numberV(static_cast<double>(pinfo.pid)));
+        r.set("exe", Json::stringV(pinfo.exePath));
+        r.set("imageBase", Json::stringV(emuHex64(pinfo.imageBase)));
+        r.set("entry", Json::stringV(emuHex64(pinfo.entry)));
+        r.set("pc", Json::stringV(emuHex64(opened.value->pc())));
+        r.set("halted", Json::booleanV(false));
+        const std::string note =
+            static_cast<PtraceDebuggerBackend*>(opened.value.get())
+                ->symbolNote();
+        if (!note.empty()) r.set("note", Json::stringV(note));
+        sess.emu = std::move(opened.value);
+        return r;
+    }
     Win32OpenParams wp;
     const Json* pidJ = rpcParam(params, "pid");
     if (pidJ) {
@@ -451,7 +519,7 @@ Json emuOpenNativeMethod(ElfSession& sess, const std::string& elf,
     Json r = Json::objectV();
     r.set("ok", Json::booleanV(true));
     r.set("session", Json::stringV(elf));
-    r.set("backend", Json::stringV("win32"));
+    r.set("backend", Json::stringV(opened.value->name()));
     r.set("arch", Json::stringV(opened.value->archName()));
     r.set("pid", Json::numberV(static_cast<double>(info.pid)));
     r.set("exe", Json::stringV(info.exePath));
@@ -937,10 +1005,38 @@ Json emuMethod(const std::string& method, ElfSession& sess,
         return r;
     }
     if (method == "emuThreads") {
-        // Real OS thread list — a Win32DebuggerBackend extension
-        // (threads() is not part of IDebuggerBackend). The emu
-        // backend is single-threaded: report the honest count=1.
+        // Real OS thread list — a Win32DebuggerBackend /
+        // PtraceDebuggerBackend extension (threads() is not part of
+        // IDebuggerBackend). The emu backend is single-threaded:
+        // report the honest count=1. The ptrace backend traces a
+        // single thread but reports the real OS thread count via
+        // threadCount() and lists only the traced thread.
         Json r = Json::objectV();
+        if (auto* p = dynamic_cast<PtraceDebuggerBackend*>(&s)) {
+            const auto th = p->threads();
+            Json list = Json::arrayV();
+            for (const PtraceThreadInfo& t : th) {
+                Json o = Json::objectV();
+                o.set("tid", Json::numberV(
+                               static_cast<double>(t.tid)));
+                o.set("pc", Json::stringV(emuHex64(t.pc)));
+                o.set("sp", Json::stringV(emuHex64(t.sp)));
+                o.set("stopped",
+                      Json::booleanV(t.contextOk));
+                o.set("current",
+                      Json::booleanV(t.isCurrent));
+                list.arr.push_back(std::move(o));
+            }
+            r.set("threads", std::move(list));
+            r.set("count",
+                  Json::numberV(static_cast<double>(th.size())));
+            r.set("osThreads",
+                  Json::numberV(static_cast<double>(p->threadCount())));
+            r.set("note", Json::stringV(
+                "single traced thread; other process threads run "
+                "untraced (no ptrace clone following)"));
+            return r;
+        }
         auto* w = dynamic_cast<Win32DebuggerBackend*>(&s);
         if (w) {
             const auto th = w->threads();
@@ -971,14 +1067,17 @@ Json emuMethod(const std::string& method, ElfSession& sess,
         return r;
     }
     if (method == "emuStack") {
-        // Call-stack unwind — Win32DebuggerBackend extension only
-        // (StackWalk64 over .pdata; x86-64 guests). tid 0 = the thread
-        // that produced the pending stop; maxFrames default 64.
-        auto* w = dynamic_cast<Win32DebuggerBackend*>(&s);
-        if (!w) {
+        // Call-stack unwind — native-backend extension only
+        // (Win32DebuggerBackend: StackWalk64 over .pdata; 
+        // PtraceDebuggerBackend: frame-pointer walk). tid 0 = the
+        // thread that produced the pending stop; maxFrames default
+        // 64. The ptrace backend traces one thread and ignores tid.
+        auto* pw = dynamic_cast<Win32DebuggerBackend*>(&s);
+        auto* pp = dynamic_cast<PtraceDebuggerBackend*>(&s);
+        if (!pw && !pp) {
             throw RpcError(
-                "emuStack: only supported on win32 native sessions "
-                "(emuOpenNative)");
+                "emuStack: only supported on native sessions "
+                "(emuOpenNative win32|ptrace)");
         }
         uint32_t tid = 0;
         const std::string tidTxt = rpcParamString(params, "tid");
@@ -992,30 +1091,58 @@ Json emuMethod(const std::string& method, ElfSession& sess,
         }
         const uint64_t maxFrames =
             emuUintParam(params, "maxFrames", 64);
-        const auto frames = w->stackTrace(tid,
-                                          static_cast<size_t>(maxFrames));
+        std::vector<PtraceStackFrame> pframes;
+        std::vector<Win32StackFrame> wframes;
+        size_t nframes = 0;
+        std::string note;
+        if (pw) {
+            wframes = pw->stackTrace(tid,
+                                     static_cast<size_t>(maxFrames));
+            nframes = wframes.size();
+            note = pw->unwindNote();
+        } else {
+            pframes = pp->stackTrace(tid,
+                                     static_cast<size_t>(maxFrames));
+            nframes = pframes.size();
+            note = pp->unwindNote();
+        }
         Json r = Json::objectV();
         Json list = Json::arrayV();
-        for (const Win32StackFrame& f : frames) {
+        for (size_t fi = 0; fi < nframes; ++fi) {
+            const uint64_t pc =
+                pw ? wframes[fi].pc : pframes[fi].pc;
+            const uint64_t sp =
+                pw ? wframes[fi].sp : pframes[fi].sp;
+            const uint64_t fp =
+                pw ? wframes[fi].fp : pframes[fi].fp;
+            const uint64_t moduleBase =
+                pw ? wframes[fi].moduleBase : pframes[fi].moduleBase;
+            const std::string& module =
+                pw ? wframes[fi].module : pframes[fi].module;
+            const std::string& function =
+                pw ? wframes[fi].function : pframes[fi].function;
+            const uint64_t functionAddr =
+                pw ? wframes[fi].functionAddr : pframes[fi].functionAddr;
+            const uint64_t offset =
+                pw ? wframes[fi].offset : pframes[fi].offset;
             Json o = Json::objectV();
-            o.set("pc", Json::stringV(emuHex64(f.pc)));
-            o.set("sp", Json::stringV(emuHex64(f.sp)));
-            o.set("fp", Json::stringV(emuHex64(f.fp)));
+            o.set("pc", Json::stringV(emuHex64(pc)));
+            o.set("sp", Json::stringV(emuHex64(sp)));
+            o.set("fp", Json::stringV(emuHex64(fp)));
             o.set("moduleBase",
-                  Json::stringV(emuHex64(f.moduleBase)));
-            o.set("module", Json::stringV(f.module));
-            o.set("function", Json::stringV(f.function));
+                  Json::stringV(emuHex64(moduleBase)));
+            o.set("module", Json::stringV(module));
+            o.set("function", Json::stringV(function));
             o.set("functionAddr",
-                  Json::stringV(emuHex64(f.functionAddr)));
+                  Json::stringV(emuHex64(functionAddr)));
             o.set("offset",
-                  Json::numberV(static_cast<double>(f.offset)));
+                  Json::numberV(static_cast<double>(offset)));
             list.arr.push_back(std::move(o));
         }
         r.set("frames", std::move(list));
         r.set("count",
-              Json::numberV(static_cast<double>(frames.size())));
+              Json::numberV(static_cast<double>(nframes)));
         r.set("tid", Json::numberV(static_cast<double>(tid)));
-        const std::string note = w->unwindNote();
         if (!note.empty()) r.set("note", Json::stringV(note));
         return r;
     }

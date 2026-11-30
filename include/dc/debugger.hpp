@@ -663,4 +663,222 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// ---- Linux ptrace backend ----
+
+// Options for PtraceDebuggerBackend::attach/launch — same selection
+// rule as Win32OpenParams: exactly one of pid / exePath.
+struct PtraceOpenParams {
+    uint32_t pid = 0;                  // attach target (0 = launch)
+    std::string exePath;               // launch target ("" = attach)
+    std::vector<std::string> cmdArgs;  // extra command-line arguments
+};
+
+// What open learned about the debuggee (same fields as
+// Win32ImageInfo).
+struct PtraceImageInfo {
+    uint32_t pid = 0;
+    std::string exePath;      // launched path or attached image path
+    uint64_t imageBase = 0;   // main executable's lowest map base
+    Addr entry = 0;           // ELF entry point VA (0 on attach)
+};
+
+// One traced thread as reported by PtraceDebuggerBackend::threads().
+// The backend follows a single-threaded-tracee model (no
+// PTRACE_O_TRACECLONE), so today this list holds exactly one entry —
+// the traced thread — while the rest of the process runs untraced.
+struct PtraceThreadInfo {
+    uint32_t tid = 0;
+    uint64_t pc = 0;
+    uint64_t sp = 0;
+    bool contextOk = false;
+    bool isCurrent = true;
+};
+
+// One stack frame from PtraceDebuggerBackend::stackTrace(). Same
+// field layout as Win32StackFrame; produced by a frame-pointer chain
+// walk (x86-64 rbp / aarch64 x29), not a full unwinder — frames whose
+// function omits the frame pointer simply end the walk.
+struct PtraceStackFrame {
+    uint64_t pc = 0;
+    uint64_t sp = 0;
+    uint64_t fp = 0;
+    uint64_t moduleBase = 0;
+    std::string module;
+    std::string function;
+    uint64_t functionAddr = 0;
+    uint64_t offset = 0;
+};
+
+// PtraceDebuggerBackend — debugs REAL Linux processes through
+// ptrace(2)/process_vm_readv/writev (PTRACE_TRACEME launch or
+// PTRACE_ATTACH, PTRACE_SINGLESTEP/CONT, PTRACE_GETREGS/SETREGS +
+// NT_PRSTATUS regsets, PTRACE_PEEK/POKEDATA for breakpoint patching,
+// /proc/<pid>/maps for regions and /proc/<pid>/task for thread count).
+// Implemented in src/ptrace_debugger.cpp (__linux__-guarded; open()
+// fails cleanly elsewhere). Guests: same-arch ELF64 only — x86-64 on
+// x86-64 hosts, aarch64 on aarch64 hosts. ELF32 guests, cross-arch
+// guests, and non-ELF attach targets are refused honestly at open().
+//
+// Contract mapping & honest limits:
+//   * Single-threaded TRACEE scope: the backend sets only
+//     PTRACE_O_TRACEEXEC|PTRACE_O_EXITKILL — no TRACECLONE/FORK/
+//     VFORK — so only the thread that launched/attached is traced.
+//     Other process threads run free and untraced; threadCount()
+//     reports the real OS thread count (/proc/<pid>/task) while
+//     threads() reports only the traced thread. This is the same
+//     "single-threaded view" class as the emu backends, documented
+//     rather than faked.
+//   * Breakpoints are REAL trap patching: int3 (0xCC) on x86-64,
+//     `brk #0` (0xD4200000) on aarch64, written via
+//     process_vm_writev/PTRACE_POKEDATA (FOLL_FORCE-equivalent —
+//     read-only text pages patch fine). Hit handling restores the
+//     original bytes, rewinds pc, and re-arms after the restored
+//     instruction single-steps — the same dance as the Win32 backend.
+//   * stepN() is a real PTRACE_SINGLESTEP per instruction;
+//     steps() counts completed steps. run() free-continues until a
+//     breakpoint/watchpoint/exit/foreign-stop — instruction counting
+//     is not observable, so maxSteps is accepted but NOT enforceable
+//     (same documented limit as the Win32 backend).
+//   * Signals: non-SIGTRAP stops are FORWARDED to the tracee inline
+//     during run() (first-chance semantics — an unhandled fatal
+//     signal ends in process exit, reported rc 1); during stepN()
+//     they surface as rc -1 and the pending signal is delivered on
+//     the next resume. SIGTRAP that is neither ours nor a ptrace
+//     event surfaces as rc -3 (the exception bucket).
+//   * stepOver() mirrors the Win32 backend: minimal call decode (x86
+//     E8 / FF /2 prefix scan; aarch64 BL/BLR), one step of the call,
+//     then a one-shot breakpoint at the return address ([rsp] on
+//     x86-64, x30/LR on aarch64) and a free-run. User breakpoints
+//     inside the call are stepped over, not surfaced (emu parity).
+//   * stepOut() uses the return-address heuristic: [rsp] on x86-64,
+//     x30 on aarch64 — same class as the Win32/emu backends.
+//   * Watchpoints are x86-64 ONLY via the debug registers
+//     (DR0-DR3/DR7 through PTRACE_POKEUSER u_debugreg[], DR6 hit
+//     bits): max 4 slots, sizes 1/2/4/8, WatchKind::Read refused
+//     (x86 DRs cannot express read-only), WatchHit.write reflects
+//     the armed kind (DR6 does not record access direction). On
+//     aarch64 guests supportsWatchpoints() is honestly false —
+//     Linux exposes no user debug registers through ptrace there.
+//     Debug registers are programmed on the single traced thread at
+//     addWatchpoint/clearWatchpoints time and re-armed after exec
+//     events (the kernel discards DRs across execve).
+//   * reset(entry,args) cannot re-prime a real process image: it
+//     records entry/args, clears breakpoints, sets pc=entry when
+//     entry!=0, and loads args per the host ABI — SysV rdi/rsi/rdx/
+//     rcx/r8/r9 on x86-64, x0..x7 on aarch64.
+//   * Symbols come from the main executable's ELF at open()
+//     (BinaryImage::loadElf64: .symtab/.dynsym -> symbols+exports),
+//     rebased by the /proc/<pid>/maps load bias so PIE executables
+//     resolve correctly. Stripped/unloadable images degrade to empty
+//     symbols + symbolNote(), never a failed open. Shared-library
+//     symbols are NOT loaded (documented).
+//   * stackTrace() is a frame-pointer chain walk only (x86-64 rbp,
+//     aarch64 x29) with module/symbol naming from the exe's ELF —
+//     no DWARF CFI unwinder; leaf frames compiled -fomit-frame-pointer
+//     end the walk. threads()/stackTrace() are backend-specific
+//     extensions, not part of IDebuggerBackend (same precedent as
+//     Win32DebuggerBackend::threads/stackTrace).
+//   * The destructor restores all patched breakpoint bytes and
+//     PTRACE_DETACHes — it never kills the tracee (PTRACE_O_EXITKILL
+//     covers debugger death). Removing the backend mid-run leaves
+//     the process running.
+class PtraceDebuggerBackend final : public IDebuggerBackend {
+public:
+    ~PtraceDebuggerBackend() override;
+
+    PtraceDebuggerBackend(const PtraceDebuggerBackend&) = delete;
+    PtraceDebuggerBackend& operator=(const PtraceDebuggerBackend&) = delete;
+
+    // Attach to params.pid, or launch params.exePath with
+    // params.cmdArgs. On success the tracee is stopped (initial
+    // exec SIGTRAP for launches; the attach SIGSTOP for attaches)
+    // with `info` filled in. On failure no trace session is left
+    // behind (launched children are killed).
+    static Result<std::unique_ptr<IDebuggerBackend>> open(
+        const PtraceOpenParams& params, PtraceImageInfo& info);
+
+    // ---- IDebuggerBackend ----
+    const char* name() const override { return "ptrace"; }
+    // Guest arch = host arch: "x86-64" or "aarch64".
+    std::string archName() const override;
+    // Real OS thread count via /proc/<pid>/task; 0 once dead. NOTE:
+    // only ONE thread is traced (see class notes) — this counts the
+    // process's threads, not traced threads.
+    uint32_t threadCount() const override;
+    // x86-64 debug registers only; false on aarch64/off-Linux.
+    bool supportsWatchpoints() const override;
+    bool supportsReverse() const override { return false; }
+    bool supportsStepOver() const override;
+    // [rsp] (x86-64) / x30 (aarch64) return-address heuristic.
+    bool supportsStepOut() const override { return true; }
+    bool supportsBreakpoints() const override { return true; }
+
+    const std::vector<GdbRegDesc>& regDesc() const override;
+    bool regRead(int idx, uint8_t* out, size_t nbytes) const override;
+    bool regWrite(int idx, const uint8_t* in, size_t nbytes) override;
+    Addr pc() const override;
+    void setPc(Addr pc) override;
+    uint64_t steps() const override;
+    bool readMem(Addr addr, uint32_t size, uint64_t& out) const override;
+    bool writeMem(Addr addr, uint32_t size, uint64_t val) override;
+    size_t regionCount() const override;
+    Addr regionBase(size_t i) const override;
+    uint64_t regionSize(size_t i) const override;
+    bool regionWritable(size_t i) const override;
+
+    void reset(Addr entry,
+               const std::vector<uint64_t>& args) override;
+    DebugRunResult stepN(uint64_t n) override;
+    DebugRunResult run(uint64_t maxSteps) override;
+    DebugRunResult stepOver() override;
+    DebugRunResult stepOut() override;
+
+    bool addBreakpoint(Addr addr) override;
+    bool removeBreakpoint(Addr addr) override;
+    void clearBreakpoints() override;
+    std::vector<Addr> breakpoints() const override;
+    Addr lastBreakpointHit() const override;
+
+    bool addWatchpoint(Addr addr, uint32_t size,
+                       WatchKind kind) override;
+    void clearWatchpoints() override;
+    void clearWatchHits() override;
+    const std::deque<WatchHit>& watchHits() const override;
+
+    bool rewind(uint64_t nSteps) override;
+    bool rewindTo(Addr pc) override;
+    bool tracing() const override { return false; }
+    bool enableReverse(uint64_t capacity) override;
+
+    const std::vector<std::pair<std::string, Addr>>&
+    symbols() const override;
+    Addr entry() const override;
+    const std::vector<uint64_t>& args() const override;
+    std::string lastError() const override;
+    // Open-time symbol-load diagnostic ("" when clean or fully
+    // loaded) — same precedent as Win32DebuggerBackend::symbolNote.
+    std::string symbolNote() const;
+
+    // ---- backend-specific thread/stack extensions ----
+    // (NOT part of IDebuggerBackend — Win32DebuggerBackend precedent.)
+    // threads(): the single traced thread (tid == pid) with pc/sp
+    // read via PTRACE_GETREGS/GETREGSET while stopped. Other process
+    // threads are NOT traced and are not listed.
+    std::vector<PtraceThreadInfo> threads() const;
+    // stackTrace(tid, maxFrames): frame-pointer walk of the traced
+    // thread (`tid` is accepted for RPC compatibility and ignored —
+    // there is exactly one traced thread). Only meaningful at a
+    // stop, which is the backend's normal state between calls.
+    std::vector<PtraceStackFrame> stackTrace(uint32_t tid = 0,
+                                             size_t maxFrames = 0) const;
+    // Diagnostic for the most recent stackTrace() call ("" when
+    // clean) — same precedent as Win32DebuggerBackend::unwindNote.
+    std::string unwindNote() const;
+
+private:
+    PtraceDebuggerBackend();  // allocates Impl; use open()
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 }  // namespace dc
