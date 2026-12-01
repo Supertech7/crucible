@@ -27,6 +27,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -2366,6 +2367,143 @@ Result<SlaDecodedInsn> decodeSlaInstruction(const SlaDecodedSpec& spec,
 
 namespace {
 
+// ---------------------------------------------------------------------------
+// .pspec default_symbols / default_memory_blocks view (v10)
+// ---------------------------------------------------------------------------
+//
+// Resolved once per SlaDecodedSpec (lazily, same discipline as
+// slaRegFileFor: the pspec must be attached before the first
+// decode/format/lift use). Address attributes resolve as:
+//   "[<space>:]<hex>"  -> the .sla space with that NAME
+//   "<hex>" (bare)     -> the spec's data space (pspec <data_space>,
+//                         else defaultSpace, else first ram/register —
+//                         the same rule LiftCtx::dataSpaceUnique uses)
+// "next"/unparseable/unknown-space entries are dropped.
+
+// The "ordinary data space" unique number, -1 when the spec declares
+// none. Shared by the view builder and LiftCtx::dataSpaceUnique.
+int64_t slaDefaultDataSpaceUnique(const SlaDecodedSpec& spec) {
+    int64_t u = -1;
+    // .pspec <data_space> (v9) is Ghidra's defaultDataSpace — the
+    // authoritative "ordinary data space"; it wins over the .sla
+    // default space.
+    if (spec.hasPspec && spec.pspec.hasDataSpace)
+        for (const auto& s : spec.spaces)
+            if (s.name == spec.pspec.dataSpace) { u = s.unique; break; }
+    if (u < 0 && !spec.defaultSpace.empty())
+        for (const auto& s : spec.spaces)
+            if (s.name == spec.defaultSpace) { u = s.unique; break; }
+    if (u < 0)
+        for (const auto& s : spec.spaces)
+            if (s.kind == SlaSpaceKind::Ram ||
+                s.kind == SlaSpaceKind::Register) { u = s.unique; break; }
+    return u;
+}
+
+int64_t slaPspecSpaceUnique(const SlaDecodedSpec& spec,
+                            const std::string& name) {
+    if (name.empty()) return slaDefaultDataSpaceUnique(spec);
+    for (const auto& s : spec.spaces)
+        if (s.name == name) return s.unique;
+    return -1;
+}
+
+struct SlaPspecView {
+    // (spaceUnique, offset) -> symbol. std::map: lookups are rare
+    // (only fixed-address operands) and the table is small.
+    std::map<std::pair<int64_t, uint64_t>, SlaPspecSymbolEnt> syms;
+    // All resolved blocks, document order preserved per space; the
+    // containment scan is over a handful of entries.
+    std::vector<SlaPspecBlockEnt> blocks;
+};
+
+SlaPspecView* slaPspecViewFor(const SlaDecodedSpec* s) {
+    static std::mutex mu;
+    static std::unordered_map<const SlaDecodedSpec*,
+                              std::unique_ptr<SlaPspecView>> views;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = views.find(s);
+        if (it != views.end()) return it->second.get();
+    }
+    // Build outside the global lock (read-only on spec), then publish;
+    // racing builders produce identical content (same pattern as
+    // slaRegFileFor).
+    auto v = std::make_unique<SlaPspecView>();
+    if (s->hasPspec) {
+        for (const auto& sym : s->pspec.defaultSymbols) {
+            const SleighPspecAddress a =
+                parseSleighPspecAddress(sym.address);
+            if (!a.ok || sym.name.empty()) continue;
+            const int64_t u =
+                slaPspecSpaceUnique(*s, a.space);
+            if (u < 0) continue;
+            SlaPspecSymbolEnt e;
+            e.spaceUnique = u;
+            e.offset = a.offset;
+            parseSleighPspecNumber(sym.size, e.size);
+            e.name = sym.name;
+            e.entry = sym.entry;
+            e.type = sym.type;
+            // First pspec entry wins on duplicate (space,offset).
+            v->syms.emplace(std::make_pair(u, a.offset), std::move(e));
+        }
+        for (const auto& b : s->pspec.memoryBlocks) {
+            const SleighPspecAddress a =
+                parseSleighPspecAddress(b.startAddress);
+            uint64_t len = 0;
+            if (!a.ok || b.name.empty() ||
+                !parseSleighPspecNumber(b.length, len) || len == 0)
+                continue;
+            const int64_t u = slaPspecSpaceUnique(*s, a.space);
+            if (u < 0) continue;
+            SlaPspecBlockEnt e;
+            e.spaceUnique = u;
+            e.start = a.offset;
+            e.length = len;
+            e.name = b.name;
+            e.initialized = b.initialized;
+            e.mode = b.mode;
+            e.overlay = b.overlay;
+            v->blocks.push_back(std::move(e));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto [it, inserted] = views.emplace(s, std::move(v));
+        return it->second.get();
+    }
+}
+
+// " /* NAME */" (exact symbol) or " /* in NAME */" (containing memory
+// block) suffix for an operand whose resolved handle is a FIXED
+// non-const-space address; "" otherwise. The handle — not the printed
+// digits — decides: const-space handles are immediates and never
+// annotate, which is what keeps "LDA #0x2a" clean while "STA 0x105"
+// picks up its block.
+std::string pspecOperandSuffix(Walk& w, const CState* state) {
+    if (!state || !w.spec.hasPspec) return {};
+    const FixedHandle& h = state->handle;
+    if (h.isInvalid() || h.dyn) return {};
+    const int64_t su = h.spaceUnique;
+    if (su < 0 || su == w.constSpaceUnique) return {};
+    const SlaDecodedSpaceInfo* si = w.spec.space(su);
+    if (!si || si->kind == SlaSpaceKind::Const ||
+        si->kind == SlaSpaceKind::Unique)
+        return {};
+    SlaPspecView* v = slaPspecViewFor(&w.spec);
+    if (!v) return {};
+    const uint64_t off = h.offOffset;
+    const auto it = v->syms.find(std::make_pair(su, off));
+    if (it != v->syms.end() && !it->second.name.empty())
+        return " /* " + it->second.name + " */";
+    for (const auto& b : v->blocks)
+        if (b.spaceUnique == su && off >= b.start &&
+            off - b.start < b.length)
+            return " /* in " + b.name + " */";
+    return {};
+}
+
 // Render one operand symbol's value (TripleSymbol.print approximations).
 std::string printSymbolValue(Walk& w, const SlaDecSymbol& s, CState* state,
                              int depth);
@@ -2384,16 +2522,22 @@ std::string printSymbolValue(Walk& w, const SlaDecSymbol& s, CState* state,
         case SlaSymKind::Varnode: return s.name;
         case SlaSymKind::Value: case SlaSymKind::Context: {
             int64_t v = symPatternValue(w, s, state);
-            if (v < 0) return "-0x" + hexU((uint64_t)(-v)).substr(2);
-            return hexU((uint64_t)v);
+            // pspec suffix: only fires for fixed non-const-space
+            // handles (real addresses); const-space immediates skip.
+            const std::string suf = pspecOperandSuffix(w, state);
+            if (v < 0)
+                return "-0x" + hexU((uint64_t)(-v)).substr(2) + suf;
+            return hexU((uint64_t)v) + suf;
         }
         case SlaSymKind::ValueMap: {
             // ValueMapSymbol.print: hex of the SELECTED table entry.
             int64_t ind = symPatternValue(w, s, state);
+            const std::string suf = pspecOperandSuffix(w, state);
             if (ind >= 0 && (size_t)ind < s.valueTable.size()) {
                 int64_t v = s.valueTable[(size_t)ind];
-                if (v < 0) return "-0x" + hexU((uint64_t)(-v)).substr(2);
-                return hexU((uint64_t)v);
+                if (v < 0)
+                    return "-0x" + hexU((uint64_t)(-v)).substr(2) + suf;
+                return hexU((uint64_t)v) + suf;
             }
             return "?";
         }
@@ -2420,8 +2564,13 @@ std::string printSymbolValue(Walk& w, const SlaDecSymbol& s, CState* state,
             return "?";
         }
         case SlaSymKind::Start: case SlaSymKind::End:
-        case SlaSymKind::Next2:
-            return hexU((uint64_t)symImplicitValue(w, s, state));
+        case SlaSymKind::Next2: {
+            // Start/End/Next2 handles live in curSpace (the data space)
+            // — the classic absolute-address operand kind, so the pspec
+            // symbol/block suffix applies here most often.
+            const std::string suf = pspecOperandSuffix(w, state);
+            return hexU((uint64_t)symImplicitValue(w, s, state)) + suf;
+        }
         case SlaSymKind::Epsilon: return "0";
         case SlaSymKind::Operand: {
             // OperandSymbol.print (symbol/OperandSymbol.java): the
@@ -2436,8 +2585,21 @@ std::string printSymbolValue(Walk& w, const SlaDecSymbol& s, CState* state,
             const SlaDecSymbol* triple =
                 s.subsym ? w.spec.symbol(s.subsym) : nullptr;
             if (triple && triple->kind == SlaSymKind::Subtable) {
-                if (state && state->ct)
-                    return renderPrint(w, *state->ct, state, depth + 1);
+                if (state && state->ct) {
+                    std::string text =
+                        renderPrint(w, *state->ct, state, depth + 1);
+                    // The subtable's leaf operands print const-space
+                    // values, so they never self-annotate; the
+                    // operand's semantic address is the resolved
+                    // ctor's RESULT handle (state->handle). When that
+                    // is a fixed non-const-space address, append the
+                    // pspec symbol/block suffix to the rendered text
+                    // ("STA 0x100 /* in STACK */"). Guard against
+                    // empty renders and leaves that already annotated.
+                    if (!text.empty() && text.find("/*") == std::string::npos)
+                        text += pspecOperandSuffix(w, state);
+                    return text;
+                }
                 return triple->name;
             }
             if (triple)
@@ -2507,6 +2669,35 @@ std::string formatSlaInsn(const SlaDecodedSpec& spec,
     w.curSpaceUnique = 0;
     w.ctx = {};
     return renderPrint(w, *insn.ctor, nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// .pspec program-model queries (v10)
+// ---------------------------------------------------------------------------
+
+const SlaPspecSymbolEnt* slaPspecSymbolAt(const SlaDecodedSpec& spec,
+                                        int64_t spaceUnique,
+                                        uint64_t offset) {
+    if (!spec.hasPspec) return nullptr;
+    SlaPspecView* v = slaPspecViewFor(&spec);
+    if (!v) return nullptr;
+    const auto it =
+        v->syms.find(std::make_pair(spaceUnique, offset));
+    return it == v->syms.end() ? nullptr : &it->second;
+}
+
+const SlaPspecBlockEnt* slaPspecBlockAt(const SlaDecodedSpec& spec,
+                                      int64_t spaceUnique,
+                                      uint64_t offset) {
+    if (!spec.hasPspec) return nullptr;
+    SlaPspecView* v = slaPspecViewFor(&spec);
+    if (!v) return nullptr;
+    // First containing block in pspec document order.
+    for (const auto& b : v->blocks)
+        if (b.spaceUnique == spaceUnique && offset >= b.start &&
+            offset - b.start < b.length)
+            return &b;
+    return nullptr;
 }
 
 // ===========================================================================
@@ -2656,20 +2847,9 @@ struct LiftCtx {
 
     int64_t dataSpaceUnique() {
         if (dataSpaceUniqueCached != -2) return dataSpaceUniqueCached;
-        int64_t u = -1;
-        // .pspec <data_space> (v9) is Ghidra's defaultDataSpace — the
-        // authoritative "ordinary data space" for LOAD/STORE
-        // qualification; it wins over the .sla default space.
-        if (spec.hasPspec && spec.pspec.hasDataSpace)
-            for (const auto& s : spec.spaces)
-                if (s.name == spec.pspec.dataSpace) { u = s.unique; break; }
-        if (u < 0 && !spec.defaultSpace.empty())
-            for (const auto& s : spec.spaces)
-                if (s.name == spec.defaultSpace) { u = s.unique; break; }
-        if (u < 0)
-            for (const auto& s : spec.spaces)
-                if (s.kind == SlaSpaceKind::Ram ||
-                    s.kind == SlaSpaceKind::Register) { u = s.unique; break; }
+        // Shared resolution (also used by the pspec symbol/block view):
+        // pspec <data_space> > spec.defaultSpace > first ram/register.
+        const int64_t u = slaDefaultDataSpaceUnique(spec);
         dataSpaceUniqueCached = (u >= 0) ? u : 0;   // else const space
         return dataSpaceUniqueCached;
     }

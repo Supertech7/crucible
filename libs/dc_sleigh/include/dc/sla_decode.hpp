@@ -382,12 +382,22 @@ struct SlaDecodedSpec {
     //     qualification (Ghidra's defaultDataSpace).
     //   * <register alias>: name-resolution aid only (the program-
     //     counter lookup above); aliases do not merge varnodes.
+    //   * <default_symbols>/<default_memory_blocks> (v10): resolved
+    //     into per-spec views at first use (slaPspecSymbolAt /
+    //     slaPspecBlockAt below) and consulted by the mnemonic
+    //     renderer: a fixed-address operand whose (space,offset)
+    //     exactly matches a symbol prints " /* NAME */"; failing that,
+    //     an address inside a declared block prints " /* in NAME */".
+    //     Ghidra resolves these into the program symbol table at load
+    //     time — our pipeline has no pspec->symbol-table channel yet
+    //     (that wiring lives in src/, outside this library), so the
+    //     applied surface is disassembly annotation + the query API.
+    //     entry="true" symbols are exposed via SlaPspecSymbolEnt::entry
+    //     for that future wiring; function discovery itself does not
+    //     consult them.
     // RECORDED, NOT APPLIED: hidden/volatile/group/vector_lane_sizes
     // (Ghidra's TYPE_HIDDEN is a listing-layer flag; our IR still
-    // needs stable names for the registers), default_symbols (would
-    // only affect disassembly labels/function naming — the pipeline
-    // discovers functions itself), default_memory_blocks (program
-    // memory layout; the IR has a single flat address space).
+    // needs stable names for the registers).
     bool hasPspec = false;
     SleighPspec pspec;
 
@@ -469,6 +479,65 @@ Result<SlaDecodedInsn> decodeSlaInstruction(const SlaDecodedSpec& spec,
 // symbols, recursion for subtables).
 std::string formatSlaInsn(const SlaDecodedSpec& spec,
                           const SlaDecodedInsn& insn);
+
+// ---------------------------------------------------------------------------
+// .pspec program-model queries: default_symbols / default_memory_blocks
+// (v10)
+// ---------------------------------------------------------------------------
+//
+// Resolved views over the pspec's address-keyed data, built lazily per
+// spec (same cache discipline as the register file: the pspec must be
+// attached BEFORE the first decode/format/lift use, and — like the
+// register-file cache — a spec object's ADDRESS is the cache key, so a
+// spec must not be destroyed and another spec allocated at the same
+// address while views are still cached; keep decoded specs alive for
+// the process lifetime or accept the shared limitation). Address
+// resolution:
+//   * "[<space>:]<hex>" attributes resolve the space NAME against the
+//     .sla space table ("csreg:0x000" -> the space named "csreg");
+//     unqualified attributes ("FFFA", "0x200") resolve against the
+//     spec's data space — <data_space>, else defaultSpace, else the
+//     first ram/register space (same rule as LOAD/STORE qualification).
+//   * Non-constant forms ("next" and friends) and space names absent
+//     from the .sla are dropped at build time.
+// Symbol matching is EXACT (space+offset): pspec `size` is recorded
+// but not used for containment — on real specs (RISC-V csreg) sizes
+// are element widths, not address spans, so range matching would
+// mislabel neighbours.
+
+struct SlaPspecSymbolEnt {
+    int64_t spaceUnique = -1;
+    uint64_t offset = 0;
+    uint64_t size = 0;          // parsed pspec size attr (0 = absent)
+    std::string name;
+    bool entry = false;         // pspec entry="true" (code_ptr etc.)
+    std::string type;           // raw pspec type attr ("code_ptr", ...)
+};
+
+struct SlaPspecBlockEnt {
+    int64_t spaceUnique = -1;
+    uint64_t start = 0;
+    uint64_t length = 0;
+    std::string name;
+    bool initialized = false;
+    std::string mode;           // raw pspec mode attr ("ram", "r-x", ...)
+    bool overlay = false;
+};
+
+// Exact-match symbol lookup: the default symbol sitting at exactly
+// (spaceUnique, offset). nullptr when the spec has no pspec, no symbol
+// resolved there, or the space is not a real .sla space.
+const SlaPspecSymbolEnt* slaPspecSymbolAt(const SlaDecodedSpec& spec,
+                                        int64_t spaceUnique,
+                                        uint64_t offset);
+
+// Containment lookup: the first memory block with
+// start <= offset < start+length in `spaceUnique`. Blocks are checked
+// in pspec document order within a space. nullptr when none contains
+// the address (or the spec has no pspec).
+const SlaPspecBlockEnt* slaPspecBlockAt(const SlaDecodedSpec& spec,
+                                      int64_t spaceUnique,
+                                      uint64_t offset);
 
 // ---------------------------------------------------------------------------
 // Lift: resolved p-code -> dc IR (subset; diagnostics on the rest)

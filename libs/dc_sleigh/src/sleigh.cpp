@@ -4128,6 +4128,10 @@ private:
                                        : "";
         lang.slafile = resolveRef(rawSlafile, ".sla");
         lang.processorspec = resolveRef(rawPspec, ".pspec");
+        // manualindexfile (v10): recorded resolved; it is Ghidra's
+        // processor-manual index, not program-model data.
+        if (const std::string* v = xattr(open, "manualindexfile"))
+            lang.manualIndexFile = resolveRef(*v, ".idx");
 
         // Ghidra's rule (SleighLanguageProvider): the instruction spec
         // source is "<stem>.slaspec" next to the slafile when it exists;
@@ -4257,6 +4261,73 @@ Result<SleighPspec> parseSleighPspecFile(const std::string& path) {
             "failed reading pspec file '" + path + "'");
     }
     return parseSleighPspec(content);
+}
+
+// ---------------------------------------------------------------------------
+// .pspec address/number attributes (v10)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string_view trimSv(std::string_view s) {
+    while (!s.empty() &&
+           std::isspace(static_cast<unsigned char>(s.front())))
+        s.remove_prefix(1);
+    while (!s.empty() &&
+           std::isspace(static_cast<unsigned char>(s.back())))
+        s.remove_suffix(1);
+    return s;
+}
+
+int hexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+}  // namespace
+
+bool parseSleighPspecNumber(std::string_view text, uint64_t& out) {
+    text = trimSv(text);
+    if (text.size() >= 2 && text[0] == '0' &&
+        (text[1] == 'x' || text[1] == 'X'))
+        text.remove_prefix(2);
+    if (text.empty()) return false;
+    uint64_t v = 0;
+    for (char c : text) {
+        int d = hexVal(c);
+        if (d < 0) return false;
+        if (v > (UINT64_MAX - (uint64_t)d) / 16) return false;  // overflow
+        v = v * 16 + (uint64_t)d;
+    }
+    out = v;
+    return true;
+}
+
+SleighPspecAddress parseSleighPspecAddress(std::string_view text) {
+    SleighPspecAddress r;
+    text = trimSv(text);
+    if (text.empty()) return r;
+    // "[<space>:]<hex>" — split on the FIRST ':' only when what follows
+    // still parses as a number; a ':' inside the numeric part (or a
+    // non-numeric tail like "ram:0100/1:2") leaves ok=false.
+    std::string_view num = text;
+    const size_t colon = text.find(':');
+    if (colon != std::string_view::npos) {
+        std::string_view sp = trimSv(text.substr(0, colon));
+        std::string_view rest = trimSv(text.substr(colon + 1));
+        uint64_t probe = 0;
+        if (!sp.empty() && parseSleighPspecNumber(rest, probe)) {
+            r.space = std::string(sp);
+            num = rest;
+        }
+        // No usable split: fall through and try the whole string as a
+        // number (it will fail on the ':' -> ok stays false).
+    }
+    if (!parseSleighPspecNumber(num, r.offset)) return r;
+    r.ok = true;
+    return r;
 }
 
 Result<SleighLdef> parseSleighLdefs(std::string_view text,

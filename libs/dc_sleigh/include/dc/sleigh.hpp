@@ -1027,11 +1027,14 @@ Result<SleighCspec> parseSleighCspecFile(const std::string& path);
 //                regName()/ArchInfo display names; <programcounter> ->
 //                resolved varnode + non-fatal diagnostic on p-code
 //                writes to it; <data_space> -> LOAD/STORE space
-//                qualification; <alias> -> name-resolution aid.
+//                qualification; <alias> -> name-resolution aid;
+//                <default_symbols>/<default_memory_blocks> -> resolved
+//                per-spec views (slaPspecSymbolAt/slaPspecBlockAt) and
+//                " /* NAME */" annotations on fixed-address operands in
+//                rendered mnemonics (see dc/sla_decode.hpp).
 //              .slaspec path (SleighSpec::archInfo): <rename> ->
 //                RegisterFile names + cspec register-name resolution.
-//            hidden/volatile/group/vector_lane_sizes,
-//            default_symbols and default_memory_blocks stay recorded-
+//            hidden/volatile/group/vector_lane_sizes stay recorded-
 //            only (see SlaDecodedSpec::pspec for the rationale).
 //
 //   .ldefs  "language_definitions" XML — THE file-list layer. Each
@@ -1136,6 +1139,30 @@ Result<SleighPspec> parseSleighPspec(std::string_view text);
 // Parse a .pspec file. I/O failures come back as Result::error.
 Result<SleighPspec> parseSleighPspecFile(const std::string& path);
 
+// ---- .pspec address attributes (v10) ---------------------------------
+//
+// <symbol address="..."> and <memory_block start_address="..."> carry
+// Ghidra Address strings: "[<space>:]<hex>" where the hex part may omit
+// the 0x prefix ("FFFA", "0x0000", "csreg:0x000"). Non-constant forms —
+// "next" (successor-of-previous-symbol, used throughout RV32.pspec) and
+// anything else unparseable — resolve to ok=false and are skipped by
+// consumers. Bare digits are HEX (Ghidra's Address.toString convention),
+// NOT decimal.
+struct SleighPspecAddress {
+    std::string space;   // "" = unqualified (the spec's data space)
+    uint64_t offset = 0;
+    bool ok = false;
+};
+
+// Parse one pspec address attribute. Never fails hard: unparseable or
+// non-constant input yields {.ok=false}.
+SleighPspecAddress parseSleighPspecAddress(std::string_view text);
+
+// Parse a plain numeric pspec attribute (hex, optional 0x prefix —
+// same convention as the address offset; used for memory_block
+// length / symbol size). Returns false on empty/non-hex input.
+bool parseSleighPspecNumber(std::string_view text, uint64_t& out);
+
 // One <compiler> child of an .ldefs <language>: name/id plus the
 // RESOLVED .cspec path (specFile resolved relative to the .ldefs dir).
 struct SleighLdefCompiler {
@@ -1156,6 +1183,10 @@ struct SleighLdefLanguage {
     std::string description;
     std::string slafile;           // resolved path of the slafile attr
     std::string processorspec;     // resolved path of processorspec attr
+    // manualindexfile attr (v10): Ghidra's processor-manual index
+    // (.idx) — documentation lookup data with no decode/lift meaning.
+    // Recorded resolved like the other file refs; never consumed.
+    std::string manualIndexFile;
     std::string slaspecPath;       // resolved "<stem>.slaspec" sibling
                                    // when it exists, else empty
     std::vector<SleighLdefCompiler> compilers;

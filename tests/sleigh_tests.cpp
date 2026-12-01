@@ -3075,6 +3075,7 @@ constexpr uint32_t kConstReal = 1, kVarnodeTpl = 2, kConstSpaceId = 3,
                    kValueSym = 39, kValueSymHead = 40,
                    kNameSym = 64, kNameSymHead = 65, kNameTab = 66,
                    kSubtableSym = 71, kSubtableSymHead = 72,
+                   kStartSym = 69, kStartSymHead = 70,
                    kValMapSym = 73, kValMapSymHead = 74, kValueTab = 75,
                    kVarListSym = 76, kVarListSymHead = 77, kVar = 28;
 
@@ -3636,6 +3637,122 @@ std::string makeSlaPackedDecode() {
     w.close(38);
     w.close(33);
     return w.out;
+}
+
+// Packed payload for the .pspec program-model fixture (v10): a minimal
+// spec whose single constructor prints one start_sym operand — a fixed
+// address in the data ("ram") space, the classic absolute-operand
+// kind — plus one immediate value operand (const space; must NOT be
+// annotated). Exercises slaPspecSymbolAt/slaPspecBlockAt and the
+// " /* NAME */" / " /* in NAME */" mnemonic annotations.
+std::string makeSlaPackedPspec() {
+    using namespace sla_dec;
+    SlaWriter w;
+    w.open(33);  // <sleigh>
+    w.attrS(34, 4);     // version = 4
+    w.attrB(35, false); // bigendian = false
+    w.attrS(36, 4);     // align = 4
+    w.attrU(37, 0);     // uniqbase
+    w.attrU(39, 0);     // uniqmask
+    w.attrU(40, 2);     // numsections
+    w.open(35); w.open(36); w.attrStr(12, "pspec.sla");
+    w.close(36); w.close(35);
+    w.open(34);  // <spaces>
+    w.attrStr(41, "ram");   // defaultspace
+    w.open(45); w.close(45);  // <space_other/>
+    w.open(37);  // <space> "ram" (unique 1; delay>0 -> Ram kind)
+    w.attrStr(12, "ram"); w.attrS(9, 1); w.attrS(15, 8); w.attrS(43, 4);
+    w.attrS(42, 1);   // delay
+    w.close(37);
+    w.open(37);  // <space> "regs" (unique 2, register kind)
+    w.attrStr(12, "regs"); w.attrS(9, 2); w.attrS(15, 8); w.attrS(43, 8);
+    w.close(37);
+    w.open(46);  // <space_unique> "unique" (unique 0x2000)
+    w.attrStr(12, "unique"); w.attrS(9, 0x2000); w.attrS(15, 8);
+    w.attrS(43, 8);
+    w.close(46);
+    w.close(34);
+
+    w.open(38);  // <symbol_table>
+    w.attrU(kAScopeSize, 1);   // one scope
+    w.attrU(kASymbolSize, 5);  // five symbol heads
+
+    // ---- scope: global (parent == id) ----
+    w.open(kScope);
+    w.attrU(kAId, 1); w.attrU(kAParent, 1); w.attrStr(kAName, "global");
+    w.close(kScope);
+
+    // ---- symbol heads ----
+    constexpr uint32_t kSymIns = 300, kSymAddr = 301, kSymPc = 302,
+                       kSymImm = 303, kSymImmval = 304;
+    symHead(w, kSubtableSymHead, kSymIns, "instruction");
+    symHead(w, kOperandSymHead, kSymAddr, "addr");
+    symHead(w, kStartSymHead, kSymPc, "pc");
+    symHead(w, kOperandSymHead, kSymImm, "imm");
+    symHead(w, kValueSymHead, kSymImmval, "immval");
+
+    // ---- symbol bodies ----
+    auto operandSym = [&](uint32_t id, int hand, uint32_t subsym) {
+        w.open(kOperandSym); w.attrU(kAId, id);
+        w.attrS(kAIndex, hand); w.attrU(kASubsym, subsym);
+        w.open(kIntb); w.attrS(kAVal, 0); w.close(kIntb);
+        w.close(kOperandSym);
+    };
+    operandSym(kSymAddr, 0, kSymPc);    // "addr" operand -> start_sym
+    w.open(kStartSym); w.attrU(kAId, kSymPc); w.close(kStartSym);
+    operandSym(kSymImm, 1, kSymImmval); // "imm" operand -> value_sym
+    w.open(kValueSym); w.attrU(kAId, kSymImmval);
+    tokenFieldByte3(w);                  // insn byte 3
+    w.close(kValueSym);
+
+    // subtable "instruction": one ctor, always-true decision.
+    w.open(kSubtableSym); w.attrU(kAId, kSymIns); w.attrU(kANumCt, 1);
+    {
+        w.open(kConstructor); w.attrU(kAParent, kSymIns);
+        w.attrS(kALength, 4);
+        w.open(kOper); w.attrU(kAId, kSymAddr); w.close(kOper);
+        w.open(kOper); w.attrU(kAId, kSymImm); w.close(kOper);
+        w.open(kPrint); w.attrStr(kAPiece, "abs "); w.close(kPrint);
+        w.open(kOpPrint); w.attrU(kAId, 0); w.close(kOpPrint);
+        w.open(kPrint); w.attrStr(kAPiece, " "); w.close(kPrint);
+        w.open(kOpPrint); w.attrU(kAId, 1); w.close(kOpPrint);
+        w.open(kConstructTpl);
+        // Trivial COPY const<-const; the test only renders mnemonics.
+        opTpl(w, 1 /*COPY*/, true, [&] {
+            vnTpl(w, 0, -1, 0x11, 4, false);
+            vnTpl(w, 0, -1, 0x11, 4, false);
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {
+        w.open(kDecision);
+        w.open(kPair); w.attrU(kAId, 0); instructPatAlways(w);
+        w.close(kPair);
+        w.close(kDecision);
+    }
+    w.close(kSubtableSym);
+    w.close(38);
+    w.close(33);
+    return w.out;
+}
+
+// Decode one insn from the pspec fixture; returns false on failure.
+bool decodePspecFixtureInsn(const dc::sleigh::SlaDecodedSpec& s,
+                             uint64_t pc,
+                             dc::sleigh::SlaDecodedInsn& out) {
+    const uint8_t bytes[4] = {0x11, 0x22, 0x33, 0x44};
+    dc::sleigh::SlaInsnInput in;
+    in.bytes = std::span<const uint8_t>(bytes, 4);
+    in.pc = pc;
+    auto d = dc::sleigh::decodeSlaInstruction(s, in);
+    if (!d.ok) {
+        std::fprintf(stderr, "pspec-fixture decode @0x%llx failed: %s\n",
+                     (unsigned long long)pc, d.error.c_str());
+        return false;
+    }
+    out = d.value;
+    return true;
 }
 
 void testSlaDecodeSpec() {
@@ -4319,6 +4436,7 @@ const char* kTestLdefs = R"XML(<?xml version="1.0" encoding="UTF-8"?>
             version="1.0"
             slafile="testcpu.sla"
             processorspec="testcpu.pspec"
+            manualindexfile="manuals/testcpu.idx"
             id="TestCPU:LE:32:default">
     <description>Test CPU default variant</description>
     <compiler name="default" spec="testcpu.cspec" id="default"/>
@@ -4391,6 +4509,9 @@ void testLdefsParseAndResolve() {
     CHECK(l0.description == "Test CPU default variant");
     CHECK(l0.slafile == (dir / "testcpu.sla").generic_string());
     CHECK(l0.processorspec == (dir / "testcpu.pspec").generic_string());
+    // manualindexfile (v10): recorded resolved; never consumed.
+    CHECK(l0.manualIndexFile ==
+          (dir / "manuals" / "testcpu.idx").generic_string());
     // .slaspec sibling exists -> preferred.
     CHECK(l0.slaspecPath == (dir / "testcpu.slaspec").generic_string());
     CHECK(l0.specFile() == l0.slaspecPath);
@@ -4411,6 +4532,7 @@ void testLdefsParseAndResolve() {
     CHECK(l1.specIsSlaBinary());
     CHECK(l1.compilers[0].spec ==
           (dir / "testcpu_be.cspec").generic_string());
+    CHECK(l1.manualIndexFile.empty());   // attr absent -> empty
 
     // Selection: empty variant prefers "default".
     CHECK(dc::sleigh::selectSleighLanguage(r.value, "") == &l0);
@@ -4688,6 +4810,259 @@ void testSlaPspecApplied() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// .pspec address attributes + resolved views (v10)
+// ---------------------------------------------------------------------------
+
+void testPspecAddressParse() {
+    auto pa = [](std::string_view t) {
+        return dc::sleigh::parseSleighPspecAddress(t);
+    };
+    auto pn = [](std::string_view t, uint64_t& out) {
+        return dc::sleigh::parseSleighPspecNumber(t, out);
+    };
+    {
+        auto a = pa("FFFA");
+        CHECK(a.ok && a.space.empty() && a.offset == 0xFFFA);
+    }
+    {
+        auto a = pa("0x200");
+        CHECK(a.ok && a.offset == 0x200);
+    }
+    {
+        // Bare digits are HEX (Ghidra Address.toString), not decimal.
+        auto a = pa("0100");
+        CHECK(a.ok && a.offset == 0x100);
+    }
+    {
+        auto a = pa("ram:0100");
+        CHECK(a.ok && a.space == "ram" && a.offset == 0x100);
+    }
+    {
+        auto a = pa("csreg:0x000");
+        CHECK(a.ok && a.space == "csreg" && a.offset == 0);
+    }
+    {
+        auto a = pa("  ram : 0x10  ");
+        CHECK(a.ok && a.space == "ram" && a.offset == 0x10);
+    }
+    // Non-constant / malformed forms -> ok=false (consumers drop them).
+    for (const char* bad : {"", "next", "foo", "ram:", ":100",
+                            "ram:0100/1:2", "0x", "zz", "a:b:c"}) {
+        auto a = pa(bad);
+        if (a.ok) {
+            std::fprintf(stderr, "%s:%d: expected address parse failure "
+                         "for '%s'\n", __FILE__, __LINE__, bad);
+            ++failures;
+        }
+    }
+    // Numbers: hex with optional 0x; empty/non-hex/overflow rejected.
+    {
+        uint64_t v = 0;
+        CHECK(pn("FF", v) && v == 0xFF);
+        CHECK(pn("0x10", v) && v == 0x10);
+        CHECK(!pn("", v));
+        CHECK(!pn("0x", v));
+        CHECK(!pn("12x", v));
+        CHECK(!pn("FFFFFFFFFFFFFFFFF", v));  // 17 hex digits: overflow
+        CHECK(pn("FFFFFFFFFFFFFFFF", v) && v == UINT64_MAX);
+    }
+}
+
+// Build the pspec fixture spec (fresh each call so the lazy per-spec
+// view cache never leaks state between variants).
+static bool decodePspecFixture(dc::sleigh::SlaDecodedSpec& out,
+                               const dc::sleigh::SleighPspec* pspec) {
+    const std::string packed = makeSlaPackedPspec();
+    std::vector<uint8_t> file = {'s', 'l', 'a', 3};
+    file.insert(file.end(), packed.begin(), packed.end());
+    auto r = dc::sleigh::parseSla(
+        std::string_view(reinterpret_cast<const char*>(file.data()),
+                         file.size()));
+    if (!r) return false;
+    auto spec = dc::sleigh::decodeSlaSpec(r.value);
+    if (!spec.ok) return false;
+    out = std::move(spec.value);
+    if (pspec) {
+        out.hasPspec = true;
+        out.pspec = *pspec;
+    }
+    return true;
+}
+
+// The shared pspec fixture: data_space=ram, symbols in ram/regs plus
+// dropped entries ("next", unknown space, duplicate), blocks in ram and
+// regs plus dropped entries (zero length, "next").
+static dc::sleigh::SleighPspec makePspecFixture() {
+    dc::sleigh::SleighPspec ps;
+    ps.hasDataSpace = true;
+    ps.dataSpace = "ram";
+    auto addSym = [&](const char* name, const char* addr) {
+        dc::sleigh::SleighPspecSymbol s;
+        s.name = name;
+        s.address = addr;
+        ps.defaultSymbols.push_back(s);
+    };
+    addSym("HERE", "1050");       // unqualified -> data space ram:0x1050
+    addSym("HERE2", "0x1050");    // duplicate (ram,0x1050): first wins
+    addSym("REGSYM", "regs:10");  // space-qualified -> regs:0x10
+    addSym("NXT", "next");        // non-constant -> dropped
+    addSym("GHOST", "io:100");    // unknown space -> dropped
+    ps.defaultSymbols[0].entry = true;
+    ps.defaultSymbols[0].type = "code_ptr";
+    ps.defaultSymbols[0].size = "2";
+    auto addBlk = [&](const char* name, const char* start,
+                      const char* len) {
+        dc::sleigh::SleighPspecMemoryBlock b;
+        b.name = name;
+        b.startAddress = start;
+        b.length = len;
+        ps.memoryBlocks.push_back(b);
+    };
+    addBlk("LOW", "1000", "100");   // ram 0x1000..0x1100 (exclusive end)
+    addBlk("RBLK", "regs:0", "10"); // regs 0x0..0x10
+    addBlk("EMPTY", "2000", "0");   // zero length -> dropped
+    addBlk("BNEXT", "next", "10");  // non-constant -> dropped
+    return ps;
+}
+
+void testSlaPspecView() {
+    const auto ps = makePspecFixture();
+    // All fixture specs stay alive for the whole test: the resolved
+    // views are cached per spec ADDRESS, so a destroyed spec's stack
+    // slot must not be recycled by a later fixture.
+    dc::sleigh::SlaDecodedSpec s, bare, e, t;
+    CHECK(decodePspecFixture(s, &ps));
+    if (!s.hasPspec) return;
+    namespace sl = dc::sleigh;
+
+    // ---- symbol queries: exact (space,offset) match ----
+    {
+        const sl::SlaPspecSymbolEnt* e = sl::slaPspecSymbolAt(s, 1, 0x1050);
+        CHECK(e != nullptr);
+        if (e) {
+            CHECK(e->name == "HERE");       // first pspec entry wins
+            CHECK(e->entry);
+            CHECK(e->type == "code_ptr");
+            CHECK(e->size == 2);
+        }
+        CHECK(sl::slaPspecSymbolAt(s, 1, 0x1051) == nullptr);  // exact only
+        CHECK(sl::slaPspecSymbolAt(s, 2, 0x10) != nullptr);    // regs:0x10
+        const sl::SlaPspecSymbolEnt* rs = sl::slaPspecSymbolAt(s, 2, 0x10);
+        CHECK(rs && rs->name == "REGSYM");
+        CHECK(sl::slaPspecSymbolAt(s, 1, 0x10) == nullptr);    // wrong space
+        CHECK(sl::slaPspecSymbolAt(s, 0, 0x1050) == nullptr);  // const space
+        CHECK(sl::slaPspecSymbolAt(s, 0x2000, 0x1050) == nullptr);
+    }
+    // ---- block queries: containment, exclusive end, doc order ----
+    {
+        const sl::SlaPspecBlockEnt* b = sl::slaPspecBlockAt(s, 1, 0x1050);
+        CHECK(b != nullptr && b->name == "LOW");
+        CHECK(sl::slaPspecBlockAt(s, 1, 0x1000) != nullptr);  // start incl.
+        CHECK(sl::slaPspecBlockAt(s, 1, 0x10FF) != nullptr);  // last byte
+        CHECK(sl::slaPspecBlockAt(s, 1, 0x1100) == nullptr);  // end excl.
+        CHECK(sl::slaPspecBlockAt(s, 1, 0x0FFF) == nullptr);  // before start
+        CHECK(sl::slaPspecBlockAt(s, 1, 0x2000) == nullptr);  // EMPTY dropped
+        const sl::SlaPspecBlockEnt* rb = sl::slaPspecBlockAt(s, 2, 0x0F);
+        CHECK(rb && rb->name == "RBLK");
+        CHECK(sl::slaPspecBlockAt(s, 2, 0x10) == nullptr);
+        CHECK(sl::slaPspecBlockAt(s, 0x2000, 0) == nullptr);
+    }
+    // ---- no pspec -> all queries null ----
+    {
+        CHECK(decodePspecFixture(bare, nullptr));
+        CHECK(!bare.hasPspec);
+        CHECK(sl::slaPspecSymbolAt(bare, 1, 0x1050) == nullptr);
+        CHECK(sl::slaPspecBlockAt(bare, 1, 0x1050) == nullptr);
+    }
+    // ---- pspec present but empty -> all queries null ----
+    {
+        dc::sleigh::SleighPspec empty;
+        CHECK(decodePspecFixture(e, &empty));
+        CHECK(sl::slaPspecSymbolAt(e, 1, 0x1050) == nullptr);
+        CHECK(sl::slaPspecBlockAt(e, 1, 0x1050) == nullptr);
+    }
+    // ---- unqualified addresses follow <data_space>, not defaultSpace:
+    //      a pspec whose data_space is "regs" resolves bare addresses
+    //      into the regs space even though .sla defaultspace is "ram".
+    {
+        dc::sleigh::SleighPspec ps;
+        ps.hasDataSpace = true;
+        ps.dataSpace = "regs";
+        dc::sleigh::SleighPspecSymbol sym;
+        sym.name = "RDSYM"; sym.address = "10";
+        ps.defaultSymbols.push_back(sym);
+        dc::sleigh::SleighPspecMemoryBlock blk;
+        blk.name = "RB2"; blk.startAddress = "20"; blk.length = "8";
+        ps.memoryBlocks.push_back(blk);
+        CHECK(decodePspecFixture(t, &ps));
+        const sl::SlaPspecSymbolEnt* e = sl::slaPspecSymbolAt(t, 2, 0x10);
+        CHECK(e && e->name == "RDSYM");
+        CHECK(sl::slaPspecSymbolAt(t, 1, 0x10) == nullptr);
+        const sl::SlaPspecBlockEnt* b = sl::slaPspecBlockAt(t, 2, 0x27);
+        CHECK(b && b->name == "RB2");
+        CHECK(sl::slaPspecBlockAt(t, 1, 0x27) == nullptr);
+    }
+}
+
+void testSlaPspecMnemonicAnnotate() {
+    const auto ps = makePspecFixture();
+    dc::sleigh::SlaDecodedSpec s;
+    CHECK(decodePspecFixture(s, &ps));
+    if (!s.hasPspec) return;
+
+    // pc=0x1050: exact symbol -> " /* HERE */"; imm operand (byte3=0x44,
+    // const space) must stay clean.
+    {
+        dc::sleigh::SlaDecodedInsn di;
+        CHECK(decodePspecFixtureInsn(s, 0x1050, di));
+        if (!di.mnemonic.empty()) {
+            CHECK(di.mnemonic.find("abs") != std::string::npos);
+            CHECK(di.mnemonic.find("0x1050 /* HERE */") !=
+                  std::string::npos);
+            CHECK(di.mnemonic.find("0x44") != std::string::npos);
+            CHECK(di.mnemonic.find("0x44 /*") == std::string::npos);
+            CHECK(di.mnemonic.find("in ") == std::string::npos);
+        }
+        CHECK(di.operands.size() == 2);
+        if (di.operands.size() == 2) {
+            CHECK(di.operands[0].text.find("/* HERE */") !=
+                  std::string::npos);
+            CHECK(di.operands[1].text.find("/*") == std::string::npos);
+        }
+    }
+    // pc=0x1075: inside LOW block, no exact symbol -> " /* in LOW */".
+    {
+        dc::sleigh::SlaDecodedInsn di;
+        CHECK(decodePspecFixtureInsn(s, 0x1075, di));
+        CHECK(di.mnemonic.find("0x1075 /* in LOW */") !=
+              std::string::npos);
+    }
+    // pc=0x1100: exactly the block end (exclusive) -> no annotation.
+    {
+        dc::sleigh::SlaDecodedInsn di;
+        CHECK(decodePspecFixtureInsn(s, 0x1100, di));
+        CHECK(di.mnemonic.find("0x1100") != std::string::npos);
+        CHECK(di.mnemonic.find("/*") == std::string::npos);
+    }
+    // pc=0x1200: outside every block -> clean.
+    {
+        dc::sleigh::SlaDecodedInsn di;
+        CHECK(decodePspecFixtureInsn(s, 0x1200, di));
+        CHECK(di.mnemonic.find("0x1200") != std::string::npos);
+        CHECK(di.mnemonic.find("/*") == std::string::npos);
+    }
+    // Same insn on a spec WITHOUT pspec -> identical minus comments.
+    {
+        dc::sleigh::SlaDecodedSpec bare;
+        CHECK(decodePspecFixture(bare, nullptr));
+        dc::sleigh::SlaDecodedInsn di;
+        CHECK(decodePspecFixtureInsn(bare, 0x1050, di));
+        CHECK(di.mnemonic.find("0x1050") != std::string::npos);
+        CHECK(di.mnemonic.find("/*") == std::string::npos);
+    }
+}
+
 int main() {
     testParseBasics();
     testParseBigEndian();
@@ -4731,6 +5106,9 @@ int main() {
     testLdefsRejections();
     testLdefsEndToEnd();
     testSlaPspecApplied();
+    testPspecAddressParse();
+    testSlaPspecView();
+    testSlaPspecMnemonicAnnotate();
 
     if (failures == 0) {
         std::printf("sleigh_tests: all checks passed\n");

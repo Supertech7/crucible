@@ -1183,9 +1183,9 @@ int runImagePipeline(const CliOptions& opt,
                       << ", " << nRename << " renames, " << nAlias
                       << " aliases, " << nHidden << " hidden, "
                       << pspecInfo.defaultSymbols.size()
-                      << " default symbols (recorded), "
+                      << " default symbols, "
                       << pspecInfo.memoryBlocks.size()
-                      << " memory blocks (recorded)\n";
+                      << " memory blocks\n";
         }
     }
 
