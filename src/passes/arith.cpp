@@ -1,6 +1,12 @@
 #include "passes_internal.hpp"
 
+#include "dc/smt.hpp"
+#include "dc/smt_expr.hpp"
+
+#include <memory>
+#include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace dc {
 using namespace detail;
@@ -784,6 +790,11 @@ void foldRedundantMasks(Function& fn, const ArchInfo& arch) {
         return p;
     }();
     rewriteFunctionExprs(fn, pool, arch);
+    // Solver-verified equivalence folds share this emit-prep sweep: they
+    // only fire on a Z3 UNSAT proof of disequality, so they cannot disturb
+    // the CFG/shape work the mask rules above preserve. One pass per
+    // function, budgeted inside solverDeobfuscateFunction.
+    solverDeobfuscateFunction(fn, arch);
 }
 
 
@@ -1140,6 +1151,465 @@ void foldPow2DivRem(Function& fn, const ArchInfo& arch) {
             default:
                 break;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Solver-verified equivalence folding ("solver deobfuscation").
+//
+// Generalizes the syntactic MBA identities in mbam.cpp: rather than
+// matching one template, this pass asks Z3 whether a complex expression
+// is PROVABLY equal to a simpler candidate for every input, and folds
+// only on an UNSAT proof of disequality (`a != b` unsatisfiable means
+// a == b for all inputs). Sat, Unknown (timeout), and untranslatable
+// shapes all keep the original — the pass is honest by construction.
+//
+// Fragment discipline: a node is eligible only when its ENTIRE subtree
+// uses {Imm, Reg, Ssa, Bin, Un, Select} with whitelisted ops. On that
+// fragment every node is exactly wordBits(arch) wide, so
+// SmtExprTranslator's width model is exact — no Extract/Concat/ext
+// nodes means no extension ambiguity, and no Load means no unmodeled
+// memory. Reg/Ssa leaves become one fresh solver variable per id; no
+// path condition is asserted, so a proof holds for ALL inputs
+// (unconditional equivalence, not a path-sensitive one).
+//
+// Candidates per node (bounded, simplest-first):
+//   * every proper subexpression, smallest first — catches "the whole
+//     obfuscated tree equals one of its own leaves/terms", e.g.
+//     (x&y)|(~x&y) == y;
+//   * left-folded Add and Xor chains over the 3 smallest atoms —
+//     catches n-ary linear MBA such as (x^y^z)+2*(...) == x+y+z;
+//   * pairwise Add/Sub/Xor/And/Or combos of the 3 smallest atoms —
+//     the 2-variable MBA family generalized beyond the mbam templates;
+//   * Neg/BitNot wraps of the 3 smallest atoms.
+// A candidate is only tried when its node count is strictly below the
+// original's; the first UNSAT proof wins.
+//
+// Budgets, all per Function: one lazily-created SmtSolver reused for
+// every check (destroyed with the function sweep), <= kSmtMaxChecks
+// check() calls at kSmtTimeoutMs each, <= kSmtMaxCand candidates per
+// node, and nodes must count 8..kSmtMaxNodes nodes. On exhaustion the
+// remaining expressions are skipped silently — every accepted fold is
+// semantics-preserving, so truncation is sound. Typical cost is zero:
+// functions without a qualifying expression never create the solver.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Per-check solver timeout and per-function check budget.
+constexpr unsigned kSmtTimeoutMs = 100;
+constexpr int kSmtMaxChecks = 64;
+// Complexity gate: below kSmtMinNodes the syntactic rules already own
+// the node; above kSmtMaxNodes translation cost dominates any win.
+constexpr int kSmtMinNodes = 8;
+constexpr int kSmtMaxNodes = 384;
+constexpr int kSmtMaxDepth = 64;
+constexpr int kSmtSubKeep = 12;    // proper-subexpr candidates kept
+constexpr int kSmtAtomKeep = 3;    // atoms for generated combos
+constexpr int kSmtMaxCand = 40;    // candidate attempts per node
+
+// Whitelisted BinOps: exactly the set SmtExprTranslator::natBin lowers
+// at uniform width with no architecture edge semantics. Div/rem/mul-high/
+// clmul/MulHSU/FP ops are excluded on purpose — division corner cases
+// (div-by-zero, signed overflow) are where a wrong proof would hurt, and
+// MBA deobfuscation does not need them.
+bool smtBinOk(BinOp op) {
+    switch (op) {
+        case BinOp::Add:
+        case BinOp::Sub:
+        case BinOp::Mul:
+        case BinOp::And:
+        case BinOp::Or:
+        case BinOp::Xor:
+        case BinOp::Shl:
+        case BinOp::Shr:
+        case BinOp::Sar:
+        case BinOp::Eq:
+        case BinOp::Ne:
+        case BinOp::Lt:
+        case BinOp::Le:
+        case BinOp::Gt:
+        case BinOp::Ge:
+        case BinOp::LtU:
+        case BinOp::LeU:
+        case BinOp::GtU:
+        case BinOp::GeU:
+            return true;
+        default:
+            return false;
+    }
+}
+bool smtUnOk(UnOp op) {
+    return op == UnOp::Neg || op == UnOp::LogNot || op == UnOp::BitNot;
+}
+
+// Per-node eligibility for the uniform-width fragment. Select is allowed:
+// its arms are word values and its condition lowers through toBool's
+// "!= 0" truthiness, which is the machine semantics. Every other kind
+// (Load/Opaque/Intrinsic/Fma/FImm/width nodes/Flag/CSR) makes the whole
+// expression untranslatable or width-ambiguous, so stat.ok = false.
+bool smtSelfOk(const Expr& e) {
+    switch (e.kind) {
+        case Expr::Kind::Imm:
+        case Expr::Kind::Reg:
+        case Expr::Kind::Ssa:
+            return true;
+        case Expr::Kind::Bin:
+            return smtBinOk(e.binOp);
+        case Expr::Kind::Un:
+            return smtUnOk(e.unOp);
+        case Expr::Kind::Select:
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct SmtStat {
+    int count = 0;    // tree-count of nodes, capped at kSmtMaxNodes + 1
+    bool ok = false;  // whole subtree inside the uniform fragment
+};
+
+struct SmtFoldCtx {
+    const ArchInfo* arch = nullptr;
+    unsigned word = 0;
+    std::optional<SmtSolver> smt;
+    std::unique_ptr<SmtExprTranslator> tr;
+    std::unordered_map<const Expr*, Z3_ast> z3;  // expr -> word-width BV
+    std::unordered_map<const Expr*, SmtStat> stats;
+    std::unordered_map<const Expr*, ExprPtr> memo;
+    int statBudget = 1 << 16;  // node visits across all stat queries
+    int checksLeft = kSmtMaxChecks;
+    bool smtDead = false;      // SmtSolver::create() failed; don't retry
+};
+
+// Size/eligibility stat for one expression, memoized per function.
+// `count` is a tree-count (shared DAG children count once per parent —
+// a size heuristic, not a uniqueness measure); `ok` requires every node
+// to be in the uniform-width fragment. Early-outs are conservative:
+// over-budget or untranslatable subtrees report {CAP, false}, which only
+// ever loses folds.
+SmtStat smtStatRec(const ExprPtr& e, int depth, SmtFoldCtx& c) {
+    if (!e || depth > kSmtMaxDepth || c.statBudget-- <= 0)
+        return {kSmtMaxNodes + 1, false};
+    if (const auto it = c.stats.find(e.get()); it != c.stats.end())
+        return it->second;
+    if (!smtSelfOk(*e)) {
+        const SmtStat bad{1, false};
+        c.stats.emplace(e.get(), bad);
+        return bad;
+    }
+    SmtStat s{1, true};
+    const auto acc = [&](const ExprPtr& ch) {
+        if (!ch) return;
+        const SmtStat cs = smtStatRec(ch, depth + 1, c);
+        s.count += cs.count;
+        s.ok = s.ok && cs.ok;
+    };
+    switch (e->kind) {
+        case Expr::Kind::Bin:
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            acc(e->lhs);
+            acc(e->rhs);
+            break;
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            acc(e->lhs);
+            acc(e->rhs);
+            acc(e->selElse);
+            break;
+        case Expr::Kind::Un:
+        case Expr::Kind::Load:
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            acc(e->lhs);
+            break;
+        case Expr::Kind::Intrinsic:
+            for (const auto& a : e->args) acc(a);
+            break;
+        default:
+            break;
+    }
+    if (s.count > kSmtMaxNodes) {
+        s.count = kSmtMaxNodes + 1;
+        s.ok = false;  // over budget: ineligible regardless of ok
+    }
+    c.stats.emplace(e.get(), s);
+    return s;
+}
+
+// Lazily create the per-function solver + translator (one word width).
+bool smtEnsure(SmtFoldCtx& c) {
+    if (c.smt) return true;
+    if (c.smtDead) return false;
+    auto sr = SmtSolver::create();
+    if (!sr.ok) {
+        c.smtDead = true;
+        return false;
+    }
+    sr.value.setTimeoutMs(kSmtTimeoutMs);
+    c.smt.emplace(std::move(sr.value));
+    c.tr = std::make_unique<SmtExprTranslator>(*c.smt, c.word);
+    return c.tr != nullptr;
+}
+
+// Word-width BV term for `e`, cached per function. nullptr when any
+// node is untranslatable (should not happen for stat.ok expressions,
+// but the translator stays the authority — honest failure, no proof).
+Z3_ast smtBv(const ExprPtr& e, SmtFoldCtx& c) {
+    if (const auto it = c.z3.find(e.get()); it != c.z3.end())
+        return it->second;
+    Z3_ast a = c.tr ? c.tr->toBv(e) : nullptr;
+    c.z3.emplace(e.get(), a);
+    return a;
+}
+
+// Returns `cand` only when `e != cand` is UNSAT — i.e. e and cand are
+// equal for EVERY input. Sat/Unknown/untranslatable all yield nullptr.
+ExprPtr smtProveEq(const ExprPtr& e, const ExprPtr& cand, SmtFoldCtx& c) {
+    Z3_ast a = smtBv(e, c);
+    Z3_ast b = smtBv(cand, c);
+    if (!a || !b) return nullptr;
+    c.smt->push();
+    c.smt->assertFormula(c.smt->distinct(a, b));
+    --c.checksLeft;
+    const SmtSolver::Status r = c.smt->check();
+    c.smt->pop();
+    return r == SmtSolver::Status::Unsat ? cand : nullptr;
+}
+
+// Collect proper subexpressions of `e` (pre-order, deduped by pointer —
+// Expr is hash-consed so structural duplicates share one node).
+void smtCollectSubs(const ExprPtr& e, std::vector<ExprPtr>& out,
+                    std::unordered_set<const Expr*>& seen, int depth) {
+    if (!e || depth > kSmtMaxDepth) return;
+    const auto visit = [&](const ExprPtr& ch) {
+        if (!ch || ch.get() == e.get() ||
+            !seen.insert(ch.get()).second)
+            return;
+        out.push_back(ch);
+        smtCollectSubs(ch, out, seen, depth + 1);
+    };
+    switch (e->kind) {
+        case Expr::Kind::Bin:
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            visit(e->lhs);
+            visit(e->rhs);
+            break;
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            visit(e->lhs);
+            visit(e->rhs);
+            visit(e->selElse);
+            break;
+        case Expr::Kind::Un:
+        case Expr::Kind::Load:
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            visit(e->lhs);
+            break;
+        case Expr::Kind::Intrinsic:
+            for (const auto& a : e->args) visit(a);
+            break;
+        default:
+            break;
+    }
+}
+
+// One solver-backed fold attempt at node `e`; returns the proven-equal
+// simpler expression or nullptr.
+ExprPtr smtTryFold(const ExprPtr& e, SmtFoldCtx& c) {
+    if (!e || (e->kind != Expr::Kind::Bin &&
+               e->kind != Expr::Kind::Un))
+        return nullptr;
+    if (c.checksLeft <= 0) return nullptr;
+    // Purity: the fold drops every subexpression outside the candidate,
+    // so the whole node must be side-effect free (same convention as the
+    // RulePool dedup rules — Load/Opaque/Intrinsic disqualify it here,
+    // redundantly with stat.ok).
+    if (!isPure(e)) return nullptr;
+    const SmtStat whole = smtStatRec(e, 0, c);
+    if (!whole.ok || whole.count < kSmtMinNodes ||
+        whole.count > kSmtMaxNodes)
+        return nullptr;
+    if (!smtEnsure(c)) return nullptr;
+
+    std::vector<ExprPtr> subs;
+    std::unordered_set<const Expr*> seen;
+    seen.insert(e.get());
+    smtCollectSubs(e, subs, seen, 0);
+    // Score by node count; stable sort keeps DFS discovery order on ties.
+    std::vector<std::pair<int, ExprPtr>> scored;
+    scored.reserve(subs.size());
+    for (const auto& s : subs)
+        scored.emplace_back(smtStatRec(s, 0, c).count, s);
+    std::stable_sort(scored.begin(), scored.end(),
+                     [](const auto& a, const auto& b) {
+                         return a.first < b.first;
+                     });
+
+    std::vector<ExprPtr> cands;
+    std::unordered_set<const Expr*> candSeen;
+    candSeen.insert(e.get());
+    const auto addCand = [&](const ExprPtr& cand) {
+        if (cand && cand.get() != e.get() &&
+            candSeen.insert(cand.get()).second)
+            cands.push_back(cand);
+    };
+    // 1. Proper subexpressions, smallest first.
+    const int subKeep = std::min<int>(kSmtSubKeep,
+                                      static_cast<int>(scored.size()));
+    for (int i = 0; i < subKeep; ++i) addCand(scored[i].second);
+    // Atoms for generated combos: the smallest few subexpressions.
+    const int na = std::min<int>(kSmtAtomKeep,
+                                 static_cast<int>(scored.size()));
+    // 2. Left-folded Add and Xor chains over the atoms (n-ary linear MBA).
+    for (int k = 0; k < 2; ++k) {
+        const BinOp bo = k == 0 ? BinOp::Add : BinOp::Xor;
+        ExprPtr acc = scored.empty() ? nullptr : scored[0].second;
+        for (int i = 1; i < na && acc; ++i)
+            acc = Expr::makeBin(bo, acc, scored[i].second);
+        if (acc) addCand(acc);
+    }
+    // 3. Pairwise combos of atom pairs.
+    static const BinOp kPairOps[] = {BinOp::Add, BinOp::Xor, BinOp::Sub,
+                                      BinOp::And,  BinOp::Or};
+    for (int i = 0; i < na; ++i) {
+        for (int j = i + 1; j < na; ++j) {
+            for (BinOp bo : kPairOps)
+                addCand(Expr::makeBin(bo, scored[i].second,
+                                       scored[j].second));
+        }
+    }
+    // 4. Neg/BitNot wraps of the atoms.
+    for (int i = 0; i < na; ++i) {
+        addCand(Expr::makeUn(UnOp::Neg, scored[i].second));
+        addCand(Expr::makeUn(UnOp::BitNot, scored[i].second));
+    }
+
+    int tried = 0;
+    for (const ExprPtr& cand : cands) {
+        if (tried >= kSmtMaxCand || c.checksLeft <= 0) break;
+        const SmtStat cs = smtStatRec(cand, 0, c);
+        if (!cs.ok || cs.count >= whole.count) continue;
+        ++tried;
+        if (ExprPtr r = smtProveEq(e, cand, c)) return r;
+    }
+    return nullptr;
+}
+
+// Bottom-up rewrite over the hash-consed DAG, same traversal discipline
+// as mbaRewrite: children first (memoized), then one fold attempt per
+// node. A successful fold returns an already-final subexpression, so no
+// per-node fixpoint is needed; parents see the folded child when they
+// are visited.
+ExprPtr smtRewrite(const ExprPtr& e, SmtFoldCtx& c, int depth) {
+    if (!e || depth > kSmtMaxDepth) return e;
+    if (const auto it = c.memo.find(e.get()); it != c.memo.end())
+        return it->second;
+
+    const auto child = [&](const ExprPtr& ch) {
+        return smtRewrite(ch, c, depth + 1);
+    };
+    ExprPtr cur = e;
+    ExprPtr l, r, se;
+    std::vector<ExprPtr> newArgs;
+    bool childrenChanged = false;
+    switch (cur->kind) {
+        case Expr::Kind::Bin:
+            l = child(cur->lhs);
+            r = child(cur->rhs);
+            childrenChanged = (l != cur->lhs || r != cur->rhs);
+            break;
+        case Expr::Kind::Un:
+        case Expr::Kind::Load:
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            l = child(cur->lhs);
+            childrenChanged = (l != cur->lhs);
+            break;
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            l = child(cur->lhs);
+            r = child(cur->rhs);
+            childrenChanged = (l != cur->lhs || r != cur->rhs);
+            break;
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            l = child(cur->lhs);
+            r = child(cur->rhs);
+            se = child(cur->selElse);
+            childrenChanged = (l != cur->lhs || r != cur->rhs ||
+                               se != cur->selElse);
+            break;
+        case Expr::Kind::Intrinsic:
+            newArgs.reserve(cur->args.size());
+            for (const auto& a : cur->args) newArgs.push_back(child(a));
+            for (size_t i = 0; i < newArgs.size(); ++i)
+                if (newArgs[i] != cur->args[i]) {
+                    childrenChanged = true;
+                    break;
+                }
+            break;
+        default:
+            break;  // Imm/Reg/Ssa/Opaque/FImm: leaves
+    }
+    if (childrenChanged) {
+        Expr m(*cur);
+        m.lhs = std::move(l);
+        m.rhs = std::move(r);
+        m.selElse = std::move(se);
+        if (cur->kind == Expr::Kind::Intrinsic) m.args = std::move(newArgs);
+        cur = Expr::intern(std::move(m));
+    }
+
+    if (ExprPtr f = smtTryFold(cur, c)) cur = f;
+
+    c.memo[e.get()] = cur;
+    return cur;
+}
+
+}  // namespace
+
+void solverDeobfuscateFunction(Function& fn, const ArchInfo& arch) {
+    const unsigned word = wordBits(arch);
+    // The translator's machine-shift masking and Imm width assume a
+    // power-of-two word no wider than 64 bits; anything else is skipped.
+    if (word == 0 || word > 64 || (word & (word - 1)) != 0) return;
+    SmtFoldCtx c;
+    c.arch = &arch;
+    c.word = word;
+    const auto rw = [&](ExprPtr& e) { e = smtRewrite(e, c, 0); };
+    for (auto& block : fn.blocks) {
+        for (auto& s : block.stmts) {
+            switch (s.kind) {
+                case StmtKind::Assign:
+                    rw(s.value);
+                    break;
+                case StmtKind::Store:
+                    rw(s.addr);
+                    rw(s.value);
+                    rw(s.mask);
+                    break;
+                case StmtKind::Call:
+                    rw(s.callee);
+                    for (auto& a : s.args) rw(a);
+                    break;
+                case StmtKind::Syscall:
+                    break;
+            }
+        }
+        Terminator& t = block.term;
+        rw(t.cond);
+        rw(t.targetExpr);
+        rw(t.retVal);
+        rw(t.switchIndex);
+        for (auto& a : t.tailArgs) rw(a);
     }
 }
 

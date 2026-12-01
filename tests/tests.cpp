@@ -8185,6 +8185,108 @@ void testMbaSimplify() {
     }
 }
 
+void testSolverDeobfuscate() {
+    using namespace dc;
+    const auto x = [] { return Expr::makeReg(rv::A0); };
+    const auto y = [] { return Expr::makeReg(rv::A1); };
+    const auto z = [] { return Expr::makeReg(rv::A2); };
+    const auto rv = rv32Arch();
+    const auto isReg = [](const ExprPtr& e, uint32_t r) {
+        return e && e->kind == Expr::Kind::Reg && e->reg == r;
+    };
+    const auto buildFn = [&](const ExprPtr& v) {
+        Function fn;
+        fn.name = "smt"; fn.address = 0x1000; fn.entry = 0;
+        BasicBlock b; b.id = 0; b.start = 0x1000; b.end = 0x1008;
+        b.stmts = {Stmt::makeAssign(rv::A0, v)};
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        return fn;
+    };
+
+    // (x & y) | (~x & y) == y — a mux-shaped MBA the syntactic rules do
+    // not cover (triangle needs matching operand pairs; the ~x operand
+    // breaks samePair). Result is a leaf subexpression.
+    {
+        auto in = Expr::makeBin(BinOp::Or,
+            Expr::makeBin(BinOp::And, x(), y()),
+            Expr::makeBin(BinOp::And,
+                Expr::makeUn(UnOp::BitNot, x()), y()));
+        CHECK(!isReg(in, rv::A1));  // input really is the obfuscated form
+        auto fn = buildFn(in);
+        solverDeobfuscateFunction(fn, rv);
+        CHECK(isReg(fn.blocks[0].stmts[0].value, rv::A1));
+    }
+    // (x & y) + (~x & y) == y — the arithmetic (not bitwise) version.
+    {
+        auto in = Expr::makeBin(BinOp::Add,
+            Expr::makeBin(BinOp::And, x(), y()),
+            Expr::makeBin(BinOp::And,
+                Expr::makeUn(UnOp::BitNot, x()), y()));
+        auto fn = buildFn(in);
+        solverDeobfuscateFunction(fn, rv);
+        CHECK(isReg(fn.blocks[0].stmts[0].value, rv::A1));
+    }
+    // (x^y) + 2*(x&y) == x + y — result is NOT a subexpression; only the
+    // generated pair-combo candidate Add(x,y) proves it. (Built via
+    // makeBin so `2 * t` may arrive as Shl or Mul — either way the
+    // solver sees the same BV semantics.)
+    {
+        auto in = Expr::makeBin(BinOp::Add,
+            Expr::makeBin(BinOp::Xor, x(), y()),
+            Expr::makeBin(BinOp::Mul, Expr::makeImm(2),
+                          Expr::makeBin(BinOp::And, x(), y())));
+        auto fn = buildFn(in);
+        solverDeobfuscateFunction(fn, rv);
+        const ExprPtr& out = fn.blocks[0].stmts[0].value;
+        CHECK(out && out->kind == Expr::Kind::Bin &&
+              out->binOp == BinOp::Add &&
+              ((sameExpr(out->lhs, x()) && sameExpr(out->rhs, y())) ||
+               (sameExpr(out->lhs, y()) && sameExpr(out->rhs, x()))));
+    }
+    // (x|y) - (x&y) == x ^ y — pair combo Xor(x,y), result not a
+    // subexpression. Padded past the 8-node gate with a `+ z` term is
+    // NOT equal, so instead verify the raw 7-node shape is skipped
+    // honestly (below threshold) and the bigger equal form folds:
+    // ((x|y) - (x&y)) built bigger via an extra xor layer is covered by
+    // the (x&y)|(~x&y) cases; here just check the threshold skip.
+    {
+        auto in = Expr::makeBin(BinOp::Sub,
+            Expr::makeBin(BinOp::Or, x(), y()),
+            Expr::makeBin(BinOp::And, x(), y()));
+        auto fn = buildFn(in);
+        solverDeobfuscateFunction(fn, rv);
+        CHECK(sameExpr(fn.blocks[0].stmts[0].value, in));
+    }
+    // Negative control: a genuinely complex non-simplifying expression
+    // must come back unchanged (Sat/Unknown never fold).
+    {
+        auto in = Expr::makeBin(BinOp::Add,
+            Expr::makeBin(BinOp::Mul, x(), y()),
+            Expr::makeBin(BinOp::Add,
+                Expr::makeBin(BinOp::Mul, z(), x()),
+                Expr::makeBin(BinOp::And, y(), z())));
+        auto fn = buildFn(in);
+        solverDeobfuscateFunction(fn, rv);
+        CHECK(sameExpr(fn.blocks[0].stmts[0].value, in));
+    }
+    // Impure/width-fragment exclusion: a tree containing a Load is never
+    // touched even when a pure subterm is large enough.
+    {
+        auto ld = Expr::makeLoad(Expr::makeBin(BinOp::Add, x(),
+                                               Expr::makeImm(4)), 4, true);
+        auto in = Expr::makeBin(BinOp::Add, ld,
+            Expr::makeBin(BinOp::Add,
+                Expr::makeBin(BinOp::Mul, x(), y()),
+                Expr::makeBin(BinOp::Xor, x(), y())));
+        auto fn = buildFn(in);
+        solverDeobfuscateFunction(fn, rv);
+        // The outer Add contains a Load -> stat.ok false -> unchanged;
+        // inner pure Bin nodes are below the size gate anyway.
+        CHECK(sameExpr(fn.blocks[0].stmts[0].value, in));
+    }
+}
+
 void testEntropy() {
     using namespace dc;
 
@@ -17688,6 +17790,7 @@ int main() {
     testPathConditions();
     testUnflatten();
     testMbaSimplify();
+    testSolverDeobfuscate();
     testEntropy();
     testReturnValueFolding();
     testCrossBlockCse();

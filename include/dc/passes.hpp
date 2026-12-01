@@ -285,8 +285,24 @@ void foldTailCallArgs(Function& fn, const ArchInfo& arch = rv32Arch());
 // ZeroExt/low-Extract nodes whose operand already fits the slice width.
 // The range proof is intra-expression and budget-capped; anything
 // unproven is left untouched, so the pass is semantics-preserving and
-// idempotent. Runs once right before emission.
+// idempotent. Runs once right before emission; its sweep also runs
+// solverDeobfuscateFunction (below) after the mask rules.
 void foldRedundantMasks(Function& fn, const ArchInfo& arch = rv32Arch());
+
+// Solver-backed expression deobfuscation (Z3): bottom-up over the
+// hash-consed Expr DAG, each complex Bin/Un node in the uniform-width
+// fragment {Imm, Reg, Ssa, Bin, Un, Select} is tested against a bounded
+// candidate set (proper subexpressions, atom-fold Add/Xor chains,
+// pairwise atom combos, Neg/BitNot wraps) and folded ONLY when Z3 proves
+// `original != candidate` UNSAT — equality for every input, no path
+// condition. Sat, Unknown (per-check timeout), untranslatable shapes,
+// and budget exhaustion all leave the expression untouched. Purity is
+// required because the fold drops sibling subevaluations. Per-function
+// budgets (one lazily-created solver, <=64 checks at 100 ms, >=8-node
+// expressions only) bound compile-time cost; functions without a
+// qualifying expression never create the solver. Runs at the end of
+// foldRedundantMasks' emit-prep sweep; safe to call standalone.
+void solverDeobfuscateFunction(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Program-level constant folding: a `call f(consts)` consumed directly by
 // `return a0` becomes `return <value>` when f is a pure single-block leaf
