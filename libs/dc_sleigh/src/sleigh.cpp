@@ -4231,6 +4231,164 @@ private:
     }
 };
 
+// ---------------------------------------------------------------------------
+// .opinion parser (<opinions> root — see the OPINION section of
+// sleigh.hpp). <constraint> nests up to 3 deep: loader group
+// (loader=), optional compilerSpecID group(s), leaf rules (primary=).
+// Leaves are flattened into SleighOpinion::rules carrying the
+// EFFECTIVE compilerSpecID.
+// ---------------------------------------------------------------------------
+class OpinionParser {
+public:
+    explicit OpinionParser(std::vector<XTok> toks)
+        : toks_(std::move(toks)) {}
+
+    Result<SleighOpinion> run() {
+        size_t i = 0;
+        for (; i < toks_.size(); ++i) {
+            const XTok& t = toks_[i];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "text before <opinions> "
+                                              "root element");
+            } else {
+                break;
+            }
+        }
+        if (i >= toks_.size() || toks_[i].name != "opinions") {
+            return failAt(i < toks_.size() ? toks_[i].line : 0,
+                          "expected <opinions> root element "
+                          "(.opinion files are XML)");
+        }
+        if (toks_[i].kind == XKind::Empty) {
+            return Result<SleighOpinion>::success(std::move(op_));
+        }
+        if (toks_[i].kind != XKind::Open) {
+            return failAt(toks_[i].line,
+                          "expected <opinions> root element");
+        }
+        pos_ = i + 1;
+        bool closed = false;
+        while (pos_ < toks_.size()) {
+            const XTok& t = toks_[pos_];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "unexpected text inside "
+                                              "<opinions>");
+                ++pos_;
+                continue;
+            }
+            if (t.kind == XKind::Close) {
+                if (t.name != "opinions")
+                    return failAt(t.line, "unexpected closing tag </" +
+                                              t.name + ">");
+                ++pos_;
+                closed = true;
+                break;
+            }
+            if (!parseTop(t)) return Result<SleighOpinion>::failure(err_);
+        }
+        if (!closed)
+            return failAt(toks_[i].line, "unterminated <opinions> "
+                                          "element");
+        for (; pos_ < toks_.size(); ++pos_) {
+            const XTok& t = toks_[pos_];
+            if (t.kind == XKind::Text) {
+                if (!onlyWs(t.text))
+                    return failAt(t.line, "trailing content after "
+                                              "</opinions>");
+            } else {
+                return failAt(t.line, "trailing element after "
+                                          "</opinions>");
+            }
+        }
+        return Result<SleighOpinion>::success(std::move(op_));
+    }
+
+private:
+    std::vector<XTok> toks_;
+    size_t pos_ = 0;
+    SleighOpinion op_;
+    std::string err_;
+
+    Result<SleighOpinion> failAt(size_t line, const std::string& msg) {
+        err_ = line ? errAt(line, msg) : "opinion: " + msg;
+        return Result<SleighOpinion>::failure(err_);
+    }
+    bool fail(size_t line, const std::string& msg) {
+        err_ = line ? errAt(line, msg) : "opinion: " + msg;
+        return false;
+    }
+
+    // pos_ points AT `t`. Top-level children are loader <constraint>
+    // groups; anything else is skipped.
+    bool parseTop(const XTok& t) {
+        if (t.name == "constraint" &&
+            (t.kind == XKind::Open || t.kind == XKind::Empty)) {
+            return parseConstraint(t, "", "");
+        }
+        return skipXmlElement(toks_, pos_, t,
+                              [&](const std::string& m) {
+                                  return fail(t.line, m);
+                              });
+    }
+
+    // pos_ points AT the <constraint> token `open`. `loader`/`cspec`
+    // are the inherited context (loader group name / compilerSpecID).
+    // An element carrying `primary` is a LEAF rule; otherwise it is a
+    // group whose children are parsed with the (possibly updated)
+    // context. Consumes the whole element.
+    bool parseConstraint(const XTok& open, std::string loader,
+                         std::string cspec) {
+        if (const std::string* v = xattr(open, "loader")) loader = *v;
+        if (const std::string* v = xattr(open, "compilerSpecID"))
+            cspec = *v;
+        const bool isLeaf = xattr(open, "primary") != nullptr;
+        if (isLeaf) {
+            SleighOpinionRule r;
+            r.loader = std::move(loader);
+            r.compilerSpecID = std::move(cspec);
+            r.primary = *xattr(open, "primary");
+            if (const std::string* v = xattr(open, "secondary")) {
+                r.hasSecondary = true;
+                r.secondary = *v;
+            }
+            if (const std::string* v = xattr(open, "processor"))
+                r.processor = *v;
+            if (const std::string* v = xattr(open, "endian"))
+                r.endian = *v;
+            if (const std::string* v = xattr(open, "size")) {
+                uint64_t u = 0;
+                if (parseU64(*v, u) && u <= 0xffffffffu)
+                    r.size = static_cast<uint32_t>(u);
+            }
+            if (const std::string* v = xattr(open, "variant"))
+                r.variant = *v;
+            op_.rules.push_back(std::move(r));
+            return skipXmlElement(toks_, pos_, open,
+                                  [&](const std::string& m) {
+                                      return fail(open.line, m);
+                                  });
+        }
+        // Group element: consume the open tag, then iterate children.
+        ++pos_;
+        if (open.kind == XKind::Empty) return true;
+        return forEachXmlChild(
+            toks_, pos_, "constraint",
+            [&](const XTok& c) -> bool {
+                if (c.name == "constraint" &&
+                    (c.kind == XKind::Open || c.kind == XKind::Empty)) {
+                    return parseConstraint(c, loader, cspec);
+                }
+                return skipXmlElement(toks_, pos_, c,
+                                      [&](const std::string& m) {
+                                          return fail(c.line, m);
+                                      });
+            },
+            [&](const std::string& m) { return fail(0, m); });
+    }
+};
+
 }  // namespace pspec_detail
 
 Result<SleighPspec> parseSleighPspec(std::string_view text) {
@@ -4373,6 +4531,182 @@ const SleighLdefLanguage* selectSleighLanguage(
     for (const auto& l : ldefs.languages)
         if (l.variant == "default") return &l;
     return &ldefs.languages.front();
+}
+
+const SleighLdefLanguage* selectSleighLanguageFull(
+    const SleighLdef& ldefs, std::string_view processor,
+    std::string_view endian, uint32_t addrBits,
+    std::string_view variant) {
+    const SleighLdefLanguage* first = nullptr;
+    const SleighLdefLanguage* deflt = nullptr;
+    for (const auto& l : ldefs.languages) {
+        if (!processor.empty() && l.processor != processor) continue;
+        if (!endian.empty() && l.endian != endian) continue;
+        if (addrBits != 0 && l.addrBits != addrBits) continue;
+        if (!variant.empty()) {
+            if (l.variant == variant) return &l;
+            continue;
+        }
+        if (!first) first = &l;
+        if (l.variant == "default" && !deflt) deflt = &l;
+    }
+    if (!variant.empty()) return nullptr;
+    return deflt ? deflt : first;
+}
+
+const SleighLdefCompiler* findSleighLdefCompiler(
+    const SleighLdefLanguage& lang, std::string_view id) {
+    for (const auto& c : lang.compilers)
+        if (c.id == id) return &c;
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// .opinion (v11)
+// ---------------------------------------------------------------------------
+
+Result<SleighOpinion> parseSleighOpinion(std::string_view text) {
+    cspec_detail::XmlScanner scan(text);
+    std::vector<cspec_detail::XTok> toks;
+    std::string err;
+    if (!scan.run(toks, err)) return Result<SleighOpinion>::failure(err);
+    pspec_detail::OpinionParser p(std::move(toks));
+    return p.run();
+}
+
+Result<SleighOpinion> parseSleighOpinionFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        return Result<SleighOpinion>::failure(
+            "cannot open opinion file '" + path + "'");
+    }
+    std::streamoff sz = f.tellg();
+    if (sz < 0) {
+        return Result<SleighOpinion>::failure(
+            "cannot size opinion file '" + path + "'");
+    }
+    std::string content(static_cast<size_t>(sz), '\0');
+    f.seekg(0);
+    f.read(content.data(), sz);
+    if (!f) {
+        return Result<SleighOpinion>::failure(
+            "failed reading opinion file '" + path + "'");
+    }
+    return parseSleighOpinion(content);
+}
+
+namespace {
+
+std::string_view trimKey(std::string_view s) {
+    while (!s.empty() &&
+           std::isspace(static_cast<unsigned char>(s.front())))
+        s.remove_prefix(1);
+    while (!s.empty() &&
+           std::isspace(static_cast<unsigned char>(s.back())))
+        s.remove_suffix(1);
+    return s;
+}
+
+// Signed integer key: optional '-'/'+' then decimal, or 0x/0b magnitude
+// (parseUint handles the prefixes). Rejects junk like "12.0" and bit
+// patterns containing '.'.
+bool parseOpinionKeyNum(std::string_view s, int64_t& out) {
+    s = trimKey(s);
+    if (s.empty()) return false;
+    bool neg = false;
+    if (s.front() == '-' || s.front() == '+') {
+        neg = s.front() == '-';
+        s.remove_prefix(1);
+    }
+    uint64_t mag = 0;
+    if (!parseUint(std::string(s), mag) || mag > INT64_MAX) return false;
+    out = neg ? -static_cast<int64_t>(mag) : static_cast<int64_t>(mag);
+    return true;
+}
+
+// "0b"-prefixed bit-pattern match: pattern chars '0'/'1' match exactly,
+// '.' (and '_' / whitespace, which are formatting) are wildcards.
+// Returns false when the pattern is not bit-pattern shaped.
+bool opinionBitPatternMatch(std::string_view pat, std::string_view key) {
+    pat = trimKey(pat);
+    if (pat.size() < 2 || pat[0] != '0' ||
+        (pat[1] != 'b' && pat[1] != 'B'))
+        return false;
+    // Pattern must contain only bit chars/dots/formatting after 0b.
+    std::string p, k;
+    for (size_t i = 2; i < pat.size(); ++i) {
+        char c = pat[i];
+        if (c == '0' || c == '1' || c == '.') p += c;
+        else if (c == '_' || std::isspace(static_cast<unsigned char>(c)))
+            continue;
+        else return false;   // not a bit pattern after all
+    }
+    key = trimKey(key);
+    if (key.size() >= 2 && key[0] == '0' &&
+        (key[1] == 'b' || key[1] == 'B'))
+        key.remove_prefix(2);
+    for (char c : key) {
+        if (c == '0' || c == '1') k += c;
+        else if (c == '_' || std::isspace(static_cast<unsigned char>(c)))
+            continue;
+        else return false;   // concrete key isn't a bit string
+    }
+    if (p.size() != k.size()) return false;
+    for (size_t i = 0; i < p.size(); ++i)
+        if (p[i] != '.' && p[i] != k[i]) return false;
+    return true;
+}
+
+// One pattern item (comma-split piece) vs one concrete key.
+bool opinionItemMatch(std::string_view pat, std::string_view key) {
+    pat = trimKey(pat);
+    key = trimKey(key);
+    if (pat.empty() || key.empty()) return false;
+    if (opinionBitPatternMatch(pat, key)) return true;
+    int64_t pn = 0, kn = 0;
+    if (parseOpinionKeyNum(pat, pn) && parseOpinionKeyNum(key, kn))
+        return pn == kn;
+    return pat == key;   // exact string fallback ("clang", "K", "pwpc")
+}
+
+// Pattern may be a comma-separated list ("8,10"); key is one value.
+bool opinionKeyMatch(std::string_view pattern, std::string_view key) {
+    size_t start = 0;
+    while (true) {
+        size_t comma = pattern.find(',', start);
+        std::string_view item =
+            pattern.substr(start, comma == std::string_view::npos
+                                      ? std::string_view::npos
+                                      : comma - start);
+        if (opinionItemMatch(item, key)) return true;
+        if (comma == std::string_view::npos) return false;
+        start = comma + 1;
+    }
+}
+
+}  // namespace
+
+const SleighOpinionRule* matchSleighOpinion(
+    const SleighOpinion& opinion, std::string_view loader,
+    std::string_view primary, std::string_view secondary) {
+    // Two passes: rules that CONSTRAIN secondary are more specific and
+    // win over unconstrained rules regardless of document order (the
+    // Dalvik APK case: a generic primary="1" rule precedes the
+    // secondary="K"/"S"/... version rules, and the loader always
+    // supplies the version letter). Within each class, first match in
+    // document order wins.
+    const SleighOpinionRule* generic = nullptr;
+    for (const auto& r : opinion.rules) {
+        if (r.loader != loader) continue;
+        if (!opinionKeyMatch(r.primary, primary)) continue;
+        const bool constrained = r.hasSecondary && !r.secondary.empty();
+        if (constrained) {
+            if (opinionKeyMatch(r.secondary, secondary)) return &r;
+        } else if (!generic) {
+            generic = &r;
+        }
+    }
+    return generic;
 }
 
 // ---------------------------------------------------------------------------

@@ -1227,6 +1227,122 @@ Result<SleighLdef> parseSleighLdefsFile(const std::string& path);
 const SleighLdefLanguage* selectSleighLanguage(
     const SleighLdef& ldefs, std::string_view variant);
 
+// Full-attribute variant of selectSleighLanguage: matches ALL of the
+// .opinion output tuple (processor, endian, size->addrBits, variant)
+// against <language> attributes. Empty processor/endian/variant and
+// addrBits==0 are wildcards; a non-empty variant requires an exact
+// match, an empty variant prefers variant=="default" then first
+// candidate. This is the selector an .opinion match result feeds —
+// variant alone is ambiguous (x86 has "default" at both 32 and 64
+// bits). Returns nullptr when nothing matches.
+const SleighLdefLanguage* selectSleighLanguageFull(
+    const SleighLdef& ldefs, std::string_view processor,
+    std::string_view endian, uint32_t addrBits,
+    std::string_view variant);
+
+// ---------------------------------------------------------------------------
+// .opinion support (v11)
+// ---------------------------------------------------------------------------
+//
+// Ghidra's third language-layer file kind: <X>.opinion XML documents
+// (root <opinions>), verified against all 28 .opinion files shipped in
+// the ghidra_sleigh-12.0.4 wheel. They are NOT referenced by .ldefs and
+// carry NO instruction/decode data. Schema (3-level <constraint>
+// nesting, attributes verified across the real corpus):
+//
+//   <opinions>
+//     <constraint loader="Portable Executable (PE)" compilerSpecID="windows">
+//       <constraint compilerSpecID="clangwindows">          <!-- optional mid group -->
+//         <constraint primary="332" secondary="clang"
+//                    processor="x86" endian="little" size="32"
+//                    variant="default" compilerSpecID="..."/>
+//       </constraint>
+//       <constraint primary="34404" processor="x86" ... />   <!-- leaf -->
+//     </constraint>
+//   </opinions>
+//
+// Semantics: a LOADER asks "for this binary's primary/secondary keys,
+// which language (processor+endian+size+variant) and which compiler
+// spec applies?" Each leaf <constraint> answers: primary (required —
+// its presence is what makes an element a leaf; may be a comma list
+// like "8,10"), optional secondary (loader-specific key: integer,
+// string like "clang"/"K", or a "0b ...." bit pattern with '.'
+// wildcards), and OUTPUT attributes processor/endian/size/variant
+// plus compilerSpecID (leaf overrides mid group overrides loader
+// group). The .ldefs <language> attributes processor/endian/size/
+// variant and <compiler id> are the matching targets: an opinion hit
+// tells you WHICH variant to pass to selectSleighLanguage() and WHICH
+// <compiler id> to look up with findSleighLdefCompiler() — nothing in
+// the .sla decode or p-code lift path consumes opinion data, so no
+// opinion property is applied to SleighSpec/SlaDecodedSpec.
+//
+// FILE LOCATION: opinions live next to the .ldefs in the processor's
+// languages dir (naming is convention — e.g. "ARM.opinion",
+// "x86.opinion", "avr8.opinion" — and is NOT derivable from a single
+// .ldefs language; callers locate them by directory scan or explicit
+// path). parseSleighLdefs does not auto-load them.
+//
+// WHAT THIS PARSES: every <constraint> element, recursively; leaf
+// rules are flattened into SleighOpinion::rules with the EFFECTIVE
+// compilerSpecID (innermost compilerSpecID attribute wins). primary/
+// secondary are kept as raw strings (they are not always numeric:
+// "pwpc", "12.0", "-31132", "8,10" all occur). All other elements are
+// skipped; malformed XML / wrong root / non-ws text are errors, same
+// contract as the pspec/ldefs parsers.
+//
+// MATCHING (matchSleighOpinion): caller supplies the loader display
+// name (exact match, e.g. "Executable and Linking Format (ELF)"), the
+// primary key, and optionally the secondary key. A rule matches when
+// loader is equal AND primary matches (comma-list aware; numeric
+// equality when both sides parse as integers incl. 0x/0b, else exact
+// string equality) AND (rule has no secondary OR secondary matches the
+// same way, plus "0b" bit-pattern wildcard matching where '.'/'_'/
+// space are wildcards/formatting). Rules that CONSTRAIN secondary are
+// more specific and beat unconstrained rules regardless of document
+// order (the Dalvik APK case); within each class the first match in
+// document order wins. Returns nullptr on no match. Ghidra resolves
+// compiler spec separately from language; multiple rules may
+// legitimately match one key pair.
+
+// One leaf <constraint> of an .opinion, flattened: `loader` and
+// `compilerSpecID` carry the enclosing group context (compilerSpecID
+// is the EFFECTIVE value — leaf attr, else nearest ancestor group
+// attr, else the loader group's attr, else "").
+struct SleighOpinionRule {
+    std::string loader;              // enclosing <constraint loader="...">
+    std::string compilerSpecID;      // effective compiler spec id ("" = none)
+    std::string primary;             // raw attr (may be a comma list)
+    std::string secondary;           // raw attr; meaningful iff hasSecondary
+    bool hasSecondary = false;
+    std::string processor;
+    std::string endian;
+    uint32_t size = 0;               // size attr in bits; 0 = absent
+    std::string variant;
+};
+
+// A parsed .opinion: the flattened rule list in document order.
+struct SleighOpinion {
+    std::vector<SleighOpinionRule> rules;
+};
+
+// Parse .opinion XML from memory.
+Result<SleighOpinion> parseSleighOpinion(std::string_view text);
+
+// Parse a .opinion file. I/O failures come back as Result::error.
+Result<SleighOpinion> parseSleighOpinionFile(const std::string& path);
+
+// First rule matching (loader, primary[, secondary]) — see the section
+// comment for the matching contract. Returns nullptr on no match.
+const SleighOpinionRule* matchSleighOpinion(
+    const SleighOpinion& opinion, std::string_view loader,
+    std::string_view primary, std::string_view secondary = {});
+
+// Find a <compiler> entry of an .ldefs <language> by its id attribute
+// (the value an opinion's compilerSpecID refers to, e.g. "gcc",
+// "windows"). Exact match; nullptr when absent.
+const SleighLdefCompiler* findSleighLdefCompiler(
+    const SleighLdefLanguage& lang, std::string_view id);
+
 // Marker syscall number emitted by liftDecoded() until the p-code
 // translator lands (same convention as dc_x86's kUnsupportedSyscall).
 constexpr uint32_t kSleighUnsupportedSyscall = 0xffff;

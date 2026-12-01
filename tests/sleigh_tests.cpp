@@ -4632,6 +4632,272 @@ void testLdefsEndToEnd() {
     fs::remove_all(dir);
 }
 
+// ---------------------------------------------------------------------------
+// .opinion (v11): loader->language/compiler-spec constraint tables.
+// Fixture modeled on the real Ghidra 12.0.4 corpus (x86/ARM/MIPS/Dalvik
+// patterns): 3-level <constraint> nesting, comma-list primary, "0b"
+// bit-pattern secondary, compilerSpecID inheritance + leaf override.
+// ---------------------------------------------------------------------------
+
+const char* kTestOpinion = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<opinions>
+  <!-- loader group with group-level compilerSpecID + nested
+       compilerSpecID subgroup (x86 PE shape) -->
+  <constraint loader="Portable Executable (PE)" compilerSpecID="windows">
+    <constraint compilerSpecID="clangwindows">
+      <constraint primary="332" secondary="clang" processor="x86"
+                 endian="little" size="32"/>
+    </constraint>
+    <constraint primary="34404" processor="x86" endian="little"
+               size="64" variant="default"/>
+  </constraint>
+  <!-- ELF group: comma-list primary, bit-pattern secondary,
+       leaf-level compilerSpecID override -->
+  <constraint loader="Executable and Linking Format (ELF)"
+              compilerSpecID="gcc">
+    <constraint primary="8,10" processor="MIPS" size="32"
+               variant="default"
+               secondary="0b 00.. ..00 .... .... 00.1 0.0. 0000 ...."/>
+    <constraint primary="243" processor="RISCV" endian="little"
+               size="64" variant="default"/>
+    <constraint primary="999" processor="MIPS" size="32"
+               compilerSpecID="eabi"/>
+  </constraint>
+  <!-- negative numeric primary (COFF machine type shape) -->
+  <constraint loader="Common Object File Format (COFF)"
+              compilerSpecID="gcc">
+    <constraint primary="-31132" processor="x86" endian="little"
+               size="64" variant="default"/>
+  </constraint>
+  <!-- string secondary keys (Dalvik API-level shape): generic rule
+       first, version-specific rules after — mirrors the real file -->
+  <constraint loader="Android APK" compilerSpecID="default">
+    <constraint primary="1" processor="Dalvik" endian="little"
+               size="32"/>
+    <constraint primary="1" secondary="K" processor="Dalvik"
+               endian="little" size="32" variant="DEX KitKat"/>
+    <constraint primary="1" secondary="S" processor="Dalvik"
+               endian="little" size="32" variant="DEX Android12"/>
+  </constraint>
+</opinions>
+)XML";
+
+void testOpinionParse() {
+    auto r = dc::sleigh::parseSleighOpinion(kTestOpinion);
+    if (!r.ok) {
+        std::fprintf(stderr, "opinion parse: %s\n", r.error.c_str());
+        CHECK(false);
+        return;
+    }
+    const auto& op = r.value;
+    CHECK(op.rules.size() == 9);
+    // Leaf inside the nested compilerSpecID subgroup inherits the
+    // INNERMOST group id.
+    const auto& r0 = op.rules[0];
+    CHECK(r0.loader == "Portable Executable (PE)");
+    CHECK(r0.compilerSpecID == "clangwindows");
+    CHECK(r0.primary == "332");
+    CHECK(r0.hasSecondary);
+    CHECK(r0.secondary == "clang");
+    CHECK(r0.processor == "x86");
+    CHECK(r0.endian == "little");
+    CHECK(r0.size == 32);
+    CHECK(r0.variant.empty());
+    // Direct child of the loader group inherits the LOADER group's id.
+    const auto& r1 = op.rules[1];
+    CHECK(r1.compilerSpecID == "windows");
+    CHECK(r1.primary == "34404");
+    CHECK(!r1.hasSecondary);
+    CHECK(r1.size == 64);
+    CHECK(r1.variant == "default");
+    // ELF rules: comma-list primary kept raw; bit-pattern secondary
+    // kept raw; group id inherited.
+    const auto& r2 = op.rules[2];
+    CHECK(r2.loader == "Executable and Linking Format (ELF)");
+    CHECK(r2.compilerSpecID == "gcc");
+    CHECK(r2.primary == "8,10");
+    CHECK(r2.hasSecondary);
+    CHECK(r2.secondary.find("0b") == 0);
+    CHECK(r2.variant == "default");
+    const auto& r3 = op.rules[3];
+    CHECK(r3.primary == "243");
+    CHECK(r3.processor == "RISCV");
+    CHECK(r3.size == 64);
+    // Leaf-level compilerSpecID overrides the group id.
+    const auto& r4 = op.rules[4];
+    CHECK(r4.compilerSpecID == "eabi");
+    CHECK(r4.primary == "999");
+    // Negative numeric primary kept raw.
+    const auto& r5 = op.rules[5];
+    CHECK(r5.primary == "-31132");
+    CHECK(r5.size == 64);
+    // String secondaries + variants (Dalvik shape): generic rule,
+    // then version-specific rules.
+    CHECK(!op.rules[6].hasSecondary);
+    CHECK(op.rules[6].variant.empty());
+    CHECK(op.rules[7].variant == "DEX KitKat");
+    CHECK(op.rules[8].variant == "DEX Android12");
+}
+
+void testOpinionEmptyAndMinimal() {
+    auto e = dc::sleigh::parseSleighOpinion("<opinions/>");
+    CHECK(e.ok);
+    if (e.ok) CHECK(e.value.rules.empty());
+    // Whitespace/comments/prolog tolerated.
+    auto m = dc::sleigh::parseSleighOpinion(
+        "<?xml version=\"1.0\"?>\n<!-- c -->\n<opinions>\n"
+        "  <constraint loader=\"L\">\n"
+        "    <constraint primary=\"1\" processor=\"P\"/>\n"
+        "  </constraint>\n"
+        "</opinions>\n");
+    CHECK(m.ok);
+    if (m.ok) {
+        CHECK(m.value.rules.size() == 1);
+        CHECK(m.value.rules[0].loader == "L");
+        CHECK(m.value.rules[0].compilerSpecID.empty());
+        CHECK(m.value.rules[0].primary == "1");
+    }
+}
+
+void testOpinionRejections() {
+    const char* bad[] = {
+        "",
+        "not xml at all",
+        "<opinions>",
+        "<notopinions></notopinions>",
+        "<opinions><constraint></bad></constraint></opinions>",
+        "<opinions>stray</opinions>",
+        "trailing <opinions/>",
+        "<opinions><constraint loader=\"L\"><constraint",
+    };
+    for (const char* b : bad) {
+        auto r = dc::sleigh::parseSleighOpinion(b);
+        if (r.ok) {
+            std::fprintf(stderr, "%s:%d: expected opinion failure "
+                                 "for '%s'\n",
+                         __FILE__, __LINE__, b);
+            ++failures;
+        }
+    }
+}
+
+void testOpinionMatch() {
+    auto r = dc::sleigh::parseSleighOpinion(kTestOpinion);
+    CHECK(r.ok);
+    if (!r.ok) return;
+    const auto& op = r.value;
+    using dc::sleigh::matchSleighOpinion;
+
+    // Exact loader + primary hit; compilerSpecID resolved through the
+    // group chain.
+    const auto* m = matchSleighOpinion(op, "Portable Executable (PE)",
+                                       "34404");
+    CHECK(m != nullptr);
+    if (m) {
+        CHECK(m->compilerSpecID == "windows");
+        CHECK(m->variant == "default");
+        CHECK(m->processor == "x86");
+        CHECK(m->size == 64);
+    }
+    // String secondary required: rule[0] has secondary="clang", so a
+    // bare primary="332" must NOT match it (and no other PE rule has
+    // primary 332) -> nullptr.
+    CHECK(matchSleighOpinion(op, "Portable Executable (PE)", "332") ==
+          nullptr);
+    m = matchSleighOpinion(op, "Portable Executable (PE)", "332",
+                           "clang");
+    CHECK(m != nullptr);
+    if (m) CHECK(m->compilerSpecID == "clangwindows");
+    // Comma-list primary: "8,10" matches either member. The bit
+    // pattern '0b 00.. ..00 .... .... 00.1 0.0. 0000 ....' has a
+    // single '1' at bit position 19 (of 32) — build the key
+    // deterministically.
+    {
+        std::string bits(32, '0');
+        bits[19] = '1';
+        m = matchSleighOpinion(
+            op, "Executable and Linking Format (ELF)", "10",
+            "0b" + bits);
+    }
+    CHECK(m != nullptr);
+    if (m) {
+        CHECK(m->compilerSpecID == "gcc");
+        CHECK(m->variant == "default");
+        CHECK(m->processor == "MIPS");
+    }
+    // Same primary, secondary that violates the bit pattern -> the
+    // MIPS rule is skipped; rule[4] (primary 999) doesn't match either.
+    CHECK(matchSleighOpinion(op, "Executable and Linking Format (ELF)",
+                             "8", "0b00000000000000000000000000000000") ==
+          nullptr);
+    // Rule without secondary matches ANY secondary (or none).
+    m = matchSleighOpinion(op, "Executable and Linking Format (ELF)",
+                           "243", "anything");
+    CHECK(m != nullptr);
+    if (m) CHECK(m->processor == "RISCV");
+    // Leaf-level compilerSpecID override.
+    m = matchSleighOpinion(op, "Executable and Linking Format (ELF)",
+                           "999");
+    CHECK(m != nullptr);
+    if (m) CHECK(m->compilerSpecID == "eabi");
+    // Negative numeric primary.
+    m = matchSleighOpinion(op, "Common Object File Format (COFF)",
+                           "-31132");
+    CHECK(m != nullptr);
+    if (m) CHECK(m->variant == "default");
+    // String secondary keys: a secondary-CONSTRAINED rule beats the
+    // earlier generic rule (specificity over document order).
+    m = matchSleighOpinion(op, "Android APK", "1", "S");
+    CHECK(m != nullptr);
+    if (m) CHECK(m->variant == "DEX Android12");
+    m = matchSleighOpinion(op, "Android APK", "1", "K");
+    CHECK(m != nullptr);
+    if (m) CHECK(m->variant == "DEX KitKat");
+    // No secondary supplied -> the generic rule matches.
+    m = matchSleighOpinion(op, "Android APK", "1");
+    CHECK(m != nullptr);
+    if (m) CHECK(m->variant.empty());
+    // Unknown secondary -> falls back to the generic rule.
+    m = matchSleighOpinion(op, "Android APK", "1", "L");
+    CHECK(m != nullptr);
+    if (m) CHECK(m->variant.empty());
+    // Unknown loader / primary -> nullptr.
+    CHECK(matchSleighOpinion(op, "No Such Loader", "1") == nullptr);
+    CHECK(matchSleighOpinion(op, "Android APK", "2") == nullptr);
+}
+
+// Opinion compilerSpecID resolves against the .ldefs <compiler id>
+// table — the documented dependency between the two file kinds.
+void testOpinionCompilerLink() {
+    auto lr = dc::sleigh::parseSleighLdefs(kTestLdefs, "");
+    CHECK(lr.ok);
+    if (!lr.ok || lr.value.languages.empty()) return;
+    const auto& lang = lr.value.languages[0];
+    CHECK(dc::sleigh::findSleighLdefCompiler(lang, "default") !=
+          nullptr);
+    CHECK(dc::sleigh::findSleighLdefCompiler(lang, "gcc") == nullptr);
+    CHECK(dc::sleigh::findSleighLdefCompiler(lang, "") == nullptr);
+
+    // Full-attribute selection (the .opinion output tuple): the two
+    // fixture languages share processor+size but differ in endian and
+    // variant — variant alone cannot pick between same-variant
+    // languages, the full tuple can.
+    using dc::sleigh::selectSleighLanguageFull;
+    CHECK(selectSleighLanguageFull(lr.value, "TestCPU", "little", 32,
+                                   "default") == &lang);
+    CHECK(selectSleighLanguageFull(lr.value, "TestCPU", "big", 32,
+                                   "bigend") ==
+          &lr.value.languages[1]);
+    // Wildcards: empty processor/endian/variant + size 0 match the
+    // first "default"-preferring candidate.
+    CHECK(selectSleighLanguageFull(lr.value, "", "", 0, "") == &lang);
+    // Contradictory attrs -> nullptr.
+    CHECK(selectSleighLanguageFull(lr.value, "TestCPU", "little", 64,
+                                   "") == nullptr);
+    CHECK(selectSleighLanguageFull(lr.value, "TestCPU", "little", 32,
+                                   "bigend") == nullptr);
+}
+
 // .pspec application (v9): the parsed program model reaches the
 // .sla decode/lift path via SlaDecodedSpec::pspec — register renames
 // change regName()/ArchInfo output, <programcounter> flags p-code
@@ -5105,6 +5371,11 @@ int main() {
     testLdefsParseAndResolve();
     testLdefsRejections();
     testLdefsEndToEnd();
+    testOpinionParse();
+    testOpinionEmptyAndMinimal();
+    testOpinionRejections();
+    testOpinionMatch();
+    testOpinionCompilerLink();
     testSlaPspecApplied();
     testPspecAddressParse();
     testSlaPspecView();
