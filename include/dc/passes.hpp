@@ -319,6 +319,32 @@ void solverDeobfuscateFunction(Function& fn, const ArchInfo& arch = rv32Arch());
 // budgets bound solver cost.
 void foldOpaquePredicates(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// Control-flow deobfuscation, emission-time CFG cleanup (three
+// semantics-preserving sub-passes, all proof- or structure-based — never
+// heuristic):
+//  1. Dead-end chains of statement-free Jump-only blocks (every hop's
+//     sole predecessor is the previous hop) are collapsed and deleted —
+//     the source edge jumps straight to the chain's destination
+//     (structural, no solver). Shared trampolines and fallthrough edges
+//     are left alone.
+//  2. A CondJump successor whose ONLY predecessor is a CondJump edge has
+//     an established edge fact (cond true on the taken edge, false on the
+//     fallthrough); when Z3 proves the successor's own CondJump condition
+//     constant UNDER that fact, its dead arm folds exactly like an opaque
+//     predicate (foldOpaquePredicates mechanics). Same proof discipline:
+//     SmtExprTranslator with fresh leaf variables, wordBits(arch) width,
+//     only UNSAT trusted, 100 ms per check, bounded candidates per
+//     function; the successor body must not redefine any register its
+//     condition reads.
+//  3. isSwitch dispatchers with empty bodies indexed by Reg(r): edges
+//     from predecessors whose last definition of r is an Imm constant are
+//     retargeted directly to the resolved case target (constant-state
+//     dispatcher collapse). Full flattening recovery is NOT attempted —
+//     unresolved predecessors keep the dispatcher edge.
+// Runs once at emission time after foldOpaquePredicates; safe to call
+// standalone.
+void deobfuscateControlFlow(Function& fn, const ArchInfo& arch = rv32Arch());
+
 // Program-level constant folding: a `call f(consts)` consumed directly by
 // `return a0` becomes `return <value>` when f is a pure single-block leaf
 // present in `fns`. Runs after all selected functions are built and

@@ -18010,6 +18010,354 @@ void testRiscvAsm() {
     }
 }
 
+void testDeobfuscateControlFlow() {
+    // deobfuscateControlFlow: trampoline collapse, edge-fact conditional
+    // folds (Z3), and constant-state dispatcher collapse.
+    const auto retBlock = [](int id, dc::Addr start) {
+        dc::BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = start + 4;
+        b.term.kind = dc::TermKind::Return;
+        b.succ = {};
+        return b;
+    };
+
+    // ---- Pass 1: empty Jump-only trampoline collapse ----
+    {
+        dc::Function fn;
+        fn.name = "t";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0, b1;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = dc::TermKind::Jump; b0.term.target = 0x2000;
+        b0.succ = {1};
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.term.kind = dc::TermKind::Jump; b1.term.target = 0x3000;
+        b1.succ = {2};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000)};
+        dc::deobfuscateControlFlow(fn);
+        // The dead-end trampoline block is deleted outright: the edge
+        // jumps straight to the final target and block ids are compacted.
+        CHECK(fn.blocks.size() == 2);
+        CHECK(fn.blocks[0].term.kind == dc::TermKind::Jump);
+        CHECK(fn.blocks[0].term.target == 0x3000);
+        CHECK(fn.blocks[0].succ == std::vector<int>{1});
+        CHECK(fn.blocks[1].start == 0x3000);
+        CHECK(fn.blocks[1].id == 1);
+    }
+    // A SHARED trampoline (two predecessors) must NOT be collapsed: it is
+    // not bogus, and deleting it would break the other edge.
+    {
+        dc::Function fn;
+        fn.name = "ts2";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0, b5, b1;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = dc::TermKind::Jump; b0.term.target = 0x2000;
+        b0.succ = {1};
+        b5.id = 3; b5.start = 0x5000; b5.end = 0x5004;
+        b5.term.kind = dc::TermKind::Jump; b5.term.target = 0x2000;
+        b5.succ = {1};
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.term.kind = dc::TermKind::Jump; b1.term.target = 0x3000;
+        b1.succ = {2};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), b5};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks.size() == 4);
+        CHECK(fn.blocks[0].term.target == 0x2000);
+    }
+    // Trampoline self-cycle must not be rewritten into anything odd.
+    {
+        dc::Function fn;
+        fn.name = "tc";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0, b1;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = dc::TermKind::Jump; b0.term.target = 0x2000;
+        b0.succ = {1};
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.term.kind = dc::TermKind::Jump; b1.term.target = 0x2000;
+        b1.succ = {1};
+        fn.blocks = {b0, b1};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks[0].term.target == 0x2000);
+    }
+    // A trampoline with statements is NOT collapsed through.
+    {
+        dc::Function fn;
+        fn.name = "ts";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0, b1;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = dc::TermKind::Jump; b0.term.target = 0x2000;
+        b0.succ = {1};
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::A0, dc::Expr::makeImm(7)));
+        b1.term.kind = dc::TermKind::Jump; b1.term.target = 0x3000;
+        b1.succ = {2};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000)};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks[0].term.target == 0x2000);
+    }
+
+    // ---- Pass 2: edge-fact conditional fold ----
+    const dc::ExprPtr x = dc::Expr::makeReg(dc::rv::A0);
+    const auto eq5 = [&]() {
+        return dc::Expr::makeBin(dc::BinOp::Eq, x, dc::Expr::makeImm(5));
+    };
+    // Diamond: b0 CondJumps (a0==5) to b1(taken)/b2(fall); b1 is a
+    // single-predecessor CondJump on the SAME condition -> on the taken
+    // edge f2 is provably true -> folds to its taken arm.
+    {
+        dc::Function fn;
+        fn.name = "ef";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = dc::TermKind::CondJump;
+        b0.term.target = 0x2000; b0.term.fallthrough = 0x3000;
+        b0.term.cond = eq5();
+        b0.succ = {1, 2};
+        dc::BasicBlock b1;
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.term.kind = dc::TermKind::CondJump;
+        b1.term.target = 0x4000; b1.term.fallthrough = 0x5000;
+        b1.term.cond = eq5();
+        b1.succ = {3, 4};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000)};
+        dc::deobfuscateControlFlow(fn);
+        // Pass 2 folds b1 to its taken arm; the final trampoline sweep
+        // then sees b1 is an empty sole-predecessor Jump block and
+        // deletes it, retargeting b0's taken edge straight to 0x4000.
+        CHECK(fn.blocks.size() == 4);
+        for (const auto& b : fn.blocks) CHECK(b.start != 0x2000);
+        CHECK(fn.blocks[0].term.kind == dc::TermKind::CondJump);
+        CHECK(fn.blocks[0].term.target == 0x4000);
+        CHECK(fn.blocks[0].term.fallthrough == 0x3000);
+        CHECK(fn.blocks[0].term.cond != nullptr);
+    }
+    // Same proof, but b1 has a statement: the fold still happens and the
+    // (now non-trampoline) block survives as a plain Jump.
+    {
+        dc::Function fn;
+        fn.name = "ef1s";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = dc::TermKind::CondJump;
+        b0.term.target = 0x2000; b0.term.fallthrough = 0x3000;
+        b0.term.cond = eq5();
+        b0.succ = {1, 2};
+        dc::BasicBlock b1;
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::A1, dc::Expr::makeImm(1)));  // unrelated to cond (a0)
+        b1.term.kind = dc::TermKind::CondJump;
+        b1.term.target = 0x4000; b1.term.fallthrough = 0x5000;
+        b1.term.cond = eq5();
+        b1.succ = {3, 4};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000)};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks.size() == 5);
+        CHECK(fn.blocks[1].term.kind == dc::TermKind::Jump);
+        CHECK(fn.blocks[1].term.target == 0x4000);
+        CHECK(!fn.blocks[1].term.cond);
+        CHECK(fn.blocks[1].succ == std::vector<int>{3});
+        CHECK(fn.blocks[1].stmts.size() == 1);
+    }
+    // Fallthrough-edge fact: b1 reached when a0!=5; its condition
+    // (a0==5) is provably FALSE there -> folds to its fallthrough arm.
+    {
+        dc::Function fn;
+        fn.name = "ef2";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = dc::TermKind::CondJump;
+        b0.term.target = 0x3000; b0.term.fallthrough = 0x2000;
+        b0.term.cond = eq5();
+        b0.succ = {2, 1};
+        dc::BasicBlock b1;
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.term.kind = dc::TermKind::CondJump;
+        b1.term.target = 0x4000; b1.term.fallthrough = 0x5000;
+        b1.term.cond = eq5();
+        b1.succ = {3, 4};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000)};
+        dc::deobfuscateControlFlow(fn);
+        // Fold to fallthrough arm, then the empty sole-pred block is
+        // deleted and b0's fallthrough edge retargets to 0x5000.
+        CHECK(fn.blocks.size() == 4);
+        for (const auto& b : fn.blocks) CHECK(b.start != 0x2000);
+        CHECK(fn.blocks[0].term.kind == dc::TermKind::CondJump);
+        CHECK(fn.blocks[0].term.target == 0x3000);
+        CHECK(fn.blocks[0].term.fallthrough == 0x5000);
+    }
+    // Genuinely-conditional successor survives: cond on an unrelated reg.
+    {
+        dc::Function fn;
+        fn.name = "es";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = dc::TermKind::CondJump;
+        b0.term.target = 0x2000; b0.term.fallthrough = 0x3000;
+        b0.term.cond = eq5();
+        b0.succ = {1, 2};
+        dc::BasicBlock b1;
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        const dc::ExprPtr y = dc::Expr::makeReg(dc::rv::A1);
+        b1.term.kind = dc::TermKind::CondJump;
+        b1.term.target = 0x4000; b1.term.fallthrough = 0x5000;
+        b1.term.cond = dc::Expr::makeBin(dc::BinOp::Eq, y,
+                                       dc::Expr::makeImm(7));
+        b1.succ = {3, 4};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000)};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks[1].term.kind == dc::TermKind::CondJump);
+        CHECK(fn.blocks[1].term.cond != nullptr);
+    }
+    // Second predecessor -> the edge fact does not hold on every path.
+    {
+        dc::Function fn;
+        fn.name = "em";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = dc::TermKind::CondJump;
+        b0.term.target = 0x2000; b0.term.fallthrough = 0x3000;
+        b0.term.cond = eq5();
+        b0.succ = {1, 2};
+        dc::BasicBlock b5;  // extra pred: unconditional jump to b1
+        b5.id = 5; b5.start = 0x6000; b5.end = 0x6004;
+        b5.term.kind = dc::TermKind::Jump; b5.term.target = 0x2000;
+        b5.succ = {1};
+        dc::BasicBlock b1;
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.term.kind = dc::TermKind::CondJump;
+        b1.term.target = 0x4000; b1.term.fallthrough = 0x5000;
+        b1.term.cond = eq5();
+        b1.succ = {3, 4};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000), b5};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks[1].term.kind == dc::TermKind::CondJump);
+        CHECK(fn.blocks[1].term.cond != nullptr);
+    }
+    // Successor body clobbers the condition's register -> no fold (the
+    // shared solver variable would equate two different runtime values).
+    {
+        dc::Function fn;
+        fn.name = "ec";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = dc::TermKind::CondJump;
+        b0.term.target = 0x2000; b0.term.fallthrough = 0x3000;
+        b0.term.cond = eq5();
+        b0.succ = {1, 2};
+        dc::BasicBlock b1;
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::A0, dc::Expr::makeImm(9)));
+        b1.term.kind = dc::TermKind::CondJump;
+        b1.term.target = 0x4000; b1.term.fallthrough = 0x5000;
+        b1.term.cond = eq5();
+        b1.succ = {3, 4};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000)};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks[1].term.kind == dc::TermKind::CondJump);
+        CHECK(fn.blocks[1].term.cond != nullptr);
+    }
+
+    // ---- Pass 3: constant-state dispatcher collapse ----
+    // b0 assigns s0=2 and jumps to dispatcher b1 (isSwitch on Reg(s0));
+    // b5 assigns s0=a0 (unknown) and also jumps to b1. Only b0's edge
+    // resolves, to case 2's target.
+    {
+        dc::Function fn;
+        fn.name = "dp";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::S0, dc::Expr::makeImm(2)));
+        b0.term.kind = dc::TermKind::Jump; b0.term.target = 0x2000;
+        b0.succ = {1};
+        dc::BasicBlock b1;  // dispatcher: empty body, switch on s0
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.term.kind = dc::TermKind::IndirectJump;
+        b1.term.isSwitch = true;
+        b1.term.switchIndex = dc::Expr::makeReg(dc::rv::S0);
+        b1.term.switchCases = {{0, 0x3000}, {1, 0x4000}, {2, 0x5000}};
+        b1.term.switchDefault = 0x6000;
+        b1.succ = {};
+        dc::BasicBlock b5;  // unresolved pred: s0 = a0
+        b5.id = 5; b5.start = 0x7000; b5.end = 0x7004;
+        b5.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::S0, dc::Expr::makeReg(dc::rv::A0)));
+        b5.term.kind = dc::TermKind::Jump; b5.term.target = 0x2000;
+        b5.succ = {1};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000), retBlock(6, 0x6000), b5};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks[0].term.kind == dc::TermKind::Jump);
+        CHECK(fn.blocks[0].term.target == 0x5000);  // case 2
+        CHECK(fn.blocks[0].succ == std::vector<int>{4});
+        // The non-constant predecessor keeps the dispatcher edge.
+        CHECK(fn.blocks[6].term.target == 0x2000);
+        CHECK(fn.blocks[6].succ == std::vector<int>{1});
+        // Dispatcher itself is untouched.
+        CHECK(fn.blocks[1].term.kind == dc::TermKind::IndirectJump);
+        CHECK(fn.blocks[1].term.isSwitch);
+    }
+    // Dispatcher with a non-empty body is never bypassed.
+    {
+        dc::Function fn;
+        fn.name = "dp2";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::S0, dc::Expr::makeImm(0)));
+        b0.term.kind = dc::TermKind::Jump; b0.term.target = 0x2000;
+        b0.succ = {1};
+        dc::BasicBlock b1;
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.stmts.push_back(dc::Stmt::makeAssign(
+            dc::rv::A1, dc::Expr::makeImm(1)));  // side-effecting body
+        b1.term.kind = dc::TermKind::IndirectJump;
+        b1.term.isSwitch = true;
+        b1.term.switchIndex = dc::Expr::makeReg(dc::rv::S0);
+        b1.term.switchCases = {{0, 0x3000}};
+        b1.term.switchDefault = 0x4000;
+        b1.succ = {};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000)};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks[0].term.target == 0x2000);
+        CHECK(fn.blocks[0].succ == std::vector<int>{1});
+    }
+}
+
 int main() {
     testDecode();
     testLift();
@@ -18149,6 +18497,7 @@ int main() {
     testConstInitRecovery();
     testReSsaFreshSnapshot();
     testRiscvAsm();
+    testDeobfuscateControlFlow();
     failures += runStrippedTests();
     failures += runSwitchTests();
     failures += runDbTests();
