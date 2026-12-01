@@ -31,9 +31,10 @@
 //     be ptrace-stopped at call time (the leader normally, parked
 //     workers occasionally) — running tids honestly report
 //     contextOk=false. fork/vfork CHILDREN have a different mm:
-//     they are tracked and listed but breakpoints/memory/registers
-//     do NOT apply to them (all memory ops target the leader's
-//     address space).
+//     they are tracked and listed; readMemTid() can READ their
+//     address space (per-tid process_vm_readv//proc/<tid>/mem),
+//     but registers, breakpoints, watchpoints and writeMem still
+//     target the leader only (writes to other tracees unsupported).
 //   * breakpoints are real trap patches — int3 (0xCC) on x86-64,
 //     `brk #0` on aarch64 — with restore-on-hit and re-arm after the
 //     restored instruction single-steps (same dance as the Win32
@@ -537,8 +538,11 @@ struct PtraceDebuggerBackend::Impl {
     bool setFpRegs();
 #endif
     // Byte-granular guest memory access (process_vm_* with a
-    // /proc/<pid>/mem fallback).
+    // /proc/<pid>/mem fallback). pmemReadT takes an explicit tid so
+    // fork/vfork children (different mm) can be read too — see
+    // readMemTid(); pmemRead/pmemWrite always use the leader.
     bool pmemRead(Addr addr, void* buf, size_t len) const;
+    bool pmemReadT(pid_t t, Addr addr, void* buf, size_t len) const;
     bool pmemWrite(Addr addr, const void* buf, size_t len);
     // /proc/<pid>/maps -> MemRegion list (regionCount family).
     void enumerateRegions();
@@ -589,6 +593,11 @@ struct PtraceDebuggerBackend::Impl {
     // rebased by loadBias. Never fails the session — problems land
     // in symbolNote.
     void loadSymbols(const std::string& exePath);
+    // PTRACE_EVENT_EXEC handling for the leader: execve replaced the
+    // whole mm, so recompute imageBase/loadBias/entry for the NEW
+    // /proc/<pid>/exe image and reload its symbols. Best-effort —
+    // failures degrade to empty symbols + symbolNote, never fatal.
+    void refreshExecImage();
 #endif
 };
 
@@ -707,9 +716,17 @@ bool PtraceDebuggerBackend::Impl::setFpRegs() {
 
 bool PtraceDebuggerBackend::Impl::pmemRead(Addr addr, void* buf,
                                            size_t len) const {
+    return pmemReadT(pid, addr, buf, len);
+}
+
+bool PtraceDebuggerBackend::Impl::pmemReadT(pid_t t, Addr addr,
+                                            void* buf, size_t len) const {
     // Primary: process_vm_readv (single iovec; the contract caps
     // readMem at 8 bytes but breakpoint/bp scans use this for wider
-    // reads too, so loop on short transfers).
+    // reads too, so loop on short transfers). `t` may be ANY traced
+    // tid: process_vm_readv resolves the task's mm, so clone threads
+    // read the shared leader mm while fork/vfork children read their
+    // own — this is what makes readMemTid() possible.
     size_t done = 0;
     while (done < len) {
         struct iovec local{};
@@ -720,7 +737,7 @@ bool PtraceDebuggerBackend::Impl::pmemRead(Addr addr, void* buf,
             static_cast<uintptr_t>(addr + done));
         remote.iov_len = len - done;
         const ssize_t n =
-            process_vm_readv(pid, &local, 1, &remote, 1, 0);
+            process_vm_readv(t, &local, 1, &remote, 1, 0);
         if (n > 0) {
             done += static_cast<size_t>(n);
             continue;
@@ -728,13 +745,14 @@ bool PtraceDebuggerBackend::Impl::pmemRead(Addr addr, void* buf,
         break;  // error or partial-then-fail: try the fallback below
     }
     if (done == len) return true;
-    // Fallback: /proc/<pid>/mem (prea­d loop; works where
+    // Fallback: /proc/<tid>/mem (prea­d loop; works where
     // process_vm_* is unavailable, e.g. very old kernels or
     // restricted LSM policies — though a ptrace-attached tracee
-    // normally passes either way).
+    // normally passes either way). /proc/<tid>/mem exists for every
+    // task and reflects THAT task's mm.
     char mpath[64];
     std::snprintf(mpath, sizeof(mpath), "/proc/%d/mem",
-                  static_cast<int>(pid));
+                  static_cast<int>(t));
     const int fd = ::open(mpath, O_RDONLY);
     if (fd < 0) return false;
     size_t off = 0;
@@ -1154,23 +1172,11 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
 #if defined(DC_PTRACE_X64)
                 getFpRegs();
 #endif
-                // exePath was captured at open; reload symbols for
-                // the (possibly new) image best-effort.
-                char link[64];
-                std::snprintf(link, sizeof(link), "/proc/%d/exe",
-                              static_cast<int>(pid));
-                char buf[4096];
-                const ssize_t n = readlink(link, buf, sizeof(buf) - 1);
-                if (n > 0) {
-                    buf[n] = '\0';
-                    std::string p(buf, static_cast<size_t>(n));
-                    const std::string suffix = " (deleted)";
-                    if (p.size() >= suffix.size() &&
-                        p.compare(p.size() - suffix.size(),
-                                  suffix.size(), suffix) == 0)
-                        p.resize(p.size() - suffix.size());
-                    if (!p.empty()) loadSymbols(p);
-                }
+                // exePath was captured at open; reload symbols AND
+                // the load bias/entry for the (possibly new) image —
+                // a differently-based exec target would otherwise
+                // leave every symbol mis-rebased.
+                refreshExecImage();
                 if (!watchpoints.empty()) applyDrs();
                 // Software breakpoints: execve replaced the whole
                 // address space, so nothing is patched anymore —
@@ -1458,6 +1464,47 @@ void PtraceDebuggerBackend::Impl::loadSymbols(const std::string& exePath) {
         if (sym.name.empty()) continue;
         symbols.emplace_back(sym.name, loadBias + sym.value);
     }
+}
+
+void PtraceDebuggerBackend::Impl::refreshExecImage() {
+    // /proc/<pid>/exe resolves to the NEW image — execve has already
+    // committed when the PTRACE_EVENT_EXEC stop is reported.
+    const std::string exe = exePathOf(pid);
+    if (exe.empty()) {
+        // Cannot identify the new image at all: drop the stale
+        // symbol table rather than mis-name frames.
+        symbols.clear();
+        symbolNote = "exec: /proc/<pid>/exe unreadable";
+        symIndexBuilt = false;
+        return;
+    }
+    // Recompute imageBase/loadBias/entry for the new image — same
+    // math open() performs: lowest exe-backed map start minus the
+    // ELF's lowest PT_LOAD vaddr. exeMaps() matches mappings by
+    // (dev,inode) via stat, falling back to the canonical path.
+    Elf64Info einfo{};
+    if (readElfInfo(exe, einfo) && einfo.ok && einfo.is64) {
+        struct stat st {};
+        if (stat(exe.c_str(), &st) == 0) {
+            std::vector<MapEntry> maps;
+            if (readMaps(pid, maps)) {
+                const auto mine = exeMaps(maps, st, canonPath(exe));
+                uint64_t lowest = ~uint64_t{0};
+                for (const MapEntry* m : mine) {
+                    if (m->start < lowest) lowest = m->start;
+                }
+                if (lowest != ~uint64_t{0}) {
+                    imageBase = lowest;
+                    loadBias = lowest - einfo.minLoad;
+                }
+            }
+        }
+        if (einfo.entry != 0) entry = einfo.entry + loadBias;
+    }
+    // Reload the symbol table rebased by the (possibly new) bias.
+    // Non-ELF64 exec targets (interpreter scripts etc.) degrade to
+    // empty symbols + symbolNote inside loadSymbols — never fatal.
+    loadSymbols(exe);
 }
 
 void PtraceDebuggerBackend::Impl::buildSymIndex() {
@@ -2086,6 +2133,29 @@ bool PtraceDebuggerBackend::readMem(Addr addr, uint32_t size,
     return true;
 #else
     (void)addr; (void)size; (void)out;
+    return false;
+#endif
+}
+
+bool PtraceDebuggerBackend::readMemTid(uint32_t tid, Addr addr,
+                                       uint32_t size,
+                                       uint64_t& out) const {
+#ifdef DC_PTRACE_LINUX
+    Impl& im = *impl_;
+    if (size == 0 || size > 8 || !im.alive) return false;
+    const pid_t t = static_cast<pid_t>(tid);
+    // Only KNOWN traced tids are readable — an arbitrary pid would
+    // escape the session's scope (and likely fail the ptrace access
+    // check anyway).
+    if (t <= 0 || !im.hasTid(t)) return false;
+    uint8_t buf[8] = {};
+    if (!im.pmemReadT(t, addr, buf, size)) return false;
+    out = 0;
+    for (uint32_t i = 0; i < size; ++i)
+        out |= static_cast<uint64_t>(buf[i]) << (8 * i);
+    return true;
+#else
+    (void)tid; (void)addr; (void)size; (void)out;
     return false;
 #endif
 }

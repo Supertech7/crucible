@@ -236,6 +236,135 @@ static int runMt(const std::string& exe) {
     return failures ? 1 : 0;
 }
 
+// Fork-child phase: launch `<exe> fork` — the fixture forks a child
+// that writes a PRIVATE copy of `g` (0xC0FFEE) then parks in
+// pause(). PTRACE_O_TRACEFORK must auto-attach it: threads() lists a
+// tid whose tgid differs from the leader's. readMemTid() must read
+// the CHILD's mm (marker visible, leader's g untouched), while
+// writeMem must NOT leak into the child. The child tid is killed
+// during cleanup (it's a single-threaded fork child: tid==pid).
+static int runFork(const std::string& exe) {
+    PtraceOpenParams params;
+    params.exePath = exe;
+    params.cmdArgs = {"fork"};
+    PtraceImageInfo info;
+    auto res = PtraceDebuggerBackend::open(params, info);
+    CHECK(res.has_value(), "fork open failed: %s",
+          res.has_value() ? "" : res.error.c_str());
+    if (!res.has_value()) return 1;
+    std::unique_ptr<IDebuggerBackend> dbg = std::move(res.value);
+    auto* pdbg = static_cast<PtraceDebuggerBackend*>(dbg.get());
+    const Addr fooAddr = findSym(dbg->symbols(), "foo");
+    const Addr gAddr = findSym(dbg->symbols(), "g");
+    CHECK(fooAddr != 0 && gAddr != 0, "fork symbols missing");
+    if (fooAddr == 0 || gAddr == 0) return 1;
+    CHECK(dbg->addBreakpoint(fooAddr),
+          "fork addBreakpoint(foo) failed: %s", dbg->lastError().c_str());
+    DebugRunResult r = dbg->run(0);
+    CHECK(r.rc == -6 && dbg->pc() == fooAddr,
+          "fork run->foo rc=%d pc=0x%" PRIx64 " err=%s", r.rc, dbg->pc(),
+          dbg->lastError().c_str());
+    auto th = pdbg->threads();
+    for (const auto& t : th) {
+        std::printf("info  fork tid=%u tgid=%u ctx=%d cur=%d\n", t.tid,
+                    t.tgid, t.contextOk ? 1 : 0, t.isCurrent ? 1 : 0);
+    }
+    uint32_t childTid = 0;
+    for (const auto& t : th) {
+        if (!t.isCurrent && t.tgid != 0 && t.tgid != info.pid) {
+            childTid = t.tid;
+            break;
+        }
+    }
+    CHECK(childTid != 0, "fork: no separate-tgid child tid found");
+    if (childTid != 0) {
+        uint64_t cv = 0;
+        CHECK(pdbg->readMemTid(childTid, gAddr, 4, cv),
+              "fork readMemTid(child) failed: %s",
+              dbg->lastError().c_str());
+        CHECK((cv & 0xFFFFFFFFull) == 0xC0FFEEull,
+              "fork child g=0x%" PRIx64 " want 0xC0FFEE", cv);
+        uint64_t lv = 0;
+        CHECK(dbg->readMem(gAddr, 4, lv), "fork leader readMem g failed");
+        CHECK((lv & 0xFFFFFFFFull) != 0xC0FFEEull,
+              "fork leader g=0x%" PRIx64 " unexpectedly child marker",
+              lv);
+        // Writes target the leader's mm only — the child's copy of
+        // g must keep its marker.
+        CHECK(dbg->writeMem(gAddr, 4, 0x12345678ull),
+              "fork writeMem failed");
+        uint64_t cv2 = 0;
+        CHECK(pdbg->readMemTid(childTid, gAddr, 4, cv2) &&
+                  (cv2 & 0xFFFFFFFFull) == 0xC0FFEEull,
+              "fork: writeMem leaked into child mm (g=0x%" PRIx64 ")",
+              cv2);
+        // Unknown tids are refused.
+        uint64_t bv = 0;
+        CHECK(!pdbg->readMemTid(999999, gAddr, 4, bv),
+              "fork: readMemTid on unknown tid succeeded");
+        // Kill the child; reads must then fail (mm is gone).
+        kill(childTid, SIGKILL);
+        usleep(100000);
+        CHECK(!pdbg->readMemTid(childTid, gAddr, 4, bv),
+              "fork: readMemTid on dead child succeeded");
+    }
+    dbg->removeBreakpoint(fooAddr);
+    r = dbg->run(0);
+    CHECK(r.rc == 1, "fork run->exit rc=%d want 1", r.rc);
+    return failures ? 1 : 0;
+}
+
+// Exec phase: launch `<exe> exec <helper>` — the fixture execl()s the
+// helper ELF. PTRACE_EVENT_EXEC must trigger a full image reload:
+// symbols for the helper appear, the target's symbols are gone, and
+// entry() is non-zero. The helper exits immediately; symbols persist
+// after process exit, so the checks run post-mortem.
+static int runExec(const std::string& exe, const std::string& helper) {
+    PtraceOpenParams params;
+    params.exePath = exe;
+    params.cmdArgs = {"exec", helper};
+    PtraceImageInfo info;
+    auto res = PtraceDebuggerBackend::open(params, info);
+    CHECK(res.has_value(), "exec open failed: %s",
+          res.has_value() ? "" : res.error.c_str());
+    if (!res.has_value()) return 1;
+    std::unique_ptr<IDebuggerBackend> dbg = std::move(res.value);
+    auto* pdbg = static_cast<PtraceDebuggerBackend*>(dbg.get());
+    CHECK(findSym(dbg->symbols(), "foo") != 0,
+          "exec: pre-exec target symbol 'foo' missing");
+    DebugRunResult r{};
+    for (int i = 0; i < 8; ++i) {
+        r = dbg->run(0);
+        if (r.rc == 1) break;  // process exit
+        // Foreign/signal stops (-1/-3) may surface once; running
+        // again delivers any pending signal and continues.
+    }
+    CHECK(r.rc == 1, "exec run->exit rc=%d want 1", r.rc);
+    CHECK(findSym(dbg->symbols(), "exec_helper_marker") != 0,
+          "exec: helper symbol 'exec_helper_marker' missing "
+          "(note=%s)", pdbg->symbolNote().c_str());
+    CHECK(findSym(dbg->symbols(), "g_helper") != 0,
+          "exec: helper symbol 'g_helper' missing");
+    CHECK(findSym(dbg->symbols(), "foo") == 0,
+          "exec: stale target symbol 'foo' remains after exec");
+    CHECK(dbg->entry() != 0, "exec: entry()=0 after image reload");
+    return failures ? 1 : 0;
+}
+
+// Sibling fixture lookup: <dir-of-exe>/dc_ptrace_exec_helper must
+// exist and be executable (built next to dc_ptrace_target by the
+// same CMake block). Returns "" when absent so the phase skips
+// cleanly on partial builds.
+static std::string siblingHelper(const std::string& exe) {
+    const size_t slash = exe.find_last_of('/');
+    const std::string dir = slash == std::string::npos
+                                ? std::string(".")
+                                : exe.substr(0, slash);
+    const std::string cand = dir + "/dc_ptrace_exec_helper";
+    if (access(cand.c_str(), X_OK) == 0) return cand;
+    return "";
+}
+
 int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--attach") == 0) {
         return runAttach(static_cast<uint32_t>(std::strtoul(argv[2],
@@ -480,6 +609,18 @@ int main(int argc, char** argv) {
 
     // ---------- multithreaded clone-following phase ----------
     runMt(exe);
+
+    // ---------- fork-child read-only memory phase ----------
+    runFork(exe);
+
+    // ---------- exec image-reload phase ----------
+    const std::string helper = siblingHelper(exe);
+    if (!helper.empty()) {
+        runExec(exe, helper);
+    } else {
+        std::printf("info  dc_ptrace_exec_helper not found — "
+                    "exec phase skipped\n");
+    }
 
     std::printf("\n%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

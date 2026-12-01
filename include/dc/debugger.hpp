@@ -694,9 +694,10 @@ struct PtraceImageInfo {
 // The backend follows clone/fork/vfork children (PTRACE_O_TRACECLONE|
 // TRACEFORK|TRACEVFORK), so this list holds the leader tid plus every
 // auto-attached child discovered so far — NOT every OS thread (see
-// the class notes: only tids created after open() are followed, and
-// fork/vfork children are tracked but their address space is not
-// debuggable through the leader's memory/register accessors).
+// the class notes: only tids created after open() are followed).
+// fork/vfork children have their own mm: they are not debuggable
+// through readMem/writeMem/registers/breakpoints, but their memory
+// IS readable read-only via PtraceDebuggerBackend::readMemTid.
 struct PtraceThreadInfo {
     uint32_t tid = 0;
     // Thread-group id (tgid) of this tid, read from
@@ -759,7 +760,8 @@ struct PtraceStackFrame {
 //     forwarded). Breakpoints/watchpoints/memory/registers apply to
 //     the leader's address space: clone threads share it (so armed
 //     int3/brk patches DO fire in workers and are handled), fork/
-//     vfork children do NOT (they are listed but not debuggable).
+//     vfork children do NOT (they are listed; their memory is
+//     readable read-only via readMemTid(), nothing else applies).
 //     threadCount() reports the leader thread group's OS count
 //     (/proc/<pid>/task) and excludes fork/vfork children.
 //   * Breakpoints are REAL trap patching: int3 (0xCC) on x86-64,
@@ -805,7 +807,12 @@ struct PtraceStackFrame {
 //     (BinaryImage::loadElf64: .symtab/.dynsym -> symbols+exports),
 //     rebased by the /proc/<pid>/maps load bias so PIE executables
 //     resolve correctly. Stripped/unloadable images degrade to empty
-//     symbols + symbolNote(), never a failed open. Shared-library
+//     symbols + symbolNote(), never a failed open. On the leader's
+//     PTRACE_EVENT_EXEC the image is re-identified via
+//     /proc/<pid>/exe and symbols/loadBias/entry are reloaded for
+//     the NEW image (non-leader execs — fork/vfork children only —
+//     are not re-symbolized; their tids share no tracked image).
+//     Shared-library
 //     symbols are NOT loaded (documented).
 //   * stackTrace() is a frame-pointer chain walk only (x86-64 rbp,
 //     aarch64 x29) with module/symbol naming from the exe's ELF —
@@ -917,6 +924,19 @@ public:
     // Diagnostic for the most recent stackTrace() call ("" when
     // clean) — same precedent as Win32DebuggerBackend::unwindNote.
     std::string unwindNote() const;
+
+    // readMemTid(tid, addr, size, out): READ-ONLY guest-memory read
+    // of a SPECIFIC traced tid's address space — the only accessor
+    // that reaches fork/vfork children (separate mm; the leader's
+    // readMem/writeMem do NOT apply to them). `tid` must be a known
+    // traced tid (threads()): the leader works too (same result as
+    // readMem), clone threads share the leader's mm. `size` is
+    // 1..8 bytes, little-endian into `out` — same encoding as
+    // readMem. Writes to non-leader tracees are UNSUPPORTED:
+    // writeMem always targets the leader. Returns false for
+    // unknown/dead tids, bad sizes, or unreadable addresses.
+    bool readMemTid(uint32_t tid, Addr addr, uint32_t size,
+                    uint64_t& out) const;
 
 private:
     PtraceDebuggerBackend();  // allocates Impl; use open()

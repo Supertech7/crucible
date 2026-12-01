@@ -286,6 +286,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(dc_ptrace_target tests/ptrace_target.c)
     target_compile_options(dc_ptrace_target PRIVATE
         -O0 -g -fno-omit-frame-pointer)
+    # Second-stage image for the smoke test's exec-follow phase:
+    # ptrace_target "exec" mode execl()s this; the backend must
+    # reload symbols/loadBias on PTRACE_EVENT_EXEC.
+    add_executable(dc_ptrace_exec_helper tests/ptrace_exec_helper.c)
+    target_compile_options(dc_ptrace_exec_helper PRIVATE
+        -O0 -g -fno-omit-frame-pointer)
     add_executable(dc_ptrace_smoke tests/ptrace_smoke.cpp)
     target_link_libraries(dc_ptrace_smoke PRIVATE dc)
     if(MINGW)

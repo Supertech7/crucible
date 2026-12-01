@@ -23,6 +23,7 @@
  * single-threaded path rather than failing to link.
  */
 #include <string.h>
+#include <unistd.h>
 
 #if defined(__GLIBC__) && \
     (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
@@ -61,6 +62,22 @@ static void mt_spawn(void) {
 }
 #endif
 
+/* fork mode: spawn a child that writes a PRIVATE copy of `g` (fork
+ * copies the mm — the child's g diverges from the parent's) then
+ * parks in pause() forever. The smoke test finds the child tid via
+ * threads() (its tgid differs from the leader's) and reads the
+ * marker through readMemTid(); it kills the tid during cleanup.
+ * The parent sleeps first so the child is scheduled and has written
+ * g before main reaches the first `call foo` site. */
+static void fork_mode(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        g = 0xC0FFEE;
+        for (;;) pause();
+    }
+    usleep(300000);
+}
+
 int main(int argc, char** argv) {
     /* IMPORTANT: main must keep exactly the same two unconditional
      * `call foo` sites in both modes — the smoke test auto-detects
@@ -68,6 +85,15 @@ int main(int argc, char** argv) {
      * inside a conditional branch (a dead-code callsite would be
      * armed but never executed). mt_spawn/mt_stop live in separate
      * functions/statics for that reason. */
+    /* exec mode: replace this image with argv[2] (the smoke test's
+     * dc_ptrace_exec_helper fixture). The backend sees
+     * PTRACE_EVENT_EXEC and must reload symbols/loadBias for the
+     * NEW image; the `call foo` sites below are never reached. */
+    if (argc > 2 && strcmp(argv[1], "exec") == 0) {
+        execl(argv[2], argv[2], (char*)0);
+        _exit(127);
+    }
+    if (argc > 1 && strcmp(argv[1], "fork") == 0) fork_mode();
     const int mt =
 #ifdef DC_TARGET_HAS_PTHREAD
         argc > 1 && strcmp(argv[1], "mt") == 0;
