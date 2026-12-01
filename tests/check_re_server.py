@@ -115,6 +115,14 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--re-server", required=True)
     parser.add_argument("--re-collab", required=True)
+    parser.add_argument("--stress", type=int, default=0, metavar="N",
+                        help="after the functional checks, run N "
+                             "edit+sync stress iterations against a "
+                             "fresh server (TLS when openssl is "
+                             "available, plaintext otherwise)")
+    parser.add_argument("--stress-timeout", type=float, default=30.0,
+                        metavar="S", help="per-sync timeout in seconds "
+                                          "for --stress (default 30)")
     args = parser.parse_args()
     srv, rc = args.re_server, args.re_collab
 
@@ -323,6 +331,75 @@ def main() -> int:
                       f"TLS client log != 2 ops:\n{info_d}")
             finally:
                 stop_server(proc3)
+
+        # -- 9. Optional stress phase: N sequential edit+sync rounds
+        #       against a fresh server — TLS when openssl can mint a
+        #       cert (same as section 8), plaintext otherwise. Each sync
+        #       gets --stress-timeout seconds; timeouts/errors fail.
+        if args.stress > 0:
+            s_srv_db = os.path.join(td, "stress.reproj")
+            s_cli_db = os.path.join(td, "stress_client.reproj")
+            must(rc, "edit", s_srv_db, "--kind", "comment",
+                 "--addr", "0x1000", "--text", "stress seed",
+                 "--author", "server")
+            must(rc, "edit", s_cli_db, "--kind", "comment",
+                 "--addr", "0x2000", "--text", "stress init",
+                 "--author", "dave")
+
+            stress_tls = False
+            s_cert = None
+            openssl = shutil.which("openssl")
+            if openssl:
+                cert = os.path.join(td, "stress_cert.pem")
+                key = os.path.join(td, "stress_key.pem")
+                r = run(openssl, "req", "-x509", "-newkey", "rsa:2048",
+                        "-nodes", "-keyout", key, "-out", cert,
+                        "-days", "1", "-subj", "/CN=localhost",
+                        "-addext",
+                        "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                        "-addext", "extendedKeyUsage=serverAuth")
+                if r.returncode == 0:
+                    # PKCS#12 bundle works on every TLS backend
+                    # (Schannel on Windows, OpenSSL elsewhere).
+                    pfx = os.path.join(td, "stress.pfx")
+                    r2 = run(openssl, "pkcs12", "-export", "-out", pfx,
+                             "-inkey", key, "-in", cert,
+                             "-passout", "pass:")
+                    if r2.returncode == 0:
+                        s_cert = pfx
+                        stress_tls = True
+            srv_extra = (["--tls", "--tls-cert", s_cert]
+                         if stress_tls else [])
+            proc4, port4 = start_server(srv, s_srv_db, *srv_extra)
+            try:
+                sync_fail = 0
+                for i in range(args.stress):
+                    must(rc, "edit", s_cli_db, "--kind", "comment",
+                         "--addr", hex(0x2000 + i),
+                         "--text", f"iter{i}", "--author", "dave")
+                    cmd = [rc, "sync", s_cli_db, "--host", "127.0.0.1",
+                           "--port", port4, "--author", "dave"]
+                    if stress_tls:
+                        cmd += ["--tls", "--tls-insecure"]
+                    try:
+                        d = subprocess.run(
+                            cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True,
+                            timeout=args.stress_timeout)
+                        ok = (d.returncode == 0 and
+                              "synced" in d.stdout)
+                    except subprocess.TimeoutExpired:
+                        ok = False
+                    if not ok:
+                        sync_fail += 1
+                        sys.stderr.write(
+                            f"stress iter {i + 1}: sync failed\n")
+                check(sync_fail == 0,
+                      f"stress: {sync_fail}/{args.stress} syncs failed")
+                print(f"stress: {args.stress}/{args.stress} syncs clean "
+                      f"({'tls' if stress_tls else 'plaintext'})")
+            finally:
+                stop_server(proc4)
 
     print("re-server cli: all checks passed")
     return 0

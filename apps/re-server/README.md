@@ -95,6 +95,28 @@ is loopback-only and a non-loopback bind prints a loud `WARNING: ...
 PLAINTEXT TCP` banner. For remote plaintext use, keep `re-server` on
 `127.0.0.1` behind a TLS-terminating proxy or SSH tunnel.
 
+## Filesystem notes (slow / network / 9p mounts)
+
+The hosted `.reproj` is a SQLite db in WAL mode and the op log is a
+`.reops` JSON-lines sidecar rewritten via tmp-file + rename. Both are
+synchronous filesystem operations on every client push and every
+`--save-ms` tick.
+
+On filesystems where metadata or fsync round-trips are pathologically
+slow — observed on WSL2 `/mnt/<drive>` (DrvFs/9p), where a single
+`fsync`/`rename` can stall in uninterruptible kernel I/O for tens of
+seconds — sync clients can appear to "hang" even though no code is
+deadlocked. This is environmental, not a server bug:
+
+- Prefer hosting the `.reproj` on a native filesystem (ext4 inside
+  WSL, local NTFS paths accessed from Windows binaries).
+- The sidecar write is snapshotted under the engine lock but performed
+  after unlocking, so a slow `.reops` write cannot serialize client
+  request handling; raise `--save-ms` to reduce write frequency if
+  needed.
+- Client-side `re-collab edit/sync/info` on the same slow mount has the
+  same exposure (SQLite open/checkpoint + sidecar rewrite).
+
 ## Not in this slice
 
 - Conflict-resolution UI (ops carry `conflicted` flags; surfacing them

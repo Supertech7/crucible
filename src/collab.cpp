@@ -553,7 +553,13 @@ Result<void> writeWholeFile(const std::string& path,
         }
     }
     std::error_code ec;
-    std::filesystem::remove(p, ec);  // rename() won't clobber on Windows
+#ifdef _WIN32
+    // rename() won't clobber on Windows — remove the target first. On
+    // POSIX rename(2) replaces atomically, so skip the extra unlink:
+    // every metadata op is a synchronous round-trip on network/9p
+    // filesystems (WSL DrvFs), where it measurably adds latency.
+    std::filesystem::remove(p, ec);
+#endif
     std::filesystem::rename(tmp, p, ec);
     if (ec) {
         std::filesystem::remove(tmp, ec);
@@ -1267,7 +1273,7 @@ Result<std::vector<Operation>> parseOpLines(const std::string& path,
 }
 
 Result<void> writeOpsFile(const std::string& path,
-                          const std::vector<Operation>& ops) {
+                          std::span<const Operation> ops) {
     std::string data;
     data.reserve(ops.size() * 160);
     for (const Operation& op : ops) {
@@ -1277,6 +1283,11 @@ Result<void> writeOpsFile(const std::string& path,
     return writeWholeFile(path, data);
 }
 }  // namespace
+
+Result<void> SyncEngine::writeOpsToFile(const std::string& path,
+                                        std::span<const Operation> ops) {
+    return writeOpsFile(path, ops);
+}
 
 Result<void> SyncEngine::saveLog(const std::string& path) const {
     std::vector<Operation> ops;

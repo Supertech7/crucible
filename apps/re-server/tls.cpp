@@ -1160,6 +1160,14 @@ void runPipe(TlsConn& c, int plain) {
     bool tlsCloseSent = false;
     bool plainShutWr = false;
     bool hardError = false;
+    // SSL_ERROR_WANT_WRITE seen on the last SSL call: OpenSSL has
+    // outbound TLS records pending (TLS1.3 post-handshake traffic,
+    // record fragmentation, …). The socket must be POLLOUT-watched or
+    // the pending write is never flushed and the session stalls
+    // forever — POLLIN alone does not fire for a purely writable
+    // socket, and the 100 ms poll tick does not re-enter SSL_read
+    // without an event.
+    bool tlsWantWrite = false;
     int closeWaitTicks = 0;
 
     auto compact = [](std::vector<uint8_t>& v, size_t& off) {
@@ -1178,7 +1186,8 @@ void runPipe(TlsConn& c, int plain) {
         pf[0].events = POLLIN;
         pf[1].fd = plain;
         pf[1].events = POLLIN;
-        if (p2tOff < p2t.size()) pf[0].events |= POLLOUT;
+        if (p2tOff < p2t.size() || tlsWantWrite)
+            pf[0].events |= POLLOUT;
         if (t2pOff < t2p.size()) pf[1].events |= POLLOUT;
         const int pr = ::poll(pf, 2, 100);
         if (pr < 0) {
@@ -1191,20 +1200,41 @@ void runPipe(TlsConn& c, int plain) {
         }
 
         // ---- TLS -> plain ----
-        if (!tlsRxEof && c.ssl &&
-            (pf[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+        // Retry SSL_read on POLLIN (new inbound data) AND, when the last
+        // SSL call reported WANT_WRITE, on POLLOUT: OpenSSL flushes its
+        // pending outbound record inside the retried call. Without the
+        // POLLOUT arm a WANT_WRITE with no pending plaintext (p2t empty)
+        // would never wake the pump — a permanent stall.
+        // SSL_pending covers data already decrypted into the SSL object's
+        // buffer: the kernel socket may show no POLLIN while app data is
+        // still owed to `plain`, so treat it as readable too (each retry
+        // makes progress — no busy spin once the buffer drains).
+        const bool tlsInEvent =
+            (c.ssl && SSL_pending(c.ssl) > 0) ||
+            (pf[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0;
+        const bool tlsOutEvent =
+            tlsWantWrite &&
+            (pf[0].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL)) != 0;
+        if (!tlsRxEof && c.ssl && (tlsInEvent || tlsOutEvent)) {
             std::vector<uint8_t> tmp(16384);
             const int r = SSL_read(c.ssl, tmp.data(),
                                    static_cast<int>(tmp.size()));
             if (r > 0) {
                 t2p.insert(t2p.end(), tmp.begin(), tmp.begin() + r);
+                tlsWantWrite = false;
             } else {
                 const int e = SSL_get_error(c.ssl, r);
-                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
-                    // TLS1.3 post-handshake processing: just re-poll.
+                if (e == SSL_ERROR_WANT_READ) {
+                    // Waiting on inbound data: POLLIN is always armed.
+                    tlsWantWrite = false;
+                } else if (e == SSL_ERROR_WANT_WRITE) {
+                    // TLS1.3 post-handshake processing / record
+                    // fragmentation: arm POLLOUT and retry on writable.
+                    tlsWantWrite = true;
                 } else if (e == SSL_ERROR_ZERO_RETURN ||
                            (e == SSL_ERROR_SYSCALL && r == 0)) {
                     tlsRxEof = true;
+                    tlsWantWrite = false;
                 } else {
                     hardError = true;
                 }
@@ -1279,10 +1309,18 @@ void runPipe(TlsConn& c, int plain) {
             if (w > 0) {
                 p2tOff += static_cast<size_t>(w);
                 compact(p2t, p2tOff);
+                tlsWantWrite = false;
             } else {
                 const int e = SSL_get_error(c.ssl, w);
-                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
-                    // Post-handshake processing / socket busy: re-poll.
+                if (e == SSL_ERROR_WANT_READ) {
+                    // Needs inbound data before it can write: POLLIN is
+                    // always armed, so just re-poll.
+                    tlsWantWrite = false;
+                } else if (e == SSL_ERROR_WANT_WRITE) {
+                    // Outbound record pending: keep POLLOUT armed (it is
+                    // already requested while p2t is non-empty, but the
+                    // flag also covers the p2t-drained case).
+                    tlsWantWrite = true;
                 } else {
                     hardError = true;
                 }

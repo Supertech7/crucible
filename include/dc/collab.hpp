@@ -295,6 +295,16 @@ public:
     Result<void> saveSidecar() const;
     Result<size_t> loadSidecar();
 
+    // Writes an explicit op list to `path` in .reops JSON-lines format
+    // (same tmp+rename atomic write as saveLog). Static and engine-free:
+    // callers can snapshot opsSince(0) while holding their engine lock
+    // and perform the file I/O AFTER unlocking, so a slow filesystem
+    // (network mounts, WSL DrvFs/9p where a single fsync/rename can
+    // stall for seconds) cannot block the engine's other threads.
+    // re-server's sidecar mirror relies on this.
+    static Result<void> writeOpsToFile(const std::string& path,
+                                       std::span<const Operation> ops);
+
 private:
     // Applies one winning op's effect to the attached db. No-op
     // (success) when db_ == nullptr.

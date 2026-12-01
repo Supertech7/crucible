@@ -302,21 +302,35 @@ int main(int argc, char** argv) {
 
     // CollabServer does not persist ops itself: mirror the engine log
     // back to the .reops sidecar whenever it grows (and once more on
-    // shutdown), serialized against client threads via server->mutex().
+    // shutdown). The op snapshot is taken under server->mutex() but the
+    // file write happens AFTER unlocking: sidecar I/O on slow
+    // filesystems (network mounts; WSL DrvFs/9p where a single
+    // fsync/rename can stall for seconds) must not serialize client
+    // request handling behind it.
+    const std::string sidecarPath = (*server)->engine().sidecar();
     uint64_t savedSeq = 0;
     const auto interval = std::chrono::milliseconds(saveMs);
     while (!g_stop.load()) {
         std::this_thread::sleep_for(interval);
-        std::lock_guard<std::mutex> lk((*server)->mutex());
-        const uint64_t maxSeq = (*server)->engine().log().maxSeq();
-        if (maxSeq != savedSeq) {
-            auto r = (*server)->engine().saveSidecar();
-            if (r) savedSeq = maxSeq;
+        std::vector<dc::Operation> snapshot;
+        uint64_t snapMax = 0;
+        {
+            std::lock_guard<std::mutex> lk((*server)->mutex());
+            snapMax = (*server)->engine().log().maxSeq();
+            if (snapMax != savedSeq)
+                snapshot = (*server)->engine().opsSince(0);
         }
+        if (snapMax == savedSeq) continue;
+        if (dc::SyncEngine::writeOpsToFile(sidecarPath, snapshot))
+            savedSeq = snapMax;
     }
     {
-        std::lock_guard<std::mutex> lk((*server)->mutex());
-        (void)(*server)->engine().saveSidecar();
+        std::vector<dc::Operation> snapshot;
+        {
+            std::lock_guard<std::mutex> lk((*server)->mutex());
+            snapshot = (*server)->engine().opsSince(0);
+        }
+        (void)dc::SyncEngine::writeOpsToFile(sidecarPath, snapshot);
     }
     if (tlsServer) tlsServer->stop();
     (*server)->stop();
