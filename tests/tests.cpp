@@ -1046,6 +1046,201 @@ void testFoldOpaquePredicates() {
     }
 }
 
+void testFoldOpaquePredicatesPath() {
+    // Path-sensitive retry in foldOpaquePredicates: a CondJump condition
+    // provable constant ONLY under the dominating guard chain folds;
+    // unconditional folds are unchanged; genuinely-conditional predicates
+    // survive; budget exhaustion leaves the predicate untouched.
+    using namespace dc;
+    const auto rv = rv32Arch();
+    const auto a0 = [] { return Expr::makeReg(rv::A0); };
+    const auto a1 = [] { return Expr::makeReg(rv::A1); };
+
+    // CFG:  G(0x1000) --guard--> D(0x2000) --inner--> {T1 0x4000, T2 0x5000}
+    //                     \--else--> E(0x3000)
+    // G's continue edge is its `target` (0x2000), so continueOnTaken=true
+    // and the asserted path polarity is the guard condition itself.
+    const auto makePathFn = [&](ExprPtr guard, ExprPtr inner) {
+        Function fn;
+        fn.name = "pf";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock g;
+        g.id = 0; g.start = 0x1000; g.end = 0x1004;
+        g.term.kind = TermKind::CondJump;
+        g.term.target = 0x2000;
+        g.term.fallthrough = 0x3000;
+        g.term.cond = std::move(guard);
+        g.succ = {1, 2};
+        BasicBlock d;
+        d.id = 1; d.start = 0x2000; d.end = 0x2004;
+        d.term.kind = TermKind::CondJump;
+        d.term.target = 0x4000;
+        d.term.fallthrough = 0x5000;
+        d.term.cond = std::move(inner);
+        d.succ = {3, 4};
+        BasicBlock e;
+        e.id = 2; e.start = 0x3000; e.end = 0x3004;
+        e.term.kind = TermKind::Return;
+        BasicBlock t1;
+        t1.id = 3; t1.start = 0x4000; t1.end = 0x4004;
+        t1.term.kind = TermKind::Return;
+        BasicBlock t2;
+        t2.id = 4; t2.start = 0x5000; t2.end = 0x5004;
+        t2.term.kind = TermKind::Return;
+        fn.blocks = {g, d, e, t1, t2};
+        return fn;
+    };
+    const auto gtZero = [&] {
+        return Expr::makeBin(BinOp::Gt, a0(), Expr::makeImm(0));
+    };
+    const auto geZero = [&] {
+        return Expr::makeBin(BinOp::Ge, a0(), Expr::makeImm(0));
+    };
+
+    // Path-only proof: `a0 >=s 0` is NOT constant unconditionally
+    // (a0 = -1 falsifies it), but under the dominating guard `a0 >s 0`
+    // it holds on every reaching execution -> fold to the taken edge.
+    {
+        auto fn = makePathFn(gtZero(), geZero());
+        foldOpaquePredicates(fn, rv);
+        const Terminator& t = fn.blocks[1].term;
+        CHECK(t.kind == TermKind::Jump);
+        CHECK(t.target == 0x4000);
+        CHECK(!t.cond);
+        CHECK(fn.blocks[1].succ == std::vector<int>{3});
+        // The guard itself is genuinely conditional: untouched.
+        CHECK(fn.blocks[0].term.kind == TermKind::CondJump);
+        CHECK(fn.blocks[0].term.cond != nullptr);
+    }
+    // Opposite polarity: `a0 <s 0` is false on every execution reaching
+    // D (the guard proved `a0 >s 0`) -> fold to the fallthrough edge.
+    {
+        auto fn = makePathFn(gtZero(),
+            Expr::makeBin(BinOp::Lt, a0(), Expr::makeImm(0)));
+        foldOpaquePredicates(fn, rv);
+        const Terminator& t = fn.blocks[1].term;
+        CHECK(t.kind == TermKind::Jump);
+        CHECK(t.target == 0x5000);
+        CHECK(!t.cond);
+        CHECK(fn.blocks[1].succ == std::vector<int>{4});
+    }
+    // Unconditional predicate inside a guarded region still folds
+    // identically (the unconditional proof fires before any retry):
+    // (x|y) - (x&y) == x^y is a BV identity -> taken edge.
+    {
+        const ExprPtr x = a0();
+        const ExprPtr y = a1();
+        auto ident = Expr::makeBin(BinOp::Eq,
+            Expr::makeBin(BinOp::Sub,
+                Expr::makeBin(BinOp::Or, x, y),
+                Expr::makeBin(BinOp::And, x, y)),
+            Expr::makeBin(BinOp::Xor, x, y));
+        auto fn = makePathFn(gtZero(), ident);
+        foldOpaquePredicates(fn, rv);
+        const Terminator& t = fn.blocks[1].term;
+        CHECK(t.kind == TermKind::Jump);
+        CHECK(t.target == 0x4000);
+        CHECK(!t.cond);
+    }
+    // Genuinely conditional under the path: `a1 != 0` stays Sat on both
+    // polarities even with `a0 >s 0` asserted -> survives untouched.
+    {
+        auto fn = makePathFn(gtZero(),
+            Expr::makeBin(BinOp::Ne, a1(), Expr::makeImm(0)));
+        foldOpaquePredicates(fn, rv);
+        const Terminator& t = fn.blocks[1].term;
+        CHECK(t.kind == TermKind::CondJump);
+        CHECK(t.cond != nullptr);
+        CHECK(t.target == 0x4000);
+        CHECK(t.fallthrough == 0x5000);
+    }
+    // Budget exhaustion: 30 two-check dummy predicates (62 checks) + the
+    // guard (2 checks) leave zero headroom; the path-foldable inner
+    // predicate's unconditional attempt spends the last two checks and
+    // the path retry is skipped -> it survives as a CondJump.
+    {
+        Function fn;
+        fn.name = "budget";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        std::vector<BasicBlock> bs;
+        int id = 0;
+        for (int i = 0; i < 30; ++i, ++id) {
+            BasicBlock b;
+            b.id = id;
+            // Dummy addresses live at 0x10000+ so they cannot collide
+            // with the guard/inner/return blocks below.
+            b.start = 0x10000 + static_cast<Addr>(i) * 0x100;
+            b.end = b.start + 4;
+            b.term.kind = TermKind::CondJump;
+            b.term.target = 0x9000;    // shared return A
+            b.term.fallthrough = 0xa000;  // shared return B
+            // `a1 != 0`: Sat on both polarities -> 2 checks, no fold.
+            b.term.cond = Expr::makeBin(BinOp::Ne, a1(), Expr::makeImm(0));
+            b.succ = {};  // fixed to {rAId, rBId} once all ids are known
+            bs.push_back(std::move(b));
+        }
+        // Guard G + inner D + else E appended after the dummies.
+        const int gId = id++;
+        const int dId = id++;
+        const int eId = id++;
+        const int t1Id = id++;
+        const int t2Id = id++;
+        const int rAId = id++;
+        const int rBId = id++;
+        for (auto& b : bs) {  // fix succ ids now that all ids are known
+            b.succ = {rAId, rBId};
+        }
+        BasicBlock g;
+        g.id = gId; g.start = 0x2000; g.end = 0x2004;
+        g.term.kind = TermKind::CondJump;
+        g.term.target = 0x3000;
+        g.term.fallthrough = 0x4000;
+        g.term.cond = gtZero();
+        g.succ = {dId, eId};
+        BasicBlock d;
+        d.id = dId; d.start = 0x3000; d.end = 0x3004;
+        d.term.kind = TermKind::CondJump;
+        d.term.target = 0x5000;
+        d.term.fallthrough = 0x6000;
+        d.term.cond = geZero();   // folds only under `a0 >s 0`
+        d.succ = {t1Id, t2Id};
+        BasicBlock e;
+        e.id = eId; e.start = 0x4000; e.end = 0x4004;
+        e.term.kind = TermKind::Return;
+        BasicBlock t1;
+        t1.id = t1Id; t1.start = 0x5000; t1.end = 0x5004;
+        t1.term.kind = TermKind::Return;
+        BasicBlock t2;
+        t2.id = t2Id; t2.start = 0x6000; t2.end = 0x6004;
+        t2.term.kind = TermKind::Return;
+        BasicBlock rA;
+        rA.id = rAId; rA.start = 0x9000; rA.end = 0x9004;
+        rA.term.kind = TermKind::Return;
+        BasicBlock rB;
+        rB.id = rBId; rB.start = 0xa000; rB.end = 0xa004;
+        rB.term.kind = TermKind::Return;
+        bs.push_back(std::move(g));
+        bs.push_back(std::move(d));
+        bs.push_back(std::move(e));
+        bs.push_back(std::move(t1));
+        bs.push_back(std::move(t2));
+        bs.push_back(std::move(rA));
+        bs.push_back(std::move(rB));
+        fn.blocks = std::move(bs);
+        // Sanity on the block layout the proof relies on.
+        CHECK(fn.blocks.size() == 37);
+        foldOpaquePredicates(fn, rv);
+        // D is block index 31 (30 dummies + G). With the 64-check budget
+        // spent (30*2 + 2 guard + 2 unconditional on D = 64), the path
+        // retry is skipped and D remains a CondJump.
+        const Terminator& t = fn.blocks[31].term;
+        CHECK(t.kind == TermKind::CondJump);
+        CHECK(t.cond != nullptr);
+    }
+}
+
 void testTailCallArgsKept() {
     // Argument setup for a tail call must survive dead-assignment elimination.
     dc::Function fn;
@@ -17828,6 +18023,7 @@ int main() {
     testIdiomFolds();
     testFoldRedundantMasks();
     testFoldOpaquePredicates();
+    testFoldOpaquePredicatesPath();
     testTailCallArgsKept();
     testPrepareCallsTrimsArgs();
     testCallArgSetupSurvivesPropagation();

@@ -4,6 +4,8 @@
 #include "dc/smt_expr.hpp"
 
 namespace dc {
+using namespace detail;
+
 namespace {
 
 // Opaque-predicate elimination budgets. Each candidate condition costs up
@@ -13,6 +15,10 @@ namespace {
 // Attempt D does (kSmtTimeoutMs = 100ms there).
 constexpr unsigned kOpaqueTimeoutMs = 100;
 constexpr int kMaxPredicatesPerFn = 32;
+// Total solver checks per function, unconditional AND path-sensitive
+// retries combined (same <=64 bound solverDeobfuscateFunction uses).
+// Path retries are only attempted while at least two checks remain.
+constexpr int kMaxSolverChecksPerFn = 64;
 // Translation/recursion guard: conditions deeper or wider than this are
 // left to the structurer rather than risking unbounded re-traversal inside
 // the translator. Expr is hash-consed, so a DAG can have exponentially many
@@ -52,6 +58,20 @@ bool condWithinBudget(const ExprPtr& e, int depth, int& nodes) {
 
 }  // namespace
 
+// Defined in src/passes/switch.cpp: Attempt D's dominating guard-chain
+// collector. It walks CondJump predecessors that share one default-side
+// successor and proves (sole-predecessor domination) that every path to
+// `dispatch` traverses each guard's continue edge — returning the guards
+// outermost-first with the polarity of the edge toward `dispatch`.
+// Reused verbatim so the path-sensitive retry below asserts exactly the
+// conditions switch recovery already relies on, with the identical
+// polarity encoding. Returns false on irreducible/ambiguous CFGs; callers
+// must then discard any partial output and stay unconditional-only.
+bool collectGuardChainDeep(Function& fn, BasicBlock& dispatch,
+                           const std::unordered_map<Addr, int>& blockAt,
+                           std::vector<GuardStep>& guards,
+                           Addr& defaultAddr, const ArchInfo& arch);
+
 // Opaque predicate elimination: folds CondJump terminators whose
 // condition is provably constant for EVERY input — the classic
 // deobfuscation case (`x*x >= 0`-style MBA identities, sign tricks, etc.).
@@ -61,14 +81,37 @@ bool condWithinBudget(const ExprPtr& e, int depth, int& nodes) {
 // uninterpreted solver variable. With NO path assumptions asserted, an
 // UNSAT result for `cond != 0` proves the condition is false on every
 // input (opaque-false), and UNSAT for `!(cond != 0)` proves it is true on
-// every input (opaque-true). Because the proof quantifies over all leaf
-// values, it is unconditional — no reaching-definitions or path-condition
-// encoding is attempted here (that is a later increment).
+// every input (opaque-true).
 //
-// Only Unsat answers are trusted: Sat means a counterexample input exists
-// (not constant), Unknown (timeout) and untranslatable expressions (Load,
-// FP nodes, Opaque, Intrinsic, CSR — the translator fails honestly with
-// nullptr) leave the terminator untouched.
+// Path-sensitive retry: when the unconditional proof fails (Sat on both
+// polarities, or Unknown), the pass retries once under the PATH
+// CONDITION — the conjunction of the continue-edge polarities of the
+// CondJump guard chain that dominates this block, collected by
+// collectGuardChainDeep (the same machinery switch.cpp's Attempt D uses,
+// including its sole-predecessor domination proof). Guard and predicate
+// expressions are composed through per-block register environments into
+// chain-entry register space before translation (Attempt D's discipline),
+// so a Reg leaf denotes the same value on both sides of the proof. The
+// asserted conditions are EXACTLY the guard polarities on the edges that
+// reach this block — no other assumptions are invented. A fold under the
+// path condition is marked "FOLD-PATH" in DC_OPAQUE_DEBUG output (the IR
+// has no per-terminator provenance field to carry the mark further).
+//
+// Honesty rules, unchanged in spirit: only UNSAT counts as proof. Under
+// a nonempty path BOTH polarities are queried whenever the first is
+// UNSAT — `path ∧ cond` UNSAT together with `path ∧ ¬cond` UNSAT means
+// the path itself is vacuous (dead guard chain), which proves nothing,
+// so that case is rejected. Sat means a counterexample execution
+// exists, Unknown (timeout) and untranslatable expressions (Load, FP
+// nodes, Opaque, Intrinsic, CSR — the translator fails honestly with
+// nullptr) leave the terminator untouched. Irreducible CFGs or missing
+// dominator structure make collectGuardChainDeep fail, in which case the
+// unconditional verdict stands.
+//
+// Budgets: at most kMaxPredicatesPerFn predicates per function, each
+// check() capped at kOpaqueTimeoutMs, and at most kMaxSolverChecksPerFn
+// solver checks TOTAL per function — path retries share the same counter
+// and are skipped once fewer than two checks remain.
 //
 // Fold mechanics mirror foldPathConditions: the CondJump becomes a Jump
 // (or TailCall when the surviving edge leaves the function) and succ is
@@ -101,6 +144,12 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
     const bool dbg = getenv("DC_OPAQUE_DEBUG") != nullptr;
     std::optional<SmtSolver> smt;
     int tried = 0;
+    // Every solver check() — unconditional or path retry — counts here.
+    int checksUsed = 0;
+    auto countedCheck = [&]() -> SmtSolver::Status {
+        ++checksUsed;
+        return smt->check();
+    };
 
     for (int i = 0; i < n; ++i) {
         BasicBlock& block = fn.blocks[i];
@@ -128,30 +177,162 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
                          formatExpr(term.cond, arch).c_str());
         if (!cb) continue;                // honest failure: no proof
 
-        // First polarity: can `cond != 0` ever hold? UNSAT => always false
-        // => the fallthrough edge is the only live one.
+        // proof: 0 = unproven, 1 = always false (fold fallthrough),
+        //        2 = always true (fold taken).
+        int proof = 0;
+        bool pathProven = false;
+
+        // Unconditional proof (unchanged semantics): first polarity asks
+        // whether `cond != 0` can ever hold; UNSAT => always false.
         smt->push();
         smt->assertFormula(cb);
-        const SmtSolver::Status stPos = smt->check();
+        const SmtSolver::Status stPos = countedCheck();
         smt->pop();
-        if (stPos == SmtSolver::Status::Unknown) continue;
-
-        bool toTaken = false;   // false = fold to fallthrough
-        if (stPos == SmtSolver::Status::Sat) {
+        if (stPos == SmtSolver::Status::Unsat) {
+            proof = 1;
+        } else if (stPos == SmtSolver::Status::Sat) {
             // A satisfying input exists; the condition is constant only
             // if the opposite polarity is UNSAT (always true).
             smt->push();
             smt->assertFormula(smt->booleanNot(cb));
-            const SmtSolver::Status stNeg = smt->check();
+            const SmtSolver::Status stNeg = countedCheck();
             smt->pop();
-            if (stNeg != SmtSolver::Status::Unsat) continue;
-            toTaken = true;
+            if (stNeg == SmtSolver::Status::Unsat) proof = 2;
         }
-        // stPos == Unsat falls through here: cond is always false.
+        // stPos == Unknown (timeout) leaves proof == 0, exactly like the
+        // old `continue` — except that Sat/Unknown failures now get one
+        // path-sensitive retry below.
+
+        // ---- Path-sensitive retry ------------------------------------
+        // Only when the unconditional proof failed AND at least two
+        // solver checks remain in the per-function budget (a retry costs
+        // at most two). collectGuardChainDeep failing (irreducible CFG,
+        // ambiguous predecessors, missing default edge) leaves the
+        // unconditional verdict untouched.
+        if (proof == 0 && checksUsed + 2 <= kMaxSolverChecksPerFn) {
+            std::vector<GuardStep> guards;
+            Addr guardDef = 0;
+            if (collectGuardChainDeep(fn, block, blockAt, guards,
+                                      guardDef, arch)) {
+                // Compose register environments along the EXECUTION path
+                // (outermost guard -> ... -> innermost -> this block),
+                // the identical discipline switch.cpp Attempt D uses:
+                // `acc` maps reg -> expr over chain-entry regs (nullptr =
+                // clobbered/unknown); each block's exprEnvFromStmts is
+                // lifted into entry-reg space through `acc`. Without
+                // this, a Reg leaf rewritten mid-chain would denote two
+                // different values under one solver variable — both
+                // weakening proofs and risking a vacuous path.
+                SmtExprTranslator ptr(*smt, word, nullptr);
+                std::unordered_map<uint32_t, ExprPtr> acc;
+                std::vector<Z3_ast> path;
+                bool exprOk = true;
+
+                auto composeThrough =
+                    [&](const std::unordered_map<uint32_t, ExprPtr>& inner,
+                        const std::unordered_map<uint32_t, ExprPtr>& outer) {
+                        auto out = outer;
+                        for (const auto& [r, v] : inner)
+                            out[r] = v ? substRegEnvTainted(v, outer, arch)
+                                       : nullptr;
+                        return out;
+                    };
+
+                auto execBlock = [&](const std::vector<Stmt>& stmts,
+                                     const GuardStep* gs) {
+                    if (!exprOk) return;
+                    acc = composeThrough(exprEnvFromStmts(stmts, arch), acc);
+                    if (!gs) return;
+                    if (!gs->block->term.cond) {
+                        exprOk = false;
+                        return;
+                    }
+                    // The guard condition reads post-statement values,
+                    // i.e. the environment `acc` now holds; the asserted
+                    // polarity is the edge that continues toward this
+                    // block (continueOnTaken ? cond : !cond).
+                    ExprPtr c =
+                        substRegEnvTainted(gs->block->term.cond, acc, arch);
+                    Z3_ast g = c ? ptr.toBool(c) : nullptr;
+                    if (!g) {
+                        exprOk = false;
+                        return;
+                    }
+                    path.push_back(gs->continueOnTaken ? g
+                                                       : smt->booleanNot(g));
+                };
+
+                for (const GuardStep& gs : guards) execBlock(gs.block->stmts, &gs);
+                execBlock(block.stmts, nullptr);
+
+                Z3_ast pcb = nullptr;
+                if (exprOk) {
+                    // The predicate reads post-statement values of its
+                    // own block — `acc` after execBlock above. The
+                    // substituted form is re-budgeted: env composition
+                    // can grow the expression past the translation guard.
+                    ExprPtr pc = substRegEnvTainted(term.cond, acc, arch);
+                    int pnodes = 0;
+                    if (!pc || !condWithinBudget(pc, 0, pnodes)) {
+                        exprOk = false;
+                    } else {
+                        pcb = ptr.toBool(pc);
+                        if (!pcb) exprOk = false;
+                    }
+                }
+
+                if (exprOk && !path.empty()) {
+                    // Assert ONLY the dominating guard polarities. Both
+                    // polarities of the predicate are then queried under
+                    // that context; when the first is UNSAT the second
+                    // check distinguishes "constant under path" from a
+                    // vacuous (UNSAT) path condition — the latter proves
+                    // nothing and is rejected.
+                    smt->push();
+                    for (Z3_ast f : path) smt->assertFormula(f);
+                    smt->push();
+                    smt->assertFormula(pcb);
+                    const SmtSolver::Status stA = countedCheck();
+                    smt->pop();
+                    if (stA == SmtSolver::Status::Unsat) {
+                        smt->push();
+                        smt->assertFormula(smt->booleanNot(pcb));
+                        const SmtSolver::Status stB = countedCheck();
+                        smt->pop();
+                        if (stB == SmtSolver::Status::Sat) {
+                            // path ∧ pcb UNSAT, path ∧ ¬pcb SAT: pcb is
+                            // false on every execution that can reach
+                            // this block -> fold to fallthrough.
+                            proof = 1;
+                            pathProven = true;
+                        }
+                        // stB Unsat: path vacuous -> no proof.
+                        // stB Unknown: honest abort.
+                    } else if (stA == SmtSolver::Status::Sat) {
+                        smt->push();
+                        smt->assertFormula(smt->booleanNot(pcb));
+                        const SmtSolver::Status stB = countedCheck();
+                        smt->pop();
+                        if (stB == SmtSolver::Status::Unsat) {
+                            // pcb holds on every path-reaching
+                            // execution -> fold to taken.
+                            proof = 2;
+                            pathProven = true;
+                        }
+                    }
+                    // stA Unknown: honest abort, no fold.
+                    smt->pop();
+                }
+            }
+        }
+
+        if (proof == 0) continue;
+        const bool toTaken = (proof == 2);
         const Addr dest = toTaken ? term.target : term.fallthrough;
         if (dbg)
-            std::fprintf(stderr, "[opaque] fn=%s blk=%d FOLD %s -> 0x%lx\n",
-                         fn.name.c_str(), i, toTaken ? "taken" : "fall",
+            std::fprintf(stderr, "[opaque] fn=%s blk=%d FOLD%s %s -> 0x%lx\n",
+                         fn.name.c_str(), i, pathProven ? "-PATH" : "",
+                         toTaken ? "taken" : "fall",
                          (unsigned long)dest);
         if (dest == 0) continue;  // degenerate edge: leave untouched
         auto dit = blockAt.find(dest);
