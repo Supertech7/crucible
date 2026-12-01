@@ -2059,8 +2059,10 @@ void decompileOneImpl(const ProgramView& view, const ElfSymbol& sym,
 // each decompile on a worker thread and treat exceeding
 // FUZZ_DECOMP_TIMEOUT_MS (default 5000, 0 disables) like a crash: the
 // mutant is already preserved in fuzz-current.bin by the main loop, so
-// we print the arch and _Exit(3). Legit <=1.5 KiB functions finish in
-// ms; the timeout only fires on real hangs.
+// we print the arch and _Exit(3). Legit functions are normally fast,
+// but bounded-slow paths exist (the Z3 switch-bound prover can spend
+// ~7 s per function; -O0 builds are ~4x slower), so CTest sets a
+// generous per-config watchdog — the timeout only fires on real hangs.
 void decompileOne(const ProgramView& view, const ElfSymbol& sym,
                   const ArchInfo& ai, Stats& st) {
     static const int kTimeoutMs = [] {

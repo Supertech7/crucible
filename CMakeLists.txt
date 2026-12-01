@@ -1740,13 +1740,21 @@ add_test(NAME dc_fuzz_smoke
 set_tests_properties(dc_fuzz_smoke PROPERTIES TIMEOUT 120)
 
 # The in-process decompile watchdog (FUZZ_DECOMP_TIMEOUT_MS, default
-# 5000 ms) fires on real hangs only, but unoptimized (-O0/Debug/empty
-# CMAKE_BUILD_TYPE) builds decompile ~4x slower — one corpus mutant
-# legitimately exceeds 5 s there while finishing fine in Release.
-# Raise the watchdog on non-Release configs; Release keeps 5000.
+# 5000 ms) fires on real hangs only. Two legitimate-slow cases exist:
+#  - the Z3 switch-bound prover (src/passes/switch.cpp Attempt D) can
+#    spend up to ~7 s of bounded solver time on one hostile function —
+#    observed ~6-13 s wall in Release on a seed-1 corpus mutant;
+#  - unoptimized (-O0/Debug/empty CMAKE_BUILD_TYPE) builds decompile
+#    ~3-4x slower still — the same mutant needs ~38 s there.
+# Give every config a 30 s watchdog (still catches true infinite loops
+# quickly enough for a smoke test); non-Release gets 120 s plus a
+# larger ctest TIMEOUT since the whole 200-mutant run is ~2x slower.
+set_tests_properties(dc_fuzz_smoke PROPERTIES
+    ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
 if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
     set_tests_properties(dc_fuzz_smoke PROPERTIES
-        ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
+        ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=120000"
+        TIMEOUT 900)
 endif()
 
 # --retypes-out round-trip + --diff BSim report CLI checks. Hand-encodes a
@@ -2229,9 +2237,13 @@ add_test(NAME dc_fuzz_smoke_corpus
     COMMAND dc_fuzz --iterations 1200 --seed 7 --max-len 65536
             --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
 set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES TIMEOUT 600)
+# Same watchdog rationale as dc_fuzz_smoke above: bounded-but-slow
+# decompiles (Z3 switch prover ~7 s worst case; ~4x slower unoptimized).
+set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES
+    ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
 if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
     set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES
-        ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
+        ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=120000")
 endif()
 
 # ===========================================================================
@@ -2256,9 +2268,11 @@ add_test(NAME dc_fuzz_smoke_corpus_deep
     COMMAND dc_fuzz --iterations 500 --seed 11 --max-len 65536
             --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
 set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES TIMEOUT 300)
+set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES
+    ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
 if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
     set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES
-        ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
+        ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=120000")
 endif()
 
 # ===========================================================================
