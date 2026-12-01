@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -322,17 +323,28 @@ public:
     // pre-patch bytes (read through the patch layer) into `orig`. Returns
     // the patch row id. Fails when [addr, addr+len) is not fully covered
     // by stored segment bytes.
+    //
+    // Invalidation: a successful patch also dirty-marks every function
+    // whose extent intersects the patched range plus each such function's
+    // callers (one hop — see invalidateCodeRange). This is the same
+    // persisted "dirty_functions" mechanism markCodeDirty() exposes
+    // explicitly; embedding it here means EVERY patch path (CLI, script,
+    // collab replay) invalidates stale analysis rows, not just the ones
+    // that remember to call markCodeDirty() afterwards.
     Result<uint64_t> patchBytes(Addr addr, std::span<const uint8_t> bytes);
     // Marks every function whose extent intersects [start, end) dirty for
     // the next Analyzer::analyze(): appends the function entry addresses
     // to the persisted "dirty_functions" meta set (the same mechanism
-    // retype() uses for signature-change propagation). This is the
-    // db-level counterpart of Analyzer::markFunctionDirty for callers
+    // retype() uses for signature-change propagation), PLUS the callers
+    // of each covering function (one hop — a patch can change inlined
+    // bodies or call facts a caller's stored rows depend on). This is
+    // the db-level counterpart of Analyzer::markFunctionDirty for callers
     // that patch bytes without an ElfFile/Analyzer — byte patches do
     // not change item/function rows, only the disassembly is stale.
     // Functions with end == 0 (unanalyzed placeholders) are marked when
-    // their entry lies inside the range. Returns the number of function
-    // rows marked.
+    // their entry lies inside the range. Returns the number of covering
+    // function rows marked (callers added by propagation are not
+    // counted). patchBytes() performs the same invalidation itself.
     Result<uint64_t> markCodeDirty(Addr start, Addr end);
     Result<std::vector<BytePatch>> patches();
     // Reads [addr, addr+len) with all recorded patches applied.
@@ -352,10 +364,11 @@ public:
     // by a surviving item) degrades to Unexplored filler. The claim wins
     // over ALL existing items, including analyst ones (this is the
     // analyst's own edit). No disassembly happens here: a Code claim is
-    // item metadata only — the next Analyzer::analyze()/reanalyzeFunction()
-    // (which needs the ELF) fills in the function/xref rows. undefine()
-    // likewise only rewrites items; function/xref cleanup is the
-    // analyzer's job (markFunctionDirty).
+    // item metadata only — functions covering the claimed range (and
+    // their callers) are dirty-marked so the next
+    // Analyzer::analyze()/reanalyzeFunction() (which needs the ELF)
+    // rebuilds their rows. undefine() likewise only rewrites items; the
+    // function/xref cleanup is the analyzer's job via the dirty set.
     Result<void> makeCode(Addr addr, uint32_t len);
     // typeId references types.id (-1 = untyped); count is the array/
     // struct element count recorded on the item row.
@@ -369,7 +382,11 @@ public:
     Result<void> createFunction(Addr addr);
     // Sets functions.end (exclusive) for the function starting at addr
     // and resizes a Code item anchored at addr to match. Fails when no
-    // function row exists at addr.
+    // function row exists at addr. Shrinking also drops xrefs that
+    // originated in the removed tail [newEnd, oldEnd) and restores
+    // Unexplored coverage there; either direction dirty-marks the
+    // function so the next analyze() rebuilds rows that no longer match
+    // the analyst-chosen extent.
     Result<void> setFunctionEnd(Addr addr, Addr end);
 
     // ---- symbols / functions naming ----
@@ -393,11 +410,16 @@ public:
     // existing extras; deferred).
     //
     // Dependency invalidation: the resolved function plus every caller
-    // and callee reachable through the xref graph (callers = xrefs whose
-    // `to` is the function entry; callees = xrefs originating inside the
-    // function extent, resolved to their containing function) are
-    // appended to the persisted meta set "dirty_functions". The next
-    // Analyzer::analyze() consumes that set: it clears each listed
+    // and callee reachable through the xref graph are appended to the
+    // persisted meta set "dirty_functions". Callers are functions with
+    // an xref whose `to` lies inside the function extent — the entry OR
+    // an interior address (shared tails / split chunks still depend on
+    // the callee's bytes); callees are functions containing the targets
+    // of xrefs originating inside the extent. Only real function rows
+    // are marked — raw xref endpoints that belong to no known function
+    // are skipped so analyze() never seeds mid-function.
+    // The next Analyzer::analyze() consumes that set: it clears each
+    // listed
     // function's rows (same path as markFunctionDirty) and re-queues it
     // at top priority, then empties the set. This survives close/reopen
     // and works without an Analyzer instance — the honest db-level
@@ -551,6 +573,55 @@ private:
     nextTxImpl(int dir);
     // Shared xref query: whereClause must bind ?1 to the address.
     Result<std::vector<Xref>> xrefsQuery(const char* whereClause, Addr addr);
+
+    // ---- incremental-invalidation helpers (db.cpp) ----
+    // Dependency tracking behind the persisted "dirty_functions" meta
+    // set. Two edge classes exist today:
+    //   * call graph — callersOf()/calleesOf() walk the xrefs table;
+    //   * coverage — functionsCoveringRows() maps an edited byte/item
+    //     range to the function extents it intersects.
+    // Everything merges into dirty_functions via mergeDirtyFunctions();
+    // Analyzer::analyze() consumes the set (disasm.cpp).
+    //
+    // Honest limits — edits that do NOT invalidate (and why):
+    //   * Symbol renames (renameSymbol/renameFunction): function rows,
+    //     xref rows, and item rows store addresses only; emitted names
+    //     are resolved from the symbols table at emit time, so a rename
+    //     cannot change what re-analysis would produce.
+    //   * comments/bookmarks/findings: no effect on analysis rows.
+    //   * Data-item typeId/count (makeData): the analyzer does not read
+    //     items.typeId when rebuilding functions, and data xrefs are
+    //     analyst-added only (the analyzer emits no data edges), so no
+    //     provable dependent set exists. functions.proto extras
+    //     (struct/regName/frameSlot overrides) have no per-function edit
+    //     op yet — importProject() is bulk-only; a future edit op should
+    //     reuse mergeDirtyFunctions()/callersOf().
+    //   * Manual xref add/remove: changes the dep graph itself but
+    //     neither endpoint's stored rows depend on the other's analysis.
+    //
+    // containingFunction: the function row whose [addr,endAddr) extent
+    // contains `a` (end==0 placeholder rows never contain — same rule
+    // retype() used). out=false when no function covers `a`.
+    Result<bool> containingFunction(Addr a, Addr& out);
+    // callersOf: functions owning xrefs whose `to` lies inside
+    // [fnAddr,fnEnd) — entry or interior target. fnEnd<=fnAddr degrades
+    // to the entry-only match. Results are function entry addresses.
+    Result<void> callersOf(Addr fnAddr, Addr fnEnd, std::set<Addr>& out);
+    // calleesOf: functions containing the targets of xrefs originating
+    // inside [fnAddr,fnEnd). No-op when the extent is unknown.
+    Result<void> calleesOf(Addr fnAddr, Addr fnEnd, std::set<Addr>& out);
+    // Function rows whose extent intersects [start,end); end==0
+    // placeholders count when their entry lies inside the range.
+    Result<std::vector<FunctionRow>> functionsCoveringRows(Addr start,
+                                                           Addr end);
+    // Union `addrs` into the persisted "dirty_functions" meta set
+    // (read-modify-write; consumed and emptied by analyze()).
+    Result<void> mergeDirtyFunctions(const std::set<Addr>& addrs);
+    // invalidateCodeRange: dirty-mark every function covering
+    // [start,end); when withCallers is set also mark each covering
+    // function's callers (one hop). Returns the covering-row count.
+    Result<uint64_t> invalidateCodeRange(Addr start, Addr end,
+                                         bool withCallers);
 };
 
 }  // namespace dc

@@ -2547,48 +2547,164 @@ Result<uint64_t> ReprojDb::patchBytes(Addr addr,
             return Result<void>::success();
         });
         if (!r) return Result<uint64_t>::failure(r.error);
+        // Byte patches leave item/function rows stale: dirty-mark the
+        // covering function(s) AND their callers (one hop) so the next
+        // analyze() rebuilds them — the same persisted dirty_functions
+        // mechanism markCodeDirty() exposes. Done here (not only in the
+        // CLI op) so every patch path — --db-asm/--db-patch-hex, script
+        // bindings, collab replay — invalidates stale analysis rows.
+        // Idempotent with callers that also invoke markCodeDirty().
+        auto dirty = invalidateCodeRange(addr, addr + bytes.size(), true);
+        if (!dirty) return Result<uint64_t>::failure(dirty.error);
         return Result<uint64_t>::success(id);
     });
+}
+
+// ==================== incremental invalidation ====================
+// Helpers behind the persisted "dirty_functions" meta set — see the
+// private-method block in db.hpp for the tracked edge classes and the
+// honest list of edits that deliberately do NOT invalidate.
+
+Result<bool> ReprojDb::containingFunction(Addr a, Addr& out) {
+    auto st = prepare(
+        "SELECT addr FROM functions WHERE addr<=?1 AND "
+        "endAddr>?1 ORDER BY addr DESC LIMIT 1");
+    if (!st) return Result<bool>::failure(st.error);
+    if (auto b = bindInt(st->s, 1, static_cast<int64_t>(a)); !b)
+        return Result<bool>::failure(b.error);
+    auto r = stepRow(st->s, db_);
+    if (!r) return Result<bool>::failure(r.error);
+    if (!*r) return Result<bool>::success(false);
+    out = static_cast<Addr>(colInt(st->s, 0));
+    return Result<bool>::success(true);
+}
+
+Result<void> ReprojDb::callersOf(Addr fnAddr, Addr fnEnd,
+                                 std::set<Addr>& out) {
+    // Incoming edges: xrefs whose target lies inside the function
+    // extent. Matching the whole extent (not just the entry) also
+    // catches calls/jumps into interior addresses — shared tails and
+    // split chunks still make the source function depend on this one's
+    // bytes. An unknown extent (end<=addr) degrades to the entry-only
+    // match the original retype() scan used.
+    const bool ranged = fnEnd > fnAddr;
+    auto st = prepare(ranged
+                          ? "SELECT from_addr FROM xrefs WHERE "
+                            "to_addr>=?1 AND to_addr<?2"
+                          : "SELECT from_addr FROM xrefs WHERE to_addr=?1");
+    if (!st) return Result<void>::failure(st.error);
+    if (auto b = bindInt(st->s, 1, static_cast<int64_t>(fnAddr)); !b)
+        return Result<void>::failure(b.error);
+    if (ranged) {
+        if (auto b = bindInt(st->s, 2, static_cast<int64_t>(fnEnd)); !b)
+            return Result<void>::failure(b.error);
+    }
+    while (true) {
+        auto r = stepRow(st->s, db_);
+        if (!r) return Result<void>::failure(r.error);
+        if (!*r) break;
+        Addr owner = 0;
+        auto cf = containingFunction(
+            static_cast<Addr>(colInt(st->s, 0)), owner);
+        if (!cf) return Result<void>::failure(cf.error);
+        if (*cf) out.insert(owner);
+    }
+    return Result<void>::success();
+}
+
+Result<void> ReprojDb::calleesOf(Addr fnAddr, Addr fnEnd,
+                                 std::set<Addr>& out) {
+    // Outgoing edges: xrefs originating inside the extent, resolved to
+    // the function containing their target. Only real function rows are
+    // collected — raw xref endpoints belonging to no known function are
+    // skipped so analyze() never seeds mid-function.
+    if (fnEnd <= fnAddr) return Result<void>::success();
+    auto st = prepare(
+        "SELECT to_addr FROM xrefs WHERE from_addr>=?1 AND "
+        "from_addr<?2");
+    if (!st) return Result<void>::failure(st.error);
+    if (auto b = bindInt(st->s, 1, static_cast<int64_t>(fnAddr)); !b)
+        return Result<void>::failure(b.error);
+    if (auto b = bindInt(st->s, 2, static_cast<int64_t>(fnEnd)); !b)
+        return Result<void>::failure(b.error);
+    while (true) {
+        auto r = stepRow(st->s, db_);
+        if (!r) return Result<void>::failure(r.error);
+        if (!*r) break;
+        Addr owner = 0;
+        auto cf = containingFunction(
+            static_cast<Addr>(colInt(st->s, 0)), owner);
+        if (!cf) return Result<void>::failure(cf.error);
+        if (*cf) out.insert(owner);
+    }
+    return Result<void>::success();
+}
+
+Result<std::vector<FunctionRow>> ReprojDb::functionsCoveringRows(
+    Addr start, Addr end) {
+    if (end <= start) end = start + 1;
+    auto fns = functions();
+    if (!fns) return Result<std::vector<FunctionRow>>::failure(fns.error);
+    // Function rows intersecting [start,end): known extents use
+    // [addr,endAddr); end==0 placeholders count when their entry is
+    // inside the range.
+    std::vector<FunctionRow> out;
+    for (const FunctionRow& f : *fns) {
+        if (f.end != 0) {
+            if (f.addr < end && f.end > start) out.push_back(f);
+        } else if (f.addr >= start && f.addr < end) {
+            out.push_back(f);
+        }
+    }
+    return Result<std::vector<FunctionRow>>::success(std::move(out));
+}
+
+Result<void> ReprojDb::mergeDirtyFunctions(const std::set<Addr>& addrs) {
+    if (addrs.empty()) return Result<void>::success();
+    std::set<Addr> all;
+    {
+        auto cur = getMeta("dirty_functions");
+        if (!cur) return Result<void>::failure(cur.error);
+        if (cur->has_value()) {
+            for (Addr a : parseAddrList(**cur)) all.insert(a);
+        }
+    }
+    all.insert(addrs.begin(), addrs.end());
+    std::string joined;
+    for (Addr a : all) {
+        if (!joined.empty()) joined += ',';
+        joined += editHex(a);
+    }
+    return setMeta("dirty_functions", joined);
+}
+
+Result<uint64_t> ReprojDb::invalidateCodeRange(Addr start, Addr end,
+                                               bool withCallers) {
+    auto rows = functionsCoveringRows(start, end);
+    if (!rows) return Result<uint64_t>::failure(rows.error);
+    std::set<Addr> all;
+    for (const FunctionRow& f : *rows) all.insert(f.addr);
+    if (withCallers) {
+        // One hop only: callers of patched/redefined functions may have
+        // inlined their bodies or folded call facts into stored rows.
+        // Callees are deliberately NOT marked — their analysis does not
+        // read the edited bytes.
+        for (const FunctionRow& f : *rows) {
+            auto cl = callersOf(f.addr, f.end, all);
+            if (!cl) return Result<uint64_t>::failure(cl.error);
+        }
+    }
+    if (auto m = mergeDirtyFunctions(all); !m)
+        return Result<uint64_t>::failure(m.error);
+    return Result<uint64_t>::success(rows->size());
 }
 
 Result<uint64_t> ReprojDb::markCodeDirty(Addr start, Addr end) {
     return withTx(("mark dirty " + editHex(start)).c_str(),
                   [&]() -> Result<uint64_t> {
-        if (end <= start) end = start + 1;
-        auto fns = functions();
-        if (!fns) return Result<uint64_t>::failure(fns.error);
-        // Function rows intersecting [start,end): known extents use
-        // [addr,endAddr); end==0 placeholders count when their entry is
-        // inside the range.
-        std::set<Addr> dirty;
-        for (const FunctionRow& f : *fns) {
-            if (f.end != 0) {
-                if (f.addr < end && f.end > start) dirty.insert(f.addr);
-            } else if (f.addr >= start && f.addr < end) {
-                dirty.insert(f.addr);
-            }
-        }
-        if (dirty.empty()) return Result<uint64_t>::success(0);
-
-        // Merge into the persisted dirty set (consumed by the next
-        // Analyzer::analyze — see disasm.cpp).
-        std::set<Addr> all;
-        {
-            auto cur = getMeta("dirty_functions");
-            if (!cur) return Result<uint64_t>::failure(cur.error);
-            if (cur->has_value()) {
-                for (Addr a : parseAddrList(**cur)) all.insert(a);
-            }
-        }
-        all.insert(dirty.begin(), dirty.end());
-        std::string joined;
-        for (Addr a : all) {
-            if (!joined.empty()) joined += ',';
-            joined += editHex(a);
-        }
-        if (auto m = setMeta("dirty_functions", joined); !m)
-            return Result<uint64_t>::failure(m.error);
-        return Result<uint64_t>::success(dirty.size());
+        // Covering functions plus their callers (one hop). See
+        // invalidateCodeRange / db.hpp for the tracked edge classes.
+        return invalidateCodeRange(start, end, true);
     });
 }
 
@@ -2636,13 +2752,23 @@ Result<bool> ReprojDb::removePatch(uint64_t id) {
 // opened one), so each is a single undo step and composes under
 // beginUserTransaction().
 
+// Item surgery invalidates analysis rows the same way a byte patch
+// does: any function whose extent intersects the claimed range (and
+// its callers, one hop) is dirty-marked via invalidateCodeRange() so
+// the next analyze() rebuilds it against the new item coverage.
+// Ranges over pure data areas match no function rows and cost one
+// functions-table scan.
 Result<void> ReprojDb::makeCode(Addr addr, uint32_t len) {
     if (len == 0)
         return Result<void>::failure("makeCode: length must be > 0");
     if (addr + len < addr)
         return Result<void>::failure("makeCode: range wraps");
     return withTx(("make code " + editHex(addr)).c_str(), [&]() -> Result<void> {
-        return replaceItemRange(*this, addr, addr + len, kItemCode, -1, 0);
+        auto r = replaceItemRange(*this, addr, addr + len, kItemCode, -1, 0);
+        if (!r) return r;
+        auto d = invalidateCodeRange(addr, addr + len, true);
+        if (!d) return Result<void>::failure(d.error);
+        return Result<void>::success();
     });
 }
 
@@ -2653,8 +2779,12 @@ Result<void> ReprojDb::makeData(Addr addr, uint32_t len, int32_t typeId,
     if (addr + len < addr)
         return Result<void>::failure("makeData: range wraps");
     return withTx(("make data " + editHex(addr)).c_str(), [&]() -> Result<void> {
-        return replaceItemRange(*this, addr, addr + len, kItemData,
-                                typeId, count);
+        auto r = replaceItemRange(*this, addr, addr + len, kItemData,
+                                  typeId, count);
+        if (!r) return r;
+        auto d = invalidateCodeRange(addr, addr + len, true);
+        if (!d) return Result<void>::failure(d.error);
+        return Result<void>::success();
     });
 }
 
@@ -2664,8 +2794,12 @@ Result<void> ReprojDb::undefine(Addr addr, uint32_t len) {
     if (addr + len < addr)
         return Result<void>::failure("undefine: range wraps");
     return withTx(("undefine " + editHex(addr)).c_str(), [&]() -> Result<void> {
-        return replaceItemRange(*this, addr, addr + len, kItemUnexplored,
-                                -1, 0);
+        auto r = replaceItemRange(*this, addr, addr + len, kItemUnexplored,
+                                  -1, 0);
+        if (!r) return r;
+        auto d = invalidateCodeRange(addr, addr + len, true);
+        if (!d) return Result<void>::failure(d.error);
+        return Result<void>::success();
     });
 }
 
@@ -2719,6 +2853,7 @@ Result<void> ReprojDb::setFunctionEnd(Addr addr, Addr end) {
         if (!fn->has_value())
             return Result<void>::failure(
                 "setFunctionEnd: no function at " + editHex(addr));
+        const Addr oldEnd = fn->value().end;
         fn->value().end = end;
         if (auto u = upsertFunction(fn->value()); !u) return u;
         // Keep a Code item anchored at the entry sized to the extent.
@@ -2728,9 +2863,24 @@ Result<void> ReprojDb::setFunctionEnd(Addr addr, Addr end) {
             Item resized = it->value();
             resized.length = static_cast<uint32_t>(
                 std::min<uint64_t>(end - addr, 0xffffffffull));
-            return putItem(resized);
+            if (auto p = putItem(resized); !p) return p;
         }
-        return Result<void>::success();
+        if (oldEnd > end) {
+            // Shrinking strands the tail: xrefs that originated in
+            // [end,oldEnd) no longer belong to this function (they
+            // would keep feeding stale dependency edges), and the item
+            // map has a hole where the resized Code item used to reach.
+            // Drop the tail edges and restore Unexplored coverage.
+            if (auto xr = removeXrefsFromRange(end, oldEnd); !xr)
+                return Result<void>::failure(xr.error);
+            if (auto f = fillUnexploredGaps(*this, end, oldEnd); !f)
+                return Result<void>::failure(f.error);
+        }
+        // The stored rows (extent, item length, outgoing xref set) no
+        // longer match the analyst-chosen extent — dirty-mark so the
+        // next analyze()/reanalyzeFunction() rebuilds them. Callers are
+        // unaffected: they reference the entry, which did not move.
+        return mergeDirtyFunctions({addr});
     });
 }
 
@@ -2815,22 +2965,6 @@ Result<Addr> ReprojDb::retype(const std::string& target,
             return Result<Addr>::failure(
                 "retype: cannot resolve '" + target + "'");
 
-        // Containing function of an address (entry when end==0 rows are
-        // excluded by the endAddr>?1 predicate).
-        auto containingFn = [&](Addr a, Addr& out) -> Result<bool> {
-            auto st = prepare(
-                "SELECT addr FROM functions WHERE addr<=?1 AND "
-                "endAddr>?1 ORDER BY addr DESC LIMIT 1");
-            if (!st) return Result<bool>::failure(st.error);
-            if (auto b = bindInt(st->s, 1, static_cast<int64_t>(a)); !b)
-                return Result<bool>::failure(b.error);
-            auto r = stepRow(st->s, db_);
-            if (!r) return Result<bool>::failure(r.error);
-            if (!*r) return Result<bool>::success(false);
-            out = static_cast<Addr>(colInt(st->s, 0));
-            return Result<bool>::success(true);
-        };
-
         Addr fnAddr = t;
         Addr fnEnd = 0;
         {
@@ -2848,52 +2982,19 @@ Result<Addr> ReprojDb::retype(const std::string& target,
             }
         }
 
-        // Dependency set: the function itself + callers (xrefs whose `to`
-        // is the entry) + callees (xrefs originating inside the extent,
-        // resolved to their containing function). Only real function
-        // rows are marked — raw xref endpoints that belong to no known
-        // function are skipped so analyze() never seeds mid-function.
+        // Dependency set: the function itself + callers (xrefs whose
+        // `to` lies inside the extent — entry or interior target) +
+        // callees (xrefs originating inside the extent, resolved to
+        // their containing function). Only real function rows are
+        // marked — raw xref endpoints that belong to no known function
+        // are skipped so analyze() never seeds mid-function.
         std::set<Addr> dirty;
         dirty.insert(fnAddr);
         {
-            auto st = prepare(
-                "SELECT from_addr FROM xrefs WHERE to_addr=?1");
-            if (!st) return Result<Addr>::failure(st.error);
-            if (auto b = bindInt(st->s, 1,
-                                 static_cast<int64_t>(fnAddr)); !b)
-                return Result<Addr>::failure(b.error);
-            while (true) {
-                auto r = stepRow(st->s, db_);
-                if (!r) return Result<Addr>::failure(r.error);
-                if (!*r) break;
-                Addr owner = 0;
-                auto cf = containingFn(static_cast<Addr>(colInt(st->s, 0)),
-                                       owner);
-                if (!cf) return Result<Addr>::failure(cf.error);
-                if (*cf) dirty.insert(owner);
-            }
-        }
-        if (fnEnd > fnAddr) {
-            auto st = prepare(
-                "SELECT to_addr FROM xrefs WHERE from_addr>=?1 AND "
-                "from_addr<?2");
-            if (!st) return Result<Addr>::failure(st.error);
-            if (auto b = bindInt(st->s, 1,
-                                 static_cast<int64_t>(fnAddr)); !b)
-                return Result<Addr>::failure(b.error);
-            if (auto b = bindInt(st->s, 2,
-                                 static_cast<int64_t>(fnEnd)); !b)
-                return Result<Addr>::failure(b.error);
-            while (true) {
-                auto r = stepRow(st->s, db_);
-                if (!r) return Result<Addr>::failure(r.error);
-                if (!*r) break;
-                Addr owner = 0;
-                auto cf = containingFn(static_cast<Addr>(colInt(st->s, 0)),
-                                       owner);
-                if (!cf) return Result<Addr>::failure(cf.error);
-                if (*cf) dirty.insert(owner);
-            }
+            auto cl = callersOf(fnAddr, fnEnd, dirty);
+            if (!cl) return Result<Addr>::failure(cl.error);
+            auto ce = calleesOf(fnAddr, fnEnd, dirty);
+            if (!ce) return Result<Addr>::failure(ce.error);
         }
 
         // Persist the signature as an opaque types blob; the meta key
@@ -2907,21 +3008,7 @@ Result<Addr> ReprojDb::retype(const std::string& target,
 
         // Merge into the persisted dirty set (consumed by the next
         // Analyzer::analyze — see disasm.cpp).
-        std::set<Addr> all;
-        {
-            auto cur = getMeta("dirty_functions");
-            if (!cur) return Result<Addr>::failure(cur.error);
-            if (cur->has_value()) {
-                for (Addr a : parseAddrList(**cur)) all.insert(a);
-            }
-        }
-        all.insert(dirty.begin(), dirty.end());
-        std::string joined;
-        for (Addr a : all) {
-            if (!joined.empty()) joined += ',';
-            joined += editHex(a);
-        }
-        if (auto m = setMeta("dirty_functions", joined); !m)
+        if (auto m = mergeDirtyFunctions(dirty); !m)
             return Result<Addr>::failure(m.error);
         return Result<Addr>::success(fnAddr);
     });

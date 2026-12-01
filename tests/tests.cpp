@@ -1,4 +1,5 @@
 #include "dc/cfg.hpp"
+#include "dc/db.hpp"
 #include "dc/dwarf.hpp"
 #include "dc/elf.hpp"
 #include "dc/entropy.hpp"
@@ -18768,6 +18769,141 @@ void testDeobfuscateControlFlowRecovery() {
     }
 }
 
+
+// ---- .reproj incremental-invalidation (dirty_functions) ------------------
+// Exercises the deepened dependency tracking in ReprojDb: signature
+// edits (retype) invalidate callers AND callees; byte/item edits
+// invalidate covering functions AND their callers (one hop) but never
+// callees or unrelated functions. Uses an in-memory database for the
+// graph tests plus a file-backed reopen for the persistence check.
+void testReprojDirtyPropagation() {
+    auto opened = dc::ReprojDb::open(":memory:");
+    CHECK(opened);
+    if (!opened) return;
+    dc::ReprojDb db = std::move(opened.value);
+
+    // Function graph:
+    //   A 0x1000 [0x1000,0x1100) "alpha"      — calls C; self-edge noise
+    //   B 0x2000 [0x2000,0x2100) "caller"     — calls A's entry
+    //   D 0x4000 [0x4000,0x4100) "interior"  — xref into A+0x50
+    //   E 0x9000 [0x9000,0x9100) "unrelated" — no edges at all
+    //   C 0x5000 [0x5000,0x5100) "callee"     — called by A
+    using FR = dc::FunctionRow;
+    CHECK(db.upsertFunction(FR{0x1000, "alpha", 0x1100, 0, 0, {}}));
+    CHECK(db.upsertFunction(FR{0x2000, "caller", 0x2100, 0, 0, {}}));
+    CHECK(db.upsertFunction(FR{0x4000, "interior", 0x4100, 0, 0, {}}));
+    CHECK(db.upsertFunction(FR{0x9000, "unrelated", 0x9100, 0, 0, {}}));
+    CHECK(db.upsertFunction(FR{0x5000, "callee", 0x5100, 0, 0, {}}));
+    CHECK(db.addXref(0x2004, 0x1000, dc::kXrefCall));  // B -> A entry
+    CHECK(db.addXref(0x4004, 0x1050, dc::kXrefCall));  // D -> A interior
+    CHECK(db.addXref(0x1010, 0x5000, dc::kXrefCall));  // A -> C
+    CHECK(db.addXref(0x1020, 0x1030, dc::kXrefJump));  // A self-edge
+
+    // Parse the persisted dirty_functions set into addresses.
+    auto dirtySet = [&db]() {
+        std::set<dc::Addr> out;
+        auto m = db.getMeta("dirty_functions");
+        if (!m || !m->has_value()) return out;
+        const std::string& s = **m;
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            const size_t comma = s.find(',', pos);
+            const std::string tok = s.substr(
+                pos, comma == std::string::npos ? std::string::npos
+                                                : comma - pos);
+            if (!tok.empty()) {
+                char* endp = nullptr;
+                const auto v = std::strtoull(tok.c_str(), &endp, 0);
+                if (endp && *endp == '\0') out.insert(v);
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        return out;
+    };
+    auto clearDirty = [&db]() {
+        return db.setMeta("dirty_functions", "");
+    };
+
+    // ---- signature edit (retype): fn + callers + callees -------------
+    auto rt = db.retype("0x1000", "int(int)");
+    CHECK(rt && *rt == 0x1000);
+    {
+        const auto d = dirtySet();
+        CHECK(d.count(0x1000));   // the edited function itself
+        CHECK(d.count(0x2000));   // caller via entry xref
+        CHECK(d.count(0x4000));   // caller via INTERIOR xref (new edge)
+        CHECK(d.count(0x5000));   // callee (signature flows both ways)
+        CHECK(!d.count(0x9000));  // unrelated function untouched
+    }
+
+    // ---- byte-range invalidation (markCodeDirty): covering fns +
+    //      callers only — callees are NOT marked -----------------------
+    CHECK(clearDirty());
+    auto n = db.markCodeDirty(0x1000, 0x1004);
+    CHECK(n && *n == 1);  // exactly one covering function row
+    {
+        const auto d = dirtySet();
+        CHECK(d.count(0x1000));
+        CHECK(d.count(0x2000));
+        CHECK(d.count(0x4000));
+        CHECK(!d.count(0x5000));  // callee analysis doesn't read A's bytes
+        CHECK(!d.count(0x9000));
+    }
+
+    // ---- item surgery (undefine/makeData) invalidates the same way ---
+    CHECK(clearDirty());
+    CHECK(db.undefine(0x1000, 0x100));
+    {
+        const auto d = dirtySet();
+        CHECK(d.count(0x1000) && d.count(0x2000) && d.count(0x4000));
+        CHECK(!d.count(0x5000) && !d.count(0x9000));
+    }
+    // A claim over pure data space touches no function: nothing dirty.
+    CHECK(clearDirty());
+    CHECK(db.makeData(0x8000, 0x10, -1, 0));
+    CHECK(dirtySet().empty());
+
+    // ---- setFunctionEnd: dirty-marks the function and, on shrink,
+    //      drops xrefs originating in the removed tail ---------------
+    CHECK(db.addXref(0x10F0, 0x6000, dc::kXrefCall));  // A's tail edge
+    CHECK(!db.xrefsFrom(0x10F0)->empty());
+    CHECK(clearDirty());
+    CHECK(db.setFunctionEnd(0x1000, 0x1080));
+    CHECK(db.getFunction(0x1000)->value().end == 0x1080);
+    CHECK(db.xrefsFrom(0x10F0)->empty());  // tail edge removed
+    CHECK(dirtySet().count(0x1000));
+
+    // ---- persistence: dirty set + graph survive close/reopen --------
+    // .reproj is a SQLite db — the dirty_functions meta key is additive,
+    // so databases written before this change need no migration.
+    const char* path = "dc_test_dirty.reproj";
+    std::remove(path);
+    {
+        auto fopened = dc::ReprojDb::open(path);
+        CHECK(fopened);
+        if (!fopened) return;
+        dc::ReprojDb fdb = std::move(fopened.value);
+        CHECK(fdb.upsertFunction(FR{0x7000, "persisted", 0x7100, 0, 0, {}}));
+        CHECK(fdb.addXref(0x7010, 0x7000, dc::kXrefCall));
+        CHECK(fdb.retype("0x7000", "void()"));
+        CHECK(fdb.close());
+    }
+    {
+        auto reopened = dc::ReprojDb::open(path);
+        CHECK(reopened);
+        if (!reopened) { std::remove(path); return; }
+        dc::ReprojDb rdb = std::move(reopened.value);
+        auto d = rdb.getMeta("dirty_functions");
+        CHECK(d && d->has_value() &&
+              (**d).find("0x7000") != std::string::npos);
+        auto fn = rdb.getFunction(0x7000);
+        CHECK(fn && fn->has_value() && fn->value().name == "persisted");
+        CHECK(rdb.close());
+    }
+    std::remove(path);
+}
+
 int main() {
     testDecode();
     testLift();
@@ -18909,6 +19045,7 @@ int main() {
     testRiscvAsm();
     testDeobfuscateControlFlow();
     testDeobfuscateControlFlowRecovery();
+    testReprojDirtyPropagation();
     failures += runStrippedTests();
     failures += runSwitchTests();
     failures += runDbTests();
