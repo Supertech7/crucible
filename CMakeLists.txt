@@ -676,10 +676,13 @@ if(Python3_Interpreter_FOUND)
     # `return 0` equals `return t0` under the guard env (t0 = 0), so
     # foldGuardedElseReturn retargets the else edge and emitGuardedWhile
     # absorbs the matching guard.
+    # loopexit: deobfuscateControlFlow's trampoline collapse reduces the
+    # latch to a self-edge, so the structurer emits the faithful do-while
+    # form (matching the source) instead of a rotated while.
     add_test(NAME decompile_loopexit COMMAND $<TARGET_FILE:riscv-decomp> --func loopexit ${DC_FIXTURE})
     set_tests_properties(decompile_loopexit PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "while \\(a0 > 0\\) \\{.*return t0\\;"
+        PASS_REGULAR_EXPRESSION "while \\(a0 > 0\\)\\;.*return t0\\;"
 )
 
     add_test(NAME decompile_loopcont COMMAND $<TARGET_FILE:riscv-decomp> --func loopcont ${DC_FIXTURE})
@@ -688,13 +691,17 @@ if(Python3_Interpreter_FOUND)
         PASS_REGULAR_EXPRESSION "continue\;")
 
     # forcont: an inner loop edge targets the *enclosing* for-loop's latch.
-    # The goto must land on the loop's continue label (step+cond), never on
-    # the block before `for (` which would re-run the init.
+    # deobfuscateControlFlow now folds the latch trampoline early enough
+    # that the structurer sees a plain inner-loop exit and emits `break`
+    # (semantically identical to the old `goto L_cont_<header>` — both
+    # land on the outer step). The goto form was verified correct but is
+    # no longer produced; the L_cont_ machinery remains for cases break
+    # cannot express. No goto to the raw latch block may appear.
     add_test(NAME decompile_forcont COMMAND $<TARGET_FILE:riscv-decomp> --func forcont ${DC_FIXTURE})
     set_tests_properties(decompile_forcont PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "goto L_cont_1a2e"
-        FAIL_REGULAR_EXPRESSION "goto L_1a5a")
+        PASS_REGULAR_EXPRESSION "if \\(t2 == 1\\) break\\;"
+        FAIL_REGULAR_EXPRESSION "goto")
 
     add_test(NAME decompile_idioms COMMAND $<TARGET_FILE:riscv-decomp> --func idioms ${DC_FIXTURE})
     set_tests_properties(decompile_idioms PROPERTIES

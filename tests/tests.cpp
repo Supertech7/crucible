@@ -3073,9 +3073,14 @@ void testEmitGuardedWhileCondReads() {
 
     // Header redefines a0 but the body path is statement-free (loopexit's
     // empty-latch shape): the extra run is unobservable — absorb.
+    // deobfuscateControlFlow's trampoline collapse retargets the body's
+    // Jump-only latch block into a self-edge on the header, so the
+    // structurer sees a single-block loop and emits the faithful
+    // do-while form instead of the two-block while.
     dc::Function emptyLatchFn = build({addTo(dc::rv::A0, -1)}, {});
     const std::string emptyLatch = dc::emitFunction(emptyLatchFn, emptyElf);
-    CHECK(emptyLatch.find("while (a0 > 0) {") != std::string::npos);
+    CHECK(emptyLatch.find("if (a0 > 0) {") != std::string::npos);
+    CHECK(emptyLatch.find("} while (a0 > 0);") != std::string::npos);
 }
 
 void testEmitMultiExitLoop() {
@@ -12806,7 +12811,9 @@ void testSourceLineMarks() {
     ElfFile emptyElf;
     // b0 conditionally jumps to b1, else falls to b2; both arms jump to
     // the b3 join so the flat emitter must label it (the structurer folds
-    // the diamond into if/else and needs no label).
+    // the diamond into if/else and needs no label). b1 carries a
+    // statement so deobfuscateControlFlow's trampoline collapse cannot
+    // retarget both edges straight to the join — the label must survive.
     Function fn;
     fn.name = "f";
     fn.address = 0x1000;
@@ -12819,6 +12826,7 @@ void testSourceLineMarks() {
     b0.succ = {1, 2};
     BasicBlock b1;
     b1.id = 1; b1.start = 0x1008; b1.end = 0x100c;
+    b1.stmts.push_back(Stmt::makeAssign(rv::T0, Expr::makeImm(0)));
     b1.term.kind = TermKind::Jump; b1.term.target = 0x1014; b1.succ = {3};
     BasicBlock b2;
     b2.id = 2; b2.start = 0x100c; b2.end = 0x1010;
