@@ -15,10 +15,22 @@
 //     TRACEFORK|TRACEVFORK are set, so every thread/child the tracee
 //     creates is auto-attached and shows up as a PTRACE_EVENT_* /
 //     signal stop in waitpid(-1, __WALL). New tracees are tracked in
-//     Impl::tids and immediately PTRACE_CONTinued — they run freely
-//     alongside the leader. Only the LEADER tid (the launching /
-//     attached thread) drives DebugRunResult: step/run/breakpoints
-//     operate on it. Worker-thread stops are serviced inline:
+//     Impl::tids and CONTinued so they run alongside the leader.
+//     GROUP-STOP (best-effort all-stop): whenever the LEADER produces
+//     a reportable stop (breakpoint hit, surfaced signal, completed
+//     step, foreign SIGTRAP), haltAll() SIGSTOPs every other traced
+//     tid via tkill and parks their pending stops in deferredStops —
+//     they stay ptrace-stopped (registers/memory inspectable through
+//     threads()/readMemTid) until the next resume, when waitForStop
+//     replays the deferred statuses through the normal classification
+//     path. NOT a true all-stop mode: the halt is bounded (~64ms
+//     quiet-drain cap) so tids in uninterruptible sleep may keep
+//     running, deferred stops are classified lazily (a tid parked on
+//     an unclassified worker breakpoint hit is rewound at detach),
+//     and single-tracee sessions skip it entirely (byte-identical
+//     legacy behavior). Only the LEADER tid drives DebugRunResult:
+//     step/run/breakpoints operate on it. Worker-thread stops are
+//     serviced inline:
 //     clone-event/fork-event stops are consumed, the initial
 //     ptrace-generated stop of each new tracee is suppressed,
 //     non-SIGTRAP signals are forwarded (job-control stop signals
@@ -27,10 +39,11 @@
 //     mm for clone threads) is restored/rewound on THAT tid and
 //     re-armed after a per-tid single-step; foreign SIGTRAPs are
 //     forwarded first-chance. threads() lists every known traced
-//     tid; pc/sp/contextOk are filled only for tids that happen to
-//     be ptrace-stopped at call time (the leader normally, parked
-//     workers occasionally) — running tids honestly report
-//     contextOk=false. fork/vfork CHILDREN have a different mm:
+//     tid; pc/sp/contextOk are filled for tids that are
+//     ptrace-stopped at call time — after a reportable stop the
+//     group halt normally leaves ALL traced tids stopped
+//     (contextOk=true); tids that missed the bounded halt or are
+//     mid-resume honestly report contextOk=false. fork/vfork CHILDREN have a different mm:
 //     they are tracked and listed; readMemTid() can READ their
 //     address space (per-tid process_vm_readv//proc/<tid>/mem),
 //     but registers, breakpoints, watchpoints and writeMem still
@@ -64,6 +77,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -88,6 +102,7 @@
 #include <string.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -460,6 +475,24 @@ struct PtraceDebuggerBackend::Impl {
     std::unordered_map<pid_t, std::vector<Addr>> tidPendingRearm;
     std::unordered_map<pid_t, uint32_t> tidTgid;
 
+    // Group-stop support (best-effort all-stop): haltAll() sends
+    // SIGSTOP via tkill to every non-leader traced tid, then drains
+    // their pending wait statuses — bounded, WNOHANG — into
+    // deferredStops WITHOUT classifying them. waitForStop replays
+    // deferred entries through its normal classification path on
+    // the next call, so worker breakpoint hits, signal forwarding
+    // and clone/fork events keep identical semantics; the tids
+    // simply stay ptrace-stopped (registers/memory inspectable via
+    // threads()/readMemTid) until the next resume CONTinues them.
+    // haltAll() runs automatically on every reportable leader
+    // stop when tids.size() > 1 (single-tracee sessions are
+    // byte-identical to the old behavior).
+    struct DeferredStop {
+        pid_t tid = 0;
+        int status = 0;
+    };
+    std::deque<DeferredStop> deferredStops;
+
     // Cached register file — always mirrors the (stopped) LEADER
     // tracee. x86-64: PTRACE_GETREGS user_regs_struct +
     // PTRACE_GETFPREGS user_fpregs_struct (xmm/mxcsr/fpu block).
@@ -579,6 +612,10 @@ struct PtraceDebuggerBackend::Impl {
     void noteTid(pid_t t);
     void dropTid(pid_t t);
     uint32_t tgidOf(pid_t t);
+    // Group stop: SIGSTOP every non-leader traced tid and park
+    // their pending stops in deferredStops (bounded drain, no
+    // classification). No-op for single-tracee sessions.
+    void haltAll();
 
     // Re-arms every bp parked in bpPendingRearm (the restored insn
     // has now executed). Called after each completed step.
@@ -1112,20 +1149,83 @@ void PtraceDebuggerBackend::Impl::dropTid(pid_t t) {
     tidTgid.erase(t);
 }
 
+// ---- group stop ---------------------------------------------------------------
+
+// Best-effort all-stop: SIGSTOP every non-leader traced tid, then
+// drain their pending wait statuses into deferredStops. The drain
+// is WNOHANG + bounded (~512 polls x <=1ms) so a tid in
+// uninterruptible sleep cannot deadlock the session — tids that do
+// not stop in time simply keep running and report contextOk=false
+// in threads() (honest partial halt). Stops are NOT classified
+// here: waitForStop replays deferredStops through its normal path
+// on the next call, preserving every existing worker-stop semantic
+// (bp restore/rewind/step/re-arm, signal forwarding, event
+// consumption, exit reaping).
+//
+// tkill (per-thread) is used instead of tgkill: tgkill would
+// SIGSTOP every thread in the group, including UNTRACED
+// pre-existing threads of an attached process — those have no
+// tracer to suppress/resume the stop and would be stranded
+// stopped. tkill only reaches tids we actually trace.
+void PtraceDebuggerBackend::Impl::haltAll() {
+    if (!alive || pid == 0 || tids.size() <= 1) return;
+    for (pid_t t : tids) {
+        if (t == pid) continue;
+        syscall(SYS_tkill, static_cast<long>(t), SIGSTOP);
+    }
+    // Drain until every known non-leader tid has produced at least
+    // one status (a stop OR an exit — a tid that died mid-halt is
+    // covered too; its exit is classified on replay). Stops for
+    // tids outside `tids` (brand-new auto-attached children) are
+    // deferred as well — replay registers them via noteTid().
+    const size_t want = tids.size() - 1;
+    std::unordered_set<pid_t> covered;
+    int quiet = 0;  // consecutive polls with no new coverage
+    for (int spins = 0; spins < 512 && covered.size() < want; ++spins) {
+        int status = 0;
+        const pid_t w = waitpid(-1, &status, __WALL | WNOHANG);
+        if (w == 0) {
+            usleep(500);
+            if (++quiet > 128) break;  // ~64ms without progress
+            continue;
+        }
+        quiet = 0;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;  // ECHILD etc. — nothing more will arrive
+        }
+        if (deferredStops.size() < 4096)
+            deferredStops.push_back({w, status});
+        if (w != pid && hasTid(w)) covered.insert(w);
+    }
+}
+
 // ---- event pump ---------------------------------------------------------------
 
 StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
     for (;;) {
         int status = 0;
-        // __WALL: required for PTRACE_ATTACH'd non-child tracees AND
-        // for auto-attached clone/fork/vfork children (they are not
-        // our children in the waitpid sense).
-        const pid_t w = waitpid(-1, &status, __WALL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            lastError = ptraceErr("waitpid");
-            alive = false;
-            return StopKind::ProcessExit;
+        pid_t w = 0;
+        if (!deferredStops.empty()) {
+            // Replay a stop parked by haltAll(): identical
+            // classification path as a live waitpid report, so a
+            // deferred worker breakpoint hit / signal / clone event
+            // is handled exactly as if it had just arrived.
+            const DeferredStop d = deferredStops.front();
+            deferredStops.pop_front();
+            w = d.tid;
+            status = d.status;
+        } else {
+            // __WALL: required for PTRACE_ATTACH'd non-child tracees
+            // AND for auto-attached clone/fork/vfork children (they
+            // are not our children in the waitpid sense).
+            w = waitpid(-1, &status, __WALL);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                lastError = ptraceErr("waitpid");
+                alive = false;
+                return StopKind::ProcessExit;
+            }
         }
         const bool leader = (w == pid);
         // A tid we have never seen is an auto-attached clone/fork/
@@ -1310,6 +1410,7 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
             // Refresh the cached register file for classification.
             if (!getRegs()) {
                 stepRequested = false;
+                haltAll();
                 return StopKind::Exception;
             }
 #if defined(DC_PTRACE_X64)
@@ -1355,10 +1456,12 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                 setRegs();
                 lastBpHit = bpAddr;
                 stepRequested = false;
+                haltAll();
                 return StopKind::BpHit;
             }
             if (stepRequested) {
                 stepRequested = false;
+                haltAll();
                 if (watchFired) {
                     // The stepped insn also hit a watchpoint: it
                     // completed AND the watch fired (data breakpoints
@@ -1367,13 +1470,17 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                 }
                 return StopKind::StepDone;
             }
-            if (watchFired) return StopKind::WatchHit;
+            if (watchFired) {
+                haltAll();
+                return StopKind::WatchHit;
+            }
             // SIGTRAP that is none of ours: during a step it means
             // the stepped context trapped (surface); during a free
             // run surface it too — same rule as the Win32 backend's
             // ForeignBp (an app int3/RaiseException is not silently
             // forwarded).
             stepRequested = false;
+            haltAll();
             return StopKind::ForeignBp;
         }
 
@@ -1404,6 +1511,7 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
         if (stepping) {
             pendingSignal = sig;
             getRegs();  // best-effort: report the post-stop pc
+            haltAll();
             return StopKind::Exception;
         }
         if (ptrace(PTRACE_CONT, pid, nullptr,
@@ -2854,6 +2962,14 @@ std::vector<PtraceThreadInfo> PtraceDebuggerBackend::threads() const {
     return out;
 }
 
+void PtraceDebuggerBackend::haltAll() {
+#ifdef DC_PTRACE_LINUX
+    impl_->haltAll();
+#else
+    (void)0;
+#endif
+}
+
 std::vector<PtraceStackFrame> PtraceDebuggerBackend::stackTrace(
     uint32_t tid, size_t maxFrames) const {
     std::vector<PtraceStackFrame> out;
@@ -2967,6 +3083,32 @@ PtraceDebuggerBackend::~PtraceDebuggerBackend() {
 #ifdef DC_PTRACE_LINUX
     Impl& im = *impl_;
     if (!im.alive || im.pid == 0) return;
+    // Deferred group-stop entries were parked WITHOUT classification:
+    // a worker tid stopped on a software-breakpoint SIGTRAP still
+    // has pc = bp+trapLen with the trap consumed. Rewind such tids
+    // to the bp address BEFORE the bytes are restored, so the
+    // detach resume re-executes the restored instruction instead of
+    // its tail (same rewind the live classification path does).
+    {
+        const size_t blen = im.bpInsnLen();
+        for (const auto& d : im.deferredStops) {
+            if (!WIFSTOPPED(d.status) || WSTOPSIG(d.status) != SIGTRAP)
+                continue;
+            if (d.tid == im.pid || !im.hasTid(d.tid)) continue;
+            RegFile r{};
+            if (!im.readRegsInto(d.tid, r)) continue;
+            const Addr pcv = regPcOf(r);
+            Addr bpAddr = 0;
+            if (pcv >= blen && addrIn(im.bpArmed, pcv - blen)) {
+                bpAddr = pcv - blen;
+            } else if (addrIn(im.bpArmed, pcv)) {
+                bpAddr = pcv;
+            }
+            if (bpAddr == 0) continue;
+            regSetPcOf(r, bpAddr);
+            im.writeRegsFrom(d.tid, r);
+        }
+    }
     // Restore every armed breakpoint's bytes while the tracee is
     // still stopped, then detach WITHOUT killing it. A surfaced-but-
     // undelivered signal is injected on detach so the tracee sees

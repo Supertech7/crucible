@@ -35,6 +35,7 @@
 #include <cstring>
 #include <string>
 #include <sys/types.h>
+#include <utility>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -233,6 +234,109 @@ static int runMt(const std::string& exe) {
     // Continue to process exit: workers are killed by exit().
     r = dbg->run(0);
     CHECK(r.rc == 1, "mt run->exit rc=%d want 1", r.rc);
+    return failures ? 1 : 0;
+}
+
+// Group-stop phase: launch `<exe> gs` — three pthread workers spin
+// incrementing their gs_count[] slots (shared mm, no foo calls).
+// A breakpoint on main's FIRST `call foo` site must trigger the
+// default group stop: every traced tid has to be ptrace-stopped
+// (contextOk) when the leader's stop is reported. gs_count is then
+// sampled at two consecutive leader stops — the counters MUST
+// advance across the resume, proving the halted tids ran again.
+static int runGs(const std::string& exe) {
+    PtraceOpenParams params;
+    params.exePath = exe;
+    params.cmdArgs = {"gs"};
+    PtraceImageInfo info;
+    auto res = PtraceDebuggerBackend::open(params, info);
+    CHECK(res.has_value(), "gs open failed: %s",
+          res.has_value() ? "" : res.error.c_str());
+    if (!res.has_value()) return 1;
+    std::unique_ptr<IDebuggerBackend> dbg = std::move(res.value);
+    auto* pdbg = static_cast<PtraceDebuggerBackend*>(dbg.get());
+    const Addr mainAddr = findSym(dbg->symbols(), "main");
+    const Addr fooAddr = findSym(dbg->symbols(), "foo");
+    const Addr cntAddr = findSym(dbg->symbols(), "gs_count");
+    CHECK(mainAddr != 0 && fooAddr != 0 && cntAddr != 0,
+          "gs symbols missing (main=0x%" PRIx64 " foo=0x%" PRIx64
+          " gs_count=0x%" PRIx64 ")",
+          mainAddr, fooAddr, cntAddr);
+    if (mainAddr == 0 || fooAddr == 0 || cntAddr == 0) return 1;
+    const auto sites = findCallSites(*dbg, mainAddr, fooAddr, 2);
+    CHECK(sites.size() >= 2, "gs: need 2 `call foo` sites, got %zu",
+          sites.size());
+    if (sites.size() < 2) return 1;
+
+    auto sample = [&](unsigned long* out3) {
+        for (int i = 0; i < 3; ++i) {
+            uint64_t v = 0;
+            if (!dbg->readMem(cntAddr + 8 * i, 8, v)) return false;
+            out3[i] = v;
+        }
+        return true;
+    };
+    auto stoppedCount = [&]() {
+        const auto th = pdbg->threads();
+        uint32_t n = 0;
+        for (const auto& t : th)
+            if (t.contextOk) ++n;
+        return std::pair<size_t, uint32_t>(th.size(), n);
+    };
+
+    // ---- stop 1: bp on the first `call foo` in main ----
+    CHECK(dbg->addBreakpoint(sites[0]),
+          "gs addBreakpoint(cs1) failed: %s", dbg->lastError().c_str());
+    DebugRunResult r = dbg->run(0);
+    CHECK(r.rc == -6 && dbg->pc() == sites[0],
+          "gs run->cs1 rc=%d pc=0x%" PRIx64 " err=%s", r.rc, dbg->pc(),
+          dbg->lastError().c_str());
+    {
+        const auto th = pdbg->threads();
+        std::printf("info  gs threads() at stop1: %zu tids\n", th.size());
+        for (const auto& t : th) {
+            std::printf("info    tid=%u tgid=%u pc=0x%" PRIx64
+                        " ctx=%d cur=%d\n",
+                        t.tid, t.tgid, t.pc, t.contextOk ? 1 : 0,
+                        t.isCurrent ? 1 : 0);
+        }
+        const auto sc = stoppedCount();
+        CHECK(sc.first >= 4, "gs threads()=%zu want >=4", sc.first);
+        CHECK(sc.second == sc.first,
+              "gs: only %u/%zu tids stopped after bp hit "
+              "(group stop failed)",
+              sc.second, sc.first);
+    }
+    unsigned long c1[3] = {}, c2[3] = {};
+    CHECK(sample(c1), "gs readMem gs_count@stop1 failed");
+
+    // ---- stop 2: bp on the second `call foo`; workers must run ----
+    CHECK(dbg->addBreakpoint(sites[1]),
+          "gs addBreakpoint(cs2) failed: %s", dbg->lastError().c_str());
+    r = dbg->run(0);
+    CHECK(r.rc == -6 && dbg->pc() == sites[1],
+          "gs run->cs2 rc=%d pc=0x%" PRIx64 " err=%s", r.rc, dbg->pc(),
+          dbg->lastError().c_str());
+    {
+        const auto sc = stoppedCount();
+        CHECK(sc.first >= 4 && sc.second == sc.first,
+              "gs: tids not all stopped at stop2 (%u/%zu)",
+              sc.second, sc.first);
+    }
+    CHECK(sample(c2), "gs readMem gs_count@stop2 failed");
+    unsigned long delta = 0;
+    for (int i = 0; i < 3; ++i) {
+        std::printf("info  gs_count[%d]: %lu -> %lu\n", i, c1[i], c2[i]);
+        if (c2[i] > c1[i]) delta += c2[i] - c1[i];
+    }
+    CHECK(delta > 0,
+          "gs: workers made no progress across resume (delta=%lu)",
+          delta);
+
+    dbg->removeBreakpoint(sites[0]);
+    dbg->removeBreakpoint(sites[1]);
+    r = dbg->run(0);
+    CHECK(r.rc == 1, "gs run->exit rc=%d want 1", r.rc);
     return failures ? 1 : 0;
 }
 
@@ -609,6 +713,9 @@ int main(int argc, char** argv) {
 
     // ---------- multithreaded clone-following phase ----------
     runMt(exe);
+
+    // ---------- group-stop phase ----------
+    runGs(exe);
 
     // ---------- fork-child read-only memory phase ----------
     runFork(exe);

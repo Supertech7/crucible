@@ -17,6 +17,11 @@
  * the same two `call foo` sites. The workers stay alive until main
  * sets mt_stop and returns — process exit reaps them.
  *
+ * argv[1] == "gs" selects the group-stop mode: three workers spin
+ * incrementing gs_count[] (external linkage so the smoke test can
+ * read it via symbols()); the same two unconditional `call foo`
+ * sites bracket the worker lifetime for the all-stop check.
+ *
  * pthread_create needs no -pthread on glibc >= 2.34 (libpthread is
  * folded into libc); the CMake target cannot be edited, so this
  * relies on that. On older libcs the mt mode degrades to the
@@ -60,6 +65,30 @@ static void mt_spawn(void) {
      * debugger's threads() sees them. mt_stop + process exit reaps
      * them. */
 }
+
+/* group-stop mode ("gs"): three workers spin incrementing their own
+ * slot of the EXTERNAL gs_count[] — recognizable, debugger-visible
+ * work (non-static so the smoke test can locate it via symbols()).
+ * Unlike mt workers they never call foo(), so a breakpoint on
+ * main's `call foo` sites can only fire in the leader. The smoke
+ * test halts the session at the first callsite, checks every tid is
+ * ptrace-stopped, resumes to the second callsite, and verifies the
+ * counters advanced — proving the group-stopped tids ran again. */
+volatile unsigned long gs_count[3];
+static volatile int gs_stop;
+
+static void* gs_worker(void* arg) {
+    const long i = (long)arg;
+    while (!gs_stop) gs_count[i] += 1;
+    return 0;
+}
+
+static void gs_spawn(void) {
+    pthread_t t[3];
+    for (long i = 0; i < 3; ++i)
+        pthread_create(&t[i], 0, gs_worker, (void*)i);
+    /* Not joined — same lifetime contract as mt_spawn. */
+}
 #endif
 
 /* fork mode: spawn a child that writes a PRIVATE copy of `g` (fork
@@ -100,8 +129,15 @@ int main(int argc, char** argv) {
 #else
         0;
 #endif
+    const int gs =
+#ifdef DC_TARGET_HAS_PTHREAD
+        argc > 1 && strcmp(argv[1], "gs") == 0;
+#else
+        0;
+#endif
 #ifdef DC_TARGET_HAS_PTHREAD
     if (mt) mt_spawn();
+    if (gs) gs_spawn();
 #endif
     int r = foo(41);
     g = r;
@@ -109,6 +145,7 @@ int main(int argc, char** argv) {
     g = r2 + 1;
 #ifdef DC_TARGET_HAS_PTHREAD
     if (mt) mt_stop = 1;
+    if (gs) gs_stop = 1;
 #endif
     return g & 0xff;
 }

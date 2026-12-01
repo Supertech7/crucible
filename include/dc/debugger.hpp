@@ -708,10 +708,11 @@ struct PtraceThreadInfo {
     uint64_t pc = 0;
     uint64_t sp = 0;
     // True only when the tid was ptrace-stopped and its registers
-    // could be read at call time (the leader normally; a worker only
-    // while parked on a breakpoint re-arm). Running tids report
-    // contextOk=false with pc/sp=0 — the backend never blocks in
-    // waitpid from threads().
+    // could be read at call time. With the default group-stop, all
+    // traced tids are normally stopped at a reported stop
+    // (contextOk=true); running tids (mid-resume, or missed by the
+    // bounded halt) report contextOk=false with pc/sp=0 — the
+    // backend never blocks in waitpid from threads().
     bool contextOk = false;
     // True for the leader tid — the thread that stepN/run/stepOver/
     // stepOut/breakpoints/watchpoints act on.
@@ -748,20 +749,37 @@ struct PtraceStackFrame {
 //     PTRACE_O_TRACEEXEC|PTRACE_O_TRACECLONE|PTRACE_O_TRACEFORK|
 //     PTRACE_O_TRACEVFORK|PTRACE_O_EXITKILL, so clone/fork/vfork
 //     children are auto-attached and tracked (Impl::tids, surfaced
-//     via threads()). They are CONTinued immediately and run freely
-//     — this is NOT all-stop multi-thread debugging: only the
-//     LEADER tid (the launching/attached thread) produces
-//     DebugRunResults; worker stops are serviced inline in
-//     waitForStop (clone/fork events consumed, initial stops
-//     suppressed, signals forwarded — job-control stop signals on
-//     workers suppressed, documented — and SIGTRAPs classified:
+//     via threads()). GROUP-STOP is the DEFAULT event handling:
+//     whenever the LEADER produces a reportable stop (breakpoint
+//     hit, surfaced signal, completed step, foreign SIGTRAP — NOT
+//     process exit), every other traced tid is SIGSTOPped via tkill
+//     and its pending stop parked for lazy classification, so at a
+//     reported stop ALL traced tids are normally ptrace-stopped and
+//     inspectable (threads() contextOk=true, readMemTid works).
+//     The next run/stepN/stepOver/stepOut resumes every tid: the
+//     parked stops are replayed through the normal worker-stop
+//     classification (breakpoint restore/rewind/step/re-arm per
+//     tid, signal forwarding — job-control stop signals on workers
+//     suppressed, documented — and SIGTRAP classification:
 //     breakpoint hits on clone threads are restored/rewound on that
 //     tid and re-armed after a per-tid single-step, foreign SIGTRAPs
-//     forwarded). Breakpoints/watchpoints/memory/registers apply to
-//     the leader's address space: clone threads share it (so armed
-//     int3/brk patches DO fire in workers and are handled), fork/
-//     vfork children do NOT (they are listed; their memory is
-//     readable read-only via readMemTid(), nothing else applies).
+//     forwarded). tkill (not tgkill) is used so UNTRACED
+//     pre-existing threads of an attached process are never
+//     stranded stopped. Honest limits: the halt is best-effort and
+//     bounded (~64ms quiet-drain cap) — tids in uninterruptible
+//     sleep may keep running and report contextOk=false; parked
+//     stops are classified lazily, so a worker tid frozen on an
+//     unclassified breakpoint hit is rewound at detach; and
+//     single-tracee sessions skip the halt entirely (identical to
+//     the old run-free behavior). haltAll() exposes the same group
+//     stop explicitly. Only the LEADER tid (the launching/attached
+//     thread) produces DebugRunResults; step/run/breakpoints/
+//     watchpoints act on it. Breakpoints/watchpoints/memory/
+//     registers apply to the leader's address space: clone threads
+//     share it (so armed int3/brk patches DO fire in workers and
+//     are handled), fork/vfork children do NOT (they are listed;
+//     their memory is readable read-only via readMemTid(), nothing
+//     else applies — they ARE group-stopped too while halted).
 //     threadCount() reports the leader thread group's OS count
 //     (/proc/<pid>/task) and excludes fork/vfork children.
 //   * Breakpoints are REAL trap patching: int3 (0xCC) on x86-64,
@@ -908,11 +926,11 @@ public:
     // tid == the attached/launched tid) plus clone/fork/vfork
     // children discovered since open(), leader first. pc/sp are
     // read via PTRACE_GETREGS/GETREGSET only for tids that are
-    // ptrace-stopped at call time (the leader normally; workers
-    // only while parked on a breakpoint re-arm) — running tids
-    // report contextOk=false. Only tids created AFTER open() are
-    // followed: pre-existing threads of an attached process are
-    // not traced and not listed.
+    // ptrace-stopped at call time — with the default group-stop
+    // that is normally ALL of them at a reported stop; running
+    // tids report contextOk=false. Only tids created AFTER open()
+    // are followed: pre-existing threads of an attached process
+    // are not traced and not listed.
     std::vector<PtraceThreadInfo> threads() const;
     // stackTrace(tid, maxFrames): frame-pointer walk of the LEADER
     // thread (`tid` is accepted for RPC compatibility; only the
@@ -937,6 +955,19 @@ public:
     // unknown/dead tids, bad sizes, or unreadable addresses.
     bool readMemTid(uint32_t tid, Addr addr, uint32_t size,
                     uint64_t& out) const;
+
+    // haltAll(): explicit group stop — SIGSTOPs every non-leader
+    // traced tid (tkill, per-thread) and parks their pending stops
+    // for lazy classification on the next run/step call, leaving
+    // them ptrace-stopped and inspectable via threads()/readMemTid.
+    // This is normally unnecessary: waitForStop already invokes the
+    // same halt automatically on every reportable leader stop when
+    // the session has more than one traced tid (the default
+    // group-stop mode documented in the class notes). No-op for
+    // single-tracee sessions and off-Linux. Bounded (~64ms
+    // quiet-drain cap): tids that cannot stop in time keep running
+    // and honestly report contextOk=false.
+    void haltAll();
 
 private:
     PtraceDebuggerBackend();  // allocates Impl; use open()
