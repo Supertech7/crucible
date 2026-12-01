@@ -18769,6 +18769,284 @@ void testDeobfuscateControlFlowRecovery() {
     }
 }
 
+void testFoldOpaquePredicatesSsa() {
+    // Ssa leaves in foldOpaquePredicates: each version id lowers to a
+    // distinct solver variable and a version is one immutable value, so
+    // unconditional constant proofs are exact; the path-sensitive retry
+    // keeps version identity consistent across guard and predicate.
+    using namespace dc;
+    const auto rv = rv32Arch();
+    const auto makeFn = [](ExprPtr cond) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock head;
+        head.id = 0;
+        head.start = 0x1000;
+        head.end = 0x1004;
+        head.term.kind = TermKind::CondJump;
+        head.term.target = 0x2000;
+        head.term.fallthrough = 0x3000;
+        head.term.cond = std::move(cond);
+        head.succ = {1, 2};
+        BasicBlock t, f;
+        t.id = 1; t.start = 0x2000; t.end = 0x2004;
+        t.term.kind = TermKind::Return;
+        t.succ = {};
+        f.id = 2; f.start = 0x3000; f.end = 0x3004;
+        f.term.kind = TermKind::Return;
+        f.succ = {};
+        fn.blocks = {head, t, f};
+        return fn;
+    };
+    // (x|y) - (x&y) == x^y is an exact BV identity for ANY leaves.
+    const auto ident = [](ExprPtr x, ExprPtr y) {
+        return Expr::makeBin(BinOp::Eq,
+            Expr::makeBin(BinOp::Sub,
+                Expr::makeBin(BinOp::Or, x, y),
+                Expr::makeBin(BinOp::And, x, y)),
+            Expr::makeBin(BinOp::Xor, x, y));
+    };
+
+    // Always-true over two Ssa versions -> taken edge.
+    {
+        auto fn = makeFn(ident(Expr::makeSsa(20), Expr::makeSsa(21)));
+        foldOpaquePredicates(fn, rv);
+        CHECK(fn.blocks[0].term.kind == TermKind::Jump);
+        CHECK(fn.blocks[0].term.target == 0x2000);
+        CHECK(!fn.blocks[0].term.cond);
+        CHECK(fn.blocks[0].succ == std::vector<int>{1});
+    }
+    // Always-false: Ssa(22) != Ssa(22) is 0 on every input -> fallthrough.
+    {
+        auto fn = makeFn(Expr::makeBin(BinOp::Ne, Expr::makeSsa(22),
+                                       Expr::makeSsa(22)));
+        foldOpaquePredicates(fn, rv);
+        CHECK(fn.blocks[0].term.kind == TermKind::Jump);
+        CHECK(fn.blocks[0].term.target == 0x3000);
+        CHECK(!fn.blocks[0].term.cond);
+        CHECK(fn.blocks[0].succ == std::vector<int>{2});
+    }
+    // Genuinely conditional Ssa condition survives: v20 != 0 has models
+    // on both sides -> untouched.
+    {
+        auto fn = makeFn(Expr::makeBin(BinOp::Ne, Expr::makeSsa(20),
+                                       Expr::makeImm(0)));
+        foldOpaquePredicates(fn, rv);
+        CHECK(fn.blocks[0].term.kind == TermKind::CondJump);
+        CHECK(fn.blocks[0].term.cond != nullptr);
+    }
+
+    // Path-sensitive retry with Ssa leaves: same guard->inner CFG shape
+    // as testFoldOpaquePredicatesPath, conditions on Ssa versions.
+    const auto makePathFn = [&](ExprPtr guard, ExprPtr inner) {
+        Function fn;
+        fn.name = "pfs";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock g;
+        g.id = 0; g.start = 0x1000; g.end = 0x1004;
+        g.term.kind = TermKind::CondJump;
+        g.term.target = 0x2000;
+        g.term.fallthrough = 0x3000;
+        g.term.cond = std::move(guard);
+        g.succ = {1, 2};
+        BasicBlock d;
+        d.id = 1; d.start = 0x2000; d.end = 0x2004;
+        d.term.kind = TermKind::CondJump;
+        d.term.target = 0x4000;
+        d.term.fallthrough = 0x5000;
+        d.term.cond = std::move(inner);
+        d.succ = {3, 4};
+        BasicBlock e;
+        e.id = 2; e.start = 0x3000; e.end = 0x3004;
+        e.term.kind = TermKind::Return;
+        BasicBlock t1;
+        t1.id = 3; t1.start = 0x4000; t1.end = 0x4004;
+        t1.term.kind = TermKind::Return;
+        BasicBlock t2;
+        t2.id = 4; t2.start = 0x5000; t2.end = 0x5004;
+        t2.term.kind = TermKind::Return;
+        fn.blocks = {g, d, e, t1, t2};
+        return fn;
+    };
+    // Under the dominating guard `v30 >s 0`, `v30 >=s 0` holds on every
+    // reaching execution -> path fold to the taken edge.
+    {
+        auto fn = makePathFn(
+            Expr::makeBin(BinOp::Gt, Expr::makeSsa(30), Expr::makeImm(0)),
+            Expr::makeBin(BinOp::Ge, Expr::makeSsa(30), Expr::makeImm(0)));
+        foldOpaquePredicates(fn, rv);
+        const Terminator& t = fn.blocks[1].term;
+        CHECK(t.kind == TermKind::Jump);
+        CHECK(t.target == 0x4000);
+        CHECK(!t.cond);
+        CHECK(fn.blocks[1].succ == std::vector<int>{3});
+        CHECK(fn.blocks[0].term.kind == TermKind::CondJump);
+    }
+    // A DIFFERENT version is unconstrained by the guard: `v31 >=s 0`
+    // stays genuinely conditional under `v30 >s 0` -> survives.
+    {
+        auto fn = makePathFn(
+            Expr::makeBin(BinOp::Gt, Expr::makeSsa(30), Expr::makeImm(0)),
+            Expr::makeBin(BinOp::Ge, Expr::makeSsa(31), Expr::makeImm(0)));
+        foldOpaquePredicates(fn, rv);
+        const Terminator& t = fn.blocks[1].term;
+        CHECK(t.kind == TermKind::CondJump);
+        CHECK(t.cond != nullptr);
+        CHECK(t.target == 0x4000);
+        CHECK(t.fallthrough == 0x5000);
+    }
+}
+
+void testDeobfCfgSsaLeaves() {
+    // SSA-aware edge-fact folds in deobfuscateControlFlow: an Ssa leaf
+    // carries an immutable SSA version id, so the solver variable shared
+    // between the predecessor fact and the successor condition is exact
+    // — the proof fires through Ssa leaves where the old blanket
+    // rejection skipped it. Genuinely-conditional and multi-predecessor
+    // cases still survive.
+    using namespace dc;
+    const auto retBlock = [](int id, dc::Addr start) {
+        dc::BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = start + 4;
+        b.term.kind = dc::TermKind::Return;
+        b.succ = {};
+        return b;
+    };
+    const auto ssaEq5 = [&]() {
+        return Expr::makeBin(BinOp::Eq, Expr::makeSsa(10),
+                             Expr::makeImm(5));
+    };
+
+    // Same-condition diamond as the Reg-leaf edge-fact test, but both
+    // conditions read Ssa version 10: on b0's taken edge `v10 == 5`
+    // holds, so b1's identical condition is provably true -> folds to
+    // its taken arm; the empty sole-pred block is then deleted by the
+    // trampoline sweep and b0's edge retargets straight to 0x4000.
+    {
+        Function fn;
+        fn.name = "ssaef";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = TermKind::CondJump;
+        b0.term.target = 0x2000; b0.term.fallthrough = 0x3000;
+        b0.term.cond = ssaEq5();
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.term.kind = TermKind::CondJump;
+        b1.term.target = 0x4000; b1.term.fallthrough = 0x5000;
+        b1.term.cond = ssaEq5();
+        b1.succ = {3, 4};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000)};
+        deobfuscateControlFlow(fn);
+        CHECK(fn.blocks.size() == 4);
+        for (const auto& b : fn.blocks) CHECK(b.start != 0x2000);
+        CHECK(fn.blocks[0].term.kind == TermKind::CondJump);
+        CHECK(fn.blocks[0].term.target == 0x4000);
+        CHECK(fn.blocks[0].term.fallthrough == 0x3000);
+        CHECK(fn.blocks[0].term.cond != nullptr);
+    }
+    // The successor body redefines an architectural register — harmless
+    // for Ssa leaves (a version cannot be clobbered; redefining the
+    // underlying register is a different version id), so — unlike the
+    // Reg-leaf case — the fold still fires and the statement-bearing
+    // block survives as a Jump.
+    {
+        Function fn;
+        fn.name = "ssaefc";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = TermKind::CondJump;
+        b0.term.target = 0x2000; b0.term.fallthrough = 0x3000;
+        b0.term.cond = ssaEq5();
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeImm(9)));
+        b1.term.kind = TermKind::CondJump;
+        b1.term.target = 0x4000; b1.term.fallthrough = 0x5000;
+        b1.term.cond = ssaEq5();
+        b1.succ = {3, 4};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000)};
+        deobfuscateControlFlow(fn);
+        CHECK(fn.blocks.size() == 5);
+        CHECK(fn.blocks[1].term.kind == TermKind::Jump);
+        CHECK(fn.blocks[1].term.target == 0x4000);
+        CHECK(!fn.blocks[1].term.cond);
+        CHECK(fn.blocks[1].succ == std::vector<int>{3});
+        CHECK(fn.blocks[1].stmts.size() == 1);
+    }
+    // A DIFFERENT version id is an independent value: b1's condition on
+    // Ssa(11) shares nothing with the fact on Ssa(10) -> both polarities
+    // Sat -> the successor survives as a CondJump.
+    {
+        Function fn;
+        fn.name = "ssaes";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = TermKind::CondJump;
+        b0.term.target = 0x2000; b0.term.fallthrough = 0x3000;
+        b0.term.cond = ssaEq5();
+        b0.succ = {1, 2};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.term.kind = TermKind::CondJump;
+        b1.term.target = 0x4000; b1.term.fallthrough = 0x5000;
+        b1.term.cond = Expr::makeBin(BinOp::Eq, Expr::makeSsa(11),
+                                     Expr::makeImm(5));
+        b1.succ = {3, 4};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000)};
+        deobfuscateControlFlow(fn);
+        CHECK(fn.blocks[1].term.kind == TermKind::CondJump);
+        CHECK(fn.blocks[1].term.cond != nullptr);
+        CHECK(fn.blocks[1].term.target == 0x4000);
+        CHECK(fn.blocks[1].term.fallthrough == 0x5000);
+    }
+    // The single-predecessor requirement is unchanged for Ssa leaves:
+    // with a second predecessor the edge fact does not hold on every
+    // path -> survives.
+    {
+        Function fn;
+        fn.name = "ssaem";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b0;
+        b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+        b0.term.kind = TermKind::CondJump;
+        b0.term.target = 0x2000; b0.term.fallthrough = 0x3000;
+        b0.term.cond = ssaEq5();
+        b0.succ = {1, 2};
+        BasicBlock b5;  // extra pred: unconditional jump to b1
+        b5.id = 5; b5.start = 0x6000; b5.end = 0x6004;
+        b5.term.kind = TermKind::Jump; b5.term.target = 0x2000;
+        b5.succ = {1};
+        BasicBlock b1;
+        b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
+        b1.term.kind = TermKind::CondJump;
+        b1.term.target = 0x4000; b1.term.fallthrough = 0x5000;
+        b1.term.cond = ssaEq5();
+        b1.succ = {3, 4};
+        fn.blocks = {b0, b1, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000), b5};
+        deobfuscateControlFlow(fn);
+        CHECK(fn.blocks[1].term.kind == TermKind::CondJump);
+        CHECK(fn.blocks[1].term.cond != nullptr);
+    }
+}
 
 // ---- .reproj incremental-invalidation (dirty_functions) ------------------
 // Exercises the deepened dependency tracking in ReprojDb: signature
@@ -19045,6 +19323,8 @@ int main() {
     testRiscvAsm();
     testDeobfuscateControlFlow();
     testDeobfuscateControlFlowRecovery();
+    testFoldOpaquePredicatesSsa();
+    testDeobfCfgSsaLeaves();
     testReprojDirtyPropagation();
     failures += runStrippedTests();
     failures += runSwitchTests();

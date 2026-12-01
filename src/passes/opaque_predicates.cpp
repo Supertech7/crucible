@@ -83,6 +83,17 @@ bool collectGuardChainDeep(Function& fn, BasicBlock& dispatch,
 // input (opaque-false), and UNSAT for `!(cond != 0)` proves it is true on
 // every input (opaque-true).
 //
+// Ssa leaves are proof-safe here, unconditionally AND under the path
+// retry: SmtExprTranslator keys each version id to ONE solver variable
+// ("s<id>"), and an SSA version is a single immutable value, so the
+// variable is exact — for unconditional proofs every version is simply
+// universally quantified (UNSAT over all assignments covers every
+// execution), while for path retries the same translator keys guard and
+// predicate occurrences of a version identically and
+// substRegEnvTainted passes Ssa nodes through untouched, so a shared
+// version still denotes one value on both sides of the proof. Distinct
+// version ids stay independent variables — conservative, never unsound.
+//
 // Path-sensitive retry: when the unconditional proof fails (Sat on both
 // polarities, or Unknown), the pass retries once under the PATH
 // CONDITION — the conjunction of the continue-edge polarities of the

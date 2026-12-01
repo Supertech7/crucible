@@ -308,9 +308,13 @@ void solverDeobfuscateFunction(Function& fn, const ArchInfo& arch = rv32Arch());
 // condition SmtExprTranslator lowers AND the solver proves constant for
 // EVERY input — `cond != 0` UNSAT means always-false (fold to the
 // fallthrough edge), `!(cond != 0)` UNSAT means always-true (fold to the
-// taken edge). Only unconditional proofs are attempted: Reg/Ssa leaves
-// become fresh solver variables and no path condition is asserted, so a
-// proof holds for all inputs. Sat, Unknown (timeout), untranslatable
+// taken edge). Unconditional proofs assert no path condition: Reg/Ssa
+// leaves become fresh solver variables, so a proof holds for all inputs.
+// Each Ssa version id lowers to its own variable — exact, since a
+// version is one immutable value; distinct versions stay independent
+// (conservative). The path-sensitive retry (dominating guard chain)
+// keeps version identity consistent across guard and predicate through
+// the same translator. Sat, Unknown (timeout), untranslatable
 // conditions (Load/FP/Opaque/Intrinsic/CSR), and oversized expressions
 // are all left untouched. Function-leaving edges fold to TailCall keeping
 // argCount (internal edges reset it), matching foldPathConditions; the
@@ -335,7 +339,9 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch = rv32Arch());
 //     SmtExprTranslator with fresh leaf variables, wordBits(arch) width,
 //     only UNSAT trusted, 100 ms per check, bounded candidates per
 //     function; the successor body must not redefine any register its
-//     condition reads.
+//     condition reads. Ssa leaves are also proof-eligible: a version id
+//     denotes one immutable SSA value, so the shared solver variable is
+//     exact across the two conditions without a redefinition check.
 //  3. isSwitch dispatchers indexed by Reg(r) or And(Reg(r), Imm) (the
 //     mask-bounded form switch recovery emits for unguarded tables):
 //     edges from predecessors whose last definition of r is an Imm

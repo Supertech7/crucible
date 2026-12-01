@@ -278,8 +278,9 @@ void resolveTrampolines(Function& fn, const ArchInfo& arch) {
 
 // Budget audit for a condition expression: returns false when the
 // expression exceeds the depth/node budget. Sets `hasSsa` when any Ssa
-// leaf is present (edge-fact proofs reject those — see
-// foldDuplicatedCondEdges for why Reg leaves alone are checkable).
+// leaf is present (reported for completeness — Ssa leaves are
+// proof-eligible here; see foldDuplicatedCondEdges for why a version id
+// is a safe shared solver variable, unlike a bare Reg leaf).
 bool auditCond(const ExprPtr& e, int depth, int& nodes, bool& hasSsa) {
     if (!e || depth > kMaxCondDepth || nodes > kMaxCondNodes) return false;
     ++nodes;
@@ -334,9 +335,18 @@ bool auditCond(const ExprPtr& e, int depth, int& nodes, bool& hasSsa) {
 //    condition reads (collectStmtDefs covers Assign dsts and Call/
 //    Syscall clobbers), so the leaf values the translator equates across
 //    the two conditions really are the same at runtime.
-//  * the successor's condition contains no Ssa leaves: an Ssa version is
-//    only meaningful relative to its def site, and this pass has no
-//    version-aware clobber check — Reg leaves get the defs check above.
+//  * Ssa leaves need no equivalent of the defs check: a version id
+//    denotes ONE immutable SSA value (single-assignment by
+//    construction), so the same id appearing in the predecessor and
+//    successor conditions is the same runtime value at both evaluation
+//    points — statements in the successor body cannot rewrite a version
+//    (redefining the underlying register produces a DIFFERENT version
+//    id, and the leaf still names the original). Distinct ids lower to
+//    distinct solver variables, which is the conservative direction: it
+//    can only weaken a proof, never invent one. This relies on the IR's
+//    SSA contract — version ids are function-local unique definition
+//    tokens, the same contract substituteSsa and the emitter's `v<id>`
+//    naming already assume.
 // The predecessor map is rebuilt after every fold: a folded CondJump
 // creates a NEW explicit edge that would otherwise leave a stale
 // (too-small) predecessor set and let a later candidate claim a false
@@ -378,13 +388,16 @@ void foldDuplicatedCondEdges(Function& fn, const ArchInfo& arch) {
             // Single predecessor: every recorded pred must be block i.
             if (!solePred(pi, j, i)) continue;
 
-            // Budget-audit both conditions; the successor's must not
-            // contain Ssa leaves (see comment above).
+            // Budget-audit both conditions. Ssa leaves are allowed (see
+            // the pass comment): a version id is an immutable single
+            // value, so sharing its solver variable across the two
+            // conditions is exact — unlike Reg leaves it needs no
+            // redefinition check in the successor body.
             int nodes = 0;
             bool hasSsa = false;
-            if (!auditCond(jb.term.cond, 0, nodes, hasSsa) || hasSsa)
-                continue;
+            if (!auditCond(jb.term.cond, 0, nodes, hasSsa)) continue;
             nodes = 0;
+            hasSsa = false;
             if (!auditCond(it.cond, 0, nodes, hasSsa)) continue;
 
             // The successor body must not redefine any register its
@@ -817,6 +830,9 @@ void resolveConstantDispatch(Function& fn, const ArchInfo& arch) {
 //     its single-predecessor CondJump source ("conditional edges whose
 //     condition duplicates an already-established fact"). Only UNSAT is
 //     trusted; proof discipline identical to foldOpaquePredicates.
+//     Reg leaves still require the successor-body no-clobber check;
+//     Ssa leaves are exempt (immutable version values — see the pass
+//     comment).
 //  3. resolveConstantDispatch — for isSwitch dispatchers indexed by
 //     Reg(r) or And(Reg(r), Imm) (the mask-bounded form switch
 //     recovery emits for unguarded tables), retargets predecessor edges
