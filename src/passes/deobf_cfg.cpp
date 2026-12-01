@@ -147,6 +147,38 @@ Addr chaseChain(const std::vector<BasicBlock>& blocks,
     return a;
 }
 
+// Removes the blocks whose indices are in `dead`, compacting the vector
+// and reassigning ids = new indices (the invariant cfg.cpp establishes
+// and the emitter relies on: succ entries and id fields coincide).
+// Callers must guarantee no surviving block references a dead block and
+// fn.entry is not dead; both are re-checked defensively here.
+void compactOutBlocks(Function& fn, const std::unordered_set<int>& dead) {
+    const int n0 = static_cast<int>(fn.blocks.size());
+    if (dead.count(fn.entry)) return;  // never delete the entry block
+    // Safety net: no surviving block may still reference a dead block —
+    // callers prove this, but if it ever failed, deleting would corrupt
+    // the CFG, so bail out before touching anything.
+    for (int i = 0; i < n0; ++i) {
+        if (dead.count(i)) continue;
+        for (int s : fn.blocks[i].succ)
+            if (dead.count(s)) return;
+    }
+    std::vector<int> remap(n0, -1);
+    std::vector<BasicBlock> kept;
+    kept.reserve(n0 - dead.size());
+    for (int i = 0; i < n0; ++i) {
+        if (dead.count(i)) continue;
+        remap[i] = static_cast<int>(kept.size());
+        kept.push_back(std::move(fn.blocks[i]));
+    }
+    for (auto& b : kept) {
+        for (int& s : b.succ) s = remap[s];
+    }
+    for (size_t i = 0; i < kept.size(); ++i) kept[i].id = static_cast<int>(i);
+    fn.entry = remap[fn.entry];
+    fn.blocks = std::move(kept);
+}
+
 // Pass 1: collapse edges that land on dead-end trampoline chains — the
 // classic obfuscator "j L1; ...; L1: j real_target" noise where every
 // hop is a statement-free Jump block whose ONLY predecessor is the
@@ -241,22 +273,7 @@ void resolveTrampolines(Function& fn, const ArchInfo& arch) {
             if (dead.count(s)) return;
     }
 
-    std::vector<int> remap(n0, -1);
-    std::vector<BasicBlock> kept;
-    kept.reserve(n0 - dead.size());
-    for (int i = 0; i < n0; ++i) {
-        if (dead.count(i)) continue;
-        remap[i] = static_cast<int>(kept.size());
-        kept.push_back(std::move(fn.blocks[i]));
-    }
-    for (auto& b : kept) {
-        for (int& s : b.succ) s = remap[s];
-    }
-    // Reassign ids = new indices (the invariant cfg.cpp establishes and
-    // the emitter relies on: succ entries and id fields coincide).
-    for (size_t i = 0; i < kept.size(); ++i) kept[i].id = static_cast<int>(i);
-    fn.entry = remap[fn.entry];
-    fn.blocks = std::move(kept);
+    compactOutBlocks(fn, dead);
 }
 
 // Budget audit for a condition expression: returns false when the
@@ -460,34 +477,127 @@ void foldDuplicatedCondEdges(Function& fn, const ArchInfo& arch) {
     }
 }
 
-// Pass 3 (stretch): dispatcher constant-state collapse. A flattened
-// state machine dispatches on a state variable through an isSwitch
-// IndirectJump; each case arm assigns the state variable and jumps back.
-// Full recovery (proving the transition graph acyclic/bounded and
-// rebuilding the original CFG) is out of scope — instead this does the
-// provable local version: when a predecessor of the dispatcher assigns
-// the index register an Imm constant as its last definition, the dispatch
-// outcome for THAT edge is a concrete case target, and the edge can jump
-// straight there, skipping the dispatcher body.
+// Pass 3 (stretch): dispatcher constant-state collapse + bounded
+// state-machine (flattening) recovery. A flattened state machine
+// dispatches on a state variable through an isSwitch IndirectJump; each
+// case arm assigns the state variable and jumps back to the dispatcher.
+// This pass retargets every predecessor edge whose state value is a
+// provable Imm constant directly to the resolved case/default target,
+// bypassing the dispatcher — and when EVERY incoming edge resolves, the
+// dispatcher is left with zero predecessors and is deleted outright,
+// recovering the original state-machine CFG (arms now jump straight to
+// their successor arms; the state-variable writes remain as ordinary
+// assignments).
 //
-// Soundness requirements:
-//  * the dispatcher body is EMPTY — bypassing it must skip no effects
-//    (no statements means the index register cannot be redefined between
-//    block entry and the indirect jump either);
-//  * switchIndex is exactly Reg(r) — no arithmetic on the state var;
+// Soundness requirements for a single edge retarget:
+//  * switchIndex is Reg(r) or And(Reg(r), Imm m) — the mask-bounded
+//    form recoverSwitches' Attempt C produces for unguarded tables;
+//    the effective index is then `k & m` (32-bit) of the resolved
+//    state constant. Anything else is rejected;
 //  * the predecessor's LAST definition of r (in program order, with
 //    Call/Syscall clobbers counting as definitions via collectStmtDefs)
-//    is an Assign of an Imm — anything else leaves the state unknown;
+//    is an Assign of an Imm — anything else leaves the state unknown.
+//    For an EMPTY dispatcher body that is just the predecessor's own
+//    last def. For a NON-EMPTY body the dispatcher statements run after
+//    the edge is taken and before the indirect jump, so they are the
+//    LATER definitions: the effective last def is found by scanning the
+//    dispatcher body first, then the predecessor. No solver is needed —
+//    the values are structural Imm leaves;
 //  * the resolved target is an internal block start different from the
 //    dispatcher itself.
-// Edges that cannot be resolved keep going through the dispatcher, which
-// stays alive for them — each retargeted edge is proven independently.
-std::optional<int64_t> lastImmDef(const std::vector<Stmt>& stmts,
-                                  uint32_t r, const ArchInfo& arch) {
+//
+// Non-empty dispatcher bodies: bypassing the block would skip its
+// statements, so they are COPIED into the predecessor's statement list
+// (appended last — exactly where the dispatcher body ran: after the
+// predecessor's own statements, before its terminator). The register
+// state at that point is identical, so the copies are semantics-
+// preserving. This is only legal when EVERY outgoing edge of the
+// predecessor reaches the dispatcher — otherwise the copies would also
+// run on paths that never dispatched — and never for an IndirectJump
+// predecessor (its switchIndex expression is evaluated before the
+// copied statements would have run, and could select a different case).
+// CondJump predecessors need both edges to reach the dispatcher: with
+// both targets rewritten to the same resolved address the branch
+// outcome is irrelevant, so terminator reads cannot change semantics.
+// A size cap (kMaxDispatchBodyStmts) bounds code growth from copying.
+//
+// Switch-source predecessors (a recovered jump table whose cases all
+// lead to the dispatcher) are handled too: the state value is fixed for
+// the whole switch, so each case/default entry targeting the dispatcher
+// is retargeted independently — partial retargets are fine.
+//
+// Recovery (deletion) is ALL-OR-NOTHING per dispatcher and deliberately
+// weaker than a dominance proof: each edge retarget above is proven
+// independently, so unresolved predecessors simply keep the dispatcher
+// edge (the per-edge fallback). The dispatcher block itself is deleted
+// only when it is PROVABLY unreachable afterwards — zero predecessors
+// over explicit + switch edges (buildPredInfo), no terminator field of
+// any surviving block still naming its start address, it is not
+// fn.entry, the function has no unresolved indirect jump (whose targets
+// are unknowable), and at most kMaxDispatchStates distinct Imm state
+// values were resolved (a hard budget on the flattened-machine size we
+// attempt to recover). Dominance of the dispatcher over its arms is NOT
+// required: deleting an unreachable block cannot change semantics, and
+// every surviving edge was retargeted by its own proof.
+constexpr int kMaxDispatchStates = 16;
+constexpr size_t kMaxDispatchBodyStmts = 32;
+
+// The dispatch index expression reduced to what this pass can reason
+// about: a bare `Reg(r)`, or `And(Reg(r), Imm m)` / `And(Imm m, Reg(r))`
+// — the mask-bounded form recoverSwitches' Attempt C produces for
+// unguarded tables (`x & m` provably lands in [0, m], so no range proof
+// is needed and it is by far the most common recovered shape). Anything
+// else (arithmetic on the state var, non-constant masks, Ssa leaves)
+// is rejected.
+struct DispIndex {
+    uint32_t reg = 0;
+    bool masked = false;
+    uint32_t mask = 0;  // only when masked
+};
+
+std::optional<DispIndex> dispatchIndex(const ExprPtr& e) {
+    if (!e) return std::nullopt;
+    if (e->kind == Expr::Kind::Reg) return DispIndex{e->reg, false, 0};
+    if (e->kind == Expr::Kind::Bin && e->binOp == BinOp::And) {
+        const Expr* imm = nullptr;
+        uint32_t reg = 0;
+        if (e->lhs && e->lhs->kind == Expr::Kind::Imm &&
+            e->rhs && e->rhs->kind == Expr::Kind::Reg) {
+            imm = e->lhs.get();
+            reg = e->rhs->reg;
+        } else if (e->rhs && e->rhs->kind == Expr::Kind::Imm &&
+                   e->lhs && e->lhs->kind == Expr::Kind::Reg) {
+            imm = e->rhs.get();
+            reg = e->lhs->reg;
+        } else {
+            return std::nullopt;
+        }
+        return DispIndex{reg, true, static_cast<uint32_t>(imm->imm)};
+    }
+    return std::nullopt;
+}
+
+// The concrete switch-index value for a resolved state constant `k`:
+// identity for a bare Reg index; `k & mask` (32-bit, matching the RV32
+// And node) for the masked form.
+int64_t dispatchValueOf(const DispIndex& di, int64_t k) {
+    if (!di.masked) return k;
+    return static_cast<int64_t>(static_cast<uint32_t>(k) & di.mask);
+}
+
+// Reverse-program-order scan for the last definition of `r`. Sets
+// `foundDef` when ANY definition exists; returns the Imm value only
+// when that last def is `Assign(r, Imm)` — nullopt otherwise (including
+// the no-definition case, which callers distinguish via foundDef).
+std::optional<int64_t> lastDefValue(const std::vector<Stmt>& stmts,
+                                    uint32_t r, const ArchInfo& arch,
+                                    bool& foundDef) {
+    foundDef = false;
     for (auto it = stmts.rbegin(); it != stmts.rend(); ++it) {
         std::unordered_set<uint32_t> defs;
         collectStmtDefs(*it, defs, arch);
         if (!defs.count(r)) continue;
+        foundDef = true;
         if (it->kind == StmtKind::Assign && it->dst == r && it->value &&
             it->value->kind == Expr::Kind::Imm)
             return it->value->imm;
@@ -496,61 +606,199 @@ std::optional<int64_t> lastImmDef(const std::vector<Stmt>& stmts,
     return std::nullopt;
 }
 
+std::optional<int64_t> lastImmDef(const std::vector<Stmt>& stmts,
+                                  uint32_t r, const ArchInfo& arch) {
+    bool foundDef = false;
+    return lastDefValue(stmts, r, arch, foundDef);
+}
+
+// The state value seen at the dispatcher's indirect jump for an edge
+// from `pb`: with a non-empty dispatcher body its statements are the
+// LATER definitions (they run after pb's terminator edge is taken), so
+// scan them first, then pb's own statements.
+std::optional<int64_t> lastDispatchValue(const BasicBlock& pb,
+                                         const BasicBlock& db,
+                                         uint32_t r, const ArchInfo& arch) {
+    if (db.stmts.empty()) return lastImmDef(pb.stmts, r, arch);
+    bool foundDef = false;
+    std::optional<int64_t> v = lastDefValue(db.stmts, r, arch, foundDef);
+    if (foundDef) return v;
+    return lastDefValue(pb.stmts, r, arch, foundDef);
+}
+
+// Which of a block's outgoing edges reach `d` (the dispatcher start).
+// `any` = at least one edge reaches it; `all` = EVERY outgoing edge
+// reaches it (required before copying dispatcher statements into the
+// block — see resolveConstantDispatch).
+struct DispEdges {
+    bool any = false;
+    bool all = false;
+};
+
+DispEdges dispatchEdges(const BasicBlock& b, Addr d) {
+    DispEdges e;
+    const Terminator& t = b.term;
+    switch (t.kind) {
+        case TermKind::Jump:
+            e.any = e.all = (t.target == d);
+            break;
+        case TermKind::CondJump: {
+            const bool et = t.target == d;
+            const bool ef = t.fallthrough == d;
+            e.any = et || ef;
+            e.all = et && ef;
+            break;
+        }
+        case TermKind::Fall:
+            e.any = e.all = (b.end == d);
+            break;
+        case TermKind::IndirectJump:
+            if (t.isSwitch) {
+                bool anyCase = false, allCases = true, sawCase = false;
+                for (const auto& c : t.switchCases) {
+                    sawCase = true;
+                    if (c.second == d) anyCase = true;
+                    else allCases = false;
+                }
+                const bool defHit = (t.switchDefault == d);
+                // switchDefault == 0 means "no default edge".
+                const bool defOk = (t.switchDefault == 0 || defHit);
+                e.any = anyCase || defHit;
+                e.all = allCases && defOk && (sawCase || defHit);
+            }
+            break;
+        default:
+            break;
+    }
+    return e;
+}
+
+// Retargets every edge of `pb` that reaches `d` to `t` (the resolved
+// case/default target). For IndirectJump switch terminators only the
+// matching case/default entries are rewritten.
+void retargetDispatchEdges(BasicBlock& pb, Addr d, Addr t) {
+    Terminator& pt = pb.term;
+    switch (pt.kind) {
+        case TermKind::Jump:
+            if (pt.target == d) pt.target = t;
+            break;
+        case TermKind::CondJump:
+            if (pt.target == d) pt.target = t;
+            if (pt.fallthrough == d) pt.fallthrough = t;
+            break;
+        case TermKind::Fall:
+            pt.kind = TermKind::Jump;
+            pt.target = t;
+            pt.fallthrough = 0;
+            pt.argCount = -1;
+            pt.fpArgCount = -1;
+            break;
+        case TermKind::IndirectJump:
+            if (pt.isSwitch) {
+                for (auto& c : pt.switchCases)
+                    if (c.second == d) c.second = t;
+                if (pt.switchDefault == d) pt.switchDefault = t;
+            }
+            break;
+        default:
+            break;
+    }
+}
+
 void resolveConstantDispatch(Function& fn, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;
     const CfgMaps maps = buildMaps(fn);
     const bool dbg = getenv("DC_CFG_DEBUG") != nullptr;
+
+    // Distinct Imm state values resolved per dispatcher index — the
+    // recovery (orphan deletion) is capped at kMaxDispatchStates.
+    std::unordered_map<int, std::unordered_set<int64_t>> dispStates;
+
     for (int d = 0; d < n; ++d) {
         BasicBlock& db = fn.blocks[d];
         const Terminator& dt = db.term;
-        if (dt.kind != TermKind::IndirectJump || !dt.isSwitch ||
-            !dt.switchIndex || dt.switchIndex->kind != Expr::Kind::Reg ||
-            !db.stmts.empty())
+        if (dt.kind != TermKind::IndirectJump || !dt.isSwitch)
             continue;
-        const uint32_t r = dt.switchIndex->reg;
+        const std::optional<DispIndex> di = dispatchIndex(dt.switchIndex);
+        if (!di) continue;
+        const uint32_t r = di->reg;
+        const bool bodyEmpty = db.stmts.empty();
+        const bool copyableBody =
+            !bodyEmpty && db.stmts.size() <= kMaxDispatchBodyStmts;
+        auto& vals = dispStates[d];
         for (int p = 0; p < n; ++p) {
             if (p == d) continue;
             BasicBlock& pb = fn.blocks[p];
-            Terminator& pt = pb.term;
-            // Collect this predecessor's edges into the dispatcher; each
-            // is resolved independently (a CondJump may have both edges
-            // here — they share the same end-of-block register state).
-            bool needResolve = false;
-            if (pt.kind == TermKind::Jump && pt.target == db.start)
-                needResolve = true;
-            else if (pt.kind == TermKind::CondJump &&
-                     (pt.target == db.start || pt.fallthrough == db.start))
-                needResolve = true;
-            else if (pt.kind == TermKind::Fall && pb.end == db.start)
-                needResolve = true;
-            if (!needResolve) continue;
-            const std::optional<int64_t> k = lastImmDef(pb.stmts, r, arch);
+            const DispEdges ei = dispatchEdges(pb, db.start);
+            if (!ei.any) continue;
+            // Non-empty body: the statements must be copied into pb to
+            // preserve their effects — only legal when every outgoing
+            // edge of pb reaches the dispatcher, the body is small
+            // enough to duplicate, and the terminator is not an indirect
+            // jump (see the pass comment for why).
+            if (!bodyEmpty &&
+                (!copyableBody || !ei.all ||
+                 pb.term.kind == TermKind::IndirectJump))
+                continue;
+            const std::optional<int64_t> k =
+                lastDispatchValue(pb, db, r, arch);
             if (!k) continue;
+            const int64_t eff = dispatchValueOf(*di, *k);
             Addr t = dt.switchDefault;
             for (const auto& c : dt.switchCases)
-                if (c.first == *k) { t = c.second; break; }
+                if (c.first == eff) { t = c.second; break; }
             if (t == 0 || t == db.start || !maps.idxAt.count(t)) continue;
+            vals.insert(eff);
             if (dbg)
                 std::fprintf(stderr,
-                             "[cfg] fn=%s dispatch blk=%d state=%lld -> 0x%lx\n",
+                             "[cfg] fn=%s dispatch blk=%d state=%lld idx=%lld -> 0x%lx\n",
                              fn.name.c_str(), p, (long long)*k,
-                             (unsigned long)t);
-            if (pt.kind == TermKind::Jump) {
-                pt.target = t;
-            } else if (pt.kind == TermKind::CondJump) {
-                if (pt.target == db.start) pt.target = t;
-                if (pt.fallthrough == db.start) pt.fallthrough = t;
-            } else {  // Fall -> Jump to the resolved case target
-                pt.kind = TermKind::Jump;
-                pt.target = t;
-                pt.fallthrough = 0;
-                pt.argCount = -1;
-                pt.fpArgCount = -1;
-            }
+                             (long long)eff, (unsigned long)t);
+            if (!bodyEmpty)
+                pb.stmts.insert(pb.stmts.end(), db.stmts.begin(),
+                                db.stmts.end());
+            retargetDispatchEdges(pb, db.start, t);
             rebuildSucc(fn, pb, maps);
         }
     }
+
+    // Recovery completion: a dispatcher whose EVERY incoming edge was
+    // retargeted is unreachable — delete it (the flattened state machine
+    // is now a direct CFG). All-or-nothing per dispatcher, gated on the
+    // provable-unreachability checks described above.
+    const PredInfo pi = buildPredInfo(fn, maps);
+    std::unordered_set<int> dead;
+    if (!pi.unknownIndirect) {
+        for (const auto& [d, vals] : dispStates) {
+            if (d == fn.entry || vals.size() > kMaxDispatchStates ||
+                !pi.preds[d].empty())
+                continue;
+            const Addr ds = fn.blocks[d].start;
+            // Defensive: no terminator field of ANY surviving block may
+            // still name the dispatcher start (covers edge kinds
+            // buildPredInfo does not model, e.g. TailCall targets).
+            bool referenced = false;
+            for (int i = 0; i < n && !referenced; ++i) {
+                const Terminator& t = fn.blocks[i].term;
+                if (t.target == ds || t.fallthrough == ds ||
+                    t.switchDefault == ds) {
+                    referenced = true;
+                    break;
+                }
+                for (const auto& c : t.switchCases)
+                    if (c.second == ds) { referenced = true; break; }
+            }
+            if (referenced) continue;
+            if (dbg)
+                std::fprintf(stderr,
+                             "[cfg] fn=%s dispatch RECOVER blk=%d deleted "
+                             "(%zu states)\n",
+                             fn.name.c_str(), d, vals.size());
+            dead.insert(d);
+        }
+    }
+    if (!dead.empty()) compactOutBlocks(fn, dead);
 }
 
 }  // namespace
@@ -569,12 +817,18 @@ void resolveConstantDispatch(Function& fn, const ArchInfo& arch) {
 //     its single-predecessor CondJump source ("conditional edges whose
 //     condition duplicates an already-established fact"). Only UNSAT is
 //     trusted; proof discipline identical to foldOpaquePredicates.
-//  3. resolveConstantDispatch — for isSwitch dispatchers with empty
-//     bodies indexed by Reg(r), retargets predecessor edges whose last
-//     definition of r is an Imm constant directly to the resolved case
-//     target (constant-state dispatcher collapse). Full flattening
-//     recovery is NOT attempted — unresolved predecessors keep the
-//     dispatcher edge.
+//  3. resolveConstantDispatch — for isSwitch dispatchers indexed by
+//     Reg(r) or And(Reg(r), Imm) (the mask-bounded form switch
+//     recovery emits for unguarded tables), retargets predecessor edges
+//     whose last definition of the state register is an Imm constant
+//     directly to the resolved case target
+//     (constant-state dispatcher collapse). Non-empty dispatcher bodies
+//     are supported by copying their statements into fully-dispatching
+//     predecessors; switch-source predecessors are retargeted per case
+//     entry. When every incoming edge resolves the orphaned dispatcher
+//     is deleted — bounded flattened state-machine recovery (<=16
+//     distinct states, provable unreachability required). Unresolved
+//     predecessors keep the dispatcher edge.
 //
 // A final trampoline sweep cleans up chains the folds just created (and
 // deletes them). Runs once at emission time after foldOpaquePredicates;

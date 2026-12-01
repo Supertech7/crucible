@@ -18329,7 +18329,10 @@ void testDeobfuscateControlFlow() {
         CHECK(fn.blocks[1].term.kind == dc::TermKind::IndirectJump);
         CHECK(fn.blocks[1].term.isSwitch);
     }
-    // Dispatcher with a non-empty body is never bypassed.
+    // Dispatcher whose body redefines the index register non-constantly
+    // is never bypassed: the dispatch value is not a provable Imm.
+    // (A body that does NOT touch s0 IS now bypassed — see
+    // testDeobfuscateControlFlowRecovery.)
     {
         dc::Function fn;
         fn.name = "dp2";
@@ -18344,7 +18347,7 @@ void testDeobfuscateControlFlow() {
         dc::BasicBlock b1;
         b1.id = 1; b1.start = 0x2000; b1.end = 0x2004;
         b1.stmts.push_back(dc::Stmt::makeAssign(
-            dc::rv::A1, dc::Expr::makeImm(1)));  // side-effecting body
+            dc::rv::S0, dc::Expr::makeReg(dc::rv::A0)));  // s0 = a0: unknown
         b1.term.kind = dc::TermKind::IndirectJump;
         b1.term.isSwitch = true;
         b1.term.switchIndex = dc::Expr::makeReg(dc::rv::S0);
@@ -18355,6 +18358,405 @@ void testDeobfuscateControlFlow() {
         dc::deobfuscateControlFlow(fn);
         CHECK(fn.blocks[0].term.target == 0x2000);
         CHECK(fn.blocks[0].succ == std::vector<int>{1});
+    }
+}
+
+void testDeobfuscateControlFlowRecovery() {
+    // Recovery extension of resolveConstantDispatch: non-empty dispatcher
+    // bodies (statement copying), switch-source predecessors, and
+    // orphaned-dispatcher deletion for flattened state machines.
+    const auto retBlock = [](int id, dc::Addr start) {
+        dc::BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = start + 4;
+        b.term.kind = dc::TermKind::Return;
+        b.succ = {};
+        return b;
+    };
+    const auto immAssign = [](uint32_t r, int64_t v) {
+        return dc::Stmt::makeAssign(r, dc::Expr::makeImm(v));
+    };
+    const auto jumpTo = [](dc::Addr target) {
+        dc::Terminator t;
+        t.kind = dc::TermKind::Jump;
+        t.target = target;
+        return t;
+    };
+    const auto swTerm = [](uint32_t r,
+                           std::vector<std::pair<int64_t, dc::Addr>> cases,
+                           dc::Addr dflt) {
+        dc::Terminator t;
+        t.kind = dc::TermKind::IndirectJump;
+        t.isSwitch = true;
+        t.switchIndex = dc::Expr::makeReg(r);
+        t.switchCases = std::move(cases);
+        t.switchDefault = dflt;
+        return t;
+    };
+    const auto findStart = [](const dc::Function& fn, dc::Addr start)
+        -> const dc::BasicBlock* {
+        for (const auto& b : fn.blocks)
+            if (b.start == start) return &b;
+        return nullptr;
+    };
+
+    // ---- 2-state flattened loop recovers to direct edges ----
+    // entry: s0=0 -> d; arm0(s0=1)->d; arm1(s0=0)->d; default -> ret.
+    // Every incoming edge resolves, so the dispatcher is deleted and the
+    // arms jump straight to each other.
+    {
+        dc::Function fn;
+        fn.name = "rec2";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock e, d, a0, a1;
+        e.id = 0; e.start = 0x1000; e.end = 0x1004;
+        e.stmts = {immAssign(dc::rv::S0, 0)};
+        e.term = jumpTo(0x2000);
+        e.succ = {1};
+        d.id = 1; d.start = 0x2000; d.end = 0x2004;
+        d.term = swTerm(dc::rv::S0, {{0, 0x3000}, {1, 0x4000}}, 0x5000);
+        d.succ = {};
+        a0.id = 2; a0.start = 0x3000; a0.end = 0x3004;
+        a0.stmts = {immAssign(dc::rv::S0, 1)};
+        a0.term = jumpTo(0x2000);
+        a0.succ = {1};
+        a1.id = 3; a1.start = 0x4000; a1.end = 0x4004;
+        a1.stmts = {immAssign(dc::rv::S0, 0)};
+        a1.term = jumpTo(0x2000);
+        a1.succ = {1};
+        fn.blocks = {e, d, a0, a1, retBlock(4, 0x5000)};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks.size() == 4);
+        CHECK(findStart(fn, 0x2000) == nullptr);  // dispatcher deleted
+        const dc::BasicBlock* eb = findStart(fn, 0x1000);
+        const dc::BasicBlock* p0 = findStart(fn, 0x3000);
+        const dc::BasicBlock* p1 = findStart(fn, 0x4000);
+        CHECK(eb && eb->term.kind == dc::TermKind::Jump &&
+              eb->term.target == 0x3000);
+        CHECK(p0 && p0->term.kind == dc::TermKind::Jump &&
+              p0->term.target == 0x4000);
+        CHECK(p1 && p1->term.kind == dc::TermKind::Jump &&
+              p1->term.target == 0x3000);
+    }
+
+    // ---- 3-state chain recovering through the default target ----
+    // s0: 0->A, 1->B, 2->C; C sets s0=9 -> default D (return).
+    {
+        dc::Function fn;
+        fn.name = "rec3";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock e, d, a, b, c;
+        e.id = 0; e.start = 0x1000; e.end = 0x1004;
+        e.stmts = {immAssign(dc::rv::S0, 0)};
+        e.term = jumpTo(0x2000);
+        e.succ = {1};
+        d.id = 1; d.start = 0x2000; d.end = 0x2004;
+        d.term = swTerm(dc::rv::S0,
+                        {{0, 0x3000}, {1, 0x4000}, {2, 0x5000}}, 0x6000);
+        d.succ = {};
+        a.id = 2; a.start = 0x3000; a.end = 0x3004;
+        a.stmts = {immAssign(dc::rv::S0, 1)};
+        a.term = jumpTo(0x2000); a.succ = {1};
+        b.id = 3; b.start = 0x4000; b.end = 0x4004;
+        b.stmts = {immAssign(dc::rv::S0, 2)};
+        b.term = jumpTo(0x2000); b.succ = {1};
+        c.id = 4; c.start = 0x5000; c.end = 0x5004;
+        c.stmts = {immAssign(dc::rv::S0, 9)};
+        c.term = jumpTo(0x2000); c.succ = {1};
+        fn.blocks = {e, d, a, b, c, retBlock(5, 0x6000)};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks.size() == 5);
+        CHECK(findStart(fn, 0x2000) == nullptr);
+        const dc::BasicBlock* eb = findStart(fn, 0x1000);
+        const dc::BasicBlock* pb = findStart(fn, 0x3000);
+        const dc::BasicBlock* pc = findStart(fn, 0x4000);
+        const dc::BasicBlock* qc = findStart(fn, 0x5000);
+        CHECK(eb && eb->term.target == 0x3000);
+        CHECK(pb && pb->term.target == 0x4000);
+        CHECK(pc && pc->term.target == 0x5000);
+        CHECK(qc && qc->term.kind == dc::TermKind::Jump &&
+              qc->term.target == 0x6000);  // resolved via switchDefault
+    }
+
+    // ---- non-constant state: nothing resolves, dispatcher intact ----
+    {
+        dc::Function fn;
+        fn.name = "recNC";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock e, d;
+        e.id = 0; e.start = 0x1000; e.end = 0x1004;
+        e.stmts = {dc::Stmt::makeAssign(dc::rv::S0,
+                                        dc::Expr::makeReg(dc::rv::A0))};
+        e.term = jumpTo(0x2000);
+        e.succ = {1};
+        d.id = 1; d.start = 0x2000; d.end = 0x2004;
+        d.term = swTerm(dc::rv::S0, {{0, 0x3000}}, 0x4000);
+        d.succ = {};
+        fn.blocks = {e, d, retBlock(2, 0x3000), retBlock(3, 0x4000)};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks.size() == 4);
+        const dc::BasicBlock* db = findStart(fn, 0x2000);
+        CHECK(db && db->term.kind == dc::TermKind::IndirectJump &&
+              db->term.isSwitch);
+        const dc::BasicBlock* eb = findStart(fn, 0x1000);
+        CHECK(eb && eb->term.target == 0x2000);
+    }
+
+    // ---- mixed constant/non-constant preds: per-edge fallback ----
+    // The constant edge bypasses; the non-constant one keeps the
+    // dispatcher, which therefore survives.
+    {
+        dc::Function fn;
+        fn.name = "recMix";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock e, d, bad;
+        e.id = 0; e.start = 0x1000; e.end = 0x1004;
+        e.stmts = {immAssign(dc::rv::S0, 0)};
+        e.term = jumpTo(0x2000);
+        e.succ = {1};
+        d.id = 1; d.start = 0x2000; d.end = 0x2004;
+        d.term = swTerm(dc::rv::S0, {{0, 0x3000}, {1, 0x4000}}, 0x5000);
+        d.succ = {};
+        bad.id = 5; bad.start = 0x7000; bad.end = 0x7004;
+        bad.stmts = {dc::Stmt::makeAssign(dc::rv::S0,
+                                          dc::Expr::makeReg(dc::rv::A0))};
+        bad.term = jumpTo(0x2000);
+        bad.succ = {1};
+        fn.blocks = {e, d, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000), bad};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks.size() == 6);
+        const dc::BasicBlock* eb = findStart(fn, 0x1000);
+        CHECK(eb && eb->term.target == 0x3000);   // case 0, bypassed
+        const dc::BasicBlock* bb = findStart(fn, 0x7000);
+        CHECK(bb && bb->term.target == 0x2000);   // keeps dispatcher
+        const dc::BasicBlock* db = findStart(fn, 0x2000);
+        CHECK(db && db->term.kind == dc::TermKind::IndirectJump);
+    }
+
+    // ---- non-empty dispatcher body (does not define r) recovers ----
+    // Body `a1 = 7` is copied into each fully-dispatching predecessor;
+    // the state value still comes from the predecessor's last def.
+    {
+        dc::Function fn;
+        fn.name = "recBody";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock e, d, p0, p1;
+        e.id = 0; e.start = 0x1000; e.end = 0x1004;
+        e.stmts = {immAssign(dc::rv::S0, 0)};
+        e.term = jumpTo(0x2000);
+        e.succ = {1};
+        d.id = 1; d.start = 0x2000; d.end = 0x2004;
+        d.stmts = {immAssign(dc::rv::A1, 7)};  // body, no s0 def
+        d.term = swTerm(dc::rv::S0, {{0, 0x3000}, {1, 0x4000}}, 0x5000);
+        d.succ = {};
+        p0.id = 2; p0.start = 0x3000; p0.end = 0x3004;
+        p0.stmts = {immAssign(dc::rv::S0, 1)};
+        p0.term = jumpTo(0x2000); p0.succ = {1};
+        p1.id = 3; p1.start = 0x4000; p1.end = 0x4004;
+        p1.stmts = {immAssign(dc::rv::S0, 0)};
+        p1.term = jumpTo(0x2000); p1.succ = {1};
+        fn.blocks = {e, d, p0, p1, retBlock(4, 0x5000)};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks.size() == 4);
+        CHECK(findStart(fn, 0x2000) == nullptr);
+        const dc::BasicBlock* eb = findStart(fn, 0x1000);
+        const dc::BasicBlock* q0 = findStart(fn, 0x3000);
+        const dc::BasicBlock* q1 = findStart(fn, 0x4000);
+        // The dispatcher body was copied into each predecessor.
+        CHECK(eb && eb->stmts.size() == 2 &&
+              eb->stmts[1].dst == dc::rv::A1);
+        CHECK(q0 && q0->stmts.size() == 2 &&
+              q0->stmts[1].dst == dc::rv::A1);
+        CHECK(q1 && q1->stmts.size() == 2 &&
+              q1->stmts[1].dst == dc::rv::A1);
+        CHECK(eb && eb->term.target == 0x3000);
+        CHECK(q0 && q0->term.target == 0x4000);
+        CHECK(q1 && q1->term.target == 0x3000);
+    }
+
+    // ---- non-empty body + partial-edge CondJump pred: NOT bypassed ----
+    // Only one of the CondJump's edges reaches the dispatcher, so copying
+    // the body would wrongly execute it on the other path — the edge
+    // keeps going through the dispatcher.
+    {
+        dc::Function fn;
+        fn.name = "recPartial";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock e, d, j;
+        e.id = 0; e.start = 0x1000; e.end = 0x1004;
+        e.stmts = {immAssign(dc::rv::S0, 0)};
+        e.term.kind = dc::TermKind::CondJump;
+        e.term.target = 0x2000;      // taken -> dispatcher
+        e.term.fallthrough = 0x6000; // fall -> return
+        e.term.cond = dc::Expr::makeBin(dc::BinOp::Eq,
+                                        dc::Expr::makeReg(dc::rv::A0),
+                                        dc::Expr::makeImm(5));
+        e.succ = {1, 5};
+        d.id = 1; d.start = 0x2000; d.end = 0x2004;
+        d.stmts = {immAssign(dc::rv::A1, 7)};
+        d.term = swTerm(dc::rv::S0, {{0, 0x3000}}, 0x4000);
+        d.succ = {};
+        j.id = 2; j.start = 0x7000; j.end = 0x7004;
+        j.stmts = {immAssign(dc::rv::S0, 0)};
+        j.term = jumpTo(0x2000);
+        j.succ = {1};
+        fn.blocks = {e, d, j, retBlock(3, 0x3000), retBlock(4, 0x4000),
+                     retBlock(5, 0x6000)};
+        dc::deobfuscateControlFlow(fn);
+        const dc::BasicBlock* eb = findStart(fn, 0x1000);
+        CHECK(eb && eb->term.kind == dc::TermKind::CondJump &&
+              eb->term.target == 0x2000);   // NOT retargeted
+        CHECK(eb && eb->stmts.size() == 1);  // no body copy
+        const dc::BasicBlock* jb = findStart(fn, 0x7000);
+        CHECK(jb && jb->term.target == 0x3000);  // Jump pred resolved
+        CHECK(jb && jb->stmts.size() == 2);      // copy appended
+        const dc::BasicBlock* db = findStart(fn, 0x2000);
+        CHECK(db && db->term.kind == dc::TermKind::IndirectJump);
+    }
+
+    // ---- same partial-edge pred with EMPTY body DOES retarget ----
+    {
+        dc::Function fn;
+        fn.name = "recPartialE";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock e, d;
+        e.id = 0; e.start = 0x1000; e.end = 0x1004;
+        e.stmts = {immAssign(dc::rv::S0, 0)};
+        e.term.kind = dc::TermKind::CondJump;
+        e.term.target = 0x2000;
+        e.term.fallthrough = 0x4000;
+        e.term.cond = dc::Expr::makeBin(dc::BinOp::Eq,
+                                        dc::Expr::makeReg(dc::rv::A0),
+                                        dc::Expr::makeImm(5));
+        e.succ = {1, 3};
+        d.id = 1; d.start = 0x2000; d.end = 0x2004;
+        d.term = swTerm(dc::rv::S0, {{0, 0x3000}}, 0x5000);
+        d.succ = {};
+        fn.blocks = {e, d, retBlock(2, 0x3000), retBlock(3, 0x4000),
+                     retBlock(4, 0x5000)};
+        dc::deobfuscateControlFlow(fn);
+        const dc::BasicBlock* eb = findStart(fn, 0x1000);
+        CHECK(eb && eb->term.kind == dc::TermKind::CondJump &&
+              eb->term.target == 0x3000);   // taken edge resolved
+        CHECK(eb && eb->term.fallthrough == 0x4000);
+        CHECK(findStart(fn, 0x2000) == nullptr);  // orphaned -> deleted
+    }
+
+    // ---- dispatcher body that DEFINES r: all edges resolve to it ----
+    // d.stmts `s0 = 2` is the last def for every incoming edge.
+    {
+        dc::Function fn;
+        fn.name = "recDefR";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock e, d, p;
+        e.id = 0; e.start = 0x1000; e.end = 0x1004;
+        e.stmts = {immAssign(dc::rv::S0, 0)};
+        e.term = jumpTo(0x2000); e.succ = {1};
+        d.id = 1; d.start = 0x2000; d.end = 0x2004;
+        d.stmts = {immAssign(dc::rv::S0, 2)};
+        d.term = swTerm(dc::rv::S0, {{0, 0x3000}, {2, 0x4000}}, 0x5000);
+        d.succ = {};
+        p.id = 2; p.start = 0x6000; p.end = 0x6004;
+        p.stmts = {immAssign(dc::rv::S0, 1)};
+        p.term = jumpTo(0x2000); p.succ = {1};
+        fn.blocks = {e, d, p, retBlock(3, 0x3000), retBlock(4, 0x4000),
+                     retBlock(5, 0x5000)};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(findStart(fn, 0x2000) == nullptr);
+        const dc::BasicBlock* eb = findStart(fn, 0x1000);
+        const dc::BasicBlock* pb = findStart(fn, 0x6000);
+        // Both bypass to case 2 with the body's `s0 = 2` copy appended.
+        CHECK(eb && eb->term.target == 0x4000 && eb->stmts.size() == 2);
+        CHECK(pb && pb->term.target == 0x4000 && pb->stmts.size() == 2);
+    }
+
+    // ---- >16 distinct states: edges still collapse, no deletion ----
+    {
+        dc::Function fn;
+        fn.name = "recMany";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        std::vector<dc::Stmt> noStmts;
+        dc::BasicBlock d;
+        d.id = 0; d.start = 0x2000; d.end = 0x2004;
+        std::vector<std::pair<int64_t, dc::Addr>> cases;
+        for (int i = 0; i < 17; ++i)
+            cases.push_back({i, dc::Addr(0x4000 + i * 0x10)});
+        d.term = swTerm(dc::rv::S0, cases, 0x5000);
+        d.succ = {};
+        fn.blocks.push_back(d);
+        // 17 predecessors, each assigning a distinct state.
+        for (int i = 0; i < 17; ++i) {
+            dc::BasicBlock p;
+            p.id = static_cast<int>(fn.blocks.size());
+            p.start = dc::Addr(0x8000 + i * 0x100);
+            p.end = p.start + 4;
+            p.stmts = {immAssign(dc::rv::S0, i)};
+            p.term = jumpTo(0x2000);
+            p.succ = {0};
+            fn.blocks.push_back(p);
+        }
+        for (int i = 0; i < 17; ++i)
+            fn.blocks.push_back(retBlock(
+                static_cast<int>(fn.blocks.size()),
+                dc::Addr(0x4000 + i * 0x10)));
+        fn.blocks.push_back(retBlock(
+            static_cast<int>(fn.blocks.size()), 0x5000));
+        fn.entry = 1;  // first predecessor block (index 1)
+        dc::deobfuscateControlFlow(fn);
+        // Every edge resolved per-edge, but 17 > kMaxDispatchStates so
+        // the (now unreachable) dispatcher is NOT deleted.
+        const dc::BasicBlock* db = findStart(fn, 0x2000);
+        CHECK(db && db->term.kind == dc::TermKind::IndirectJump &&
+              db->term.isSwitch);
+        const dc::BasicBlock* p0 = findStart(fn, 0x8000);
+        CHECK(p0 && p0->term.target == 0x4000);
+        const dc::BasicBlock* p16 = findStart(fn, 0x8000 + 16 * 0x100);
+        CHECK(p16 && p16->term.target == dc::Addr(0x4000 + 16 * 0x10));
+    }
+
+    // ---- masked index And(Reg(s0), 3): state resolves through mask ----
+    // switchIndex = s0 & 3; a predecessor assigning s0=5 dispatches on
+    // index 1. States {0,1,2} all resolve -> dispatcher deleted.
+    {
+        dc::Function fn;
+        fn.name = "recMask";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock e, d, p;
+        e.id = 0; e.start = 0x1000; e.end = 0x1004;
+        e.stmts = {immAssign(dc::rv::S0, 0)};
+        e.term = jumpTo(0x2000); e.succ = {1};
+        d.id = 1; d.start = 0x2000; d.end = 0x2004;
+        d.term.kind = dc::TermKind::IndirectJump;
+        d.term.isSwitch = true;
+        d.term.switchIndex = dc::Expr::makeBin(
+            dc::BinOp::And, dc::Expr::makeReg(dc::rv::S0),
+            dc::Expr::makeImm(3));
+        d.term.switchCases = {{0, 0x3000}, {1, 0x4000}};
+        d.term.switchDefault = 0x5000;
+        d.succ = {};
+        p.id = 2; p.start = 0x6000; p.end = 0x6004;
+        p.stmts = {immAssign(dc::rv::S0, 5)};  // 5 & 3 == 1
+        p.term = jumpTo(0x2000); p.succ = {1};
+        fn.blocks = {e, d, p, retBlock(3, 0x3000), retBlock(4, 0x4000),
+                     retBlock(5, 0x5000)};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(findStart(fn, 0x2000) == nullptr);
+        const dc::BasicBlock* eb = findStart(fn, 0x1000);
+        const dc::BasicBlock* pb = findStart(fn, 0x6000);
+        CHECK(eb && eb->term.target == 0x3000);  // 0 & 3 -> case 0
+        CHECK(pb && pb->term.target == 0x4000);  // 5 & 3 -> case 1
     }
 }
 
@@ -18498,6 +18900,7 @@ int main() {
     testReSsaFreshSnapshot();
     testRiscvAsm();
     testDeobfuscateControlFlow();
+    testDeobfuscateControlFlowRecovery();
     failures += runStrippedTests();
     failures += runSwitchTests();
     failures += runDbTests();

@@ -336,11 +336,18 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch = rv32Arch());
 //     only UNSAT trusted, 100 ms per check, bounded candidates per
 //     function; the successor body must not redefine any register its
 //     condition reads.
-//  3. isSwitch dispatchers with empty bodies indexed by Reg(r): edges
-//     from predecessors whose last definition of r is an Imm constant are
-//     retargeted directly to the resolved case target (constant-state
-//     dispatcher collapse). Full flattening recovery is NOT attempted —
-//     unresolved predecessors keep the dispatcher edge.
+//  3. isSwitch dispatchers indexed by Reg(r) or And(Reg(r), Imm) (the
+//     mask-bounded form switch recovery emits for unguarded tables):
+//     edges from predecessors whose last definition of r is an Imm
+//     constant are retargeted
+//     directly to the resolved case target (constant-state dispatcher
+//     collapse). Non-empty dispatcher bodies are bypassed by copying
+//     their statements into predecessors whose every edge reaches the
+//     dispatcher; switch-source predecessors retarget per case entry.
+//     When every incoming edge resolves, the provably-unreachable
+//     dispatcher is deleted — bounded flattened state-machine recovery
+//     (<=16 distinct states). Unresolved predecessors keep the
+//     dispatcher edge.
 // Runs once at emission time after foldOpaquePredicates; safe to call
 // standalone.
 void deobfuscateControlFlow(Function& fn, const ArchInfo& arch = rv32Arch());
