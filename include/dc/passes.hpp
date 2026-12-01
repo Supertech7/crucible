@@ -294,14 +294,21 @@ void foldRedundantMasks(Function& fn, const ArchInfo& arch = rv32Arch());
 // fragment {Imm, Reg, Ssa, Bin, Un, Select} is tested against a bounded
 // candidate set (proper subexpressions, atom-fold Add/Xor chains,
 // pairwise atom combos, Neg/BitNot wraps) and folded ONLY when Z3 proves
-// `original != candidate` UNSAT — equality for every input, no path
-// condition. Sat, Unknown (per-check timeout), untranslatable shapes,
-// and budget exhaustion all leave the expression untouched. Purity is
-// required because the fold drops sibling subevaluations. Per-function
-// budgets (one lazily-created solver, <=64 checks at 100 ms, >=8-node
-// expressions only) bound compile-time cost; functions without a
-// qualifying expression never create the solver. Runs at the end of
-// foldRedundantMasks' emit-prep sweep; safe to call standalone.
+// `original != candidate` UNSAT — equality for every input with no
+// path condition. When the unconditional proof fails, a path-sensitive
+// retry (mirroring foldOpaquePredicates) retries once under the
+// dominating guard chain's path condition — sound because the IR is
+// per-block and the expression only evaluates where the path holds;
+// vacuous (contradictory) guard chains are rejected by a path
+// satisfiability check. Sat, Unknown (per-check timeout),
+// untranslatable shapes, and budget exhaustion all leave the
+// expression untouched. Purity is required because the fold drops
+// sibling subevaluations. Per-function budgets (one lazily-created
+// solver, <=64 checks at 100 ms shared between unconditional and path
+// proofs, >=8-node expressions only) bound compile-time cost;
+// functions without a qualifying expression never create the solver.
+// Path-conditional folds carry no IR provenance mark. Runs at the end
+// of foldRedundantMasks' emit-prep sweep; safe to call standalone.
 void solverDeobfuscateFunction(Function& fn, const ArchInfo& arch = rv32Arch());
 
 // Opaque predicate elimination (Z3-backed): folds a CondJump whose

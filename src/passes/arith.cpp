@@ -3,6 +3,7 @@
 #include "dc/smt.hpp"
 #include "dc/smt_expr.hpp"
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -1169,9 +1170,51 @@ void foldPow2DivRem(Function& fn, const ArchInfo& arch) {
 // fragment every node is exactly wordBits(arch) wide, so
 // SmtExprTranslator's width model is exact — no Extract/Concat/ext
 // nodes means no extension ambiguity, and no Load means no unmodeled
-// memory. Reg/Ssa leaves become one fresh solver variable per id; no
-// path condition is asserted, so a proof holds for ALL inputs
-// (unconditional equivalence, not a path-sensitive one).
+// memory. Reg/Ssa leaves become one fresh solver variable per id.
+//
+// Two proof modes per node:
+//   * UNCONDITIONAL (default): no path condition is asserted, so a
+//     proof holds for ALL inputs — the original semantics, unchanged.
+//   * PATH-SENSITIVE retry (new, mirrors foldOpaquePredicates): when
+//     every unconditional candidate fails (Sat counterexample or
+//     Unknown), the pass retries under the PATH CONDITION — the
+//     conjunction of the continue-edge polarities of the CondJump
+//     guard chain dominating the expression's block, collected by
+//     collectGuardChainDeep (the same machinery switch.cpp Attempt D
+//     and opaque_predicates use). Soundness: the IR is per-block and an
+//     expression only evaluates when its block executes, and every
+//     execution reaching the block satisfies the asserted guard
+//     polarities — so `path => e == cand` licenses the fold. Off-path
+//     executions never reach the node. Path-conditional folds carry
+//     no IR provenance mark (there is no per-expression field for
+//     one); they are reported only through the shared solver budget
+//     accounting, exactly like opaque_predicates' "FOLD-PATH" debug
+//     line which likewise has no IR-level trace.
+//
+// Register-environment discipline (identical to Attempt D /
+// opaque_predicates): guard conditions and candidate expressions are
+// composed through per-block register environments into CHAIN-ENTRY
+// register space before translation, so a Reg leaf denotes the same
+// value on both sides of the proof. The per-statement environment is
+// maintained incrementally with exprEnvFromStmts' exact semantics, so
+// expressions inside a block read the values live at their own
+// program point — not the block-exit values opaque_predicates needs
+// for terminator conditions.
+//
+// Honesty rules: only UNSAT counts as proof. A path fold requires
+// `path ∧ (e != cand)` UNSAT **and** `path` SAT — the second check
+// rejects vacuous (contradictory) guard chains, where every disequality
+// would be vacuously UNSAT. Sat means a counterexample execution
+// exists; Unknown and untranslatable shapes leave the expression
+// untouched. Blocks without a dominating guard chain, irreducible
+// CFGs, and untranslatable guard conditions stay unconditional-only.
+//
+// Memoization is context-keyed: an unconditional result is reused
+// everywhere; a path-conditional result is reused ONLY at the same
+// program point (same dominating path). Nodes whose children folded
+// under a path are themselves path-contaminated — unconditional
+// proofs on the rebuilt node would not transfer to the original —
+// so their unconditional candidate phase is skipped.
 //
 // Candidates per node (bounded, simplest-first):
 //   * every proper subexpression, smallest first — catches "the whole
@@ -1187,12 +1230,32 @@ void foldPow2DivRem(Function& fn, const ArchInfo& arch) {
 //
 // Budgets, all per Function: one lazily-created SmtSolver reused for
 // every check (destroyed with the function sweep), <= kSmtMaxChecks
-// check() calls at kSmtTimeoutMs each, <= kSmtMaxCand candidates per
-// node, and nodes must count 8..kSmtMaxNodes nodes. On exhaustion the
-// remaining expressions are skipped silently — every accepted fold is
-// semantics-preserving, so truncation is sound. Typical cost is zero:
-// functions without a qualifying expression never create the solver.
+// check() calls at kSmtTimeoutMs each — unconditional proofs AND
+// path-sensitive retries share this single counter, and a path retry
+// only starts with at least two checks of headroom (one disequality
+// check plus the vacuous-path satisfiability check) — <= kSmtMaxCand
+// candidate attempts per node, and nodes must count 8..kSmtMaxNodes
+// nodes. On exhaustion the remaining expressions are skipped silently —
+// every accepted fold is semantics-preserving, so truncation is sound.
+// Typical cost is zero: functions without a qualifying expression never
+// create the solver, and blocks without a dominating guard chain never
+// pay for path-condition collection.
 // ---------------------------------------------------------------------------
+
+// Defined in src/passes/switch.cpp: Attempt D's dominating guard-chain
+// collector. It walks CondJump predecessors that share one default-side
+// successor and proves (sole-predecessor domination) that every path to
+// `dispatch` traverses each guard's continue edge — returning the guards
+// outermost-first with the polarity of the edge toward `dispatch`.
+// Reused verbatim so the path-sensitive retry below asserts exactly the
+// conditions switch recovery and foldOpaquePredicates already rely on,
+// with the identical polarity encoding. Returns false on
+// irreducible/ambiguous CFGs; callers must then discard any partial
+// output and stay unconditional-only.
+bool collectGuardChainDeep(Function& fn, BasicBlock& dispatch,
+                           const std::unordered_map<Addr, int>& blockAt,
+                           std::vector<GuardStep>& guards,
+                           Addr& defaultAddr, const ArchInfo& arch);
 
 namespace {
 
@@ -1270,6 +1333,28 @@ struct SmtStat {
     bool ok = false;  // whole subtree inside the uniform fragment
 };
 
+// Lazy per-block path context for the path-sensitive retry, owned by
+// the solverDeobfuscateFunction sweep (one per block). Filled on first
+// use; `state` 0 = untried, 1 = ready, 2 = unusable (no dominating
+// guard chain / untranslatable guard / degenerate env).
+struct SmtPathScope {
+    int state = 0;
+    Function* fn = nullptr;
+    BasicBlock* block = nullptr;
+    std::vector<GuardStep> guards;
+    Addr defaultAddr = 0;
+    // Register env at this block's ENTRY expressed over chain-entry
+    // registers (nullptr = clobbered/unknown): the guard-chain
+    // composition result, identical discipline to switch.cpp Attempt D.
+    std::unordered_map<uint32_t, ExprPtr> acc;
+    // Guard conditions already substituted into chain-entry register
+    // space, paired with the polarity of the edge continuing toward
+    // this block (true = assert cond, false = assert !cond).
+    std::vector<std::pair<ExprPtr, bool>> conds;
+    std::vector<Z3_ast> assumes;  // path formulas, built lazily
+    bool assumesDone = false;
+};
+
 struct SmtFoldCtx {
     const ArchInfo* arch = nullptr;
     unsigned word = 0;
@@ -1277,10 +1362,35 @@ struct SmtFoldCtx {
     std::unique_ptr<SmtExprTranslator> tr;
     std::unordered_map<const Expr*, Z3_ast> z3;  // expr -> word-width BV
     std::unordered_map<const Expr*, SmtStat> stats;
-    std::unordered_map<const Expr*, ExprPtr> memo;
+    // Rewrite memo keyed by (expr, validity context): context 0 means
+    // the rewrite was proven without path assumptions and is valid in
+    // EVERY context; context > 0 is the solverDeobfuscateFunction
+    // program-point id whose dominating guard chain licensed the fold.
+    // A path-conditional result is never reused under a different
+    // position — that would apply a proof outside its path.
+    std::map<std::pair<const Expr*, uint64_t>, ExprPtr> memo;
+    // Nodes whose unconditional candidate phase already ran to
+    // completion without a proof. The outcome is deterministic (the
+    // candidate set, stats, and solver are all stable), so later
+    // positions skip straight to the path retry instead of re-spending
+    // solver checks on a proof that cannot succeed.
+    std::unordered_set<const Expr*> uncondFail;
     int statBudget = 1 << 16;  // node visits across all stat queries
     int checksLeft = kSmtMaxChecks;
     bool smtDead = false;      // SmtSolver::create() failed; don't retry
+    // Path-retry context, set by solverDeobfuscateFunction at each
+    // program point: stmtPos is the index of the statement currently
+    // being rewritten inside pathScope->block (stmts.size() for the
+    // terminator), so the register environment at that point can be
+    // rebuilt lazily as exprEnvFromStmts(stmts[0, stmtPos)) composed
+    // through the guard-chain env — paying the env cost only when a
+    // path retry actually fires; ctxId is a per-position nonce (0
+    // disables the path retry entirely); blockAt serves
+    // collectGuardChainDeep's predecessor walk.
+    SmtPathScope* pathScope = nullptr;
+    const std::unordered_map<Addr, int>* blockAt = nullptr;
+    uint64_t ctxId = 0;
+    size_t stmtPos = 0;
 };
 
 // Size/eligibility stat for one expression, memoized per function.
@@ -1366,6 +1476,72 @@ Z3_ast smtBv(const ExprPtr& e, SmtFoldCtx& c) {
     return a;
 }
 
+// composeThrough equivalent (switch.cpp Attempt D / opaque_predicates):
+// `inner` maps reg -> expr over outer-space registers (nullptr =
+// clobbered/unknown); the result maps every inner-defined reg to its
+// outer-space expression while regs the inner map does not mention keep
+// their outer value.
+std::unordered_map<uint32_t, ExprPtr> smtComposeEnv(
+    const std::unordered_map<uint32_t, ExprPtr>& inner,
+    const std::unordered_map<uint32_t, ExprPtr>& outer,
+    const ArchInfo& arch) {
+    auto out = outer;
+    for (const auto& [r, v] : inner)
+        out[r] = v ? substRegEnvTainted(v, outer, arch) : nullptr;
+    return out;
+}
+
+// Lazily collect the dominating guard chain for ps.block and compose
+// the register environment at the block's entry into chain-entry
+// register space. Pure CFG/expression work — no solver checks. Any
+// structural failure marks the scope unusable and every position in
+// this block stays unconditional-only.
+void smtInitPath(SmtFoldCtx& c, SmtPathScope& ps) {
+    ps.state = 2;
+    if (!ps.fn || !ps.block || !c.blockAt) return;
+    if (!collectGuardChainDeep(*ps.fn, *ps.block, *c.blockAt, ps.guards,
+                               ps.defaultAddr, *c.arch)) {
+        ps.guards.clear();
+        ps.defaultAddr = 0;
+        return;
+    }
+    // Guards are outermost-first: fold each block's statement env into
+    // `acc` (chain-entry space), then snapshot the guard condition —
+    // which reads post-statement values — substituted through `acc`,
+    // exactly like opaque_predicates' execBlock.
+    std::unordered_map<uint32_t, ExprPtr> acc;
+    for (const GuardStep& gs : ps.guards) {
+        acc = smtComposeEnv(exprEnvFromStmts(gs.block->stmts, *c.arch), acc,
+                            *c.arch);
+        if (!gs.block->term.cond) return;  // stay unusable
+        ExprPtr cc =
+            substRegEnvTainted(gs.block->term.cond, acc, *c.arch);
+        if (!cc) return;
+        ps.conds.emplace_back(std::move(cc), gs.continueOnTaken);
+    }
+    ps.acc = std::move(acc);
+    ps.state = 1;
+}
+
+// Translate the collected guard polarities into solver formulas, once
+// per block. Any untranslatable condition marks the scope unusable —
+// the path retry then never fires for this block.
+bool smtPathAssumes(SmtFoldCtx& c, SmtPathScope& ps) {
+    if (ps.assumesDone) return ps.state == 1 && !ps.assumes.empty();
+    ps.assumesDone = true;
+    if (ps.state != 1 || !c.tr) return false;
+    for (const auto& [ce, taken] : ps.conds) {
+        Z3_ast g = c.tr->toBool(ce);
+        if (!g) {
+            ps.state = 2;
+            ps.assumes.clear();
+            return false;
+        }
+        ps.assumes.push_back(taken ? g : c.smt->booleanNot(g));
+    }
+    return !ps.assumes.empty();
+}
+
 // Returns `cand` only when `e != cand` is UNSAT — i.e. e and cand are
 // equal for EVERY input. Sat/Unknown/untranslatable all yield nullptr.
 ExprPtr smtProveEq(const ExprPtr& e, const ExprPtr& cand, SmtFoldCtx& c) {
@@ -1421,8 +1597,15 @@ void smtCollectSubs(const ExprPtr& e, std::vector<ExprPtr>& out,
 }
 
 // One solver-backed fold attempt at node `e`; returns the proven-equal
-// simpler expression or nullptr.
-ExprPtr smtTryFold(const ExprPtr& e, SmtFoldCtx& c) {
+// simpler expression or nullptr. `contaminated` tells whether any
+// descendant already folded under a path condition — in that case the
+// rebuilt node is only path-equivalent to the original, so unconditional
+// candidate proofs (valid for the rebuilt node, not the original) are
+// skipped and only the path phase may fire. `proofCtx` receives 0 for
+// an unconditional proof or c.ctxId for a path-conditional one.
+ExprPtr smtTryFold(const ExprPtr& e, SmtFoldCtx& c, bool contaminated,
+                   uint64_t& proofCtx) {
+    proofCtx = 0;
     if (!e || (e->kind != Expr::Kind::Bin &&
                e->kind != Expr::Kind::Un))
         return nullptr;
@@ -1491,14 +1674,110 @@ ExprPtr smtTryFold(const ExprPtr& e, SmtFoldCtx& c) {
         addCand(Expr::makeUn(UnOp::BitNot, scored[i].second));
     }
 
-    int tried = 0;
-    for (const ExprPtr& cand : cands) {
-        if (tried >= kSmtMaxCand || c.checksLeft <= 0) break;
-        const SmtStat cs = smtStatRec(cand, 0, c);
-        if (!cs.ok || cs.count >= whole.count) continue;
-        ++tried;
-        if (ExprPtr r = smtProveEq(e, cand, c)) return r;
+    // Phase 1 — unconditional proof (the original semantics). Skipped
+    // for path-contaminated nodes (a descendant already folded under a
+    // path: the rebuilt node is not unconditionally equivalent to the
+    // original, so an unconditional proof of `cur == cand` would not
+    // license replacing the original) and for nodes already proven to
+    // fail unconditionally at an earlier program point.
+    if (!contaminated &&
+        c.uncondFail.find(e.get()) == c.uncondFail.end()) {
+        int tried = 0;
+        for (const ExprPtr& cand : cands) {
+            if (tried >= kSmtMaxCand || c.checksLeft <= 0) break;
+            const SmtStat cs = smtStatRec(cand, 0, c);
+            if (!cs.ok || cs.count >= whole.count) continue;
+            ++tried;
+            if (ExprPtr r = smtProveEq(e, cand, c)) return r;
+        }
+        // Deterministic failure (candidate set, stats, and solver are
+        // all stable): record it so other program points do not
+        // re-spend checks on the same unconditional proof.
+        c.uncondFail.insert(e.get());
     }
+
+    // Phase 2 — path-sensitive retry, mirroring foldOpaquePredicates:
+    // only under a nonempty dominating guard chain, only with at least
+    // two checks of headroom (one disequality check plus the
+    // vacuous-path satisfiability check). Both `e` and each candidate
+    // are rewritten into chain-entry register space — the per-statement
+    // blkEnv composed through the guard-chain env — so every solver
+    // leaf denotes one value on both sides of the proof. The asserted
+    // conditions are EXACTLY the guard polarities on the edges that
+    // reach this block; no other assumptions are invented.
+    if (c.ctxId == 0 || !c.pathScope || c.checksLeft < 2)
+        return nullptr;
+    SmtPathScope& ps = *c.pathScope;
+    if (ps.state == 0) smtInitPath(c, ps);
+    if (ps.state != 1 || !smtPathAssumes(c, ps)) return nullptr;
+
+    // Register env at THIS program point, in block-entry space, lifted
+    // to chain-entry space through the guard-chain composition —
+    // Attempt D's discipline. exprEnvFromStmts over the statement
+    // prefix gives exactly the env an incremental per-statement walk
+    // would, computed only on the (rare) path-retry path.
+    const auto& stmts = ps.block->stmts;
+    const size_t upto =
+        c.stmtPos < stmts.size() ? c.stmtPos : stmts.size();
+    std::vector<Stmt> pre(stmts.begin(), stmts.begin() +
+                                       static_cast<std::ptrdiff_t>(upto));
+    const auto envFull =
+        smtComposeEnv(exprEnvFromStmts(pre, *c.arch), ps.acc, *c.arch);
+    ExprPtr es = substRegEnvTainted(e, envFull, *c.arch);
+    if (!es) return nullptr;
+    const SmtStat ess = smtStatRec(es, 0, c);
+    if (!ess.ok || ess.count > kSmtMaxNodes) return nullptr;
+    Z3_ast a = smtBv(es, c);
+    if (!a) return nullptr;
+
+    // Path formulas are asserted once for the whole candidate scan.
+    // Each candidate costs one disequality check; a candidate whose
+    // disequality is UNSAT costs one more check() of the path itself
+    // (vacuous-path honesty, below).
+    c.smt->push();
+    for (Z3_ast f : ps.assumes) c.smt->assertFormula(f);
+    for (const ExprPtr& cand : cands) {
+        if (c.checksLeft < 2) break;
+        ExprPtr cs = substRegEnvTainted(cand, envFull, *c.arch);
+        if (!cs) continue;
+        const SmtStat cst = smtStatRec(cs, 0, c);
+        if (!cst.ok || cst.count >= ess.count) continue;
+        Z3_ast b = smtBv(cs, c);
+        if (!b) continue;
+        c.smt->push();
+        c.smt->assertFormula(c.smt->distinct(a, b));
+        --c.checksLeft;
+        const SmtSolver::Status r = c.smt->check();
+        c.smt->pop();
+        if (r != SmtSolver::Status::Unsat) continue;  // Sat/Unknown: honest
+        // path ∧ (es != cs) is UNSAT. Two readings remain: es == cs on
+        // every path-reaching execution (the fold we want), or the path
+        // itself is contradictory — a vacuous guard chain, under which
+        // EVERY disequality is vacuously UNSAT and the "proof" means
+        // nothing. One extra check() with only the path asserted
+        // separates them, exactly like switch.cpp Attempt D's pathSat
+        // gate and opaque_predicates' both-polarities check.
+        if (c.checksLeft <= 0) {
+            c.smt->pop();
+            return nullptr;
+        }
+        --c.checksLeft;
+        const SmtSolver::Status psat = c.smt->check();
+        c.smt->pop();
+        if (psat == SmtSolver::Status::Sat) {
+            // Non-vacuous path + equality on every path-reaching
+            // execution -> path-conditional fold. The IR node only
+            // evaluates when this block executes, so replacing `e`
+            // with `cand` is sound.
+            proofCtx = c.ctxId;
+            return cand;
+        }
+        // Unsat: the guard chain is contradictory — every candidate
+        // would "prove" vacuously, so the whole node stays untouched.
+        // Unknown: undecided — honest abort either way.
+        return nullptr;
+    }
+    c.smt->pop();
     return nullptr;
 }
 
@@ -1506,14 +1785,37 @@ ExprPtr smtTryFold(const ExprPtr& e, SmtFoldCtx& c) {
 // as mbaRewrite: children first (memoized), then one fold attempt per
 // node. A successful fold returns an already-final subexpression, so no
 // per-node fixpoint is needed; parents see the folded child when they
-// are visited.
-ExprPtr smtRewrite(const ExprPtr& e, SmtFoldCtx& c, int depth) {
+// are visited. `outCtx` reports the validity context of the returned
+// rewrite: 0 = equivalent to `e` for every input, otherwise the
+// program-point id whose path condition licensed the (possibly
+// path-conditional) result. The memo is keyed by that context so a
+// path-conditional rewrite is never reused where its path does not
+// hold.
+ExprPtr smtRewrite(const ExprPtr& e, SmtFoldCtx& c, int depth,
+                   uint64_t& outCtx) {
+    outCtx = 0;
     if (!e || depth > kSmtMaxDepth) return e;
-    if (const auto it = c.memo.find(e.get()); it != c.memo.end())
-        return it->second;
+    if (const auto it = c.memo.find({e.get(), uint64_t{0}});
+        it != c.memo.end()) {
+        return it->second;  // unconditional rewrite: valid everywhere
+    }
+    if (c.ctxId != 0) {
+        if (const auto it = c.memo.find({e.get(), c.ctxId});
+            it != c.memo.end()) {
+            outCtx = c.ctxId;
+            return it->second;
+        }
+    }
 
+    // Any child rewritten under a path condition contaminates this
+    // node: the rebuilt expression is only path-equivalent to the
+    // original, so unconditional proofs must not run on it.
+    uint64_t childCtx = 0;
     const auto child = [&](const ExprPtr& ch) {
-        return smtRewrite(ch, c, depth + 1);
+        uint64_t cc = 0;
+        ExprPtr r = smtRewrite(ch, c, depth + 1, cc);
+        if (cc != 0) childCtx = cc;
+        return r;
     };
     ExprPtr cur = e;
     ExprPtr l, r, se;
@@ -1568,9 +1870,17 @@ ExprPtr smtRewrite(const ExprPtr& e, SmtFoldCtx& c, int depth) {
         cur = Expr::intern(std::move(m));
     }
 
-    if (ExprPtr f = smtTryFold(cur, c)) cur = f;
+    uint64_t foldCtx = 0;
+    if (ExprPtr f = smtTryFold(cur, c, childCtx != 0, foldCtx)) {
+        cur = f;
+        outCtx = foldCtx;
+    } else {
+        // No fold here, but path-folded descendants still make the
+        // rebuilt node path-conditional.
+        outCtx = childCtx;
+    }
 
-    c.memo[e.get()] = cur;
+    c.memo[{e.get(), outCtx}] = cur;
     return cur;
 }
 
@@ -1584,9 +1894,28 @@ void solverDeobfuscateFunction(Function& fn, const ArchInfo& arch) {
     SmtFoldCtx c;
     c.arch = &arch;
     c.word = word;
-    const auto rw = [&](ExprPtr& e) { e = smtRewrite(e, c, 0); };
-    for (auto& block : fn.blocks) {
-        for (auto& s : block.stmts) {
+    // Block-start -> id map for collectGuardChainDeep's predecessor
+    // walk, built once per function (same convention as
+    // foldOpaquePredicates).
+    std::unordered_map<Addr, int> blockAt;
+    for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
+    c.blockAt = &blockAt;
+    std::vector<SmtPathScope> scopes(fn.blocks.size());
+    uint64_t posSeq = 0;
+    const auto rw = [&](ExprPtr& e) {
+        uint64_t oc = 0;
+        e = smtRewrite(e, c, 0, oc);
+    };
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+        auto& block = fn.blocks[bi];
+        SmtPathScope& ps = scopes[bi];
+        ps.fn = &fn;
+        ps.block = &block;
+        c.pathScope = &ps;
+        for (size_t si = 0; si < block.stmts.size(); ++si) {
+            c.ctxId = ++posSeq;
+            c.stmtPos = si;
+            auto& s = block.stmts[si];
             switch (s.kind) {
                 case StmtKind::Assign:
                     rw(s.value);
@@ -1604,6 +1933,8 @@ void solverDeobfuscateFunction(Function& fn, const ArchInfo& arch) {
                     break;
             }
         }
+        c.ctxId = ++posSeq;
+        c.stmtPos = block.stmts.size();  // terminator: post-block env
         Terminator& t = block.term;
         rw(t.cond);
         rw(t.targetExpr);

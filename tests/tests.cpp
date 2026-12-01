@@ -8577,6 +8577,205 @@ void testSolverDeobfuscate() {
     }
 }
 
+void testSolverDeobfuscatePath() {
+    // Path-sensitive retry in solverDeobfuscateFunction: an expression
+    // provably equal to a simpler candidate ONLY under the dominating
+    // guard chain folds; unconditional folds are unchanged;
+    // genuinely-conditional expressions survive; a contradictory guard
+    // chain (vacuous path) proves nothing; budget exhaustion leaves the
+    // expression untouched.
+    using namespace dc;
+    const auto rv = rv32Arch();
+    const auto a0 = [] { return Expr::makeReg(rv::A0); };
+    const auto a1 = [] { return Expr::makeReg(rv::A1); };
+    const auto a3 = [] { return Expr::makeReg(rv::A3); };
+    const auto isReg = [](const ExprPtr& e, uint32_t r) {
+        return e && e->kind == Expr::Kind::Reg && e->reg == r;
+    };
+
+    // (r ^ (r & 1)) + (r & 1) * a1  ==  r   iff  r & 1 == 0.
+    // Unconditionally Sat (r=3, a1=2 gives 4 != 3), so only the path
+    // retry under an "r is even" guard can prove it. 11 nodes, past the
+    // 8-node gate.
+    const auto evenFold = [&](const ExprPtr& r) {
+        const auto b = Expr::makeBin(BinOp::And, r, Expr::makeImm(1));
+        return Expr::makeBin(BinOp::Add,
+            Expr::makeBin(BinOp::Xor, r, b),
+            Expr::makeBin(BinOp::Mul, b, a1()));
+    };
+    const auto evenGuard = [&] {
+        return Expr::makeBin(BinOp::Eq,
+            Expr::makeBin(BinOp::And, a0(), Expr::makeImm(1)),
+            Expr::makeImm(0));
+    };
+
+    // CFG: G(0x1000) --guard--> D(0x2000) --return--> ; \--> E(0x3000)
+    // D's only predecessor is G's continue (target) edge, so
+    // collectGuardChainDeep yields [G] with continueOnTaken=true and
+    // the asserted path polarity is the guard condition itself.
+    // `stmts` are installed in D; `guarded`=false puts them in E
+    // instead (E is dominated by the NEGATED guard).
+    const auto makeFn = [&](ExprPtr guard, std::vector<Stmt> stmts,
+                            bool inDispatch = true) {
+        Function fn;
+        fn.name = "ps";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock g;
+        g.id = 0; g.start = 0x1000; g.end = 0x1004;
+        g.term.kind = TermKind::CondJump;
+        g.term.target = 0x2000;
+        g.term.fallthrough = 0x3000;
+        g.term.cond = std::move(guard);
+        g.succ = {1, 2};
+        BasicBlock d, e;
+        d.id = 1; d.start = 0x2000; d.end = 0x2008;
+        d.term.kind = TermKind::Return;
+        e.id = 2; e.start = 0x3000; e.end = 0x3008;
+        e.term.kind = TermKind::Return;
+        if (inDispatch) d.stmts = std::move(stmts);
+        else e.stmts = std::move(stmts);
+        fn.blocks = {g, d, e};
+        return fn;
+    };
+
+    // Path-only fold: the even-identity holds on every execution
+    // reaching D (guard proved a0 & 1 == 0) -> value becomes `a0`.
+    {
+        auto fn = makeFn(evenGuard(),
+                         {Stmt::makeAssign(rv::A2, evenFold(a0()))});
+        solverDeobfuscateFunction(fn, rv);
+        CHECK(isReg(fn.blocks[1].stmts[0].value, rv::A0));
+        // The guard's own condition is below the size gate: untouched.
+        CHECK(fn.blocks[0].term.kind == TermKind::CondJump);
+    }
+    // Register-environment composition: D first copies a0 into a3,
+    // then evaluates the same identity on a3. Without lifting a3's
+    // definition into chain-entry space the leaf would be an
+    // unconstrained variable and no proof could exist; with it the
+    // fold fires and the value becomes `a3` (which holds a0).
+    {
+        auto fn = makeFn(evenGuard(),
+            {Stmt::makeAssign(rv::A3, a0()),
+             Stmt::makeAssign(rv::A2, evenFold(a3()))});
+        solverDeobfuscateFunction(fn, rv);
+        CHECK(isReg(fn.blocks[1].stmts[1].value, rv::A3));
+    }
+    // Unconditional fold inside a guarded region is unchanged: the
+    // (x&y)|(~x&y) == y identity proves without any path assumption.
+    {
+        const auto x = a0();
+        const auto y = a1();
+        auto ident = Expr::makeBin(BinOp::Or,
+            Expr::makeBin(BinOp::And, x, y),
+            Expr::makeBin(BinOp::And,
+                Expr::makeUn(UnOp::BitNot, x), y));
+        auto fn = makeFn(evenGuard(),
+                         {Stmt::makeAssign(rv::A2, ident)});
+        solverDeobfuscateFunction(fn, rv);
+        CHECK(isReg(fn.blocks[1].stmts[0].value, rv::A1));
+    }
+    // Genuinely conditional under the path: guard `a0 >s 0` says
+    // nothing about bit 0, so the even-identity stays Sat on both
+    // polarities even with the path asserted -> survives untouched.
+    {
+        auto fn = makeFn(Expr::makeBin(BinOp::Gt, a0(), Expr::makeImm(0)),
+                         {Stmt::makeAssign(rv::A2, evenFold(a0()))});
+        const ExprPtr before = fn.blocks[1].stmts[0].value;
+        solverDeobfuscateFunction(fn, rv);
+        CHECK(sameExpr(fn.blocks[1].stmts[0].value, before));
+    }
+    // No dominating chain at all: the same expression in the else-arm
+    // block E is dominated only by the NEGATED guard (`a0 & 1 != 0`),
+    // which cannot prove the identity either -> survives.
+    {
+        auto fn = makeFn(evenGuard(),
+                         {Stmt::makeAssign(rv::A2, evenFold(a0()))},
+                         false);
+        const ExprPtr before = fn.blocks[2].stmts[0].value;
+        solverDeobfuscateFunction(fn, rv);
+        CHECK(sameExpr(fn.blocks[2].stmts[0].value, before));
+    }
+    // Vacuous path: G1 proves a0 >s 0 on the way down and G2 proves
+    // a0 <s 0 — the guard chain reaching D is contradictory, so every
+    // disequality is vacuously UNSAT. The pass must NOT fold: the
+    // path-satisfiability check rejects the proof.
+    {
+        Function fn;
+        fn.name = "vac";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock g1, g2, d, e;
+        g1.id = 0; g1.start = 0x1000; g1.end = 0x1004;
+        g1.term.kind = TermKind::CondJump;
+        g1.term.target = 0x2000;      // continue -> g2
+        g1.term.fallthrough = 0x9000; // shared default -> e
+        g1.term.cond = Expr::makeBin(BinOp::Gt, a0(), Expr::makeImm(0));
+        g1.succ = {1, 3};
+        g2.id = 1; g2.start = 0x2000; g2.end = 0x2004;
+        g2.term.kind = TermKind::CondJump;
+        g2.term.target = 0x3000;      // continue -> d
+        g2.term.fallthrough = 0x9000; // same default -> e
+        g2.term.cond = Expr::makeBin(BinOp::Lt, a0(), Expr::makeImm(0));
+        g2.succ = {2, 3};
+        d.id = 2; d.start = 0x3000; d.end = 0x3008;
+        d.stmts = {Stmt::makeAssign(rv::A2, evenFold(a0()))};
+        d.term.kind = TermKind::Return;
+        e.id = 3; e.start = 0x9000; e.end = 0x9004;
+        e.term.kind = TermKind::Return;
+        fn.blocks = {g1, g2, d, e};
+        const ExprPtr before = fn.blocks[2].stmts[0].value;
+        solverDeobfuscateFunction(fn, rv);
+        CHECK(sameExpr(fn.blocks[2].stmts[0].value, before));
+    }
+    // Budget: enough unconditional-failing expressions ahead of the
+    // dominated block to exhaust the 64-check budget; the path-foldable
+    // expression then cannot even start (checksLeft <= 0) and survives.
+    {
+        Function fn;
+        fn.name = "bud";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock head;
+        head.id = 0; head.start = 0x1000; head.end = 0x1008;
+        head.term.kind = TermKind::Return;
+        // Negative-control shapes (proven non-folding above): each
+        // burns its full candidate list against the solver. The leaf
+        // register varies per statement so the hash-consed expressions
+        // stay DISTINCT nodes — identical burners would share one
+        // memo/uncondFail entry and cost ~0 checks after the first.
+        const auto a2 = [] { return Expr::makeReg(rv::A2); };
+        for (int i = 0; i < 3; ++i) {
+            const auto v = Expr::makeReg(rv::S0 +
+                                       static_cast<uint32_t>(i));
+            head.stmts.push_back(Stmt::makeAssign(
+                rv::T0 + static_cast<uint32_t>(i),
+                Expr::makeBin(BinOp::Add,
+                    Expr::makeBin(BinOp::Mul, a0(), a1()),
+                    Expr::makeBin(BinOp::Add,
+                        Expr::makeBin(BinOp::Mul, v, a0()),
+                        Expr::makeBin(BinOp::And, a1(), v)))));
+        }
+        BasicBlock g, d, e;
+        g.id = 1; g.start = 0x2000; g.end = 0x2004;
+        g.term.kind = TermKind::CondJump;
+        g.term.target = 0x3000;
+        g.term.fallthrough = 0x4000;
+        g.term.cond = evenGuard();
+        g.succ = {2, 3};
+        d.id = 2; d.start = 0x3000; d.end = 0x3008;
+        d.stmts = {Stmt::makeAssign(rv::A2, evenFold(a0()))};
+        d.term.kind = TermKind::Return;
+        e.id = 3; e.start = 0x4000; e.end = 0x4004;
+        e.term.kind = TermKind::Return;
+        fn.blocks = {head, g, d, e};
+        solverDeobfuscateFunction(fn, rv);
+        // With the budget spent by the burners, D's expression is
+        // skipped entirely -> unchanged.
+        CHECK(sameExpr(fn.blocks[2].stmts[0].value, evenFold(a0())));
+    }
+}
+
 void testEntropy() {
     using namespace dc;
 
@@ -19249,6 +19448,7 @@ int main() {
     testUnflatten();
     testMbaSimplify();
     testSolverDeobfuscate();
+    testSolverDeobfuscatePath();
     testEntropy();
     testReturnValueFolding();
     testCrossBlockCse();
