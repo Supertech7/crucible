@@ -304,6 +304,21 @@ void foldRedundantMasks(Function& fn, const ArchInfo& arch = rv32Arch());
 // foldRedundantMasks' emit-prep sweep; safe to call standalone.
 void solverDeobfuscateFunction(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// Opaque predicate elimination (Z3-backed): folds a CondJump whose
+// condition SmtExprTranslator lowers AND the solver proves constant for
+// EVERY input — `cond != 0` UNSAT means always-false (fold to the
+// fallthrough edge), `!(cond != 0)` UNSAT means always-true (fold to the
+// taken edge). Only unconditional proofs are attempted: Reg/Ssa leaves
+// become fresh solver variables and no path condition is asserted, so a
+// proof holds for all inputs. Sat, Unknown (timeout), untranslatable
+// conditions (Load/FP/Opaque/Intrinsic/CSR), and oversized expressions
+// are all left untouched. Function-leaving edges fold to TailCall keeping
+// argCount (internal edges reset it), matching foldPathConditions; the
+// dead arm loses a predecessor for the structurer to skip. Runs once at
+// emission time, before the Emitter; per-function predicate and timeout
+// budgets bound solver cost.
+void foldOpaquePredicates(Function& fn, const ArchInfo& arch = rv32Arch());
+
 // Program-level constant folding: a `call f(consts)` consumed directly by
 // `return a0` becomes `return <value>` when f is a pure single-block leaf
 // present in `fns`. Runs after all selected functions are built and

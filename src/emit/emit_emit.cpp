@@ -4725,6 +4725,10 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     // transform: it only deletes or narrows And/ZeroExt/Extract nodes whose
     // range proof is exact, so it cannot disturb the CFG work above.
     foldRedundantMasks(fn, arch);
+    // Opaque-predicate elimination runs after every CFG transform so the
+    // solver sees the final condition expressions; folded CondJumps become
+    // unconditional edges the structurer then treats like any other.
+    foldOpaquePredicates(fn, arch);
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
                     sourceLocs, lineMarks, arch, comments, inlineMarks, rustFp,
@@ -5347,6 +5351,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         // Same final expression cleanup emitFunction runs — kept in
         // lockstep so bodies stay byte-identical.
         foldRedundantMasks(fn, arch);
+        // Same opaque-predicate fold emitFunction runs — kept in lockstep.
+        foldOpaquePredicates(fn, arch);
         emitters[i] = std::make_unique<Emitter>(
             fn, elf, structure, &fnCallReturns[fn.address],
             &fnCallParams[fn.address], typeOverrides, &scalarObjs,

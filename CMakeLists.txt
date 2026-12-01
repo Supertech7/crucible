@@ -39,6 +39,7 @@ add_library(dc
     src/passes/constseq.cpp
     src/passes/unflatten.cpp
     src/passes/mbam.cpp
+    src/passes/opaque_predicates.cpp
     src/emit.cpp
     src/emit/emit_types.cpp
     src/emit/emit_recover.cpp

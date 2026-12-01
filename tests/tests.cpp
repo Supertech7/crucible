@@ -957,6 +957,95 @@ void testFoldRedundantMasks() {
     }
 }
 
+void testFoldOpaquePredicates() {
+    // foldOpaquePredicates: Z3-proven constant CondJump conditions fold to
+    // unconditional edges; everything else survives.
+    // Three-block diamond: block0 CondJumps to block1 (taken, 0x2000) or
+    // block2 (fallthrough, 0x3000); both arms Return.
+    const auto makeFn = [](dc::ExprPtr cond) {
+        dc::Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock head;
+        head.id = 0;
+        head.start = 0x1000;
+        head.end = 0x1004;
+        head.term.kind = dc::TermKind::CondJump;
+        head.term.target = 0x2000;
+        head.term.fallthrough = 0x3000;
+        head.term.cond = std::move(cond);
+        head.succ = {1, 2};
+        dc::BasicBlock t, f;
+        t.id = 1; t.start = 0x2000; t.end = 0x2004;
+        t.term.kind = dc::TermKind::Return;
+        t.succ = {};
+        f.id = 2; f.start = 0x3000; f.end = 0x3004;
+        f.term.kind = dc::TermKind::Return;
+        f.succ = {};
+        fn.blocks = {head, t, f};
+        return fn;
+    };
+    const dc::ExprPtr x = dc::Expr::makeReg(dc::rv::A0);
+    const dc::ExprPtr y = dc::Expr::makeReg(dc::rv::A1);
+    // (x|y) - (x&y) == x^y is an exact BV identity (x|y = x^y + (x&y)).
+    const auto lhsId = [&]() {
+        return dc::Expr::makeBin(dc::BinOp::Sub,
+            dc::Expr::makeBin(dc::BinOp::Or, x, y),
+            dc::Expr::makeBin(dc::BinOp::And, x, y));
+    };
+    const auto rhsXor = [&]() {
+        return dc::Expr::makeBin(dc::BinOp::Xor, x, y);
+    };
+
+    // Always-true: Eq(identity, x^y) is 1 for every input -> taken edge.
+    {
+        auto fn = makeFn(dc::Expr::makeBin(dc::BinOp::Eq, lhsId(), rhsXor()));
+        dc::foldOpaquePredicates(fn);
+        CHECK(fn.blocks[0].term.kind == dc::TermKind::Jump);
+        CHECK(fn.blocks[0].term.target == 0x2000);
+        CHECK(!fn.blocks[0].term.cond);
+        CHECK(fn.blocks[0].succ == std::vector<int>{1});
+    }
+    // Always-false: Ne(same identity) is 0 for every input -> fallthrough.
+    {
+        auto fn = makeFn(dc::Expr::makeBin(dc::BinOp::Ne, lhsId(), rhsXor()));
+        dc::foldOpaquePredicates(fn);
+        CHECK(fn.blocks[0].term.kind == dc::TermKind::Jump);
+        CHECK(fn.blocks[0].term.target == 0x3000);
+        CHECK(!fn.blocks[0].term.cond);
+        CHECK(fn.blocks[0].succ == std::vector<int>{2});
+    }
+    // Non-constant: x != 5 has models on both sides -> survives.
+    {
+        auto fn = makeFn(dc::Expr::makeBin(dc::BinOp::Ne, x,
+                                         dc::Expr::makeImm(5)));
+        dc::foldOpaquePredicates(fn);
+        CHECK(fn.blocks[0].term.kind == dc::TermKind::CondJump);
+        CHECK(fn.blocks[0].term.cond != nullptr);
+    }
+    // Untranslatable: a Load inside the condition fails honestly -> survives.
+    {
+        auto ld = dc::Expr::makeLoad(x, 4, false);
+        auto fn = makeFn(dc::Expr::makeBin(dc::BinOp::Ne, ld,
+                                         dc::Expr::makeImm(0)));
+        dc::foldOpaquePredicates(fn);
+        CHECK(fn.blocks[0].term.kind == dc::TermKind::CondJump);
+        CHECK(fn.blocks[0].term.cond != nullptr);
+    }
+    // Constant-folded shapes the solver also proves: (x & 0) == 0 is
+    // always true even though it still contains a register leaf.
+    {
+        auto masked = dc::Expr::makeBin(dc::BinOp::And, x,
+                                      dc::Expr::makeImm(0));
+        auto fn = makeFn(dc::Expr::makeBin(dc::BinOp::Eq, masked,
+                                         dc::Expr::makeImm(0)));
+        dc::foldOpaquePredicates(fn);
+        CHECK(fn.blocks[0].term.kind == dc::TermKind::Jump);
+        CHECK(fn.blocks[0].term.target == 0x2000);
+    }
+}
+
 void testTailCallArgsKept() {
     // Argument setup for a tail call must survive dead-assignment elimination.
     dc::Function fn;
@@ -17738,6 +17827,7 @@ int main() {
     testMulHigh();
     testIdiomFolds();
     testFoldRedundantMasks();
+    testFoldOpaquePredicates();
     testTailCallArgsKept();
     testPrepareCallsTrimsArgs();
     testCallArgSetupSurvivesPropagation();
