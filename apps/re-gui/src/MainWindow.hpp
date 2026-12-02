@@ -147,6 +147,9 @@ private slots:
     // presence "cursor" field so peers see where this analyst is
     // looking inside the active function.
     void onDisasmCursorChanged(dc::Addr addr);
+    // Hex-dock cursor moved (HexView::addressChanged): refresh the
+    // collab presence "hex" field.
+    void onHexCursorChanged(dc::Addr addr);
     // DecompileView Ctrl+click: `addr` is the resolved function entry
     // candidate (normalized + validated here); `name` is the token
     // text that failed to resolve.
@@ -270,6 +273,7 @@ private:
     dc::Addr lastXrefAddr_ = 0;  // function the xrefs panel shows
     dc::Addr activeAddr_ = 0;    // function the async query slots reflect
     dc::Addr cursorAddr_ = 0;    // disasm row under the cursor (presence)
+    dc::Addr hexCursorAddr_ = 0; // hex-dock row under the cursor (presence)
     // Presence broadcast throttle state (see broadcastPresence).
     QString lastPresenceJson_;
     QElapsedTimer presenceClock_;

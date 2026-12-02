@@ -55,6 +55,12 @@ HexView::HexView(QWidget* parent) : QWidget(parent) {
                     emit addressActivated(
                         winStart_ + static_cast<dc::Addr>(row) * kRowBytes);
             });
+    // Cursor tracking for collab presence: same pattern as
+    // LinearDisasmView::addressChanged.
+    connect(table_, &QTableWidget::currentCellChanged, this,
+            [this](int, int, int, int) {
+                emit addressChanged(currentAddress());
+            });
     // Demand paging: whenever the visible window approaches either end
     // of the fetched buffer, pull the next aligned page.
     connect(table_->verticalScrollBar(), &QScrollBar::valueChanged, this,
@@ -308,6 +314,13 @@ void HexView::updateStatus() {
 
 // ---- rendering -------------------------------------------------------------
 
+dc::Addr HexView::currentAddress() const {
+    const int row = table_->currentRow();
+    if (bytes_.isEmpty() || row < 0 || row >= table_->rowCount())
+        return 0;
+    return winStart_ + static_cast<dc::Addr>(row) * kRowBytes;
+}
+
 void HexView::rebuild() {
     table_->setUpdatesEnabled(false);
     const int total = bytes_.size();
@@ -315,6 +328,9 @@ void HexView::rebuild() {
     table_->setRowCount(rows);
     for (int r = 0; r < rows; ++r) fillRow(r);
     table_->setUpdatesEnabled(true);
+    // Rebuilds shift winStart_ (page prepend/eviction) — re-emit so
+    // the address under an unchanged current cell stays accurate.
+    emit addressChanged(currentAddress());
 }
 
 void HexView::fillRow(int r) {

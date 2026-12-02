@@ -62,6 +62,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onDisasmCursorChanged);
     connect(hexView_, &HexView::addressActivated,
             this, &MainWindow::onFunctionActivated);
+    connect(hexView_, &HexView::addressChanged,
+            this, &MainWindow::onHexCursorChanged);
     connect(cfgView_, &CfgView::blockActivated,
             this, &MainWindow::onCfgBlockActivated);
     connect(controller_, &WorkspaceController::analysisFinished,
@@ -550,6 +552,11 @@ void MainWindow::onDisasmCursorChanged(dc::Addr addr) {
     broadcastPresence(/*immediate=*/false);
 }
 
+void MainWindow::onHexCursorChanged(dc::Addr addr) {
+    hexCursorAddr_ = addr;
+    broadcastPresence(/*immediate=*/false);
+}
+
 QString MainWindow::presenceJson() const {
     QJsonObject state;
     state[QStringLiteral("view")] = QStringLiteral("decompile");
@@ -574,6 +581,12 @@ QString MainWindow::presenceJson() const {
     if (cursorAddr_ != 0)
         state[QStringLiteral("cursor")] =
             QStringLiteral("0x%1").arg(cursorAddr_, 0, 16);
+    // "hex" = row under the cursor in the Hex dock (distinct key so it
+    // doesn't masquerade as the disassembly cursor). CollabDock
+    // renders it via its well-known key table.
+    if (hexCursorAddr_ != 0)
+        state[QStringLiteral("hex")] =
+            QStringLiteral("0x%1").arg(hexCursorAddr_, 0, 16);
     return QString::fromUtf8(
         QJsonDocument(state).toJson(QJsonDocument::Compact));
 }

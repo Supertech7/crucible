@@ -408,8 +408,8 @@ void CollabDock::onPeersChanged(
         QString text = p.author;
         if (!p.stateJson.isEmpty() && p.stateJson != QStringLiteral("{}")) {
             // Presence state is an opaque JSON object; surface the
-            // well-known keys (func/view/cursor/addr/selection) and
-            // fall back to truncated raw JSON for anything else.
+            // well-known keys (func/view/cursor/addr/selection/hex)
+            // and fall back to truncated raw JSON for anything else.
             QJsonParseError perr;
             const QJsonDocument doc = QJsonDocument::fromJson(
                 p.stateJson.toUtf8(), &perr);
@@ -418,7 +418,7 @@ void CollabDock::onPeersChanged(
                 const QJsonObject obj = doc.object();
                 for (const char* key :
                      {"func", "view", "cursor", "addr", "selection",
-                      "name"}) {
+                      "hex", "name"}) {
                     const QJsonValue v =
                         obj.value(QLatin1String(key));
                     if (v.isString() && !v.toString().isEmpty()) {

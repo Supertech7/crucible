@@ -38,9 +38,17 @@ public:
     void followAddress(dc::Addr addr);
     void clearView();
 
+    // Address of the row under the cursor (row start = first byte of
+    // the 16-byte row), 0 when the table has no current cell.
+    dc::Addr currentAddress() const;
+
 signals:
     // Double-click on a row: jump target is the row's first byte.
     void addressActivated(dc::Addr addr);
+    // Emitted when the current cell changes or the address mapping
+    // shifts (page prepend/eviction rebuilds) — lets presence report
+    // where the analyst is looking in the hex dump.
+    void addressChanged(dc::Addr addr);
 
 private:
     // What the single outstanding bytes request is for. Initial loads
