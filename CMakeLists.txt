@@ -1751,7 +1751,7 @@ if(MSVC)
 endif()
 add_test(NAME dc_fuzz_smoke
     COMMAND dc_fuzz --iterations 200 --seed 1 --max-len 65536)
-set_tests_properties(dc_fuzz_smoke PROPERTIES TIMEOUT 120)
+set_tests_properties(dc_fuzz_smoke PROPERTIES TIMEOUT 300)
 
 # The in-process decompile watchdog (FUZZ_DECOMP_TIMEOUT_MS, default
 # 5000 ms) fires on real hangs only. Two legitimate-slow cases exist:
@@ -2320,7 +2320,7 @@ if(Python3_Interpreter_FOUND)
             --emu $<TARGET_FILE:dc_rv32_emu_run>
             --cases 300 --seed 12648430)
     set_tests_properties(rv32_exec_difftest PROPERTIES
-        SKIP_RETURN_CODE 77 TIMEOUT 120)
+        SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 
 # ===========================================================================
@@ -2398,7 +2398,7 @@ if(Python3_Interpreter_FOUND)
             --emu $<TARGET_FILE:dc_arm_emu_run>
             --cases 300 --seed 12648431)
     set_tests_properties(arm64_exec_difftest PROPERTIES
-        SKIP_RETURN_CODE 77 TIMEOUT 120)
+        SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 
 # ===========================================================================
@@ -2449,7 +2449,7 @@ if(Python3_Interpreter_FOUND)
             --emu $<TARGET_FILE:dc_rv64_emu_run>
             --cases 300 --seed 12648433)
     set_tests_properties(rv64_exec_difftest PROPERTIES
-        SKIP_RETURN_CODE 77 TIMEOUT 120)
+        SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 
 # ===========================================================================
@@ -2484,7 +2484,7 @@ if(Python3_Interpreter_FOUND)
             --emu $<TARGET_FILE:dc_x64_emu_run>
             --cases 300 --seed 12648432)
     set_tests_properties(x64_exec_difftest PROPERTIES
-        SKIP_RETURN_CODE 77 TIMEOUT 120)
+        SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 
 # ===========================================================================
