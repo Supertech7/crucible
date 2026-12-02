@@ -4898,6 +4898,233 @@ void testOpinionCompilerLink() {
                                    "bigend") == nullptr);
 }
 
+// .opinion auto-discovery (v12): sleighLoaderKeysFromImage container
+// sniffing + matchSleighOpinionForLdefs directory scan feeding
+// selectSleighLanguageFull / findSleighLdefCompiler.
+void testOpinionLoaderKeys() {
+    using dc::sleigh::sleighLoaderKeysFromImage;
+    auto bytes = [](std::initializer_list<int> v) {
+        std::vector<uint8_t> b(v.begin(), v.end());
+        return b;
+    };
+    auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v,
+                    bool be) {
+        if (be) {
+            b[off] = uint8_t(v >> 8);
+            b[off + 1] = uint8_t(v);
+        } else {
+            b[off] = uint8_t(v);
+            b[off + 1] = uint8_t(v >> 8);
+        }
+    };
+    auto put32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v,
+                    bool be) {
+        for (int i = 0; i < 4; ++i) {
+            const int shift = be ? (24 - 8 * i) : (8 * i);
+            b[off + i] = uint8_t(v >> shift);
+        }
+    };
+
+    // ---- ELF64 little-endian: e_machine=62 (x86-64), e_flags=EF_ARM_
+    // style bit23 set -> secondary is a "0b"+32-char string.
+    {
+        std::vector<uint8_t> h(64, 0);
+        h[0] = 0x7f; h[1] = 'E'; h[2] = 'L'; h[3] = 'F';
+        h[4] = 2; h[5] = 1;                    // ELFCLASS64, little
+        put16(h, 18, 62, false);              // e_machine EM_X86_64
+        put32(h, 48, 0x00800000, false);      // e_flags (bit23)
+        auto k = sleighLoaderKeysFromImage(h);
+        CHECK(k.ok);
+        CHECK(k.loader == "Executable and Linking Format (ELF)");
+        CHECK(k.primary == "62");
+        CHECK(k.secondary.size() == 34);
+        CHECK(k.secondary.compare(0, 2, "0b") == 0);
+        // bit23 -> bit-string index 8 -> byte offset 2+8.
+        CHECK(k.secondary[10] == '1');
+        CHECK(k.secondary[11] == '0');
+    }
+    // ---- ELF32 big-endian: e_machine=40 (ARM), e_flags bit23.
+    {
+        std::vector<uint8_t> h(52, 0);
+        h[0] = 0x7f; h[1] = 'E'; h[2] = 'L'; h[3] = 'F';
+        h[4] = 1; h[5] = 2;                    // ELFCLASS32, big
+        put16(h, 18, 40, true);               // e_machine EM_ARM
+        put32(h, 36, 0x00800000, true);       // e_flags @36 (ELF32)
+        auto k = sleighLoaderKeysFromImage(h);
+        CHECK(k.ok);
+        CHECK(k.primary == "40");
+        CHECK(k.secondary[10] == '1');
+    }
+    // ---- PE32+: MZ -> e_lfanew -> PE\0\0, machine 0x8664.
+    {
+        std::vector<uint8_t> h(0x100, 0);
+        h[0] = 'M'; h[1] = 'Z';
+        put32(h, 0x3c, 0x80, false);          // e_lfanew
+        h[0x80] = 'P'; h[0x81] = 'E';
+        put16(h, 0x84, 0x8664, false);        // COFF machine AMD64
+        auto k = sleighLoaderKeysFromImage(h);
+        CHECK(k.ok);
+        CHECK(k.loader == "Portable Executable (PE)");
+        CHECK(k.primary == "34404");          // 0x8664 decimal
+        CHECK(k.secondary.empty());
+    }
+    // ---- Mach-O 64 thin, little-endian: cputype 0x01000007.
+    {
+        std::vector<uint8_t> h(16, 0);
+        h[0] = 0xcf; h[1] = 0xfa; h[2] = 0xed; h[3] = 0xfe;
+        put32(h, 4, 0x01000007, false);       // CPU_TYPE_X86_64
+        auto k = sleighLoaderKeysFromImage(h);
+        CHECK(k.ok);
+        CHECK(k.loader == "Mac OS X Mach-O");
+        CHECK(k.primary == "16777223");
+        CHECK(k.secondary.empty());
+    }
+    // ---- Mach-O fat: two slices, i386 first then arm64 — the
+    // ranking must pick arm64 (rank 0) regardless of order.
+    {
+        std::vector<uint8_t> h(0x220, 0);
+        h[0] = 0xca; h[1] = 0xfe; h[2] = 0xba; h[3] = 0xbe;  // FAT_MAGIC
+        put32(h, 4, 2, true);                 // nfat_arch (BE)
+        // arch[0]: i386 @ offset 0x100
+        put32(h, 8, 7, true);
+        put32(h, 16, 0x100, true);
+        // arch[1]: arm64 @ offset 0x200
+        put32(h, 28, 16777228, true);
+        put32(h, 36, 0x200, true);
+        // slice headers: LE Mach-O magics + cputypes.
+        h[0x100] = 0xce; h[0x101] = 0xfa; h[0x102] = 0xed; h[0x103] = 0xfe;
+        put32(h, 0x104, 7, false);
+        h[0x200] = 0xcf; h[0x201] = 0xfa; h[0x202] = 0xed; h[0x203] = 0xfe;
+        put32(h, 0x204, 16777228, false);
+        auto k = sleighLoaderKeysFromImage(h);
+        CHECK(k.ok);
+        CHECK(k.loader == "Mac OS X Mach-O");
+        CHECK(k.primary == "16777228");       // arm64 slice won
+    }
+    // ---- Non-containers / truncated -> ok=false.
+    CHECK(!sleighLoaderKeysFromImage(bytes({1, 2, 3, 4})).ok);
+    CHECK(!sleighLoaderKeysFromImage(bytes({'M', 'Z'})).ok);
+    CHECK(!sleighLoaderKeysFromImage({}).ok);
+    // MZ with e_lfanew pointing at non-PE -> ok=false.
+    {
+        std::vector<uint8_t> h(0x100, 0);
+        h[0] = 'M'; h[1] = 'Z';
+        put32(h, 0x3c, 0x80, false);
+        CHECK(!sleighLoaderKeysFromImage(h).ok);
+    }
+}
+
+// matchSleighOpinionForLdefs: *.opinion files beside the .ldefs drive
+// language + compiler selection; absent/mismatched opinions are a
+// no-op.
+void testOpinionForLdefs() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() /
+                   ("dc_sleigh_opin_" + std::to_string(
+                       static_cast<unsigned long long>(
+                           std::chrono::steady_clock::now()
+                               .time_since_epoch().count())));
+    fs::create_directories(dir);
+    auto ldr = dc::sleigh::parseSleighLdefs(kTestLdefs,
+                                            dir.generic_string());
+    CHECK(ldr.ok);
+    if (!ldr.ok) {
+        fs::remove_all(dir);
+        return;
+    }
+    const auto& ldefs = ldr.value;
+    CHECK(ldefs.languages.size() == 2);
+
+    const std::string elf = "Executable and Linking Format (ELF)";
+    const std::string eflags = "0b" + std::string(32, '0');
+
+    // No .opinion files -> no match (the pre-opinion selection).
+    {
+        auto c = dc::sleigh::matchSleighOpinionForLdefs(
+            ldefs, dir.generic_string(), elf, "40", eflags);
+        CHECK(!c.matched);
+        CHECK(c.language == nullptr);
+    }
+
+    // An opinion selecting the BIG-ENDIAN variant + a compiler id that
+    // exists only on that language. A malformed opinion sorting FIRST
+    // must be skipped, not fatal.
+    {
+        std::ofstream bad(dir / "a_bad.opinion");
+        bad << "this is not xml";
+        bad.close();
+        std::ofstream f(dir / "cpu.opinion");
+        f << R"XML(<?xml version="1.0"?>
+<opinions>
+  <constraint loader="Executable and Linking Format (ELF)"
+              compilerSpecID="gcc">
+    <constraint primary="40" processor="TestCPU" endian="big"
+               size="32" variant="bigend"/>
+    <!-- rule for a processor this .ldefs does not define: skipped -->
+    <constraint primary="99" processor="NoSuchCPU" endian="little"
+               size="32"/>
+  </constraint>
+</opinions>
+)XML";
+        f.close();
+        auto c = dc::sleigh::matchSleighOpinionForLdefs(
+            ldefs, dir.generic_string(), elf, "40", eflags);
+        CHECK(c.matched);
+        CHECK(c.language == &ldefs.languages[1]);
+        CHECK(c.language->variant == "bigend");
+        // compilerSpecID "gcc" names no <compiler> of the big-endian
+        // language -> matched but compiler stays null (caller keeps
+        // its default compiler choice).
+        CHECK(c.compiler == nullptr);
+        CHECK(c.rule.processor == "TestCPU");
+        CHECK(c.opinionPath.find("cpu.opinion") != std::string::npos);
+    }
+
+    // Same opinion but a resolvable compilerSpecID -> the compiler's
+    // .cspec path is the selection output.
+    {
+        std::ofstream f(dir / "cpu.opinion");
+        f << R"XML(<opinions>
+  <constraint loader="Executable and Linking Format (ELF)"
+              compilerSpecID="default">
+    <constraint primary="40" processor="TestCPU" endian="big"
+               size="32" variant="bigend"/>
+  </constraint>
+</opinions>
+)XML";
+        f.close();
+        auto c = dc::sleigh::matchSleighOpinionForLdefs(
+            ldefs, dir.generic_string(), elf, "40", eflags);
+        CHECK(c.matched);
+        CHECK(c.compiler != nullptr);
+        if (c.compiler)
+            CHECK(c.compiler->spec ==
+                  (dir / "testcpu_be.cspec").generic_string());
+    }
+
+    // Loader mismatch -> no match even though primary/processor fit.
+    {
+        auto c = dc::sleigh::matchSleighOpinionForLdefs(
+            ldefs, dir.generic_string(),
+            "Portable Executable (PE)", "40", "");
+        CHECK(!c.matched);
+    }
+    // Primary mismatch -> no match.
+    {
+        auto c = dc::sleigh::matchSleighOpinionForLdefs(
+            ldefs, dir.generic_string(), elf, "62", eflags);
+        CHECK(!c.matched);
+    }
+    // Only the malformed opinion remains -> still no match.
+    {
+        fs::remove(dir / "cpu.opinion");
+        auto c = dc::sleigh::matchSleighOpinionForLdefs(
+            ldefs, dir.generic_string(), elf, "40", eflags);
+        CHECK(!c.matched);
+    }
+    fs::remove_all(dir);
+}
+
 // .pspec application (v9): the parsed program model reaches the
 // .sla decode/lift path via SlaDecodedSpec::pspec — register renames
 // change regName()/ArchInfo output, <programcounter> flags p-code
@@ -5376,6 +5603,8 @@ int main() {
     testOpinionRejections();
     testOpinionMatch();
     testOpinionCompilerLink();
+    testOpinionLoaderKeys();
+    testOpinionForLdefs();
     testSlaPspecApplied();
     testPspecAddressParse();
     testSlaPspecView();

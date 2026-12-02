@@ -70,6 +70,26 @@ namespace dc {
 namespace clidetail {
 namespace {
 
+// First `maxBytes` of a file (less at EOF, empty on open failure) —
+// feeds dc::sleigh::sleighLoaderKeysFromImage for .opinion matching.
+// 1 MiB covers every realistic e_lfanew / fat-slice offset; a larger
+// offset just yields ok=false and the deterministic selection runs.
+std::vector<uint8_t> readImageHead(const std::string& path,
+                                   size_t maxBytes = size_t{1} << 20) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return {};
+    std::streamoff sz = f.tellg();
+    if (sz < 0) return {};
+    size_t n = static_cast<size_t>(sz);
+    if (n > maxBytes) n = maxBytes;
+    std::vector<uint8_t> buf(n);
+    f.seekg(0);
+    if (n)
+        f.read(reinterpret_cast<char*>(buf.data()),
+               static_cast<std::streamsize>(n));
+    return buf;
+}
+
 // ---------------------------------------------------------------------------
 // --image entry: reject ELF32-only flags before doing any work.
 // ---------------------------------------------------------------------------
@@ -933,8 +953,34 @@ int runImagePipeline(const CliOptions& opt,
                 // convention as selectSleighLanguage(""). When a .pspec
                 // was given (and no variant), prefer the language whose
                 // processorspec resolves to that file.
+                //
+                // .opinion auto-discovery: with no explicit variant,
+                // sniff the input container's loader keys (ELF e_machine/
+                // e_flags, PE machine, Mach-O cputype) and scan the
+                // .ldefs directory for *.opinion files. A match refines
+                // BOTH the language (full processor:endian:size:variant
+                // tuple) and — via compilerSpecID below — the compiler
+                // spec. It outranks the .pspec processorspec heuristic
+                // because it is keyed on the actual input binary; with
+                // no opinion files, no match, or an unrecognized
+                // container (--raw/firmware) the selection below is
+                // byte-identical to the pre-opinion path.
                 const dc::sleigh::SleighLdefLanguage* lang = nullptr;
-                if (havePspec && opt.sleighVariant.empty()) {
+                dc::sleigh::SleighOpinionChoice opinion;
+                if (opt.sleighVariant.empty() && !opt.rawBase) {
+                    const auto head = readImageHead(opt.path);
+                    const auto keys =
+                        dc::sleigh::sleighLoaderKeysFromImage(
+                            std::span<const uint8_t>(head.data(),
+                                                     head.size()));
+                    if (keys.ok)
+                        opinion = dc::sleigh::matchSleighOpinionForLdefs(
+                            *lr, lr->dir, keys.loader, keys.primary,
+                            keys.secondary);
+                }
+                if (opinion.matched) {
+                    lang = opinion.language;
+                } else if (havePspec && opt.sleighVariant.empty()) {
                     for (const auto& l : lr->languages) {
                         if (l.processorspec == sp ||
                             fs::path(l.processorspec).filename() ==
@@ -979,8 +1025,26 @@ int runImagePipeline(const CliOptions& opt,
                     havePspec = true;
                     pspecPathUsed = lang->processorspec;
                 }
-                if (sleighCspecPath.empty() && !lang->compilers.empty())
-                    sleighCspecPath = lang->compilers.front().spec;
+                // Compiler spec: an opinion compilerSpecID resolves to
+                // a <compiler id> of the selected language and wins;
+                // otherwise the first <compiler> stays the default
+                // (unchanged pre-opinion behavior).
+                if (sleighCspecPath.empty()) {
+                    if (opinion.matched && opinion.compiler)
+                        sleighCspecPath = opinion.compiler->spec;
+                    else if (!lang->compilers.empty())
+                        sleighCspecPath = lang->compilers.front().spec;
+                }
+                if (opinion.matched) {
+                    std::cerr << "sleigh-opinion: " << opinion.opinionPath
+                              << ": loader '" << opinion.rule.loader
+                              << "' primary '" << opinion.rule.primary
+                              << "' -> " << lang->id;
+                    if (opinion.compiler)
+                        std::cerr << " compiler '"
+                                  << opinion.compiler->id << "'";
+                    std::cerr << "\n";
+                }
                 std::cerr << "sleigh-ldefs: " << ldefsPath << ": language '"
                           << lang->id << "' (" << lang->description << ")"
                           << " -> " << sleighSpecPath;

@@ -4710,6 +4710,215 @@ const SleighOpinionRule* matchSleighOpinion(
 }
 
 // ---------------------------------------------------------------------------
+// .opinion auto-discovery (v12): loader-key sniffing + directory scan.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool keysHave(std::span<const uint8_t> b, size_t off, size_t n) {
+    return off <= b.size() && n <= b.size() - off;
+}
+
+uint16_t keysRu16(std::span<const uint8_t> b, size_t off, bool be) {
+    if (be) return uint16_t(uint16_t(b[off]) << 8 | b[off + 1]);
+    return uint16_t(b[off]) | uint16_t(uint16_t(b[off + 1]) << 8);
+}
+
+uint32_t keysRu32(std::span<const uint8_t> b, size_t off, bool be) {
+    if (be)
+        return uint32_t(b[off]) << 24 | uint32_t(b[off + 1]) << 16 |
+               uint32_t(b[off + 2]) << 8 | uint32_t(b[off + 3]);
+    return uint32_t(b[off]) | uint32_t(b[off + 1]) << 8 |
+           uint32_t(b[off + 2]) << 16 | uint32_t(b[off + 3]) << 24;
+}
+
+uint64_t keysRu64(std::span<const uint8_t> b, size_t off, bool be) {
+    return uint64_t(keysRu32(b, off, be)) << 32 |
+           uint64_t(keysRu32(b, off + 4, be));
+}
+
+// e_flags as the "0b"-prefixed 32-bit string .opinion bit-pattern
+// secondaries expect (MSB first — the ARM/MIPS e_flags patterns place
+// e.g. EF_ARM_BE8=bit23 at index 8).
+std::string keysFlagsBits(uint32_t flags) {
+    std::string s = "0b";
+    s.reserve(34);
+    for (int i = 31; i >= 0; --i) s += (flags >> i) & 1 ? '1' : '0';
+    return s;
+}
+
+// Mach-O magics seen through either endianness: MH_MAGIC/_64 and their
+// CIGAM swaps all reduce to these four values.
+bool isMachOMagic(uint32_t v) {
+    return v == 0xfeedface || v == 0xfeedfacf;
+}
+
+// cputype preference for fat slices, mirroring BinaryImage::loadMachO's
+// ranking (arm64 > x86_64 > arm64e/arm64_32 > i386 > first). arm64e
+// shares CPU_TYPE_ARM64's cputype (its subtype differs), so it cannot
+// be ranked separately here.
+int machoSliceRank(uint32_t cputype) {
+    switch (cputype) {
+        case 16777228:  // CPU_TYPE_ARM64
+            return 0;
+        case 16777223:  // CPU_TYPE_X86_64
+            return 1;
+        case 33554444:  // CPU_TYPE_ARM64_32
+            return 2;
+        case 7:         // CPU_TYPE_I386
+            return 3;
+        default:
+            return 4;
+    }
+}
+
+}  // namespace
+
+SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head) {
+    SleighLoaderKeys k;
+    if (head.size() < 4) return k;
+
+    // ---- ELF: 0x7f 'E' 'L' 'F', class @4, data @5, e_machine @18,
+    // e_flags @36 (ELF32) / @48 (ELF64).
+    if (head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' &&
+        head[3] == 'F') {
+        const unsigned cls = head[4];
+        const unsigned enc = head[5];
+        const size_t need = cls == 1 ? 40 : (cls == 2 ? 52 : 0);
+        if ((cls == 1 || cls == 2) && (enc == 1 || enc == 2) &&
+            keysHave(head, 0, need)) {
+            const bool be = enc == 2;
+            const uint16_t mach = keysRu16(head, 18, be);
+            const size_t foff = cls == 1 ? 36 : 48;
+            const uint32_t flags = keysRu32(head, foff, be);
+            k.ok = true;
+            k.loader = "Executable and Linking Format (ELF)";
+            k.primary = std::to_string(mach);
+            k.secondary = keysFlagsBits(flags);
+        }
+        return k;   // ELF magic claimed the file; malformed -> no keys
+    }
+
+    // ---- PE/PE+: 'MZ', e_lfanew @0x3c, "PE\0\0" + COFF machine.
+    if (head[0] == 'M' && head[1] == 'Z' && keysHave(head, 0, 0x40)) {
+        const uint32_t pe = keysRu32(head, 0x3c, false);
+        if (keysHave(head, pe, 24) && head[pe] == 'P' &&
+            head[pe + 1] == 'E' && head[pe + 2] == 0 && head[pe + 3] == 0) {
+            k.ok = true;
+            k.loader = "Portable Executable (PE)";
+            k.primary = std::to_string(keysRu16(head, pe + 4, false));
+        }
+        return k;
+    }
+
+    // ---- Mach-O thin: magic @0, cputype @4 (header endianness).
+    {
+        const uint32_t wle = keysRu32(head, 0, false);
+        const uint32_t wbe = keysRu32(head, 0, true);
+        const bool thinLE = isMachOMagic(wle);
+        const bool thinBE = !thinLE && isMachOMagic(wbe);
+        if (thinLE || thinBE) {
+            if (keysHave(head, 0, 12)) {
+                k.ok = true;
+                k.loader = "Mac OS X Mach-O";
+                k.primary =
+                    std::to_string(keysRu32(head, 4, thinBE));
+            }
+            return k;
+        }
+
+        // ---- Mach-O fat/universal: FAT_MAGIC(_64) big-endian on disk,
+        // FAT_CIGAM(_64) little-endian. nfat_arch @4; fat_arch entries
+        // @8, 20 bytes (32 for _64 with u64 offset + reserved).
+        bool fat = false, fatBE = false, fat64 = false;
+        if (wbe == 0xcafebabe || wbe == 0xcafebabf) {
+            fat = true; fatBE = true; fat64 = wbe == 0xcafebabf;
+        } else if (wle == 0xcafebabe || wle == 0xcafebabf) {
+            fat = true; fatBE = false; fat64 = wle == 0xcafebabf;
+        }
+        if (fat && keysHave(head, 0, 8)) {
+            const uint32_t nfat = keysRu32(head, 4, fatBE);
+            const size_t esz = fat64 ? 32 : 20;
+            // Bound the scan: nfat is attacker-controlled; entries must
+            // fit inside `head` anyway.
+            const uint32_t count =
+                nfat < (head.size() - 8) / esz
+                    ? nfat
+                    : static_cast<uint32_t>((head.size() - 8) / esz);
+            int bestRank = 5;
+            uint64_t bestOff = 0;
+            bool found = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                const size_t e = 8 + size_t(i) * esz;
+                if (!keysHave(head, e, esz)) break;
+                const uint32_t cpu = keysRu32(head, e, fatBE);
+                const uint64_t off =
+                    fat64 ? keysRu64(head, e + 8, fatBE)
+                          : keysRu32(head, e + 8, fatBE);
+                const int rank = machoSliceRank(cpu);
+                if (!found || rank < bestRank) {
+                    found = true;
+                    bestRank = rank;
+                    bestOff = off;
+                }
+            }
+            // The slice's own Mach-O header supplies the cputype Ghidra
+            // reports; re-derive its endianness from its magic.
+            if (found && keysHave(head, bestOff, 12)) {
+                const uint32_t mle = keysRu32(head, bestOff, false);
+                const uint32_t mbe = keysRu32(head, bestOff, true);
+                const bool sle = isMachOMagic(mle);
+                const bool sbe = !sle && isMachOMagic(mbe);
+                if (sle || sbe) {
+                    k.ok = true;
+                    k.loader = "Mac OS X Mach-O";
+                    k.primary = std::to_string(
+                        keysRu32(head, bestOff + 4, sbe));
+                }
+            }
+        }
+        return k;
+    }
+}
+
+SleighOpinionChoice matchSleighOpinionForLdefs(
+    const SleighLdef& ldefs, const std::string& dir,
+    std::string_view loader, std::string_view primary,
+    std::string_view secondary) {
+    SleighOpinionChoice out;
+    if (dir.empty() || loader.empty()) return out;
+    std::vector<fs::path> files;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; it != end && !ec;
+         it.increment(ec)) {
+        std::error_code ec2;
+        if (it->is_regular_file(ec2) &&
+            it->path().extension() == ".opinion")
+            files.push_back(it->path());
+    }
+    std::sort(files.begin(), files.end());
+    for (const auto& p : files) {
+        auto pr = parseSleighOpinionFile(p.generic_string());
+        if (!pr) continue;   // unparseable opinions never block others
+        const SleighOpinionRule* r =
+            matchSleighOpinion(pr.value, loader, primary, secondary);
+        if (!r || r->processor.empty()) continue;
+        const SleighLdefLanguage* lang = selectSleighLanguageFull(
+            ldefs, r->processor, r->endian, r->size, r->variant);
+        if (!lang) continue;   // opinion for a different spec set
+        out.matched = true;
+        out.rule = *r;
+        out.language = lang;
+        out.opinionPath = p.generic_string();
+        if (!r->compilerSpecID.empty())
+            out.compiler =
+                findSleighLdefCompiler(*lang, r->compilerSpecID);
+        return out;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // SleighSpec methods
 // ---------------------------------------------------------------------------
 

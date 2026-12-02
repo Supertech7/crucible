@@ -1343,6 +1343,72 @@ const SleighOpinionRule* matchSleighOpinion(
 const SleighLdefCompiler* findSleighLdefCompiler(
     const SleighLdefLanguage& lang, std::string_view id);
 
+// Loader keys sniffed from an image's container header — the inputs
+// .opinion matching needs, in the same form Ghidra's loaders supply
+// them: `loader` is the loader display name (exact match against
+// SleighOpinionRule::loader), `primary`/`secondary` the loader key
+// values. ok=false means "not a recognized container" (raw/firmware/
+// text formats, truncated headers) — callers then skip opinion
+// matching entirely.
+struct SleighLoaderKeys {
+    bool ok = false;
+    std::string loader;
+    std::string primary;
+    std::string secondary;
+};
+
+// Sniff the leading bytes of an image for ELF / PE / Mach-O loader
+// keys. `head` must cover the fixed header: >= 64 bytes for thin
+// ELF/Mach-O, and for PE / Mach-O fat enough to reach e_lfanew+24 /
+// the chosen slice header (callers pass the first MiB or more).
+//
+//   ELF (32/64, either byte order): loader
+//     "Executable and Linking Format (ELF)", primary = e_machine in
+//     decimal, secondary = e_flags as a "0b"-prefixed 32-bit string —
+//     the form .opinion bit-pattern secondaries (ARM/MIPS e_flags)
+//     expect; it still parses as a plain integer for numeric rules.
+//   PE/PE+ (MZ -> PE\0\0): loader "Portable Executable (PE)", primary
+//     = COFF machine type in decimal (0x8664 -> "34404"). secondary is
+//     empty: Ghidra derives it from linker/compiler heuristics (rich
+//     header, section names) that are out of scope, so only
+//     secondary-unconstrained rules can match.
+//   Mach-O (thin, either byte order; fat picks the best slice by the
+//     same preference order as BinaryImage::loadMachO — arm64 >
+//     x86_64 > arm64_32 > i386 > first): loader "Mac OS X Mach-O",
+//     primary = cputype in decimal, secondary empty. CPU_TYPE_ARM
+//     subtype versions (the "12.x" opinion keys) are not reproduced —
+//     ARM Mach-O inputs simply won't match an opinion rule.
+//   Anything else -> ok=false.
+SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head);
+
+// .opinion auto-discovery result: `rule` is a COPY (it does not alias
+// any parsed file); `language`/`compiler` point into `ldefs` and stay
+// valid for its lifetime. `compiler` is nullptr when the matched rule
+// carries no compilerSpecID or names no <compiler id> of the selected
+// language — the caller then keeps its default compiler choice.
+struct SleighOpinionChoice {
+    bool matched = false;
+    SleighOpinionRule rule{};
+    const SleighLdefLanguage* language = nullptr;
+    const SleighLdefCompiler* compiler = nullptr;
+    std::string opinionPath;   // the .opinion file the rule came from
+};
+
+// Scans `dir` — the directory holding the .ldefs (Ghidra keeps
+// opinions beside it, e.g. "x86.opinion" next to "x86.ldefs") — for
+// "*.opinion" files in sorted order, parses each, and returns the
+// first rule matching (loader, primary[, secondary]) via
+// matchSleighOpinion whose output tuple resolves to a <language> of
+// `ldefs` via selectSleighLanguageFull. Files that fail to parse and
+// rules whose tuple names no language in this .ldefs (or carries an
+// empty processor) are skipped. matched=false means "no opinion
+// influence": the caller's selection must then be byte-identical to
+// the pre-opinion behavior.
+SleighOpinionChoice matchSleighOpinionForLdefs(
+    const SleighLdef& ldefs, const std::string& dir,
+    std::string_view loader, std::string_view primary,
+    std::string_view secondary = {});
+
 // Marker syscall number emitted by liftDecoded() until the p-code
 // translator lands (same convention as dc_x86's kUnsupportedSyscall).
 constexpr uint32_t kSleighUnsupportedSyscall = 0xffff;
