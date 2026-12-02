@@ -9,6 +9,7 @@
 
 #include "WorkspaceController.hpp"
 
+#include <QElapsedTimer>
 #include <QMainWindow>
 #include <QList>
 #include <QVector>
@@ -142,6 +143,10 @@ private slots:
     void onFunctionActivated(dc::Addr addr);
     void onStringActivated(dc::Addr addr);
     void onXrefActivated(dc::Addr addr);
+    // Disassembly cursor moved (addressChanged): refresh the collab
+    // presence "cursor" field so peers see where this analyst is
+    // looking inside the active function.
+    void onDisasmCursorChanged(dc::Addr addr);
     // DecompileView Ctrl+click: `addr` is the resolved function entry
     // candidate (normalized + validated here); `name` is the token
     // text that failed to resolve.
@@ -226,6 +231,15 @@ private:
     void buildUi();
     void populateFunctionList();
     void refreshXrefs(dc::Addr addr);
+    // Collab presence (proto >= 1, opaque JSON state): the JSON object
+    // advertised to peers — view/func/addr for the active function plus
+    // "cursor" for the disassembly row under the cursor when known.
+    QString presenceJson() const;
+    // Fire-and-forget presence broadcast through CollabDock. Dedupes
+    // identical payloads; non-immediate calls are coalesced to at most
+    // one frame per 500 ms (cursor moves fire per-row). `immediate`
+    // (function activation) bypasses the rate limit but not dedupe.
+    void broadcastPresence(bool immediate);
     // Shared tail of the metadata-apply paths (batch button + per-row
     // context menu): runs WorkspaceController::applyMetaRenames and
     // refreshes the docks/views a rename invalidates.
@@ -255,6 +269,11 @@ private:
     QString findingsDbPath_;  // .reproj the Findings dock shows
     dc::Addr lastXrefAddr_ = 0;  // function the xrefs panel shows
     dc::Addr activeAddr_ = 0;    // function the async query slots reflect
+    dc::Addr cursorAddr_ = 0;    // disasm row under the cursor (presence)
+    // Presence broadcast throttle state (see broadcastPresence).
+    QString lastPresenceJson_;
+    QElapsedTimer presenceClock_;
+    bool presenceTrailing_ = false;
 
     // Decompile-menu checkable actions (see buildUi). Object names:
     // decompOpt<Structure|ResolveIndirect|FoldConstData|RecoverFrame>.

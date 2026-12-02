@@ -148,8 +148,11 @@ public slots:
     // Broadcast an ephemeral presence update to the other connected
     // clients (server mode only — CollabClient::sendPresenceJson).
     // `stateJson` must be a JSON object, e.g.
-    // {"view":"decompile","func":"main","addr":"0x401000"}.
-    // Fire-and-forget; failures surface via sessionNote.
+    // {"view":"decompile","func":"main","addr":"0x401000",
+    //  "cursor":"0x401020"}. Presence is automatic and frequent
+    // (activations + cursor moves), so a missing/disconnected session
+    // drops the frame silently; real send failures still emit
+    // sessionNote. Fire-and-forget otherwise.
     void sendPresence(const QString& stateJson);
 
 signals:

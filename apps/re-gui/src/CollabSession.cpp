@@ -480,12 +480,11 @@ void CollabSession::resolveConflict(quint64 loserSeq, int action) {
 }
 
 void CollabSession::sendPresence(const QString& stateJson) {
-    if (!client_) {
-        emit sessionNote(QStringLiteral(
-            "presence requires a server session (file mode has no "
-            "peers)"));
-        return;
-    }
+    // Presence is automatic, high-frequency telemetry (per function
+    // activation + cursor moves) — silently drop when there is no
+    // server session rather than spamming sessionNote per frame.
+    // Genuine send failures still surface via sessionNote below.
+    if (!client_) return;
     auto r = client_->sendPresenceJson(stateJson.toStdString());
     if (!r) {
         emit sessionNote(QStringLiteral("presence: %1")

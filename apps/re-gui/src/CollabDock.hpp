@@ -50,9 +50,9 @@ public:
     // Row count of the peers list (for --selftest-gui hooks).
     int peerRowCount() const;
 
-    // Broadcast an ephemeral presence update (current function/view)
-    // to the other clients of the active server session. `stateJson`
-    // must be a JSON object; ignored (with a status note) in file
+    // Broadcast an ephemeral presence update (current function/view/
+    // cursor) to the other clients of the active server session.
+    // `stateJson` must be a JSON object; silently ignored in file
     // mode or when disconnected. Safe to call from any thread —
     // queued onto the session thread.
     void setLocalPresence(const QString& stateJson);

@@ -34,6 +34,7 @@
 #include <QMenuBar>
 #include <QSettings>
 #include <QStatusBar>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -57,6 +58,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onStringActivated);
     connect(disasmView_, &LinearDisasmView::addressChanged,
             hexView_, &HexView::followAddress);
+    connect(disasmView_, &LinearDisasmView::addressChanged,
+            this, &MainWindow::onDisasmCursorChanged);
     connect(hexView_, &HexView::addressActivated,
             this, &MainWindow::onFunctionActivated);
     connect(cfgView_, &CfgView::blockActivated,
@@ -468,30 +471,13 @@ void MainWindow::onImageLoadFailed(const QString& path,
 void MainWindow::onFunctionActivated(dc::Addr addr) {
     if (!controller_->hasImage() || addr == 0) return;
     activeAddr_ = addr;
+    cursorAddr_ = 0;  // cleared; the disasm listing re-arms it
     if (aiDock_) aiDock_->setCurrentFunction(addr);
 
     // Ephemeral collab presence (proto >= 1): tell peers which
     // function this analyst is viewing. Fire-and-forget — a no-op
     // when the Collaboration dock has no server session.
-    if (collabDock_) {
-        const dc::Addr entry = controller_->functionEntryFor(addr);
-        QString fname;
-        for (const auto& f : controller_->functions()) {
-            if (f.addr == entry) {
-                fname = f.name;
-                break;
-            }
-        }
-        if (fname.isEmpty())
-            fname = QStringLiteral("0x%1").arg(entry, 0, 16);
-        QJsonObject state;
-        state[QStringLiteral("view")] = QStringLiteral("decompile");
-        state[QStringLiteral("func")] = fname;
-        state[QStringLiteral("addr")] =
-            QStringLiteral("0x%1").arg(entry, 0, 16);
-        collabDock_->setLocalPresence(QString::fromUtf8(
-            QJsonDocument(state).toJson(QJsonDocument::Compact)));
-    }
+    broadcastPresence(/*immediate=*/true);
 
     // All heavyweight queries run on the controller's worker pool;
     // results land in the *Finished slots which drop stale addrs.
@@ -557,6 +543,67 @@ void MainWindow::onXrefsFinished(
     } else {
         xrefsDock_->setRows(rows);
     }
+}
+
+void MainWindow::onDisasmCursorChanged(dc::Addr addr) {
+    cursorAddr_ = addr;
+    broadcastPresence(/*immediate=*/false);
+}
+
+QString MainWindow::presenceJson() const {
+    QJsonObject state;
+    state[QStringLiteral("view")] = QStringLiteral("decompile");
+    if (activeAddr_ != 0 && controller_->hasImage()) {
+        const dc::Addr entry = controller_->functionEntryFor(activeAddr_);
+        QString fname;
+        for (const auto& f : controller_->functions()) {
+            if (f.addr == entry) {
+                fname = f.name;
+                break;
+            }
+        }
+        if (fname.isEmpty())
+            fname = QStringLiteral("0x%1").arg(entry, 0, 16);
+        state[QStringLiteral("func")] = fname;
+        state[QStringLiteral("addr")] =
+            QStringLiteral("0x%1").arg(entry, 0, 16);
+    }
+    // "cursor" = address of the disassembly row under the cursor —
+    // the CollabDock peers list renders it verbatim (see its
+    // well-known key table). Omitted when no row is selected.
+    if (cursorAddr_ != 0)
+        state[QStringLiteral("cursor")] =
+            QStringLiteral("0x%1").arg(cursorAddr_, 0, 16);
+    return QString::fromUtf8(
+        QJsonDocument(state).toJson(QJsonDocument::Compact));
+}
+
+void MainWindow::broadcastPresence(bool immediate) {
+    if (!collabDock_ || !controller_->hasImage()) return;
+    const QString json = presenceJson();
+    if (json == lastPresenceJson_) {
+        presenceTrailing_ = false;
+        return;
+    }
+    // Cursor moves fire per selected row; coalesce bursts into at
+    // most one frame per 500 ms with a trailing-edge send carrying
+    // the latest state. Function activation (immediate) skips this.
+    if (!immediate && presenceClock_.isValid() &&
+        presenceClock_.elapsed() < 500) {
+        if (!presenceTrailing_) {
+            presenceTrailing_ = true;
+            QTimer::singleShot(500 - presenceClock_.elapsed(), this,
+                               [this] {
+                                   presenceTrailing_ = false;
+                                   broadcastPresence(
+                                       /*immediate=*/true);
+                               });
+        }
+        return;
+    }
+    lastPresenceJson_ = json;
+    presenceClock_.start();
+    collabDock_->setLocalPresence(json);
 }
 
 void MainWindow::onXrefActivated(dc::Addr addr) {
