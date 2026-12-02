@@ -86,6 +86,7 @@ Result<ElfFile> ElfFile::load(const std::string& path) {
     in.seekg(0, std::ios::beg);
 
     ElfFile elf;
+    elf.path_ = path;
     // Same bound as loadRaw: the whole image is resident, so a multi-GB
     // file would exhaust memory before parsing begins.
     if (end > 0xffffffffll) {
@@ -523,6 +524,7 @@ Result<ElfFile> ElfFile::loadRaw(const std::string& path, Addr base) {
     }
     in.seekg(0, std::ios::beg);
     ElfFile elf;
+    elf.path_ = path;
     elf.data_.resize(static_cast<size_t>(end));
     if (!in.read(reinterpret_cast<char*>(elf.data_.data()), end)) {
         return Result<ElfFile>::failure("failed to read file");

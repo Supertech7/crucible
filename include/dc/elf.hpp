@@ -115,6 +115,10 @@ public:
     Addr sectionEnd(Addr addr) const override;
 
     Addr entry() const override { return entry_; }
+    // Path the image was loaded from ("" for images not file-backed).
+    // DWARF split-file resolution anchors relative .dwo/.gnu_debuglink/
+    // build-id searches on it.
+    const std::string& sourcePath() const { return path_; }
     // ElfFile only loads ELF32/EM_RISCV/little-endian images (see
     // ElfFile::load), so the architecture is always RV32.
     ArchId arch() const override { return ArchId::RV32; }
@@ -138,6 +142,7 @@ private:
     Addr entry_ = 0;
     Addr imageBase_ = 0;
     uint32_t type_ = 0;
+    std::string path_;  // sourcePath() — set by load()/loadRaw()
     // Applies SHT_REL/SHT_RELA fixups in place so view()/readU32() expose the
     // relocated image. Runs during load() for ET_EXEC/ET_DYN files that carry
     // dynamic relocation sections (PIE executables and shared objects), and

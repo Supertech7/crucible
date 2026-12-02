@@ -2,11 +2,15 @@
 #include "dc/emit.hpp"  // sanitizeName (typedef alias spellings)
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -77,6 +81,7 @@ constexpr uint64_t kAttrGNUdwoName = 0x2130;    // GNU variant (DWARF4 .dwo)
 constexpr uint64_t kAttrDwoId = 0x75;           // DWARF5 skeleton .dwo signature
 constexpr uint64_t kAttrGNUdwoId = 0x2131;      // GNU variant (DWARF4 .dwo)
 constexpr uint64_t kAttrConstValue = 0x1c;      // DW_TAG_enumerator
+constexpr uint64_t kAttrCompDir = 0x1b;         // DW_AT_comp_dir
 
 // DW_AT_encoding values (DW_ATE_*); verified against readelf output:
 // signed=5, unsigned=7, unsigned char=8.
@@ -3406,28 +3411,46 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> arangesSec,
                              std::span<const uint8_t> cuIndexSec,
                              std::span<const uint8_t> tuIndexSec,
-                             DwarfDwoSections dwo) {
+                             DwarfDwoSections dwo,
+                             std::span<const DwarfDwoSections> extraDwos) {
     DwarfInfo info;
     // .debug_names presence is reported even when the DIE sections are
     // absent (the index alone cannot produce hits without .debug_info,
     // but hasDebugNames means "section supplied", not "index usable").
-    // The .dwo-side names section counts too: in a pure .dwp it is the
+    // The .dwo-side names sections count too: in a pure .dwp they are the
     // only accelerator present.
     info.hasDebugNames = !namesSec.empty() || !dwo.names.empty();
+    for (const auto& s : extraDwos)
+        info.hasDebugNames = info.hasDebugNames || !s.names.empty();
     // Package indexes are advisory: parsed up front so skeleton dwo_id
     // signatures can be correlated after the unit streams run, and a
     // malformed index simply leaves ok == false.
     info.cuIndex = parsePackageIndex(cuIndexSec, false);
     info.tuIndex = parsePackageIndex(tuIndexSec, true);
     const bool havePrimary = !infoSec.empty() && !abbrevSec.empty();
-    const bool haveDwo = !dwo.info.empty() && !dwo.abbrev.empty();
-    if (!havePrimary && !haveDwo) return info;
-    // When both streams parse, the .dwo side's .debug_info-space keys
-    // (cuNames, funcDieAddrs, aranges cuOffsets, .debug_names hits) are
-    // biased so they cannot collide with the primary stream's — internal
-    // lookups stay consistent while biased cuOffsets stop being real
-    // section offsets (documented on parseDwarfSections).
-    const uint64_t dwoBias = havePrimary ? kDwoInfoBias : 0;
+    // Every usable .dwo unit stream: the `dwo` argument (in-image or
+    // caller-supplied second stream) first, then each extraDwos entry
+    // (cross-file .dwo files). A stream needs both .debug_info and
+    // .debug_abbrev — the same gate the single-stream haveDwo applied.
+    struct DwoStream {
+        DwarfDwoSections sec;
+        uint64_t bias = 0;
+    };
+    std::vector<DwoStream> streams;
+    const auto addStream = [&](const DwarfDwoSections& s) {
+        if (s.info.empty() || s.abbrev.empty()) return;
+        // .debug_info-space keys bias per stream so the primary stream
+        // (offsets as-is), the in-image/caller dwo stream, and every
+        // file stream can never collide: stream i keys at
+        // (i + (havePrimary ? 1 : 0)) << 40.
+        const uint64_t bias =
+            (havePrimary ? kDwoInfoBias : 0) +
+            static_cast<uint64_t>(streams.size()) * kDwoInfoBias;
+        streams.push_back({s, bias});
+    };
+    addStream(dwo);
+    for (const auto& s : extraDwos) addStream(s);
+    if (!havePrimary && streams.empty()) return info;
 
     // Parses one .debug_info-style unit stream into `info`. The eleven
     // section spans mirror the primary arguments; `infoBias` is added to
@@ -3556,6 +3579,10 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         {
             std::string dn;
             uint64_t dsig = 0;
+            std::string compDir;
+            const auto cd = cu.dies.front().attrs.find(kAttrCompDir);
+            if (cd != cu.dies.front().attrs.end())
+                compDir = resolveStr(cu, cd->second);
             for (const uint64_t attr : {kAttrDwoName, kAttrGNUdwoName}) {
                 const auto it = cu.dies.front().attrs.find(attr);
                 if (it == cu.dies.front().attrs.end()) continue;
@@ -3573,7 +3600,8 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                     info.dwoNames.end())
                 info.dwoNames.push_back(dn);
             if (!dn.empty() || dsig != 0)
-                info.dwoRefs.push_back({std::move(dn), dsig});
+                info.dwoRefs.push_back(
+                    {std::move(dn), dsig, std::move(compDir)});
         }
 
         // A well-formed CU's first DIE is the compile-unit DIE; every
@@ -4214,17 +4242,19 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         runUnits(infoSec, abbrevSec, strSec, lineStrSec, lineSec,
                  loclistsSec, addrSec, locSec, strOffsetsSec, rnglistsSec,
                  0);
-    // Split-DWARF second stream: the .debug_*.dwo sections carry the real
-    // code DIEs skeleton units point at. Every self-delimiting unit in the
+    // Split-DWARF second streams: .debug_*.dwo sections (in-image or
+    // caller-supplied) plus cross-file .dwo files carry the real code
+    // DIEs skeleton units point at. Every self-delimiting unit in each
     // supplied info section parses — the package index is advisory and
     // does not gate which contributions are read (it correlates them via
-    // dwoLinks below). The .dwo side uses its own section set throughout:
+    // dwoLinks below). Each stream uses its own section set throughout:
     // .debug_abbrev.dwo/.debug_str.dwo offsets are meaningless against
-    // the primary tables.
-    if (haveDwo)
-        runUnits(dwo.info, dwo.abbrev, dwo.str, dwo.lineStr, dwo.line,
-                 dwo.loclists, dwo.addr, dwo.loc, dwo.strOffsets,
-                 dwo.rnglists, dwoBias);
+    // the primary tables, and likewise across files.
+    for (const auto& st : streams) {
+        runUnits(st.sec.info, st.sec.abbrev, st.sec.str, st.sec.lineStr,
+                 st.sec.line, st.sec.loclists, st.sec.addr, st.sec.loc,
+                 st.sec.strOffsets, st.sec.rnglists, st.bias);
+    }
     std::sort(info.inlineSites.begin(), info.inlineSites.end(),
               [](const DwarfInlineSite& a, const DwarfInlineSite& b) {
                   return a.lowPc != b.lowPc ? a.lowPc < b.lowPc
@@ -4235,21 +4265,23 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                   return a.addr < b.addr;
               });
     // The name index is independent of the CU walk — decode it last so
-    // a malformed index can never disturb the DIE harvest above. The
-    // .dwo-side accelerator decodes against .debug_str.dwo and gets the
-    // same infoOffset bias as its unit stream so hits resolve against
-    // the biased funcDieAddrs keys.
+    // a malformed index can never disturb the DIE harvest above. Each
+    // .dwo-side accelerator decodes against its own stream's string
+    // section and gets that stream's infoOffset bias so hits resolve
+    // against the biased funcDieAddrs keys.
     if (!namesSec.empty()) parseDebugNames(namesSec, strSec, info, 0);
-    if (!dwo.names.empty() && haveDwo)
-        parseDebugNames(dwo.names, dwo.str, info, dwoBias);
+    for (const auto& st : streams)
+        if (!st.sec.names.empty())
+            parseDebugNames(st.sec.names, st.sec.str, info, st.bias);
     // .debug_aranges is likewise independent of the CU walk; decode it
     // last for the same reason — a malformed section can never disturb
     // the DIE harvest above. (Requires the DIE sections: the early
     // return above skips it when infoSec/abbrevSec are absent, which is
     // fine — aranges without .debug_info has no CU names to resolve.)
     if (!arangesSec.empty()) parseAranges(arangesSec, info, 0);
-    if (!dwo.aranges.empty() && haveDwo)
-        parseAranges(dwo.aranges, info, dwoBias);
+    for (const auto& st : streams)
+        if (!st.sec.aranges.empty())
+            parseAranges(st.sec.aranges, info, st.bias);
     // Resolve index hits back to harvested subprograms: each name-table
     // spelling that lands on a funcDieAddrs DIE contributes a candidate
     // name for that function's entry address. Declaration/abstract DIEs
@@ -5485,6 +5517,512 @@ DwarfLocValue DwarfInfo::locValueAt(uint64_t offset, uint64_t addr,
     return evalLocListAt(*l, addr, ctx);
 }
 
+namespace {
+
+// ---- cross-file split-DWARF (.dwo) resolution -----------------------------
+//
+// Path handling is lexical (no filesystem access): candidates are
+// normalized, then existence is proven by loadDwarfAuxFile's ifstream.
+// Both '/' and '\\' are accepted as separators so producer paths and
+// Windows image paths compose.
+
+constexpr uint64_t kMaxAuxFileBytes = uint64_t{256} << 20;
+constexpr uint64_t kMaxAuxSectionBytes = uint64_t{128} << 20;
+constexpr size_t kMaxDwoFiles = 32;
+
+bool dwoPathIsAbsolute(const std::string& p) {
+    if (p.empty()) return false;
+    if (p[0] == '/' || p[0] == '\\') return true;
+    return p.size() > 2 && std::isalpha(static_cast<unsigned char>(p[0])) &&
+           p[1] == ':' && (p[2] == '/' || p[2] == '\\');
+}
+
+// Lexically normalizes a path: collapses duplicate separators, "." and
+// "a/.." components, preserves a leading ".." chain on relative paths,
+// and drops ".." that would escape an absolute root. Drive-letter
+// ("F:/x"), UNC ("//srv/x") and POSIX ("/x") absolutes are recognized.
+std::string normalizeDwoPath(const std::string& in) {
+    if (in.empty()) return in;
+    std::string prefix;
+    size_t i = 0;
+    if (in.size() >= 2 && in[0] == '/' && in[1] == '/') {
+        prefix = "//";
+        i = 2;
+    } else if (in.size() >= 3 &&
+               std::isalpha(static_cast<unsigned char>(in[0])) &&
+               in[1] == ':' && (in[2] == '/' || in[2] == '\\')) {
+        prefix = std::string(
+                     1, static_cast<char>(
+                            std::toupper(static_cast<unsigned char>(in[0])))) +
+                 ":/";
+        i = 3;
+    } else if (in[0] == '/' || in[0] == '\\') {
+        prefix = "/";
+        i = 1;
+    }
+    const bool abs = !prefix.empty();
+    std::vector<std::string> parts;
+    std::string cur;
+    const auto flush = [&]() {
+        if (cur.empty()) return;
+        if (cur == ".") {
+            cur.clear();
+            return;
+        }
+        if (cur == "..") {
+            if (!parts.empty() && parts.back() != "..") parts.pop_back();
+            else if (!abs) parts.push_back("..");
+            cur.clear();
+            return;
+        }
+        parts.push_back(cur);
+        cur.clear();
+    };
+    for (; i < in.size(); ++i) {
+        const char c = in[i];
+        if (c == '/' || c == '\\') flush();
+        else cur.push_back(c);
+    }
+    flush();
+    std::string out = prefix;
+    for (size_t k = 0; k < parts.size(); ++k) {
+        if (k) out += '/';
+        out += parts[k];
+    }
+    if (out.empty()) return abs ? prefix : ".";
+    return out;
+}
+
+std::string joinDwoPath(const std::string& dir, const std::string& name) {
+    if (name.empty()) return normalizeDwoPath(dir);
+    if (dwoPathIsAbsolute(name)) return normalizeDwoPath(name);
+    if (dir.empty()) return normalizeDwoPath(name);
+    return normalizeDwoPath(dir + "/" + name);
+}
+
+// Parent directory of a path ("" when there is none). Accepts both
+// separator styles; the result is not normalized.
+std::string dwoPathDir(const std::string& p) {
+    const size_t pos = p.find_last_of("/\\");
+    if (pos == std::string::npos) return "";
+    if (pos == 0) return p.substr(0, 1);
+    if (pos == 2 && p.size() > 2 && p[1] == ':') return p.substr(0, 3);
+    return p.substr(0, pos);
+}
+
+// True when normalized `p` equals `root` or lies beneath it. Used to
+// keep ".." escapes inside implied roots (debug-file directories)
+// from wandering the filesystem; producer-supplied comp_dir/image-dir
+// joins are NOT root-implied and keep their "..".
+bool dwoPathWithin(const std::string& rootIn, const std::string& pathIn) {
+    std::string root = normalizeDwoPath(rootIn);
+    const std::string p = normalizeDwoPath(pathIn);
+    if (root.empty() || root == ".") return true;  // no implied root
+    while (root.size() > 1 && root.back() == '/') {
+        if (root.size() == 3 && root[1] == ':') break;  // keep "F:/"
+        root.pop_back();
+    }
+    if (root == "/" || root == "//")
+        return p.size() > root.size() &&
+               p.compare(0, root.size(), root) == 0;
+    if (root.size() == 3 && root[1] == ':' && root[2] == '/')
+        return p.size() > 3 && p.compare(0, 3, root) == 0;
+    if (p == root) return true;
+    return p.size() > root.size() &&
+           p.compare(0, root.size(), root) == 0 && p[root.size()] == '/';
+}
+
+// Extra debug-file directories implied by the environment:
+// $DC_DEBUG_FILE_DIRECTORY (';' separated; ':' too on non-Windows).
+std::vector<std::string> dwoEnvDebugDirs() {
+    std::vector<std::string> dirs;
+    const char* env = std::getenv("DC_DEBUG_FILE_DIRECTORY");
+    if (!env) return dirs;
+    std::string cur;
+    const auto flush = [&]() {
+        if (!cur.empty()) {
+            dirs.push_back(cur);
+            cur.clear();
+        }
+    };
+    for (const char c : std::string(env)) {
+#ifdef _WIN32
+        const bool isSep = c == ';';
+#else
+        const bool isSep = c == ';' || c == ':';
+#endif
+        if (isSep) flush();
+        else cur.push_back(c);
+    }
+    flush();
+    return dirs;
+}
+
+// zlib CRC-32 — the .gnu_debuglink trailer checksum.
+uint32_t dwoCrc32(std::span<const uint8_t> data) {
+    static const auto tbl = [] {
+        std::vector<uint32_t> t(256);
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k)
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t crc = 0xFFFFFFFFu;
+    for (const uint8_t b : data) crc = tbl[(crc ^ b) & 0xFF] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
+}
+
+// First NT_GNU_BUILD_ID (type 3, name "GNU") payload inside a
+// .note.gnu.build-id section, hex-encoded lowercase; "" when absent.
+std::string dwoBuildIdHex(std::span<const uint8_t> sec) {
+    size_t pos = 0;
+    const auto rd32 = [&](size_t o) {
+        return static_cast<uint32_t>(sec[o]) |
+               (static_cast<uint32_t>(sec[o + 1]) << 8) |
+               (static_cast<uint32_t>(sec[o + 2]) << 16) |
+               (static_cast<uint32_t>(sec[o + 3]) << 24);
+    };
+    while (pos + 12 <= sec.size()) {
+        const uint32_t namesz = rd32(pos);
+        const uint32_t descsz = rd32(pos + 4);
+        const uint32_t type = rd32(pos + 8);
+        pos += 12;
+        if (namesz > sec.size() - pos) break;
+        const bool isGnu = namesz >= 4 && sec[pos] == 'G' &&
+                           sec[pos + 1] == 'N' && sec[pos + 2] == 'U' &&
+                           sec[pos + 3] == 0;
+        pos += (static_cast<size_t>(namesz) + 3) & ~size_t{3};
+        if (pos > sec.size()) break;
+        const uint64_t descLen = descsz;
+        if (descLen > sec.size() - pos) break;
+        if (isGnu && type == 3 && descLen > 0 && descLen <= 64) {
+            static const char* hex = "0123456789abcdef";
+            std::string out;
+            out.reserve(descLen * 2);
+            for (size_t k = 0; k < descLen; ++k) {
+                const uint8_t b = sec[pos + k];
+                out += hex[b >> 4];
+                out += hex[b & 15];
+            }
+            return out;
+        }
+        pos += (static_cast<size_t>(descLen) + 3) & ~size_t{3};
+    }
+    return "";
+}
+
+// A loaded aux file can serve as a .dwo unit stream only when it carries
+// both the unit DIE sections (plain or ".dwo"-suffixed names).
+bool dwoFileUsable(const DwarfAuxFile& f) {
+    const auto has = [&](const char* n) {
+        if (f.sections.find(n) != f.sections.end()) return true;
+        return f.sections.find(std::string(n) + ".dwo") !=
+               f.sections.end();
+    };
+    return has(".debug_info") && has(".debug_abbrev");
+}
+
+// Maps an aux file's section table onto a DwarfDwoSections stream,
+// preferring plain names and falling back to ".dwo"-suffixed ones.
+DwarfDwoSections dwoStreamFromSections(
+    const std::unordered_map<std::string, std::span<const uint8_t>>& secs) {
+    DwarfDwoSections s;
+    const auto get = [&](const char* n) -> std::span<const uint8_t> {
+        const auto it = secs.find(n);
+        if (it != secs.end()) return it->second;
+        const auto jt = secs.find(std::string(n) + ".dwo");
+        return jt != secs.end() ? jt->second
+                                : std::span<const uint8_t>{};
+    };
+    s.info = get(".debug_info");
+    s.abbrev = get(".debug_abbrev");
+    s.str = get(".debug_str");
+    s.lineStr = get(".debug_line_str");
+    s.line = get(".debug_line");
+    s.loclists = get(".debug_loclists");
+    s.addr = get(".debug_addr");
+    s.loc = get(".debug_loc");
+    s.strOffsets = get(".debug_str_offsets");
+    s.rnglists = get(".debug_rnglists");
+    s.names = get(".debug_names");
+    s.aranges = get(".debug_aranges");
+    return s;
+}
+
+// Locates the separate debug file a stripped/split image points at:
+// first the .gnu_debuglink target (CRC-verified when the trailer is
+// present), then .build-id/xx/yyyy.debug under the debug directories.
+// Returns the first candidate that loads and carries a usable unit
+// stream; nullopt when neither mechanism resolves.
+std::optional<DwarfAuxFile> findLinkedDebugFile(
+    const ElfFile& elf, const std::string& imagePath,
+    const std::vector<std::string>& debugDirs) {
+    const std::string imgDir = dwoPathDir(imagePath);
+    std::vector<std::string> dirs = debugDirs;
+    {
+        auto envDirs = dwoEnvDebugDirs();
+        dirs.insert(dirs.end(), envDirs.begin(), envDirs.end());
+    }
+    if (!imgDir.empty()) dirs.push_back(joinDwoPath(imgDir, ".debug"));
+    dirs.push_back("/usr/lib/debug");
+    // dedupe, order-preserving
+    {
+        std::vector<std::string> dd;
+        for (const auto& d : dirs)
+            if (std::find(dd.begin(), dd.end(), d) == dd.end())
+                dd.push_back(d);
+        dirs = std::move(dd);
+    }
+
+    std::vector<std::string> candidates;
+    const auto addCand = [&](const std::string& raw) {
+        const std::string p = normalizeDwoPath(raw);
+        if (!p.empty() && p != "." &&
+            std::find(candidates.begin(), candidates.end(), p) ==
+                candidates.end())
+            candidates.push_back(p);
+    };
+
+    // .gnu_debuglink: NUL-terminated filename, zero padding to a 4-byte
+    // boundary, then a 4-byte little-endian CRC-32 of the debug file.
+    if (const auto dl = elf.sectionBytes(".gnu_debuglink")) {
+        const auto& b = *dl;
+        size_t nameEnd = 0;
+        while (nameEnd < b.size() && b[nameEnd] != 0) ++nameEnd;
+        if (nameEnd > 0 && nameEnd < b.size()) {
+            const std::string nm(reinterpret_cast<const char*>(b.data()),
+                                 nameEnd);
+            // CRC sits after the name+NUL padded to a 4-byte boundary.
+            const size_t crcOff = (nameEnd + 1 + 3) & ~size_t{3};
+            uint32_t wantCrc = 0;
+            bool haveCrc = crcOff + 4 <= b.size();
+            if (haveCrc) {
+                const size_t at = crcOff;
+                wantCrc = static_cast<uint32_t>(b[at]) |
+                          (static_cast<uint32_t>(b[at + 1]) << 8) |
+                          (static_cast<uint32_t>(b[at + 2]) << 16) |
+                          (static_cast<uint32_t>(b[at + 3]) << 24);
+            }
+            if (dwoPathIsAbsolute(nm)) {
+                addCand(nm);
+            } else {
+                if (!imgDir.empty()) {
+                    addCand(joinDwoPath(imgDir, nm));
+                    addCand(joinDwoPath(joinDwoPath(imgDir, ".debug"), nm));
+                }
+                for (const auto& dir : dirs) {
+                    const std::string cand = joinDwoPath(dir, nm);
+                    if (dwoPathWithin(dir, cand)) addCand(cand);
+                }
+            }
+            for (const auto& cand : candidates) {
+                auto f = loadDwarfAuxFile(cand);
+                if (!f || !dwoFileUsable(*f)) continue;
+                if (haveCrc && dwoCrc32(f->bytes) != wantCrc) continue;
+                return f;
+            }
+        }
+    }
+
+    // .note.gnu.build-id -> <dir>/.build-id/xx/rest.debug
+    if (const auto note = elf.sectionBytes(".note.gnu.build-id")) {
+        const std::string hex = dwoBuildIdHex(*note);
+        if (hex.size() >= 4) {
+            for (const auto& dir : dirs) {
+                const std::string cand = normalizeDwoPath(
+                    dir + "/.build-id/" + hex.substr(0, 2) + "/" +
+                    hex.substr(2) + ".debug");
+                auto f = loadDwarfAuxFile(cand);
+                if (f && dwoFileUsable(*f)) return f;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<DwarfAuxFile> loadDwarfAuxFile(const std::string& path) {
+    std::error_code ec;
+    const auto fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize == 0 || fsize > kMaxAuxFileBytes) return std::nullopt;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+    DwarfAuxFile out;
+    out.path = path;
+    out.bytes.resize(static_cast<size_t>(fsize));
+    if (!in.read(reinterpret_cast<char*>(out.bytes.data()),
+                 static_cast<std::streamsize>(fsize)))
+        return std::nullopt;
+    const auto& d = out.bytes;
+    if (d.size() < 52) return std::nullopt;
+    if (d[0] != 0x7f || d[1] != 'E' || d[2] != 'L' || d[3] != 'F')
+        return std::nullopt;
+    const bool is64 = d[4] == 2;
+    if (d[4] != 1 && !is64) return std::nullopt;
+    if (d[5] != 1) return std::nullopt;  // little-endian only
+    const auto rd16 = [&](size_t o) {
+        return static_cast<uint64_t>(d[o]) |
+               (static_cast<uint64_t>(d[o + 1]) << 8);
+    };
+    const auto rd32 = [&](size_t o) {
+        uint64_t v = 0;
+        for (int k = 0; k < 4; ++k) v |= uint64_t{d[o + k]} << (8 * k);
+        return v;
+    };
+    const auto rd64 = [&](size_t o) {
+        uint64_t v = 0;
+        for (int k = 0; k < 8; ++k) v |= uint64_t{d[o + k]} << (8 * k);
+        return v;
+    };
+    uint64_t shoff = 0, shentsize = 0, shnum = 0, shstrndx = 0;
+    if (is64) {
+        if (d.size() < 64) return std::nullopt;
+        shoff = rd64(40);
+        shentsize = rd16(58);
+        shnum = rd16(60);
+        shstrndx = rd16(62);
+    } else {
+        shoff = rd32(32);
+        shentsize = rd16(46);
+        shnum = rd16(48);
+        shstrndx = rd16(50);
+    }
+    const uint64_t shent = is64 ? 64 : 40;
+    if (shnum == 0 || shentsize < shent) return std::nullopt;
+    // Overflow-safe section-table bound.
+    if (shoff > d.size() || shnum > (d.size() - shoff) / shentsize)
+        return std::nullopt;
+    // Shdr field accessors: ELF32/ELF64 layouts differ; field ids are
+    // 0=name(u32), 1=type(u32), 2=offset, 3=size.
+    const auto shdrField = [&](uint64_t idx, int field) -> uint64_t {
+        const size_t base = static_cast<size_t>(shoff + idx * shentsize);
+        if (is64) {
+            switch (field) {
+                case 0: return rd32(base);
+                case 1: return rd32(base + 4);
+                case 2: return rd64(base + 24);
+                default: return rd64(base + 32);
+            }
+        }
+        switch (field) {
+            case 0: return rd32(base);
+            case 1: return rd32(base + 4);
+            case 2: return rd32(base + 16);
+            default: return rd32(base + 20);
+        }
+    };
+    std::vector<uint8_t> shstr;
+    if (shstrndx < shnum && shdrField(shstrndx, 1) != 8) {  // SHT_NOBITS
+        const uint64_t so = shdrField(shstrndx, 2);
+        const uint64_t ss = shdrField(shstrndx, 3);
+        if (so <= d.size() && ss <= d.size() - so)
+            shstr.assign(d.begin() + static_cast<size_t>(so),
+                         d.begin() + static_cast<size_t>(so + ss));
+    }
+    const auto secName = [&](uint64_t idx) -> std::string {
+        const uint64_t no = shdrField(idx, 0);
+        if (no >= shstr.size()) return {};
+        size_t e = static_cast<size_t>(no);
+        while (e < shstr.size() && shstr[e]) ++e;
+        return std::string(
+            reinterpret_cast<const char*>(shstr.data() + no), e - no);
+    };
+    size_t debugSecs = 0;
+    for (uint64_t i = 0; i < shnum; ++i) {
+        const std::string nm = secName(i);
+        if (nm.rfind(".debug", 0) != 0) continue;
+        if (shdrField(i, 1) == 8) continue;  // SHT_NOBITS
+        const uint64_t off = shdrField(i, 2);
+        const uint64_t sz = shdrField(i, 3);
+        if (sz == 0 || sz > kMaxAuxSectionBytes) continue;
+        if (off > d.size() || sz > d.size() - off) continue;
+        out.sections[nm] = std::span<const uint8_t>(
+            d.data() + static_cast<size_t>(off), static_cast<size_t>(sz));
+        ++debugSecs;
+    }
+    if (debugSecs == 0) return std::nullopt;
+    return out;
+}
+
+std::vector<std::string> resolveDwoPaths(
+    const std::string& dwoName, const std::string& compDir,
+    const std::string& imagePath,
+    const std::vector<std::string>& debugDirs) {
+    std::vector<std::string> out;
+    const auto add = [&](const std::string& raw) {
+        const std::string p = normalizeDwoPath(raw);
+        if (p.empty() || p == ".") return;
+        if (std::find(out.begin(), out.end(), p) == out.end())
+            out.push_back(p);
+    };
+    if (dwoName.empty()) return out;
+    const std::string imgDir = dwoPathDir(imagePath);
+    // Absolute dwo_name spellings collapse onto themselves through
+    // joinDwoPath, so no special case is needed — the first candidate
+    // slot already yields the verbatim absolute path.
+    // 1. comp_dir/dwo_name (relative comp_dir anchors under image dir).
+    if (!compDir.empty()) {
+        if (dwoPathIsAbsolute(compDir))
+            add(joinDwoPath(compDir, dwoName));
+        else if (!imgDir.empty())
+            add(joinDwoPath(joinDwoPath(imgDir, compDir), dwoName));
+        else
+            add(joinDwoPath(compDir, dwoName));
+    }
+    // 2. image directory, then its .debug/ subdirectory.
+    if (!imgDir.empty()) {
+        add(joinDwoPath(imgDir, dwoName));
+        add(joinDwoPath(joinDwoPath(imgDir, ".debug"), dwoName));
+    }
+    // 3. debug-file directories — root-implied, so ".." escapes drop.
+    for (const auto& dir : debugDirs) {
+        if (dir.empty()) continue;
+        const std::string cand = joinDwoPath(dir, dwoName);
+        if (dwoPathWithin(dir, cand)) add(cand);
+    }
+    return out;
+}
+
+void loadDwoFiles(const DwarfInfo& info, const std::string& imagePath,
+                  const std::vector<std::string>& debugDirs,
+                  DwarfDwoFileSet& out) {
+    std::vector<std::string> dirs = debugDirs;
+    {
+        auto envDirs = dwoEnvDebugDirs();
+        dirs.insert(dirs.end(), envDirs.begin(), envDirs.end());
+    }
+    {
+        std::vector<std::string> dd;
+        for (const auto& d : dirs)
+            if (std::find(dd.begin(), dd.end(), d) == dd.end())
+                dd.push_back(d);
+        dirs = std::move(dd);
+    }
+    std::unordered_set<std::string> seenNames;
+    for (const auto& ref : info.dwoRefs) {
+        if (ref.name.empty() || !seenNames.insert(ref.name).second)
+            continue;
+        if (out.files.size() >= kMaxDwoFiles) break;
+        for (const auto& cand : resolveDwoPaths(ref.name, ref.compDir,
+                                                imagePath, dirs)) {
+            auto f = loadDwarfAuxFile(cand);
+            if (!f || !dwoFileUsable(*f)) continue;
+            out.files.push_back(std::move(*f));
+            // NB: streams' spans point into files.back().bytes; vector
+            // reallocation moves DwarfAuxFile but preserves the bytes
+            // heap buffer, so earlier streams stay valid.
+            out.streams.push_back(
+                dwoStreamFromSections(out.files.back().sections));
+            out.links.push_back({ref.name, cand});
+            break;  // first existing candidate wins
+        }
+    }
+}
+
 DwarfInfo parseDwarf(const ElfFile& elf) {
     // Section lookup with split-DWARF fallback: when a producer emitted
     // .debug_*.dwo sections into the image (or the image IS a .dwo), the
@@ -5523,9 +6061,11 @@ DwarfInfo parseDwarf(const ElfFile& elf) {
     // a .dwp (or a lone .dwo), pick() already routed the .dwo sections
     // into the primary spans — parsing them again as `dwo` would
     // double-harvest every unit.
+    const bool haveInImageDwo =
+        static_cast<bool>(elf.sectionBytes(".debug_info")) &&
+        static_cast<bool>(elf.sectionBytes(".debug_info.dwo"));
     DwarfDwoSections dwo;
-    if (elf.sectionBytes(".debug_info") &&
-        elf.sectionBytes(".debug_info.dwo")) {
+    if (haveInImageDwo) {
         const auto dpick = [&](const char* name) -> std::span<const uint8_t> {
             const auto s = elf.sectionBytes(std::string(name) + ".dwo");
             return s ? *s : std::span<const uint8_t>{};
@@ -5543,10 +6083,43 @@ DwarfInfo parseDwarf(const ElfFile& elf) {
         dwo.names = dpick(".debug_names");
         dwo.aranges = dpick(".debug_aranges");
     }
-    return parseDwarfSections(
-        infoSec, abbrevSec, strSec, lineStrSec, lineSec, loclistsSec,
-        addrSec, locSec, strOffsetsSec, rnglistsSec, namesSec, arangesSec,
-        cuIndexSec, tuIndexSec, dwo);
+    const auto runParse = [&](std::span<const DwarfDwoSections> extra) {
+        return parseDwarfSections(
+            infoSec, abbrevSec, strSec, lineStrSec, lineSec, loclistsSec,
+            addrSec, locSec, strOffsetsSec, rnglistsSec, namesSec,
+            arangesSec, cuIndexSec, tuIndexSec, dwo, extra);
+    };
+    DwarfInfo info = runParse({});
+    // Cross-file resolution: skeleton DW_AT_dwo_name references become
+    // real files on disk. Only attempted when the image knows its own
+    // path (ElfFile::load/loadRaw record it) and no in-image .dwo stream
+    // already supplied the second unit stream — in-image sections win
+    // because mixing them with file streams could double-harvest units.
+    const std::string& imagePath = elf.sourcePath();
+    if (!imagePath.empty() && !haveInImageDwo) {
+        const bool havePrimary = !infoSec.empty() && !abbrevSec.empty();
+        DwarfDwoFileSet files;
+        if (!info.dwoRefs.empty())
+            loadDwoFiles(info, imagePath, {}, files);
+        // Last resort when no named .dwo resolved — or when the image
+        // carries no .debug_info at all (stripped binary + separate
+        // debug file via .gnu_debuglink/.build-id): adopt the linked
+        // file's unit stream.
+        if (files.streams.empty() &&
+            (!info.dwoRefs.empty() || !havePrimary)) {
+            if (auto aux = findLinkedDebugFile(elf, imagePath, {})) {
+                files.files.push_back(std::move(*aux));
+                files.streams.push_back(
+                    dwoStreamFromSections(files.files.back().sections));
+                files.links.push_back({"", files.files.back().path});
+            }
+        }
+        if (!files.streams.empty()) {
+            info = runParse(files.streams);
+            info.dwoFiles = std::move(files.links);
+        }
+    }
+    return info;
 }
 
 }  // namespace dc

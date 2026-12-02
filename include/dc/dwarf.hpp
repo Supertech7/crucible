@@ -4,6 +4,7 @@
 #include "dc/typefactory.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -485,6 +486,9 @@ struct DwarfDwoSections {
 struct DwarfDwoRef {
     std::string name;
     uint64_t signature = 0;  // 0 = no DW_AT_dwo_id/GNU_dwo_id attribute
+    // DW_AT_comp_dir of the skeleton unit ("" when absent) — anchors
+    // relative dwo_name spellings during cross-file resolution.
+    std::string compDir;
 };
 
 // A skeleton unit whose dwo_id signature resolved to a row of the parsed
@@ -495,6 +499,46 @@ struct DwarfDwoLink {
     uint64_t signature = 0;
     uint64_t infoOffset = 0;
     uint64_t infoSize = 0;
+};
+
+// ---- cross-file split-DWARF (.dwo) resolution -----------------------------
+//
+// When a skeleton CU's DW_AT_dwo_name resolves to a real file on disk,
+// the file's .debug_* sections are loaded and parsed as an extra
+// DW_UT_split_compile unit stream — the on-disk counterpart of the
+// in-image .debug_*.dwo second stream.
+
+// An auxiliary file opened during .dwo resolution: the raw file image
+// plus the debug-section spans into it. Move-only — `sections` point
+// into `bytes`, so a copy would leave them dangling. `path` records the
+// filesystem path the file was loaded from.
+struct DwarfAuxFile {
+    std::vector<uint8_t> bytes;
+    std::unordered_map<std::string, std::span<const uint8_t>> sections;
+    std::string path;
+    DwarfAuxFile() = default;
+    DwarfAuxFile(DwarfAuxFile&&) noexcept = default;
+    DwarfAuxFile& operator=(DwarfAuxFile&&) noexcept = default;
+    DwarfAuxFile(const DwarfAuxFile&) = delete;
+    DwarfAuxFile& operator=(const DwarfAuxFile&) = delete;
+};
+
+// One resolved cross-file link recorded on DwarfInfo::dwoFiles.
+struct DwarfDwoFileLink {
+    std::string name;  // skeleton DW_AT_dwo_name; "" for a linked debug
+                       // file found via .gnu_debuglink/build-id rather
+                       // than a named .dwo reference
+    std::string path;  // filesystem path actually loaded
+};
+
+// The product of loadDwoFiles: loaded file storage plus one
+// DwarfDwoSections stream per usable file, ready to pass as
+// parseDwarfSections' `extraDwos` argument. `files` must outlive any
+// use of `streams` (the spans point into each file's `bytes`).
+struct DwarfDwoFileSet {
+    std::vector<DwarfAuxFile> files;
+    std::vector<DwarfDwoSections> streams;
+    std::vector<DwarfDwoFileLink> links;  // parallel to streams
 };
 
 struct DwarfInfo {
@@ -533,6 +577,12 @@ struct DwarfInfo {
     // Populated after both unit streams are parsed; empty when no index
     // was supplied or no signature resolved.
     std::vector<DwarfDwoLink> dwoLinks;
+    // Cross-file .dwo/debug-file resolutions performed while parsing:
+    // skeleton dwo_name -> filesystem path actually loaded (plus one
+    // ""-named entry when a .gnu_debuglink/build-id file supplied the
+    // debug sections). Populated only by parseDwarf(const ElfFile&) —
+    // parseDwarfSections leaves it empty because it has no path context.
+    std::vector<DwarfDwoFileLink> dwoFiles;
     // True when a .debug_names(.dwo) section was supplied to the parser.
     // `nameIndex` below carries whatever could be decoded from it.
     bool hasDebugNames = false;
@@ -645,11 +695,61 @@ struct DwarfInfo {
 // are supplied, the package index is decoded into DwarfInfo::cuIndex/
 // tuIndex, skeleton dwo_id signatures that resolve are recorded in
 // dwoLinks, and the .dwo-side unit stream is parsed alongside the primary
-// one — see the DwarfDwoSections/DwarfPackageIndex docs. Cross-file .dwo
-// lookup (opening the named file) is NOT performed: resolution is
-// in-image only. Other unsupported forms abandon the current compile
-// unit only.
+// one — see the DwarfDwoSections/DwarfPackageIndex docs. Other
+// unsupported forms abandon the current compile unit only.
+//
+// Cross-file resolution IS performed when the ElfFile carries a source
+// path (ElfFile::load/loadRaw record it; sourcePath()): skeleton
+// DW_AT_dwo_name references are searched on the filesystem —
+// comp_dir/dwo_name, then the image's directory and its .debug/
+// subdirectory, then the debug-file directories ($DC_DEBUG_FILE_DIRECTORY,
+// <image dir>/.debug, /usr/lib/debug) — each located file's .debug_*
+// sections parse as an extra .dwo unit stream. When no named .dwo
+// resolves (or the image has no .debug_info at all), a .gnu_debuglink
+// target or a .build-id/xx/yy.debug file under the debug directories is
+// tried as a last resort. Missing files degrade exactly like the
+// in-image-absent case: the skeleton parse stays tolerant and honest —
+// dwoRefs keeps the unresolved names and dwoFiles lists only files that
+// actually loaded. The --image/BinaryImage path has no filesystem
+// context and remains in-image only.
 DwarfInfo parseDwarf(const ElfFile& elf);
+
+// Reads `path` as an ELF object (ELF32 or ELF64, little-endian) and
+// returns its .debug_* section bytes keyed by section name — both the
+// plain names (.dwo files carry .debug_info, not .debug_info.dwo) and
+// ".dwo"-suffixed variants (.dwp package files). Returns nullopt when
+// the file is missing, not an ELF image, oversized (>256 MiB), or
+// carries no .debug_* sections; individual sections are capped at
+// 128 MiB. Used by the cross-file .dwo machinery; exposed for tests.
+std::optional<DwarfAuxFile> loadDwarfAuxFile(const std::string& path);
+
+// Candidate filesystem paths for one skeleton .dwo reference, in
+// resolution order (callers try each until one loads):
+//   1. absolute dwo_name, verbatim
+//   2. comp_dir/dwo_name — a relative comp_dir first resolves under the
+//      image's directory
+//   3. <image dir>/dwo_name and <image dir>/.debug/dwo_name
+//   4. <debugDir>/dwo_name for each entry of debugDirs — candidates that
+//      would escape the directory via ".." are dropped
+// Paths are normalized lexically (".", "..", duplicate separators;
+// both '/' and '\\' accepted). Existence is NOT checked here.
+std::vector<std::string> resolveDwoPaths(
+    const std::string& dwoName, const std::string& compDir,
+    const std::string& imagePath,
+    const std::vector<std::string>& debugDirs = {});
+
+// Resolves every named reference in `info.dwoRefs` against the
+// filesystem and loads each located file as an extra .dwo unit stream.
+// Search order per reference is resolveDwoPaths() with debugDirs plus
+// $DC_DEBUG_FILE_DIRECTORY (';'-separated, ':' too on non-Windows) as
+// implicit extra directories. At most 32 files are loaded; files that
+// are missing, unreadable, oversized, or lack .debug_info+.debug_abbrev
+// are skipped silently — resolution is advisory, matching the in-image
+// behavior. `out` accumulates results; its `streams` spans stay valid
+// while `out.files` is alive.
+void loadDwoFiles(const DwarfInfo& info, const std::string& imagePath,
+                  const std::vector<std::string>& debugDirs,
+                  DwarfDwoFileSet& out);
 
 // Span-based entry point (unit-testable without an ELF container).
 // `arangesSec` is the .debug_aranges address->CU index; when present its
@@ -657,15 +757,21 @@ DwarfInfo parseDwarf(const ElfFile& elf);
 // DwarfInfo::cuNames (see arangeForAddr/cuNameForAddr). `cuIndexSec`/
 // `tuIndexSec` are the raw .debug_cu_index/.debug_tu_index sections;
 // `dwo` carries the .debug_*.dwo section set parsed as a second unit
-// stream (empty = no split resolution). When both streams are present
-// the .dwo side's .debug_info-space keys (cuNames, funcDieAddrs,
-// aranges cuOffsets, .debug_names hits) are biased by a large constant
-// so they cannot collide with the primary stream's — lookups inside
-// DwarfInfo stay consistent, but a biased cuOffset is not a real
-// .debug_info(.dwo) section offset. .debug_loclists/.debug_rnglists
-// offsets are NOT namespaced: in a mixed primary+dwo image the exposed
-// locLists/rngLists tables describe whichever stream recorded an offset
-// first (per-CU location recovery itself is unaffected).
+// stream (empty = no split resolution); `extraDwos` carries additional
+// .dwo unit streams — typically cross-file .dwo files loaded via
+// loadDwoFiles — each parsed with its own section set and its own
+// .debug_info-space key bias (stream i biases by
+// (i + (havePrimary ? 1 : 0)) << 40, so primary, in-image dwo, and every
+// file stream never collide). Streams lacking .debug_info or
+// .debug_abbrev are dropped. When streams are present the .dwo sides'
+// .debug_info-space keys (cuNames, funcDieAddrs, aranges cuOffsets,
+// .debug_names hits) are biased by a large constant so they cannot
+// collide with the primary stream's — lookups inside DwarfInfo stay
+// consistent, but a biased cuOffset is not a real .debug_info(.dwo)
+// section offset. .debug_loclists/.debug_rnglists offsets are NOT
+// namespaced: with multiple streams the exposed locLists/rngLists
+// tables describe whichever stream recorded an offset first (per-CU
+// location recovery itself is unaffected).
 DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> abbrevSec,
                              std::span<const uint8_t> strSec,
@@ -680,7 +786,8 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> arangesSec = {},
                              std::span<const uint8_t> cuIndexSec = {},
                              std::span<const uint8_t> tuIndexSec = {},
-                             DwarfDwoSections dwo = {});
+                             DwarfDwoSections dwo = {},
+                             std::span<const DwarfDwoSections> extraDwos = {});
 
 // Renders a DWARF location-expression bytecode stream (a DwarfLocEntry's
 // `expr`, or a DW_FORM_exprloc payload) as a readable "; "-separated
