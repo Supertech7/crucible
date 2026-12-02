@@ -4902,6 +4902,244 @@ void testCrossFileDwoMulti() {
     CHECK(di.lineRows.size() == 8);      // 4 rows from each .dwo stream
 }
 
+// ---- cross-file .dwo loclists/rnglists namespacing ------------------------
+//
+// Two .dwo files whose .debug_loclists/.debug_rnglists sections are
+// layout-identical: each CU's offset table resolves index 0 to a list at
+// the SAME section offset (16), but the lists decode to different
+// addresses and fbreg slots. The exposed DwarfInfo tables must keep both
+// — namespaced by the stream id — instead of dropping one file's lists
+// to raw-offset dedup.
+
+// String pool for the .dwo list fixture: CU name, "int", "spilled".
+struct DwoListStrs {
+    std::vector<uint8_t> b;
+    uint32_t cuName = 0, integer = 0, spilled = 0;
+    DwoListStrs() {
+        const auto add = [&](const char* s) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* p = s; *p; ++p)
+                b.push_back(static_cast<uint8_t>(*p));
+            b.push_back(0);
+            return off;
+        };
+        cuName = add("unit.c");
+        integer = add("int");
+        spilled = add("spilled");
+    }
+};
+
+// Abbrev for the .dwo list fixture: CU(1) name strp + loclists_base +
+// rnglists_base; base_type(4); subprogram(2) DW_AT_ranges rnglistx with
+// one child variable(5) loclistx.
+std::vector<uint8_t> makeDwoListAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                          // compile_unit
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x8c, 0x17);                                      // loclists_base
+    pair(b, 0x74, 0x17);                                      // rnglists_base
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x24); b.u8(0);                          // base_type
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x0b, 0x0b);                                      // byte_size
+    pair(b, 0x3e, 0x0b);                                      // encoding
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x2e); b.u8(1);                          // subprogram
+    pair(b, 0x55, 0x23);                                      // ranges rnglistx
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x34); b.u8(0);                          // variable
+    pair(b, 0x03, 0x0e);                                      // name strp
+    pair(b, 0x49, 0x13);                                      // type ref4
+    pair(b, 0x02, 0x22);                                      // loc loclistx
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+// DW_UT_split_compile unit for the .dwo list fixture: the CU DIE carries
+// name + both list bases (=12, the first offset-table entry); the
+// subprogram's bounds come solely from DW_AT_ranges rnglistx 0 and its
+// child `spilled` variable locates via loclistx 0.
+std::vector<uint8_t> makeDwoListInfo(const DwoListStrs& ss) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0);                                     // unit_length (patched)
+    b.u16(5);                                     // version
+    b.u8(5);                                      // DW_UT_split_compile
+    b.u8(4);                                      // addr size
+    b.u32(0);                                     // abbrev offset
+    b.uleb(1);                                    // CU DIE
+    b.u32(ss.cuName);
+    b.u32(12);                                    // loclists_base
+    b.u32(12);                                    // rnglists_base
+    const size_t intDie = b.tell();
+    b.uleb(4); b.u32(ss.integer); b.u8(4); b.u8(5);   // int
+    b.uleb(2);                                    // subprogram, children
+    b.uleb(0);                                    // ranges: rnglistx 0
+    const size_t retRef = b.tell();
+    b.u32(0);                                     // type -> int (patch)
+    b.uleb(5); b.u32(ss.spilled);                 // var spilled
+    const size_t spilledTy = b.tell();
+    b.u32(0);                                     // var type (patch)
+    b.uleb(0);                                    // loc: loclistx 0
+    b.u8(0);                                      // end subprogram children
+    b.u8(0);                                      // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(retRef, static_cast<uint32_t>(intDie));
+    b.patch32(spilledTy, static_cast<uint32_t>(intDie));
+    return b.b;
+}
+
+// .debug_loclists: one contribution whose single offset-table entry
+// resolves to a list at section offset 16 — DW_LLE_start_end [lo,hi)
+// carrying a DW_OP_fbreg expression (fbSleb is the SLEB128 displacement).
+std::vector<uint8_t> makeDwoLoclists(uint32_t lo, uint32_t hi,
+                                     uint8_t fbSleb) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(5); b.u8(4); b.u8(0);
+    b.u32(1);                                     // offset_entry_count
+    b.u32(4);                                     // entry0 -> list at 16
+    b.u8(0x07); b.u32(lo); b.u32(hi);             // start_end
+    b.uleb(2); b.u8(0x91); b.u8(fbSleb);          // fbreg expr
+    b.u8(0x00);                                   // end_of_list
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+// .debug_rnglists: same layout — the list at offset 16 is a single
+// DW_RLE_start_end [lo,hi).
+std::vector<uint8_t> makeDwoRnglists(uint32_t lo, uint32_t hi) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(5); b.u8(4); b.u8(0);
+    b.u32(1);                                     // offset_entry_count
+    b.u32(4);                                     // entry0 -> list at 16
+    b.u8(0x06); b.u32(lo); b.u32(hi);             // start_end
+    b.u8(0x00);                                   // end_of_list
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    return b.b;
+}
+
+void testCrossFileDwoListStreams() {
+    using namespace dc;
+    XFileTmpDir tmp;
+    // File A: function [0x2000,0x2010), spilled -> fbreg -16 (0x70).
+    // File B: function [0x3000,0x3010), spilled -> fbreg -24 (0x68).
+    // Both files' .debug_{loc,rng}lists resolve index 0 to offset 16.
+    const auto abbrev = makeDwoListAbbrev();
+    const auto writeDwo = [&](const char* name, uint32_t lo, uint32_t hi,
+                              uint8_t fbSleb) {
+        DwoListStrs ss;
+        writeTestElf32(tmp.path(name),
+                       {{".debug_info", makeDwoListInfo(ss)},
+                        {".debug_abbrev", abbrev},
+                        {".debug_str", ss.b},
+                        {".debug_loclists",
+                         makeDwoLoclists(lo, hi, fbSleb)},
+                        {".debug_rnglists", makeDwoRnglists(lo, hi)}});
+    };
+    writeDwo("one.dwo", 0x2000, 0x2010, 0x70);
+    writeDwo("two.dwo", 0x3000, 0x3010, 0x68);
+    // Two skeleton units in one .debug_info referencing the two files —
+    // same shape as testCrossFileDwoMulti.
+    std::vector<uint8_t> pool(1, 0);
+    const auto padd = [&](const char* s) {
+        const uint32_t off = static_cast<uint32_t>(pool.size());
+        for (const char* p = s; *p; ++p)
+            pool.push_back(static_cast<uint8_t>(*p));
+        pool.push_back(0);
+        return off;
+    };
+    const uint32_t aC = padd("a.c"), bC = padd("b.c");
+    const uint32_t cd = padd(tmp.dir.c_str());
+    const uint32_t o1 = padd("one.dwo"), o2 = padd("two.dwo");
+    const auto unit = [&](uint32_t cuName, uint32_t dwoName,
+                          uint64_t sig) {
+        Buf b;
+        const size_t lenAt = b.tell();
+        b.u32(0); b.u16(5); b.u8(4); b.u8(4); b.u32(0);
+        b.uleb(1);
+        b.u32(cuName); b.u32(cd); b.u32(dwoName); b.u64(sig);
+        b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+        return b.b;
+    };
+    auto u1 = unit(aC, o1, 0x1111);
+    auto u2 = unit(bC, o2, 0x2222);
+    std::vector<uint8_t> info = u1;
+    info.insert(info.end(), u2.begin(), u2.end());
+    const auto skelAbbrev = makeDwoSkeletonAbbrev();
+    const DwarfInfo first = parseDwarfSections(info, skelAbbrev, pool, {});
+    CHECK(first.dwoRefs.size() == 2);
+    DwarfDwoFileSet set;
+    loadDwoFiles(first, tmp.path("main.elf"), {}, set);
+    CHECK(set.streams.size() == 2);
+    const DwarfInfo di = parseDwarfSections(
+        info, skelAbbrev, pool, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+        {}, {}, set.streams);
+    // DIE-side resolution used each file's own tables during the walk:
+    // two distinct functions, each with its own spilled fbreg slot.
+    CHECK(di.funcs.size() == 2);
+    const auto spilledFb = [](const DwarfFunc& f, int64_t& out) -> bool {
+        for (const DwarfLocal& l : f.locals)
+            if (l.name == "spilled") {
+                out = l.fbreg;
+                return true;
+            }
+        return false;
+    };
+    int64_t fb1 = 0, fb2 = 0;
+    const auto it1 = di.funcs.find(0x2000);
+    const auto it2 = di.funcs.find(0x3000);
+    CHECK(it1 != di.funcs.end() && it1->second.hasHighPc &&
+          it1->second.highPc == 0x2010);
+    CHECK(it2 != di.funcs.end() && it2->second.hasHighPc &&
+          it2->second.highPc == 0x3010);
+    CHECK(it1 != di.funcs.end() && spilledFb(it1->second, fb1) &&
+          fb1 == -16);
+    CHECK(it2 != di.funcs.end() && spilledFb(it2->second, fb2) &&
+          fb2 == -24);
+    // The exposed tables keep BOTH files' lists at offset 16, namespaced
+    // by stream (skeleton = 0, one.dwo = 1, two.dwo = 2).
+    CHECK(di.locLists.size() == 2);
+    CHECK(di.rngLists.size() == 2);
+    const DwarfLocList* l1 = di.locListAt(16, 1);
+    const DwarfLocList* l2 = di.locListAt(16, 2);
+    CHECK(l1 != nullptr && l2 != nullptr);
+    if (l1 && l2) {
+        CHECK(l1->offset == 16 && l1->stream == 1);
+        CHECK(l2->offset == 16 && l2->stream == 2);
+        CHECK(!l1->entries.empty() && !l2->entries.empty());
+        if (!l1->entries.empty() && !l2->entries.empty()) {
+            CHECK(l1->entries[0].begin == 0x2000 &&
+                  l1->entries[0].end == 0x2010);
+            CHECK(l2->entries[0].begin == 0x3000 &&
+                  l2->entries[0].end == 0x3010);
+        }
+    }
+    const DwarfRangeList* r1 = di.rngListAt(16, 1);
+    const DwarfRangeList* r2 = di.rngListAt(16, 2);
+    CHECK(r1 != nullptr && r2 != nullptr);
+    if (r1 && r2) {
+        CHECK(r1->stream == 1 && r2->stream == 2);
+        CHECK(!r1->entries.empty() && !r2->entries.empty());
+        if (!r1->entries.empty() && !r2->entries.empty()) {
+            CHECK(r1->entries[0].begin == 0x2000);
+            CHECK(r2->entries[0].begin == 0x3000);
+        }
+    }
+    // Stream 0 (the skeleton) has no loc/rng lists of its own.
+    CHECK(di.locListAt(16) == nullptr);
+    CHECK(di.locListAt(16, 0) == nullptr);
+    CHECK(di.rngListAt(16, 0) == nullptr);
+    // locValueAt evaluates through the right stream's list.
+    const DwarfLocValue v1 = di.locValueAt(16, 0x2005, {}, 1);
+    const DwarfLocValue v2 = di.locValueAt(16, 0x3005, {}, 2);
+    CHECK(v1.kind == DwarfLocKind::FrameSlot && v1.offset == -16);
+    CHECK(v2.kind == DwarfLocKind::FrameSlot && v2.offset == -24);
+}
+
 void testCrossFileDwoElf() {
     using namespace dc;
     XFileTmpDir tmp;
@@ -5071,6 +5309,7 @@ int main() {
     testDwoFileLoading();
     testCrossFileDwo();
     testCrossFileDwoMulti();
+    testCrossFileDwoListStreams();
     testCrossFileDwoElf();
     testDebugLinkFile();
     testBuildIdFile();

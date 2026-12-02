@@ -329,10 +329,15 @@ struct DwarfLocEntry {
 // section offset of the first entry byte — the same value a
 // DW_FORM_sec_offset DW_AT_location carries; `version` is the DWARF
 // version of the compile unit that referenced the list (2-4 for
-// .debug_loc, 5 for .debug_loclists). Expression bytes stay raw —
+// .debug_loc, 5 for .debug_loclists). `stream` identifies which parse
+// stream's section `offset` indexes into: 0 is the primary section set
+// (or the first stream when no primary .debug_info exists), then each
+// .dwo stream in parse order — the same numbering parseDwarfSections
+// applies to its infoOffset bias. Expression bytes stay raw —
 // render them with formatLocExpr.
 struct DwarfLocList {
     uint64_t offset = 0;
+    uint64_t stream = 0;
     uint64_t version = 0;
     std::vector<DwarfLocEntry> entries;
 };
@@ -345,9 +350,11 @@ struct DwarfRangeEntry {
 };
 
 // One decoded range list at `offset` inside .debug_rnglists — the same
-// section-offset convention as DwarfLocList.
+// section-offset convention as DwarfLocList, including the `stream`
+// namespace identifying which parse stream's section it indexes.
 struct DwarfRangeList {
     uint64_t offset = 0;
+    uint64_t stream = 0;
     std::vector<DwarfRangeEntry> entries;
 };
 
@@ -624,7 +631,7 @@ struct DwarfInfo {
     // index entry resolved to a harvested subprogram DIE.
     std::unordered_map<Addr, std::vector<std::string>> funcNames;
     // Decoded location lists and range lists reachable from the parsed
-    // CUs, sorted by section offset. .debug_loclists/.debug_rnglists
+    // CUs, sorted by (stream, section offset). .debug_loclists/.debug_rnglists
     // contributions are enumerated through each CU's offset table
     // (DW_AT_loclists_base / DW_AT_rnglists_base, or the
     // lone-leading-contribution fallback); sec_offset-referenced lists
@@ -654,15 +661,23 @@ struct DwarfInfo {
     const std::string* cuNameForAddr(Addr addr) const;
 
     // The decoded location/range list starting at section offset `offset`
-    // (.debug_loclists/.debug_loc and .debug_rnglists respectively), or
-    // nullptr when no parsed list starts there.
-    const DwarfLocList* locListAt(uint64_t offset) const;
-    const DwarfRangeList* rngListAt(uint64_t offset) const;
-    // Convenience: evaluates the location list at `offset` for code
-    // address `addr` (see evalLocListAt). Declared here because the
-    // free-function forms below are defined after this struct.
+    // (.debug_loclists/.debug_loc and .debug_rnglists respectively) in
+    // parse stream `stream` (see DwarfLocList::stream; 0 = primary),
+    // or nullptr when no parsed list starts there. Offsets are only
+    // unique within one stream's section — with split/multi-file DWARF
+    // the same offset legitimately names different lists per stream,
+    // so callers must pass the owning stream.
+    const DwarfLocList* locListAt(uint64_t offset,
+                                  uint64_t stream = 0) const;
+    const DwarfRangeList* rngListAt(uint64_t offset,
+                                    uint64_t stream = 0) const;
+    // Convenience: evaluates the location list at `offset` in stream
+    // `stream` for code address `addr` (see evalLocListAt). Declared
+    // here because the free-function forms below are defined after
+    // this struct.
     DwarfLocValue locValueAt(uint64_t offset, uint64_t addr,
-                             const DwarfLocEvalCtx& ctx = {}) const;
+                             const DwarfLocEvalCtx& ctx = {},
+                             uint64_t stream = 0) const;
 
     // .debug_names lookups: exact string match against `nameIndex`.
     // Returns every candidate DIE the name refers to (declaration and
@@ -768,10 +783,15 @@ void loadDwoFiles(const DwarfInfo& info, const std::string& imagePath,
 // .debug_names hits) are biased by a large constant so they cannot
 // collide with the primary stream's — lookups inside DwarfInfo stay
 // consistent, but a biased cuOffset is not a real .debug_info(.dwo)
-// section offset. .debug_loclists/.debug_rnglists offsets are NOT
-// namespaced: with multiple streams the exposed locLists/rngLists
-// tables describe whichever stream recorded an offset first (per-CU
-// location recovery itself is unaffected).
+// section offset. .debug_loclists/.debug_rnglists (and .debug_loc)
+// section offsets ARE namespaced per stream: every decoded
+// DwarfLocList/DwarfRangeList carries a `stream` field with the same
+// numbering as the infoOffset bias (0 = primary, then each .dwo
+// stream in parse order), and locListAt/rngListAt/locValueAt take that
+// stream id so equal offsets in different files resolve to the right
+// tables. DIE-side resolution (DW_FORM_loclistx/rnglistx/sec_offset,
+// addrx, strx) always used the owning stream's section spans and is
+// unaffected.
 DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> abbrevSec,
                              std::span<const uint8_t> strSec,

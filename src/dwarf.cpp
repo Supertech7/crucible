@@ -349,6 +349,13 @@ struct CuContext {
     // infoOffset + dieOffset is the section-absolute DIE offset that
     // .debug_names DW_IDX_die_offset values resolve to.
     uint64_t infoOffset = 0;
+    // Index of the unit stream this CU was parsed from: 0 for the
+    // primary section set (or the first stream when no primary
+    // .debug_info exists), then each .dwo stream in parse order — the
+    // same numbering the infoOffset bias applies. Namespaces the
+    // locLists/rngLists offsets recorded into DwarfInfo, which are only
+    // unique within one stream's .debug_{loc,rng}lists section.
+    uint64_t streamId = 0;
     // DwarfInfo::types.typedefs, populated by collectCuTypedefs before
     // signature/local resolution runs: resolveType-produced alias
     // spellings resolve their byte width through it (widthOfTypeName).
@@ -1945,13 +1952,15 @@ bool listsHeaderInfo(std::span<const uint8_t> sec, size_t hdr,
 }
 
 // Records a decoded location list into DwarfInfo::locLists, deduplicated
-// by section offset — the same list is reachable both through the
-// contribution's offset table and through DIE attributes.
-void recordLocList(DwarfInfo& info, uint64_t offset, uint64_t version,
-                   const std::vector<LocEnt>& ents) {
-    if (info.locListAt(offset)) return;
+// by (stream, section offset) — the same list is reachable both through
+// the contribution's offset table and through DIE attributes, while
+// equal offsets in different streams' sections are distinct lists.
+void recordLocList(DwarfInfo& info, uint64_t offset, uint64_t stream,
+                   uint64_t version, const std::vector<LocEnt>& ents) {
+    if (info.locListAt(offset, stream)) return;
     DwarfLocList l;
     l.offset = offset;
+    l.stream = stream;
     l.version = version;
     l.entries.reserve(ents.size());
     for (const LocEnt& e : ents)
@@ -1959,11 +1968,12 @@ void recordLocList(DwarfInfo& info, uint64_t offset, uint64_t version,
     info.locLists.push_back(std::move(l));
 }
 
-void recordRngList(DwarfInfo& info, uint64_t offset,
+void recordRngList(DwarfInfo& info, uint64_t offset, uint64_t stream,
                    const std::vector<RngEnt>& ents) {
-    if (info.rngListAt(offset)) return;
+    if (info.rngListAt(offset, stream)) return;
     DwarfRangeList l;
     l.offset = offset;
+    l.stream = stream;
     l.entries.reserve(ents.size());
     for (const RngEnt& e : ents) l.entries.push_back({e.begin, e.end});
     info.rngLists.push_back(std::move(l));
@@ -1974,12 +1984,14 @@ void recordRngList(DwarfInfo& info, uint64_t offset,
 // entry); when absent the lone-leading-contribution fallback (base = 12)
 // is used, matching listIndexPos. Each offset-table entry resolves to a
 // list start; the list is decoded with the contribution's own
-// address_size and appended to `info` (deduped by section offset).
+// address_size and appended to `info` (deduped by stream+section
+// offset). `stream` is the owning unit stream's id (CuContext::streamId)
+// so lists from different .dwo files' sections never collide.
 // `cuBase` seeds offset_pair entries — the CU DIE's DW_AT_low_pc.
 void recordListsContribution(DwarfInfo& info, std::span<const uint8_t> sec,
                              uint64_t listsBase, int offsetSize, bool isLoc,
                              std::span<const uint8_t> addrSec,
-                             uint64_t cuBase) {
+                             uint64_t cuBase, uint64_t stream) {
     const size_t npos = static_cast<size_t>(-1);
     uint64_t base = listsBase;
     if (base == 0) {
@@ -2005,11 +2017,11 @@ void recordListsContribution(DwarfInfo& info, std::span<const uint8_t> sec,
         if (isLoc) {
             const auto ents = parseLocEntries(sub, 0, addrSize, addrSec,
                                               cuBase);
-            recordLocList(info, pos, 5, ents);
+            recordLocList(info, pos, stream, 5, ents);
         } else {
             const auto ents = parseRngEntries(sub, 0, addrSize, addrSec,
                                               cuBase);
-            recordRngList(info, pos, ents);
+            recordRngList(info, pos, stream, ents);
         }
     }
 }
@@ -2044,7 +2056,7 @@ std::vector<RngEnt> resolveRanges(const CuContext& cu, const AttrVal& v,
     }
     const std::vector<RngEnt> ents =
         parseRngEntries(cu.rnglists, pos, cu.addrSize, cu.debugAddr, cuBase);
-    if (listsOut) recordRngList(*listsOut, pos, ents);
+    if (listsOut) recordRngList(*listsOut, pos, cu.streamId, ents);
     return ents;
 }
 
@@ -2148,14 +2160,15 @@ std::vector<LocEnt> locEntsForAttr(const CuContext& cu, const AttrVal& loc,
                 ents = parseLocEntries(cu.loclists, pos, cu.addrSize,
                                        cu.debugAddr, cuBaseAddr);
                 if (listsOut)
-                    recordLocList(*listsOut, pos, cu.version, ents);
+                    recordLocList(*listsOut, pos, cu.streamId, cu.version,
+                                  ents);
             }
         }
     } else if (isLocOffset && !cu.loc.empty()) {
         ents = parseLocEntries4(cu.loc, static_cast<size_t>(loc.u),
                                 cu.addrSize, cuBaseAddr);
         if (listsOut)
-            recordLocList(*listsOut, loc.u, cu.version, ents);
+            recordLocList(*listsOut, loc.u, cu.streamId, cu.version, ents);
     }
     return ents;
 }
@@ -3530,6 +3543,10 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         cu.offsetSize = 4;  // dwarf32 only
         cu.version = version;
         cu.infoOffset = static_cast<uint64_t>(unitStart) + infoBias;
+        // infoBias is always a whole multiple of kDwoInfoBias (0 for the
+        // primary stream, kDwoInfoBias<<i per .dwo stream), so the
+        // quotient is the stream's namespace id for loc/rng lists.
+        cu.streamId = infoBias / kDwoInfoBias;
         cu.typedefs = &info.types.typedefs;
 
         AbbrevTable abbrevs;
@@ -3697,11 +3714,11 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             if (!loclistsSec.empty())
                 recordListsContribution(info, loclistsSec, cu.loclistsBase,
                                         cu.offsetSize, true, addrSec,
-                                        cuBaseAddr);
+                                        cuBaseAddr, cu.streamId);
             if (!rnglistsSec.empty())
                 recordListsContribution(info, rnglistsSec, cu.rnglistsBase,
                                         cu.offsetSize, false, addrSec,
-                                        cuBaseAddr);
+                                        cuBaseAddr, cu.streamId);
         }
 
         // Typedef aliases must be recorded before signature/local type
@@ -4309,11 +4326,13 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
     // .debug_info order; offsets within a contribution are ascending).
     std::sort(info.locLists.begin(), info.locLists.end(),
               [](const DwarfLocList& a, const DwarfLocList& b) {
-                  return a.offset < b.offset;
+                  return a.stream != b.stream ? a.stream < b.stream
+                                              : a.offset < b.offset;
               });
     std::sort(info.rngLists.begin(), info.rngLists.end(),
               [](const DwarfRangeList& a, const DwarfRangeList& b) {
-                  return a.offset < b.offset;
+                  return a.stream != b.stream ? a.stream < b.stream
+                                              : a.offset < b.offset;
               });
     // Correlate skeleton dwo_id signatures with the package index: each
     // ref whose signature names a cu_index row yields the contribution
@@ -4410,15 +4429,17 @@ const std::string* DwarfInfo::cuNameForAddr(Addr addr) const {
     return it == cuNames.end() ? nullptr : &it->second;
 }
 
-const DwarfLocList* DwarfInfo::locListAt(uint64_t offset) const {
+const DwarfLocList* DwarfInfo::locListAt(uint64_t offset,
+                                         uint64_t stream) const {
     for (const DwarfLocList& l : locLists)
-        if (l.offset == offset) return &l;
+        if (l.offset == offset && l.stream == stream) return &l;
     return nullptr;
 }
 
-const DwarfRangeList* DwarfInfo::rngListAt(uint64_t offset) const {
+const DwarfRangeList* DwarfInfo::rngListAt(uint64_t offset,
+                                           uint64_t stream) const {
     for (const DwarfRangeList& l : rngLists)
-        if (l.offset == offset) return &l;
+        if (l.offset == offset && l.stream == stream) return &l;
     return nullptr;
 }
 
@@ -5511,8 +5532,9 @@ DwarfLocValue evalLocListAt(const DwarfLocList& list, uint64_t addr,
 }
 
 DwarfLocValue DwarfInfo::locValueAt(uint64_t offset, uint64_t addr,
-                                    const DwarfLocEvalCtx& ctx) const {
-    const DwarfLocList* l = locListAt(offset);
+                                    const DwarfLocEvalCtx& ctx,
+                                    uint64_t stream) const {
+    const DwarfLocList* l = locListAt(offset, stream);
     if (!l) return DwarfLocValue{};
     return evalLocListAt(*l, addr, ctx);
 }
