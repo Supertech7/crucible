@@ -1556,7 +1556,15 @@ int runImagePipeline(const CliOptions& opt,
     // ---- --meta-export FILE: function-metadata DB over the same
     // post-naming candidate set (metadb.cpp). --reproj exports from the
     // database's own function names inside reprojBuildCore instead.
-    if (opt.reprojPath.empty()) {
+    // Inventory flags return before the --type/PDB/DWARF merge below, so
+    // they keep this early (type-less) export; decompile-path runs defer
+    // to the post-merge export further down, which carries the fully
+    // merged type channels in each record's "types" payload.
+    const bool metaExportInventory =
+        opt.list || opt.jsonOut || opt.fidOut || opt.entropyReport ||
+        opt.rttiReport || !opt.unpackEntry.empty() || opt.listObjects ||
+        opt.listStrings || !opt.emulateWanted.empty();
+    if (opt.reprojPath.empty() && metaExportInventory) {
         std::unique_ptr<SigCandidateView> metaBuildView;
         const ProgramView* metaPv = &view;
         if (!discovered.empty()) {
@@ -2353,6 +2361,25 @@ int runImagePipeline(const CliOptions& opt,
         if (applyMetaTypeSeed(addr, blob, typeOverrides, structOverrides,
                               regNames, frameSlots))
             ++metaTypesApplied;
+    }
+    // ---- --meta-export FILE (decompile path): every type channel is now
+    // final (--type, PDB sigs, --retypes layouts, DWARF, spelling seeds,
+    // --meta-import fallback seeds). Inventory runs already exported
+    // above; plugin session mutations below stay session-only.
+    if (opt.reprojPath.empty() && !metaExportInventory &&
+        !opt.metaExportPath.empty()) {
+        std::unique_ptr<SigCandidateView> metaBuildView;
+        const ProgramView* metaPv = &view;
+        if (!discovered.empty()) {
+            metaBuildView =
+                std::make_unique<SigCandidateView>(view, discovered);
+            metaPv = metaBuildView.get();
+        }
+        MetaExportTypes metaTypes{&typeOverrides, &structOverrides,
+                                  &regNames, &frameSlots};
+        const int metaRc = runMetaExport(opt, *metaPv, functions,
+                                         &metaTypes);
+        if (metaRc != 0) return metaRc;
     }
     if (lang.go) {
         for (const dc::Function& fn : built)

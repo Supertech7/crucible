@@ -475,6 +475,451 @@ void PluginBridge::flushMutations(std::vector<Function>& built,
     }
 }
 
+// Runs the once-per-context emission-metadata merge: --load
+// project maps verbatim, or live DWARF -> signature/struct/
+// register-name/frame-slot/source/line/inline-mark channels,
+// then --retypes struct layouts, --db-decompile analyst edits,
+// DWARF-lattice spelling seeding, and --meta-import type seeds
+// (fill-if-absent). Factored out of runPipeline so --meta-export
+// can run it BEFORE the inventory early-returns and serialize
+// the fully-merged type view; the flat .debug_line coverage
+// pass (mergeDwarfLineCoverage) stays separate because it needs
+// the analyzed function list. `dbDecomp`/`dbComments` are null
+// on the early --meta-export call (the db is not open yet, so
+// --db-decompile exports keep the pre-merge type view).
+// Returns a process exit code (0 = ok).
+int mergeEmissionMetadata(PipelineContext& ctx,
+                          const ArchInfo& viewArch,
+                          dc::ReprojDb* dbDecomp,
+                          dc::FnComments* dbComments) {
+    if (ctx.metaDone) return 0;
+    auto& elf = ctx.elf;
+    auto& project = ctx.project;
+    auto& typeOverrides = ctx.typeOverrides;
+    auto& structOverrides = ctx.structOverrides;
+    auto& regNames = ctx.regNames;
+    auto& frameSlots = ctx.frameSlots;
+    auto& sourceLocs = ctx.sourceLocs;
+    auto& lineMarks = ctx.lineMarks;
+    auto& emitTypes = ctx.emitTypes;
+    auto& haveEmitTypes = ctx.haveEmitTypes;
+    auto& inlineMarks = ctx.inlineMarks;
+
+    if (project) {
+        // --load: the saved maps are already post-processed (sanitized,
+        // deduplicated), so they apply verbatim and parseDwarf is skipped
+        // entirely — this is what makes --load work on stripped/-g-less
+        // ELFs. Signature overrides merge field-wise so an explicit
+        // --type on this run still wins, mirroring the DWARF merge below.
+        for (const auto& [addr, ov] : project->typeOverrides) {
+            dc::SigOverride& dst = typeOverrides[addr];
+            if (!dst.hasRetType && dst.returnsValue) {
+                if (ov.hasRetType) {
+                    dst.hasRetType = true;
+                    dst.retType = ov.retType;
+                } else if (!ov.returnsValue) {
+                    dst.returnsValue = false;
+                }
+            }
+            if (!dst.hasParams && ov.hasParams) {
+                dst.hasParams = true;
+                dst.params = ov.params;
+            }
+            // --type cannot express variadic; only DWARF/project metadata
+            // sets it, so apply unconditionally like the DWARF merge does.
+            if (ov.variadic) dst.variadic = true;
+        }
+        structOverrides = project->structOverrides;
+        regNames = project->regNames;
+        frameSlots = project->frameSlots;
+        sourceLocs = project->sourceLocs;
+        lineMarks = project->lineMarks;
+    } else {
+        // Reuse the DwarfInfo buildContext parsed for .debug_names naming
+        // when present; parse now otherwise. metaDone runs once per
+        // context, so moving `types` out below is safe.
+        if (!ctx.dwarfInfo) ctx.dwarfInfo = dc::parseDwarf(*elf);
+        dc::DwarfInfo& dwarf = *ctx.dwarfInfo;
+        emitTypes = std::move(dwarf.types);
+        haveEmitTypes = true;
+        // Generated variable-namespace names a DWARF identifier must not
+        // collide with: isGeneratedSymbolName (shared with --rename
+        // target validation) covers CSE temps, frame-slot pseudo-regs,
+        // csr_*, and SSA-split names; abiRegSpellings covers the ABI/FP
+        // register spellings. `S_`/`L_` prefixes are struct-tag/label
+        // namespaces — no collision.
+        for (const auto& [addr, df] : dwarf.funcs) {
+            for (size_t i = 0; i < df.params.size() && i < 8; ++i) {
+                const dc::DwarfParam& p = df.params[i];
+                if (p.structName.empty()) continue;
+                dc::StructOverride& so =
+                    structOverrides[addr][dc::rv::A0 + static_cast<uint32_t>(i)];
+                so.name = p.structName;
+                // Dedup member names: `p.x` resolves to the first `x` in the
+                // emitted struct, so repeats at other offsets would misname.
+                std::unordered_set<std::string> memberNames;
+                for (const auto& m : p.structMembers) {
+                    dc::StructMemberOverride mo;
+                    std::string mn = dc::sanitizeName(m.name);
+                    const std::string base = mn;
+                    for (int n = 2; !memberNames.insert(mn).second; ++n)
+                        mn = base + "_" + std::to_string(n);
+                    mo.name = mn;
+                    mo.offset = m.offset;
+                    mo.width = m.width;
+                    mo.type = m.type;
+                    mo.bitOffset = m.bitOffset;
+                    mo.bitSize = m.bitSize;
+                    so.members.push_back(std::move(mo));
+                }
+            }
+            // Parameter names: rename a0..a7 throughout the body. Skip
+            // names colliding with ABI register spellings or earlier
+            // params (the register name remains the fallback).
+            std::unordered_set<std::string> used;
+            for (size_t i = 0; i < df.params.size() && i < 8; ++i) {
+                const dc::DwarfParam& p = df.params[i];
+                if (p.name.empty()) continue;
+                const std::string nm = dc::sanitizeName(p.name);
+                if (nm.empty() || abiRegSpellings().count(nm) || used.count(nm) ||
+                    isGeneratedSymbolName(nm))
+                    continue;
+                used.insert(nm);
+                regNames[addr][dc::rv::A0 + static_cast<uint32_t>(i)] = nm;
+            }
+        }
+        // DWARF local/param home slots: `s0 - N` accesses print the source
+        // variable name. Param slots reuse the parameter's effective
+        // printed name; other slots must not collide with ABI spellings,
+        // renamed params, or earlier slots.
+        for (const auto& [addr, df] : dwarf.funcs) {
+            if (df.locals.empty()) continue;
+            std::unordered_set<std::string> slotUsed;
+            std::unordered_set<std::string> emittedSlots;
+            if (const auto nit = regNames.find(addr); nit != regNames.end())
+                for (const auto& [r, nm] : nit->second) slotUsed.insert(nm);
+            for (const dc::DwarfLocal& lv : df.locals) {
+                // Register-resident locals (DW_OP_reg*, whole-function
+                // coverage only): rename the register throughout the body.
+                // ABI arg registers already carry parameter names, and a
+                // register claimed by an earlier local/param is skipped.
+                if (lv.reg >= 0 && !lv.isParam) {
+                    // Pointer-to-aggregate local living in a register
+                    // for the whole function: the pointee layout names
+                    // `reg->member` accesses directly — same shape as
+                    // the ABI-register param overrides above.
+                    const uint32_t lreg = static_cast<uint32_t>(lv.reg);
+                    if (!lv.pointeeName.empty() &&
+                        !structOverrides[addr].count(lreg)) {
+                        dc::StructOverride so;
+                        so.name = dc::sanitizeName(lv.pointeeName);
+                        appendDwarfStructMembers(so, lv.pointeeMembers);
+                        if (!so.members.empty())
+                            structOverrides[addr][lreg] = std::move(so);
+                    }
+                    const std::string nm = dc::sanitizeName(lv.name);
+                    if (nm.empty() || abiRegSpellings().count(nm) ||
+                        slotUsed.count(nm) || isGeneratedSymbolName(nm))
+                        continue;
+                    const auto ait = regNames[addr].find(
+                        static_cast<uint32_t>(lv.reg));
+                    if (ait != regNames[addr].end()) continue;
+                    regNames[addr][static_cast<uint32_t>(lv.reg)] = nm;
+                    slotUsed.insert(nm);
+                    continue;
+                }
+                dc::FrameSlot fs;
+                fs.fbreg = lv.fbreg;
+                fs.type = lv.type;
+                fs.width = lv.width;
+                fs.isParam = lv.isParam;
+                if (lv.isParam) {
+                    if (lv.paramIndex < 0 || lv.paramIndex >= 8) continue;
+                    const uint32_t areg = dc::rv::A0 + lv.paramIndex;
+                    const auto nit = regNames[addr].find(areg);
+                    fs.name = nit != regNames[addr].end()
+                                  ? nit->second
+                                  : dc::regName(areg);
+                    // Two locals sharing a paramIndex (malformed DWARF)
+                    // would emit `type name;` twice. slotUsed cannot be
+                    // used here — it is seeded with the param names this
+                    // branch legitimately reuses — so dedup against the
+                    // names already emitted as frame slots.
+                    if (emittedSlots.count(fs.name)) continue;
+                } else {
+                    const std::string nm = dc::sanitizeName(lv.name);
+                    if (nm.empty() || abiRegSpellings().count(nm) ||
+                        slotUsed.count(nm) || isGeneratedSymbolName(nm))
+                        continue;
+                    fs.name = nm;
+                }
+                if (!lv.structName.empty()) {
+                    fs.structName = dc::sanitizeName(lv.structName);
+                    fs.structSize = lv.structSize;
+                    // Member names must be unique within the emitted struct
+                    // declaration; crafted DWARF could repeat one.
+                    std::unordered_set<std::string> memberNames;
+                    for (const auto& m : lv.structMembers) {
+                        dc::StructMemberOverride mo;
+                        std::string mn = dc::sanitizeName(m.name);
+                        const std::string base = mn;
+                        for (int n = 2; !memberNames.insert(mn).second;
+                             ++n)
+                            mn = base + "_" + std::to_string(n);
+                        mo.name = mn;
+                        mo.offset = m.offset;
+                        mo.width = m.width;
+                        mo.type = m.type;
+                        mo.bitOffset = m.bitOffset;
+                        mo.bitSize = m.bitSize;
+                        fs.structMembers.push_back(std::move(mo));
+                    }
+                }
+                slotUsed.insert(fs.name);
+                emittedSlots.insert(fs.name);
+                // Pointer-to-aggregate local (`struct S *p`): the
+                // pointee layout rides a slot-keyed override —
+                // recoverStructs resolves which registers provably load
+                // this fbreg slot and applies the layout to their
+                // `->member` accesses.
+                if (!lv.pointeeName.empty()) {
+                    const uint32_t skey = dc::dwarfPtrSlotKey(lv.fbreg);
+                    if (!structOverrides[addr].count(skey)) {
+                        dc::StructOverride so;
+                        so.name = dc::sanitizeName(lv.pointeeName);
+                        appendDwarfStructMembers(so, lv.pointeeMembers);
+                        if (!so.members.empty())
+                            structOverrides[addr][skey] = std::move(so);
+                    }
+                }
+                frameSlots[addr].push_back(std::move(fs));
+            }
+        }
+        // DW_AT_decl_file/line -> `/* fn @ 0xADDR (file.c:12) */`.
+        for (const auto& [addr, df] : dwarf.funcs) {
+            if (df.srcFile.empty()) continue;
+            dc::SourceLoc loc;
+            loc.file = df.srcFile;
+            loc.line = df.srcLine;
+            sourceLocs[addr] = std::move(loc);
+        }
+        // .debug_line program rows -> per-label `/* file.c:line */` comments.
+        for (const auto& [addr, df] : dwarf.funcs) {
+            if (df.lines.empty()) continue;
+            auto& marks = lineMarks[addr];
+            marks.reserve(df.lines.size());
+            for (const auto& row : df.lines) {
+                dc::LineMark m;
+                m.addr = row.addr;
+                m.file = row.file;
+                m.line = row.line;
+                marks.push_back(std::move(m));
+            }
+        }
+        // DW_TAG_inlined_subroutine instances -> per-function InlineMark
+        // lists for `/* inlined: name */` region annotations. The owner is
+        // the enclosing subprogram's low_pc (DIE hierarchy is authoritative);
+        // when that is unavailable or fails a span sanity check, fall back
+        // to the function whose [lowPc, highPc) contains a span address.
+        {
+            // Sorted [lowPc, highPc) windows of bounded functions for the
+            // containment fallback (unbounded funcs can't be verified).
+            std::vector<std::pair<dc::Addr, dc::Addr>> fnWin;
+            fnWin.reserve(dwarf.funcs.size());
+            for (const auto& [addr, df] : dwarf.funcs)
+                if (df.hasHighPc) fnWin.emplace_back(addr, df.highPc);
+            std::sort(fnWin.begin(), fnWin.end());
+            const auto siteOverlaps = [](const dc::DwarfFunc& df,
+                                         const dc::DwarfInlineSite& s) {
+                if (!df.hasHighPc) return true;  // can't disprove
+                if (s.hasHighPc && s.lowPc < df.highPc && s.highPc > df.lowPc)
+                    return true;
+                for (const auto& r : s.ranges)
+                    if (r.second > df.lowPc && r.first < df.highPc)
+                        return true;
+                return false;
+            };
+            for (const dc::DwarfInlineSite& s : dwarf.inlineSites) {
+                dc::Addr owner = 0;
+                if (s.callerLowPc && dwarf.funcs.count(s.callerLowPc) &&
+                    siteOverlaps(dwarf.funcs.at(s.callerLowPc), s))
+                    owner = s.callerLowPc;
+                if (!owner) {
+                    dc::Addr probe = s.lowPc;
+                    if (probe == 0 && !s.ranges.empty())
+                        probe = s.ranges.front().first;
+                    if (probe != 0) {
+                        // Last window with low <= probe (fnWin sorted).
+                        size_t lo = 0, hi = fnWin.size();
+                        while (lo < hi) {
+                            const size_t mid = (lo + hi) / 2;
+                            if (fnWin[mid].first <= probe) lo = mid + 1;
+                            else hi = mid;
+                        }
+                        if (lo != 0) {
+                            const auto& w = fnWin[lo - 1];
+                            if (probe >= w.first && probe < w.second)
+                                owner = w.first;
+                        }
+                    }
+                }
+                if (!owner) continue;
+                dc::InlineMark m;
+                m.lowPc = s.lowPc;
+                m.highPc = s.hasHighPc ? s.highPc : 0;
+                m.ranges = s.ranges;
+                m.name = s.name;
+                m.retType = s.retType;
+                m.callFile = s.callFile;
+                m.callLine = s.callLine;
+                m.declFile = s.declFile;
+                m.declLine = s.declLine;
+                inlineMarks[owner].push_back(std::move(m));
+            }
+        }
+        for (const auto& [addr, df] : dwarf.funcs) {
+            dc::SigOverride& ov = typeOverrides[addr];
+            if (!ov.hasRetType && ov.returnsValue) {
+                if (df.hasRetType) {
+                    ov.hasRetType = true;
+                    ov.retType = df.retType;
+                } else if (df.returnsVoid) {
+                    ov.returnsValue = false;
+                }
+            }
+            if (df.paramsComplete && !ov.hasParams) {
+                ov.hasParams = true;
+                ov.params.clear();
+                for (const auto& p : df.params) ov.params.push_back(p.type);
+            }
+            if (df.variadic) ov.variadic = true;
+        }
+    }
+    // --retypes-derived struct overrides: --type parameters that resolved
+    // to archive struct/union types name the member accesses the emitter
+    // observes (same StructOverride shape DWARF params produce). Applied
+    // after DWARF/project metadata so an explicit --type wins, and before
+    // --db-decompile so db edits still take precedence.
+    if (ctx.retypes && !ctx.retypeParamTypes.empty()) {
+        for (const auto& [addr, tids] : ctx.retypeParamTypes) {
+            const size_t nargs = std::min<size_t>(tids.size(), 8);
+            for (size_t i = 0; i < nargs; ++i) {
+                if (tids[i] == dc::kInvalidTypeId) continue;
+                dc::StructOverride so;
+                if (!retypeStructOverride(*ctx.retypes, tids[i], so))
+                    continue;
+                structOverrides[addr][dc::rv::A0 + static_cast<uint32_t>(i)] =
+                    std::move(so);
+            }
+        }
+    }
+    // --db-decompile: db analyst edits merge LAST so they win over
+    // DWARF/project/--type data for the functions they cover (explicit
+    // analyst actions are the strongest signal). Renames already applied
+    // above; this merges retypes, functions.proto extras, and comments.
+    if (dbDecomp && dbComments) {
+        if (auto r = mergeDbOverrides(*dbDecomp, ctx, *dbComments); !r) {
+            std::cerr << "error: " << r.error << "\n";
+            return 1;
+        }
+    }
+    // DWARF-lattice spelling seeding: recovered parameter spellings that
+    // name a DWARF struct/union tag (`struct Point *`) but whose function
+    // has no param/local DIE coverage still recover real member names
+    // instead of S_<reg>/f_*. Runs after every explicit struct source
+    // (project, DWARF params, --retypes, --db-decompile) and only fills
+    // registers that have no override yet, so those always win.
+    if (haveEmitTypes) {
+        for (const auto& [addr, ov] : typeOverrides) {
+            if (!ov.hasParams) continue;
+            const size_t nargs = std::min<size_t>(ov.params.size(), 8);
+            for (size_t i = 0; i < nargs; ++i) {
+                if (ov.params[i].empty()) continue;
+                const uint32_t reg =
+                    dc::rv::A0 + static_cast<uint32_t>(i);
+                if (const auto fit = structOverrides.find(addr);
+                    fit != structOverrides.end() && fit->second.count(reg))
+                    continue;
+                dc::StructOverride so;
+                if (!dwarfStructOverrideForSpelling(
+                        emitTypes, ov.params[i], viewArch.addrBits, so))
+                    continue;
+                structOverrides[addr][reg] = std::move(so);
+            }
+        }
+    }
+    // --meta-import type seeds LAST: fill-if-absent into every channel
+    // above (explicit --type/--load/DWARF/project/--db-decompile/plugin
+    // data always wins — same trust model as the fallback renames).
+    if (!ctx.metaTypeSeeds.empty()) {
+        for (const auto& [addr, blob] : ctx.metaTypeSeeds) {
+            if (applyMetaTypeSeed(addr, blob, typeOverrides,
+                                  structOverrides, regNames, frameSlots))
+                ++ctx.metaTypesApplied;
+        }
+    }
+    ctx.metaDone = true;
+    return 0;
+}
+
+// Flat .debug_line coverage for functions whose DIE carried no
+// clipped line slice (missing high_pc, declaration-only DIEs, or
+// symbols with no DIE at all): DwarfInfo::lineRows still maps
+// their addresses. Bounded by the decoded Function::size; the
+// first row also seeds the header SourceLoc when the DIE had no
+// decl_file/line. Functions with no covering line rows fall back
+// to .debug_aranges CU attribution (source file, line 0). Existing
+// per-function entries win. Runs once per context AFTER analysis
+// (needs `built`); skipped entirely on the --load path, which has
+// no DIEs.
+void mergeDwarfLineCoverage(PipelineContext& ctx,
+                            const std::vector<dc::Function>& built) {
+    if (ctx.metaLinesDone || ctx.project || !ctx.dwarfInfo) return;
+    ctx.metaLinesDone = true;
+    dc::DwarfInfo& dwarf = *ctx.dwarfInfo;
+    auto& sourceLocs = ctx.sourceLocs;
+    auto& lineMarks = ctx.lineMarks;
+
+    for (const dc::Function& fn : built) {
+        if (fn.size == 0) continue;
+        const auto rows =
+            dwarf.linesForRange(fn.address, fn.address + fn.size);
+        if (rows.empty()) {
+            // .debug_aranges fallback: the function's address still
+            // maps to a compile unit even when no line rows (or no
+            // harvested subprogram DIE) cover it — attribute the
+            // CU's source file at line 0 so the header prints
+            // `(file.c)` instead of nothing.
+            if (!sourceLocs.count(fn.address)) {
+                if (const std::string* cuName =
+                        dwarf.cuNameForAddr(fn.address);
+                    cuName && !cuName->empty()) {
+                    dc::SourceLoc loc;
+                    loc.file = *cuName;
+                    sourceLocs[fn.address] = std::move(loc);
+                }
+            }
+            continue;
+        }
+        if (!sourceLocs.count(fn.address)) {
+            dc::SourceLoc loc;
+            loc.file = rows.front().file;
+            loc.line = rows.front().line;
+            if (!loc.file.empty()) sourceLocs[fn.address] = loc;
+        }
+        if (lineMarks.count(fn.address)) continue;
+        auto& marks = lineMarks[fn.address];
+        marks.reserve(rows.size());
+        for (const auto& row : rows) {
+            dc::LineMark m;
+            m.addr = row.addr;
+            m.file = row.file;
+            m.line = row.line;
+            marks.push_back(std::move(m));
+        }
+    }
+}
+
 int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                        const std::chrono::steady_clock::time_point started) {
     // Cached context (built once per context key by buildContext).
@@ -489,9 +934,9 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     auto& frameSlots = ctx.frameSlots;
     auto& sourceLocs = ctx.sourceLocs;
     auto& lineMarks = ctx.lineMarks;
-    // DWARF inlined_subroutine instances, keyed by enclosing function
-    // address (populated only on the live-DWARF path; --load has no DIEs).
-    dc::FnInlineMarks inlineMarks;
+    // DWARF inlined_subroutine marks live on the context now
+    // (ctx.inlineMarks — populated by mergeEmissionMetadata so an early
+    // --meta-export merge and repeat emit-path calls agree).
     // The program view's architecture descriptor drives every pass and
     // the emitter below; ElfFile inputs resolve to RV32 today, but the
     // plumbing follows ProgramView::arch() so a future non-RV32 view
@@ -558,10 +1003,20 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     // own function names inside reprojBuildCore instead, so guard it
     // out here exactly like the --sig deferral above.
     if (opt.reprojPath.empty()) {
-        // Type channels populated so far (--type/--load project); the
-        // DWARF-derived merge happens lazily at emission time, so those
-        // types are intentionally not exported here (documented v1
-        // limitation — .reproj export carries the full set).
+        // Run the once-per-context emission merge NOW so the exported
+        // "types" payloads carry the fully-merged view: DWARF-derived
+        // signatures/struct layouts/register names/frame slots plus
+        // --type/--load/retypes/meta-import channels — everything except
+        // --db-decompile analyst edits (the db is not open yet; that
+        // combo keeps the pre-merge export, and .reproj remains the
+        // db-aware export) and session plugin mutations. Skipped when the
+        // flag is absent so --list/etc. never pay for parseDwarf.
+        if (!ctx.metaDone && !opt.metaExportPath.empty() &&
+            opt.dbDecompilePath.empty()) {
+            const int metaMergeRc =
+                mergeEmissionMetadata(ctx, viewArch, nullptr, nullptr);
+            if (metaMergeRc != 0) return metaMergeRc;
+        }
         MetaExportTypes metaTypes{&ctx.typeOverrides, &ctx.structOverrides,
                                   &ctx.regNames, &ctx.frameSlots};
         const int metaRc = runMetaExport(opt, *elf, functions, &metaTypes);
@@ -1422,410 +1877,12 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     // DWARF debug info (-g binaries) supplies authoritative signatures and
     // aggregate layouts. Signatures apply field-wise only where --type did
     // not already set the same field, so explicit overrides always win.
-    dc::DwarfTypes emitTypes;
-    bool haveEmitTypes = false;
-    if (!ctx.metaDone) {
-    if (project) {
-        // --load: the saved maps are already post-processed (sanitized,
-        // deduplicated), so they apply verbatim and parseDwarf is skipped
-        // entirely — this is what makes --load work on stripped/-g-less
-        // ELFs. Signature overrides merge field-wise so an explicit
-        // --type on this run still wins, mirroring the DWARF merge below.
-        for (const auto& [addr, ov] : project->typeOverrides) {
-            dc::SigOverride& dst = typeOverrides[addr];
-            if (!dst.hasRetType && dst.returnsValue) {
-                if (ov.hasRetType) {
-                    dst.hasRetType = true;
-                    dst.retType = ov.retType;
-                } else if (!ov.returnsValue) {
-                    dst.returnsValue = false;
-                }
-            }
-            if (!dst.hasParams && ov.hasParams) {
-                dst.hasParams = true;
-                dst.params = ov.params;
-            }
-            // --type cannot express variadic; only DWARF/project metadata
-            // sets it, so apply unconditionally like the DWARF merge does.
-            if (ov.variadic) dst.variadic = true;
-        }
-        structOverrides = project->structOverrides;
-        regNames = project->regNames;
-        frameSlots = project->frameSlots;
-        sourceLocs = project->sourceLocs;
-        lineMarks = project->lineMarks;
-    } else {
-        // Reuse the DwarfInfo buildContext parsed for .debug_names naming
-        // when present; parse now otherwise. metaDone runs once per
-        // context, so moving `types` out below is safe.
-        if (!ctx.dwarfInfo) ctx.dwarfInfo = dc::parseDwarf(*elf);
-        dc::DwarfInfo& dwarf = *ctx.dwarfInfo;
-        emitTypes = std::move(dwarf.types);
-        haveEmitTypes = true;
-        // Generated variable-namespace names a DWARF identifier must not
-        // collide with: isGeneratedSymbolName (shared with --rename
-        // target validation) covers CSE temps, frame-slot pseudo-regs,
-        // csr_*, and SSA-split names; abiRegSpellings covers the ABI/FP
-        // register spellings. `S_`/`L_` prefixes are struct-tag/label
-        // namespaces — no collision.
-        for (const auto& [addr, df] : dwarf.funcs) {
-            for (size_t i = 0; i < df.params.size() && i < 8; ++i) {
-                const dc::DwarfParam& p = df.params[i];
-                if (p.structName.empty()) continue;
-                dc::StructOverride& so =
-                    structOverrides[addr][dc::rv::A0 + static_cast<uint32_t>(i)];
-                so.name = p.structName;
-                // Dedup member names: `p.x` resolves to the first `x` in the
-                // emitted struct, so repeats at other offsets would misname.
-                std::unordered_set<std::string> memberNames;
-                for (const auto& m : p.structMembers) {
-                    dc::StructMemberOverride mo;
-                    std::string mn = dc::sanitizeName(m.name);
-                    const std::string base = mn;
-                    for (int n = 2; !memberNames.insert(mn).second; ++n)
-                        mn = base + "_" + std::to_string(n);
-                    mo.name = mn;
-                    mo.offset = m.offset;
-                    mo.width = m.width;
-                    mo.type = m.type;
-                    mo.bitOffset = m.bitOffset;
-                    mo.bitSize = m.bitSize;
-                    so.members.push_back(std::move(mo));
-                }
-            }
-            // Parameter names: rename a0..a7 throughout the body. Skip
-            // names colliding with ABI register spellings or earlier
-            // params (the register name remains the fallback).
-            std::unordered_set<std::string> used;
-            for (size_t i = 0; i < df.params.size() && i < 8; ++i) {
-                const dc::DwarfParam& p = df.params[i];
-                if (p.name.empty()) continue;
-                const std::string nm = dc::sanitizeName(p.name);
-                if (nm.empty() || abiRegSpellings().count(nm) || used.count(nm) ||
-                    isGeneratedSymbolName(nm))
-                    continue;
-                used.insert(nm);
-                regNames[addr][dc::rv::A0 + static_cast<uint32_t>(i)] = nm;
-            }
-        }
-        // DWARF local/param home slots: `s0 - N` accesses print the source
-        // variable name. Param slots reuse the parameter's effective
-        // printed name; other slots must not collide with ABI spellings,
-        // renamed params, or earlier slots.
-        for (const auto& [addr, df] : dwarf.funcs) {
-            if (df.locals.empty()) continue;
-            std::unordered_set<std::string> slotUsed;
-            std::unordered_set<std::string> emittedSlots;
-            if (const auto nit = regNames.find(addr); nit != regNames.end())
-                for (const auto& [r, nm] : nit->second) slotUsed.insert(nm);
-            for (const dc::DwarfLocal& lv : df.locals) {
-                // Register-resident locals (DW_OP_reg*, whole-function
-                // coverage only): rename the register throughout the body.
-                // ABI arg registers already carry parameter names, and a
-                // register claimed by an earlier local/param is skipped.
-                if (lv.reg >= 0 && !lv.isParam) {
-                    // Pointer-to-aggregate local living in a register
-                    // for the whole function: the pointee layout names
-                    // `reg->member` accesses directly — same shape as
-                    // the ABI-register param overrides above.
-                    const uint32_t lreg = static_cast<uint32_t>(lv.reg);
-                    if (!lv.pointeeName.empty() &&
-                        !structOverrides[addr].count(lreg)) {
-                        dc::StructOverride so;
-                        so.name = dc::sanitizeName(lv.pointeeName);
-                        appendDwarfStructMembers(so, lv.pointeeMembers);
-                        if (!so.members.empty())
-                            structOverrides[addr][lreg] = std::move(so);
-                    }
-                    const std::string nm = dc::sanitizeName(lv.name);
-                    if (nm.empty() || abiRegSpellings().count(nm) ||
-                        slotUsed.count(nm) || isGeneratedSymbolName(nm))
-                        continue;
-                    const auto ait = regNames[addr].find(
-                        static_cast<uint32_t>(lv.reg));
-                    if (ait != regNames[addr].end()) continue;
-                    regNames[addr][static_cast<uint32_t>(lv.reg)] = nm;
-                    slotUsed.insert(nm);
-                    continue;
-                }
-                dc::FrameSlot fs;
-                fs.fbreg = lv.fbreg;
-                fs.type = lv.type;
-                fs.width = lv.width;
-                fs.isParam = lv.isParam;
-                if (lv.isParam) {
-                    if (lv.paramIndex < 0 || lv.paramIndex >= 8) continue;
-                    const uint32_t areg = dc::rv::A0 + lv.paramIndex;
-                    const auto nit = regNames[addr].find(areg);
-                    fs.name = nit != regNames[addr].end()
-                                  ? nit->second
-                                  : dc::regName(areg);
-                    // Two locals sharing a paramIndex (malformed DWARF)
-                    // would emit `type name;` twice. slotUsed cannot be
-                    // used here — it is seeded with the param names this
-                    // branch legitimately reuses — so dedup against the
-                    // names already emitted as frame slots.
-                    if (emittedSlots.count(fs.name)) continue;
-                } else {
-                    const std::string nm = dc::sanitizeName(lv.name);
-                    if (nm.empty() || abiRegSpellings().count(nm) ||
-                        slotUsed.count(nm) || isGeneratedSymbolName(nm))
-                        continue;
-                    fs.name = nm;
-                }
-                if (!lv.structName.empty()) {
-                    fs.structName = dc::sanitizeName(lv.structName);
-                    fs.structSize = lv.structSize;
-                    // Member names must be unique within the emitted struct
-                    // declaration; crafted DWARF could repeat one.
-                    std::unordered_set<std::string> memberNames;
-                    for (const auto& m : lv.structMembers) {
-                        dc::StructMemberOverride mo;
-                        std::string mn = dc::sanitizeName(m.name);
-                        const std::string base = mn;
-                        for (int n = 2; !memberNames.insert(mn).second;
-                             ++n)
-                            mn = base + "_" + std::to_string(n);
-                        mo.name = mn;
-                        mo.offset = m.offset;
-                        mo.width = m.width;
-                        mo.type = m.type;
-                        mo.bitOffset = m.bitOffset;
-                        mo.bitSize = m.bitSize;
-                        fs.structMembers.push_back(std::move(mo));
-                    }
-                }
-                slotUsed.insert(fs.name);
-                emittedSlots.insert(fs.name);
-                // Pointer-to-aggregate local (`struct S *p`): the
-                // pointee layout rides a slot-keyed override —
-                // recoverStructs resolves which registers provably load
-                // this fbreg slot and applies the layout to their
-                // `->member` accesses.
-                if (!lv.pointeeName.empty()) {
-                    const uint32_t skey = dc::dwarfPtrSlotKey(lv.fbreg);
-                    if (!structOverrides[addr].count(skey)) {
-                        dc::StructOverride so;
-                        so.name = dc::sanitizeName(lv.pointeeName);
-                        appendDwarfStructMembers(so, lv.pointeeMembers);
-                        if (!so.members.empty())
-                            structOverrides[addr][skey] = std::move(so);
-                    }
-                }
-                frameSlots[addr].push_back(std::move(fs));
-            }
-        }
-        // DW_AT_decl_file/line -> `/* fn @ 0xADDR (file.c:12) */`.
-        for (const auto& [addr, df] : dwarf.funcs) {
-            if (df.srcFile.empty()) continue;
-            dc::SourceLoc loc;
-            loc.file = df.srcFile;
-            loc.line = df.srcLine;
-            sourceLocs[addr] = std::move(loc);
-        }
-        // .debug_line program rows -> per-label `/* file.c:line */` comments.
-        for (const auto& [addr, df] : dwarf.funcs) {
-            if (df.lines.empty()) continue;
-            auto& marks = lineMarks[addr];
-            marks.reserve(df.lines.size());
-            for (const auto& row : df.lines) {
-                dc::LineMark m;
-                m.addr = row.addr;
-                m.file = row.file;
-                m.line = row.line;
-                marks.push_back(std::move(m));
-            }
-        }
-        // Flat .debug_line coverage for functions whose DIE carried no
-        // clipped line slice (missing high_pc, declaration-only DIEs, or
-        // symbols with no DIE at all): DwarfInfo::lineRows still maps
-        // their addresses. Bounded by the decoded Function::size; the
-        // first row also seeds the header SourceLoc when the DIE had no
-        // decl_file/line. Functions with no covering line rows fall back
-        // to .debug_aranges CU attribution (source file, line 0). Existing
-        // per-function entries win.
-        for (const dc::Function& fn : built) {
-            if (fn.size == 0) continue;
-            const auto rows =
-                dwarf.linesForRange(fn.address, fn.address + fn.size);
-            if (rows.empty()) {
-                // .debug_aranges fallback: the function's address still
-                // maps to a compile unit even when no line rows (or no
-                // harvested subprogram DIE) cover it — attribute the
-                // CU's source file at line 0 so the header prints
-                // `(file.c)` instead of nothing.
-                if (!sourceLocs.count(fn.address)) {
-                    if (const std::string* cuName =
-                            dwarf.cuNameForAddr(fn.address);
-                        cuName && !cuName->empty()) {
-                        dc::SourceLoc loc;
-                        loc.file = *cuName;
-                        sourceLocs[fn.address] = std::move(loc);
-                    }
-                }
-                continue;
-            }
-            if (!sourceLocs.count(fn.address)) {
-                dc::SourceLoc loc;
-                loc.file = rows.front().file;
-                loc.line = rows.front().line;
-                if (!loc.file.empty()) sourceLocs[fn.address] = loc;
-            }
-            if (lineMarks.count(fn.address)) continue;
-            auto& marks = lineMarks[fn.address];
-            marks.reserve(rows.size());
-            for (const auto& row : rows) {
-                dc::LineMark m;
-                m.addr = row.addr;
-                m.file = row.file;
-                m.line = row.line;
-                marks.push_back(std::move(m));
-            }
-        }
-        // DW_TAG_inlined_subroutine instances -> per-function InlineMark
-        // lists for `/* inlined: name */` region annotations. The owner is
-        // the enclosing subprogram's low_pc (DIE hierarchy is authoritative);
-        // when that is unavailable or fails a span sanity check, fall back
-        // to the function whose [lowPc, highPc) contains a span address.
-        {
-            // Sorted [lowPc, highPc) windows of bounded functions for the
-            // containment fallback (unbounded funcs can't be verified).
-            std::vector<std::pair<dc::Addr, dc::Addr>> fnWin;
-            fnWin.reserve(dwarf.funcs.size());
-            for (const auto& [addr, df] : dwarf.funcs)
-                if (df.hasHighPc) fnWin.emplace_back(addr, df.highPc);
-            std::sort(fnWin.begin(), fnWin.end());
-            const auto siteOverlaps = [](const dc::DwarfFunc& df,
-                                         const dc::DwarfInlineSite& s) {
-                if (!df.hasHighPc) return true;  // can't disprove
-                if (s.hasHighPc && s.lowPc < df.highPc && s.highPc > df.lowPc)
-                    return true;
-                for (const auto& r : s.ranges)
-                    if (r.second > df.lowPc && r.first < df.highPc)
-                        return true;
-                return false;
-            };
-            for (const dc::DwarfInlineSite& s : dwarf.inlineSites) {
-                dc::Addr owner = 0;
-                if (s.callerLowPc && dwarf.funcs.count(s.callerLowPc) &&
-                    siteOverlaps(dwarf.funcs.at(s.callerLowPc), s))
-                    owner = s.callerLowPc;
-                if (!owner) {
-                    dc::Addr probe = s.lowPc;
-                    if (probe == 0 && !s.ranges.empty())
-                        probe = s.ranges.front().first;
-                    if (probe != 0) {
-                        // Last window with low <= probe (fnWin sorted).
-                        size_t lo = 0, hi = fnWin.size();
-                        while (lo < hi) {
-                            const size_t mid = (lo + hi) / 2;
-                            if (fnWin[mid].first <= probe) lo = mid + 1;
-                            else hi = mid;
-                        }
-                        if (lo != 0) {
-                            const auto& w = fnWin[lo - 1];
-                            if (probe >= w.first && probe < w.second)
-                                owner = w.first;
-                        }
-                    }
-                }
-                if (!owner) continue;
-                dc::InlineMark m;
-                m.lowPc = s.lowPc;
-                m.highPc = s.hasHighPc ? s.highPc : 0;
-                m.ranges = s.ranges;
-                m.name = s.name;
-                m.retType = s.retType;
-                m.callFile = s.callFile;
-                m.callLine = s.callLine;
-                m.declFile = s.declFile;
-                m.declLine = s.declLine;
-                inlineMarks[owner].push_back(std::move(m));
-            }
-        }
-        for (const auto& [addr, df] : dwarf.funcs) {
-            dc::SigOverride& ov = typeOverrides[addr];
-            if (!ov.hasRetType && ov.returnsValue) {
-                if (df.hasRetType) {
-                    ov.hasRetType = true;
-                    ov.retType = df.retType;
-                } else if (df.returnsVoid) {
-                    ov.returnsValue = false;
-                }
-            }
-            if (df.paramsComplete && !ov.hasParams) {
-                ov.hasParams = true;
-                ov.params.clear();
-                for (const auto& p : df.params) ov.params.push_back(p.type);
-            }
-            if (df.variadic) ov.variadic = true;
-        }
+    {
+        const int metaMergeRc = mergeEmissionMetadata(
+            ctx, viewArch, dbDecomp ? &*dbDecomp : nullptr, &dbComments);
+        if (metaMergeRc != 0) return metaMergeRc;
     }
-    // --retypes-derived struct overrides: --type parameters that resolved
-    // to archive struct/union types name the member accesses the emitter
-    // observes (same StructOverride shape DWARF params produce). Applied
-    // after DWARF/project metadata so an explicit --type wins, and before
-    // --db-decompile so db edits still take precedence.
-    if (ctx.retypes && !ctx.retypeParamTypes.empty()) {
-        for (const auto& [addr, tids] : ctx.retypeParamTypes) {
-            const size_t nargs = std::min<size_t>(tids.size(), 8);
-            for (size_t i = 0; i < nargs; ++i) {
-                if (tids[i] == dc::kInvalidTypeId) continue;
-                dc::StructOverride so;
-                if (!retypeStructOverride(*ctx.retypes, tids[i], so))
-                    continue;
-                structOverrides[addr][dc::rv::A0 + static_cast<uint32_t>(i)] =
-                    std::move(so);
-            }
-        }
-    }
-    // --db-decompile: db analyst edits merge LAST so they win over
-    // DWARF/project/--type data for the functions they cover (explicit
-    // analyst actions are the strongest signal). Renames already applied
-    // above; this merges retypes, functions.proto extras, and comments.
-    if (dbDecomp) {
-        if (auto r = mergeDbOverrides(*dbDecomp, ctx, dbComments); !r) {
-            std::cerr << "error: " << r.error << "\n";
-            return 1;
-        }
-    }
-    // DWARF-lattice spelling seeding: recovered parameter spellings that
-    // name a DWARF struct/union tag (`struct Point *`) but whose function
-    // has no param/local DIE coverage still recover real member names
-    // instead of S_<reg>/f_*. Runs after every explicit struct source
-    // (project, DWARF params, --retypes, --db-decompile) and only fills
-    // registers that have no override yet, so those always win.
-    if (haveEmitTypes) {
-        for (const auto& [addr, ov] : typeOverrides) {
-            if (!ov.hasParams) continue;
-            const size_t nargs = std::min<size_t>(ov.params.size(), 8);
-            for (size_t i = 0; i < nargs; ++i) {
-                if (ov.params[i].empty()) continue;
-                const uint32_t reg =
-                    dc::rv::A0 + static_cast<uint32_t>(i);
-                if (const auto fit = structOverrides.find(addr);
-                    fit != structOverrides.end() && fit->second.count(reg))
-                    continue;
-                dc::StructOverride so;
-                if (!dwarfStructOverrideForSpelling(
-                        emitTypes, ov.params[i], viewArch.addrBits, so))
-                    continue;
-                structOverrides[addr][reg] = std::move(so);
-            }
-        }
-    }
-    // --meta-import type seeds LAST: fill-if-absent into every channel
-    // above (explicit --type/--load/DWARF/project/--db-decompile/plugin
-    // data always wins — same trust model as the fallback renames).
-    if (!ctx.metaTypeSeeds.empty()) {
-        for (const auto& [addr, blob] : ctx.metaTypeSeeds) {
-            if (applyMetaTypeSeed(addr, blob, typeOverrides,
-                                  structOverrides, regNames, frameSlots))
-                ++ctx.metaTypesApplied;
-        }
-    }
-    ctx.metaDone = true;
-    }
+    mergeDwarfLineCoverage(ctx, built);
 
     // Go pclntab -> file:line for the emitter: fills the same
     // FnSourceLocs/FnLineMarks shapes DWARF/project metadata produced
@@ -1913,10 +1970,10 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         lineMarks.empty() ? nullptr : &lineMarks,
         preFoldAccesses.empty() ? nullptr : &preFoldAccesses,
         viewArch, dbComments.empty() ? nullptr : &dbComments,
-        inlineMarks.empty() ? nullptr : &inlineMarks,
+        ctx.inlineMarks.empty() ? nullptr : &ctx.inlineMarks,
         ctx.langInfo.kind == LanguageInfo::Kind::Rust ? &ctx.langInfo.rust
                                                     : nullptr,
-        haveEmitTypes ? &emitTypes : nullptr);
+        ctx.haveEmitTypes ? &ctx.emitTypes : nullptr);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

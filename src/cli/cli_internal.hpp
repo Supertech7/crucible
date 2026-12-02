@@ -677,6 +677,17 @@ struct PipelineContext {
     std::unordered_map<Addr, std::vector<dc::TypeId>> retypeParamTypes;
     // DWARF/project emission maps, merged once on first emit-path call.
     bool metaDone = false;
+    // Products of the same once-per-context merge (mergeEmissionMetadata),
+    // kept on the context so an early --meta-export merge and repeat
+    // emit-path calls observe identical values: the DWARF type lattice
+    // handed to emitProgram, its presence flag, and the
+    // DW_TAG_inlined_subroutine marks.
+    dc::DwarfTypes emitTypes;
+    bool haveEmitTypes = false;
+    dc::FnInlineMarks inlineMarks;
+    // Flat .debug_line coverage merge — needs the analyzed function list,
+    // so it runs after function discovery rather than inside metaDone.
+    bool metaLinesDone = false;
     dc::StructOverrides structOverrides;
     dc::FnRegNames regNames;
     dc::FnFrameSlots frameSlots;
@@ -1143,12 +1154,15 @@ size_t applySigHitNames(const std::vector<SigHit>& hits,
 // ---------------------------------------------------------------------------
 
 // Optional per-function type-payload source for --meta-export: the
-// emit-channel override maps populated so far on the calling path
-// (--type/--load-project/PDB on the ELF path — DWARF-derived channels
-// merge lazily at emission time and are NOT included; the --image path
-// passes nullptr because its --type parsing runs after the export
-// point). A nullptr map contributes nothing; functions with no type
-// channels simply omit the record's "types" field.
+// emit-channel override maps holding the fully-merged view
+// (mergeEmissionMetadata runs before export on the ELF path, so
+// DWARF/project-derived channels ARE included; --db-decompile analyst
+// edits and session plugin mutations are not — the db is not open and
+// plugins are not loaded at the export point). The --image path passes
+// the post-merge maps on the decompile path and nullptr on inventory
+// early-return paths (its --type/DWARF merge runs after function
+// selection). A nullptr map contributes nothing; functions with no
+// type channels simply omit the record's "types" field.
 struct MetaExportTypes {
     const dc::TypeOverrides* sig = nullptr;
     const dc::StructOverrides* structs = nullptr;

@@ -2757,4 +2757,27 @@ if(Python3_Interpreter_FOUND)
                 --elf ${DC_FIXTURE})
     set_tests_properties(metadb_cli PROPERTIES
         FIXTURES_REQUIRED "sample_elf;stripped_elf" TIMEOUT 120)
+
+    # DWARF-derived type channels in funcmeta exports: sample.elf gains a
+    # synthesized .debug_info describing sum_to as int32_t(int32_t alpha,
+    # int32_t beta); the export's "types" payload must carry them and a
+    # stripped-twin import must reproduce the signature + param names.
+    set(DC_DWARF_TYPES_ELF "${CMAKE_CURRENT_BINARY_DIR}/dwarf_types.elf")
+    add_test(NAME make_dwarf_types_elf
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_dwarf_types_elf.py
+            ${DC_FIXTURE} ${DC_DWARF_TYPES_ELF} 0x1018 sum_to 0x20)
+    set_tests_properties(make_dwarf_types_elf PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        FIXTURES_SETUP dwarf_types_elf)
+
+    add_test(NAME metadb_dwarf_cli
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_metadb_dwarf.py
+            --decomp $<TARGET_FILE:riscv-decomp>
+            --elf ${DC_DWARF_TYPES_ELF}
+            --plain ${DC_FIXTURE}
+            --stripped ${CMAKE_CURRENT_BINARY_DIR}/stripped.elf)
+    set_tests_properties(metadb_dwarf_cli PROPERTIES
+        FIXTURES_REQUIRED "dwarf_types_elf;stripped_elf" TIMEOUT 120)
 endif()
