@@ -391,6 +391,22 @@ void propagateCallConstants(std::vector<Function>& fns,
                             const ArchInfo& arch = rv32Arch(),
                             const ProgramView* elf = nullptr);
 
+// Mirror of propagateCallConstants for return values: when every
+// reachable exit of a function provably yields the same integer
+// constant (a must-analysis over Returns, bare-return a0 reads, and
+// function-leaving tail-call edges, iterated to a bounded fixpoint so
+// constant returns propagate through call/tail-call chains), callers
+// substitute that constant for reads of the return register wherever a
+// second must-analysis proves it still holds. The call is never
+// removed — only result uses fold; the callee's emitted signature must
+// stay stable or the rewrite rolls back. FP returns and recursion stay
+// UNKNOWN. Coverage gating is identical to propagateCallConstants.
+// Intended slot: program-level, immediately after
+// propagateCallConstants (src/passes/retconsts.cpp).
+void propagateReturnConstants(std::vector<Function>& fns,
+                              const ArchInfo& arch = rv32Arch(),
+                              const ProgramView* elf = nullptr);
+
 // Program-level constant folding: a `call f(consts)` consumed directly by
 // `return a0` becomes `return <value>` when f is a pure single-block leaf
 // present in `fns`. Runs after all selected functions are built and

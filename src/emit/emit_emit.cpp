@@ -5056,6 +5056,12 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     // keeps each callee's signature stable (partial exports are skipped).
     propagateCallConstants(functions, arch, &elf);
 
+    // Mirror for return values: callees proven to return one constant on
+    // every path let callers fold uses of the call result (the call
+    // itself stays — it may have side effects). Runs after argument
+    // seeding so return facts already reflect propagated constants.
+    propagateReturnConstants(functions, arch, &elf);
+
     // Finalize call arities everywhere first, so prototypes and the bodies
     // emitted below are derived from identical argument counts. CSE runs
     // after it so extracted temps can never disturb argument setup.

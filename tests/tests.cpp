@@ -19552,6 +19552,213 @@ void testPropagateCallConstants() {
     }
 }
 
+// ---- interprocedural return-constant propagation (retconsts.cpp) ------
+// Mirror of testPropagateCallConstants: a callee proven to return one
+// constant on every path lets callers substitute that constant for
+// reads of the return register (a0). The call itself is preserved —
+// only result uses fold — and disagreement/recursion/unmodelable exits
+// keep the fact UNKNOWN.
+void testPropagateReturnConstants() {
+    using namespace dc;
+
+    const auto mkBlock = [](int id, Addr start, Addr end,
+                            std::vector<Stmt> stmts, Terminator term,
+                            std::vector<int> succ) {
+        BasicBlock b;
+        b.id = id; b.start = start; b.end = end;
+        b.stmts = std::move(stmts);
+        b.term = std::move(term);
+        b.succ = std::move(succ);
+        return b;
+    };
+    const auto callStmt = [](Addr target) {
+        auto c = Stmt::makeCall(Expr::makeImm(static_cast<int32_t>(target)),
+                                {});
+        c.resultUsed = true;
+        return c;
+    };
+    // Recursive expr scans (same shapes as the callconsts test).
+    const auto exprHasImm = [](const ExprPtr& e, int32_t v,
+                               auto&& self) -> bool {
+        if (!e) return false;
+        if (e->kind == Expr::Kind::Imm && e->imm == v) return true;
+        if (e->kind == Expr::Kind::Bin)
+            return self(e->lhs, v, self) || self(e->rhs, v, self);
+        if (e->kind == Expr::Kind::Un) return self(e->lhs, v, self);
+        if (e->kind == Expr::Kind::Select)
+            return self(e->lhs, v, self) || self(e->rhs, v, self) ||
+                   self(e->selElse, v, self);
+        return false;
+    };
+    const auto exprHasReg = [](const ExprPtr& e, uint32_t reg,
+                               auto&& self) -> bool {
+        if (!e) return false;
+        if (e->kind == Expr::Kind::Reg && e->reg == reg) return true;
+        if (e->kind == Expr::Kind::Bin)
+            return self(e->lhs, reg, self) || self(e->rhs, reg, self);
+        if (e->kind == Expr::Kind::Un) return self(e->lhs, reg, self);
+        if (e->kind == Expr::Kind::Select)
+            return self(e->lhs, reg, self) || self(e->rhs, reg, self) ||
+                   self(e->selElse, reg, self);
+        return false;
+    };
+    const auto retValHasReg = [&](const Function& fn, uint32_t reg) {
+        for (const auto& b : fn.blocks)
+            if (b.term.kind == TermKind::Return &&
+                exprHasReg(b.term.retVal, reg, exprHasReg))
+                return true;
+        return false;
+    };
+    const auto retValIsImm = [&](const Function& fn, int32_t v) {
+        for (const auto& b : fn.blocks)
+            if (b.term.kind == TermKind::Return && b.term.retVal &&
+                b.term.retVal->kind == Expr::Kind::Imm &&
+                b.term.retVal->imm == v)
+                return true;
+        return false;
+    };
+    const auto hasCallStmt = [&](const Function& fn) {
+        for (const auto& b : fn.blocks)
+            for (const auto& s : b.stmts)
+                if (s.kind == StmtKind::Call) return true;
+        return false;
+    };
+    // Single-exit callee returning a literal constant.
+    const auto retFn = [&](Addr addr, int32_t v, const char* name) {
+        Function g;
+        g.name = name; g.address = addr; g.entry = 0;
+        Terminator t; t.kind = TermKind::Return;
+        t.retVal = Expr::makeImm(v);
+        g.blocks = {mkBlock(0, addr, addr + 4, {}, t, {})};
+        return g;
+    };
+    // Caller whose return expression reads the call result (a0).
+    const auto useCaller = [&](Addr self, Addr callee, const char* name) {
+        Function f;
+        f.name = name; f.address = self; f.entry = 0;
+        Terminator t; t.kind = TermKind::Return;
+        t.retVal = Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                 Expr::makeImm(1));
+        f.blocks = {mkBlock(0, self, self + 8, {callStmt(callee)}, t, {})};
+        return f;
+    };
+
+    // ---- positive: callee returns 7 -> caller's `a0 + 1` folds to 8 ---
+    {
+        Function g = retFn(0x1000, 7, "g");
+        Function f = useCaller(0x2000, 0x1000, "f");
+        std::vector<Function> fns{g, f};
+        propagateReturnConstants(fns);
+        CHECK(!retValHasReg(fns[1], rv::A0));
+        CHECK(retValIsImm(fns[1], 8) ||
+              exprHasImm(fns[1].blocks[0].term.retVal, 8,
+                         exprHasImm));
+        CHECK(hasCallStmt(fns[1]));  // side effects: call preserved
+    }
+
+    // ---- disagreeing return paths -> no propagation ------------------
+    {
+        Function g;
+        g.name = "g"; g.address = 0x1000; g.entry = 0;
+        Terminator cj; cj.kind = TermKind::CondJump;
+        cj.target = 0x1010; cj.fallthrough = 0x1020;
+        cj.cond = Expr::makeReg(rv::A1);
+        Terminator r1; r1.kind = TermKind::Return;
+        r1.retVal = Expr::makeImm(5);
+        Terminator r2; r2.kind = TermKind::Return;
+        r2.retVal = Expr::makeImm(6);
+        g.blocks = {
+            mkBlock(0, 0x1000, 0x1004, {}, cj, {1, 2}),
+            mkBlock(1, 0x1010, 0x1014, {}, r1, {}),
+            mkBlock(2, 0x1020, 0x1024, {}, r2, {}),
+        };
+        Function f = useCaller(0x2000, 0x1000, "f");
+        std::vector<Function> fns{g, f};
+        propagateReturnConstants(fns);
+        CHECK(retValHasReg(fns[1], rv::A0));  // untouched
+    }
+
+    // ---- bare return materializes `return <const>`; call preserved ----
+    {
+        Function g = retFn(0x1000, 9, "g");
+        Function f;
+        f.name = "f"; f.address = 0x2000; f.entry = 0;
+        Terminator t; t.kind = TermKind::Return;  // bare: reads a0
+        f.blocks = {mkBlock(0, 0x2000, 0x200c,
+                            {callStmt(0x1000),
+                             Stmt::makeStore(Expr::makeReg(rv::A1),
+                                             Expr::makeImm(0), 4)},
+                            t, {})};
+        std::vector<Function> fns{g, f};
+        propagateReturnConstants(fns);
+        CHECK(retValIsImm(fns[1], 9));
+        CHECK(fns[1].blocks[0].stmts.size() == 2);
+        CHECK(fns[1].blocks[0].stmts[0].kind == StmtKind::Call);
+    }
+
+    // ---- a0 redefined after the call: the NEW constant wins -----------
+    {
+        Function g = retFn(0x1000, 7, "g");
+        Function f;
+        f.name = "f"; f.address = 0x2000; f.entry = 0;
+        Terminator t; t.kind = TermKind::Return;
+        t.retVal = Expr::makeReg(rv::A0);
+        f.blocks = {mkBlock(0, 0x2000, 0x200c,
+                            {callStmt(0x1000),
+                             Stmt::makeAssign(rv::A0, Expr::makeImm(42))},
+                            t, {})};
+        std::vector<Function> fns{g, f};
+        propagateReturnConstants(fns);
+        CHECK(retValIsImm(fns[1], 42));
+        CHECK(!retValIsImm(fns[1], 7));
+    }
+
+    // ---- direct recursion stays UNKNOWN -------------------------------
+    {
+        Function g;
+        g.name = "g"; g.address = 0x1000; g.entry = 0;
+        Terminator t; t.kind = TermKind::Return;
+        t.retVal = Expr::makeReg(rv::A0);
+        g.blocks = {mkBlock(0, 0x1000, 0x1008, {callStmt(0x1000)}, t, {})};
+        Function f = useCaller(0x2000, 0x1000, "f");
+        std::vector<Function> fns{g, f};
+        propagateReturnConstants(fns);
+        CHECK(retValHasReg(fns[1], rv::A0));  // no fold through recursion
+    }
+
+    // ---- tail-call chain: f -> h -(tailcall)-> g ----------------------
+    {
+        Function g = retFn(0x1000, 3, "g");
+        Function h;
+        h.name = "h"; h.address = 0x3000; h.entry = 0;
+        Terminator t; t.kind = TermKind::TailCall; t.target = 0x1000;
+        h.blocks = {mkBlock(0, 0x3000, 0x3004, {}, t, {})};
+        Function f;
+        f.name = "f"; f.address = 0x2000; f.entry = 0;
+        Terminator rt; rt.kind = TermKind::Return;
+        rt.retVal = Expr::makeReg(rv::A0);
+        f.blocks = {mkBlock(0, 0x2000, 0x2008, {callStmt(0x3000)}, rt, {})};
+        std::vector<Function> fns{g, h, f};
+        propagateReturnConstants(fns);
+        CHECK(retValIsImm(fns[2], 3));
+    }
+
+    // ---- retResult `return g()` shape is left to the emitter ----------
+    {
+        Function g = retFn(0x1000, 7, "g");
+        Function f;
+        f.name = "f"; f.address = 0x2000; f.entry = 0;
+        Terminator t; t.kind = TermKind::Return;  // bare return
+        auto c = callStmt(0x1000);
+        c.retResult = true;  // `return g()` — emitter prints the call
+        f.blocks = {mkBlock(0, 0x2000, 0x2008, {c}, t, {})};
+        std::vector<Function> fns{g, f};
+        propagateReturnConstants(fns);
+        CHECK(!fns[1].blocks[0].term.retVal);  // untouched: `return g()`
+        CHECK(fns[1].blocks[0].stmts[0].retResult);
+    }
+}
+
 // ---- .reproj incremental-invalidation (dirty_functions) ------------------
 // Exercises the deepened dependency tracking in ReprojDb: signature
 // edits (retype) invalidate callers AND callees; byte/item edits
@@ -19841,6 +20048,7 @@ int main() {
     testFoldOpaquePredicatesSsa();
     testDeobfCfgSsaLeaves();
     testPropagateCallConstants();
+    testPropagateReturnConstants();
     testReprojDirtyPropagation();
     failures += runStrippedTests();
     failures += runSwitchTests();
