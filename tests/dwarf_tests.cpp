@@ -1880,7 +1880,10 @@ void testSplitDwarf() {
             CHECK(it->second.srcLine == 7);
         }
     }
-    // Type units (DW_UT_type = 2) still skip by unit length.
+    // A compile-unit-shaped body under DW_UT_type is not a type unit:
+    // the extended header consumes DIE bytes and the type-unit tag
+    // check (DW_TAG_type_unit) rejects whatever survives — the unit
+    // is skipped without disturbing ok/funcs.
     {
         const Strs ls;
         const auto abbrev = makeAbbrev(0x17);
@@ -1890,6 +1893,7 @@ void testSplitDwarf() {
                                                 {}, {}, {}, {});
         CHECK(!di.ok);
         CHECK(di.funcs.empty());
+        CHECK(di.typeUnits.empty());
     }
 }
 
@@ -5320,6 +5324,295 @@ void testBuildIdFile() {
     CHECK(di.dwoFiles.size() == 1);
 }
 
+// ---- DWARF type units (DW_UT_type / DW_UT_split_type, .debug_types) -----
+//
+// Fixture: one type unit describing `struct Point { int x; int y; }`
+// (signature 0xAABBCCDDEEFF0011) plus a compile unit whose getX()
+// subprogram references that signature through DW_FORM_ref_sig8 and
+// takes an int parameter. The type unit's DIEs must feed the same
+// classes/typedefs/TypeFactory tables CUs feed; the CU's ref_sig8
+// return type stays honestly unresolved (no hasRetType/returnsVoid).
+
+struct TuPool {
+    std::vector<uint8_t> b;
+    uint32_t cuC = 0, point = 0, x = 0, y = 0, integer = 0;
+    uint32_t getX = 0, p = 0, unitNm = 0;
+    TuPool() {
+        auto add = [&](const char* s) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* q = s; *q; ++q)
+                b.push_back(static_cast<uint8_t>(*q));
+            b.push_back(0);
+            return off;
+        };
+        cuC = add("cu.c");
+        point = add("Point");
+        x = add("x");
+        y = add("y");
+        integer = add("int");
+        getX = add("getX");
+        p = add("p");
+        unitNm = add("Point");  // type-unit DIE name
+    }
+};
+
+// Abbrev table for the TU fixtures: 1=compile_unit, 2=type_unit,
+// 3=structure_type, 4=member, 5=subprogram (ref_sig8 type),
+// 6=formal_parameter, 7=base_type.
+std::vector<uint8_t> makeTuAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                  // compile_unit
+    pair(b, 0x03, 0x0e);                               // name strp
+    pair(b, 0x11, 0x01);                               // low_pc addr
+    pair(b, 0x12, 0x06);                               // high_pc data4
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x41); b.u8(1);                  // type_unit
+    pair(b, 0x03, 0x0e);
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x13); b.u8(1);                  // structure_type
+    pair(b, 0x03, 0x0e);
+    pair(b, 0x0b, 0x0b);                               // byte_size data1
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x0d); b.u8(0);                  // member
+    pair(b, 0x03, 0x0e);
+    pair(b, 0x38, 0x0f);                               // data_member_location udata
+    pair(b, 0x49, 0x13);                               // type ref4
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x2e); b.u8(1);                  // subprogram
+    pair(b, 0x11, 0x01);
+    pair(b, 0x12, 0x06);
+    pair(b, 0x49, 0x20);                               // type ref_sig8
+    pair(b, 0, 0);
+    b.uleb(6); b.uleb(0x05); b.u8(0);                  // formal_parameter
+    pair(b, 0x03, 0x0e);
+    pair(b, 0x49, 0x13);                               // type ref4
+    pair(b, 0, 0);
+    b.uleb(7); b.uleb(0x24); b.u8(0);                  // base_type
+    pair(b, 0x03, 0x0e);
+    pair(b, 0x0b, 0x0b);                               // byte_size data1
+    pair(b, 0x3e, 0x0b);                               // encoding data1
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+constexpr uint64_t kTuSignature = 0xAABBCCDDEEFF0011ull;
+
+// Emits one type unit describing `struct Point { int x; int y; }`.
+// `version` 5 writes the DWARF5 header (unit_type=DW_UT_type +
+// signature/type_offset trailer); version <=4 writes the DWARF4
+// .debug_types header (no unit_type; signature/type_offset trailer
+// after address_size). Returns via `structRel`/`sig` nothing — the
+// caller reads DwarfInfo::typeUnits for bookkeeping.
+void emitPointTypeUnit(Buf& b, const TuPool& s, uint16_t version) {
+    const size_t unitStart = b.tell();
+    const size_t lenAt = b.tell();
+    b.u32(0);                                   // unit_length
+    b.u16(version);
+    if (version >= 5) {
+        b.u8(2);                                // DW_UT_type
+        b.u8(4);                                // address_size
+        b.u32(0);                               // debug_abbrev_offset
+    } else {
+        b.u32(0);                               // debug_abbrev_offset
+        b.u8(4);                                // address_size
+    }
+    b.u64(kTuSignature);                        // type_signature
+    const size_t typeOffAt = b.tell();
+    b.u32(0);                                   // type_offset (patched)
+    b.uleb(2); b.u32(s.unitNm);                 // type_unit DIE
+    const size_t structPos = b.tell();
+    b.uleb(3); b.u32(s.point); b.u8(8);         // struct Point, size 8
+    const size_t intPos = b.tell();
+    b.uleb(7); b.u32(s.integer); b.u8(4); b.u8(5);  // int base type
+    const uint32_t intRef =
+        static_cast<uint32_t>(intPos - unitStart);
+    b.uleb(4); b.u32(s.x); b.uleb(0); b.u32(intRef);   // member x @0
+    b.uleb(4); b.u32(s.y); b.uleb(4); b.u32(intRef);   // member y @4
+    b.u8(0);                                    // end struct children
+    b.u8(0);                                    // end type_unit children
+    b.patch32(typeOffAt,
+              static_cast<uint32_t>(structPos - unitStart));
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+}
+
+// Emits a DWARF5 DW_UT_compile unit: CU "cu.c" [0x1000,+0x40) containing
+// subprogram getX(p:int)-><ref_sig8 Point> at [0x2000,+0x20) plus a
+// CU-local int base type the parameter references.
+void emitPointCu(Buf& b, const TuPool& s) {
+    const size_t unitStart = b.tell();
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(5); b.u8(1); b.u8(4); b.u32(0);
+    b.uleb(1); b.u32(s.cuC);                     // CU DIE
+    b.u32(0x1000); b.u32(0x40);                  // low_pc, high_pc off
+    const size_t intPos = b.tell();
+    b.uleb(7); b.u32(s.integer); b.u8(4); b.u8(5);  // int base type
+    const uint32_t intRef =
+        static_cast<uint32_t>(intPos - unitStart);
+    b.uleb(5);                                   // subprogram children
+    b.u32(0x2000); b.u32(0x20);                  // low_pc, high_pc off
+    b.u64(kTuSignature);                         // type ref_sig8 -> TU
+    b.uleb(6); b.u32(s.p); b.u32(intRef);        // param p : int
+    b.u8(0);                                     // end subprogram
+    b.u8(0);                                     // end CU
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+}
+
+void checkPointTypeUnit(const dc::DwarfInfo& di, uint64_t tuInfoOff,
+                        uint64_t tuTypeOffset) {
+    using namespace dc;
+    CHECK(di.ok);
+    // Type-unit bookkeeping: signature, name, type DIE offset, stream.
+    CHECK(di.typeUnits.size() == 1);
+    if (di.typeUnits.empty()) return;
+    const DwarfTypeUnit& tu = di.typeUnits[0];
+    CHECK(tu.signature == kTuSignature);
+    CHECK(tu.name == "Point");
+    CHECK(tu.typeOffset == tuTypeOffset);
+    CHECK(tu.infoOffset == tuInfoOff);
+    CHECK(tu.streamId == 0);
+    // The TU's aggregate DIE fed the shared type tables.
+    CHECK(di.classes.size() == 1);
+    if (!di.classes.empty()) {
+        const DwarfClassInfo& ci = di.classes[0];
+        CHECK(ci.name == "Point");
+        CHECK(ci.tag == 0x13);
+        CHECK(ci.byteSize == 8);
+        CHECK(ci.members.size() == 2);
+        if (ci.members.size() == 2) {
+            CHECK(ci.members[0].name == "x" && ci.members[0].offset == 0);
+            CHECK(ci.members[1].name == "y" && ci.members[1].offset == 4);
+            CHECK(ci.members[0].type == "int32_t");
+        }
+    }
+    CHECK(di.types.byName.count("Point") == 1);
+    CHECK(di.cuStreamIds.count(tuInfoOff) == 1);
+}
+
+void testTypeUnits() {
+    using namespace dc;
+    const TuPool pool;
+    const auto abbrev = makeTuAbbrev();
+    // DWARF5: type unit first, then the compile unit, one .debug_info.
+    {
+        Buf info;
+        emitPointTypeUnit(info, pool, 5);
+        const size_t cuOff = info.tell();
+        emitPointCu(info, pool);
+        const DwarfInfo di = parseDwarfSections(info.b, abbrev, pool.b,
+                                                {});
+        checkPointTypeUnit(di, 0, 29);  // 24B v5 hdr + 5B unit DIE
+        CHECK(di.cuStreamIds.count(cuOff) == 1);
+        CHECK(di.cuNames.size() == 1);
+        for (const auto& [off, nm] : di.cuNames) {
+            (void)off;
+            CHECK(nm == "cu.c");  // TU name goes to typeUnits, not cuNames
+        }
+        // The CU still harvests; its ref_sig8 return type stays
+        // unresolved but no longer mislabels the function as void.
+        CHECK(di.funcs.size() == 1);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it != di.funcs.end()) {
+            CHECK(!it->second.hasRetType);
+            CHECK(!it->second.returnsVoid);
+            CHECK(it->second.paramsComplete);
+            CHECK(it->second.params.size() == 1);
+            if (!it->second.params.empty()) {
+                CHECK(it->second.params[0].name == "p");
+                CHECK(it->second.params[0].type == "int32_t");
+            }
+        }
+    }
+    // Compile unit first, type unit second — order must not matter.
+    {
+        Buf info;
+        const size_t cuOff = 0;
+        emitPointCu(info, pool);
+        const size_t tuOff = info.tell();
+        emitPointTypeUnit(info, pool, 5);
+        const DwarfInfo di = parseDwarfSections(info.b, abbrev, pool.b,
+                                                {});
+        checkPointTypeUnit(di, tuOff, 29);
+        CHECK(di.cuStreamIds.count(cuOff) == 1);
+        CHECK(di.funcs.count(0x2000) == 1);
+    }
+    // DW_UT_split_type (6) parses identically.
+    {
+        Buf info;
+        const size_t tuStart = info.tell();
+        emitPointTypeUnit(info, pool, 5);
+        info.b[tuStart + 6] = 6;  // unit_type: DW_UT_type -> split_type
+        const DwarfInfo di = parseDwarfSections(info.b, abbrev, pool.b,
+                                                {});
+        CHECK(di.typeUnits.size() == 1);
+        CHECK(di.classes.size() == 1);
+        CHECK(di.ok);
+    }
+    // DWARF4 .debug_types: version-4 header, no unit_type field, and the
+    // section supplied via typesSec (17th argument) with no .debug_info.
+    {
+        Buf types;
+        emitPointTypeUnit(types, pool, 4);
+        const DwarfInfo di = parseDwarfSections(
+            {}, abbrev, pool.b, {}, {}, {}, {}, {}, {}, {}, {}, {},
+            {}, {}, {}, {}, types.b);
+        CHECK(di.ok);
+        CHECK(di.funcs.empty());
+        // v4 header is one byte shorter than v5's trailer-inclusive
+        // prefix layout used above: 23B header + 5B unit DIE = 28.
+        checkPointTypeUnit(di, 0, 28);
+    }
+    // DWARF4 .debug_types alongside a normal .debug_info CU.
+    {
+        Buf info;
+        const size_t cuOff = 0;
+        emitPointCu(info, pool);
+        Buf types;
+        emitPointTypeUnit(types, pool, 4);
+        const DwarfInfo di = parseDwarfSections(
+            info.b, abbrev, pool.b, {}, {}, {}, {}, {}, {}, {}, {},
+            {}, {}, {}, {}, {}, types.b);
+        CHECK(di.funcs.count(0x2000) == 1);
+        checkPointTypeUnit(di, 0, 28);
+        CHECK(di.cuStreamIds.count(cuOff) == 1);
+    }
+    // Malformed: a type unit with no DIEs (unit_length ends right after
+    // the type_offset trailer) is skipped without disturbing the
+    // following compile unit.
+    {
+        Buf info;
+        const size_t lenAt = info.tell();
+        info.u32(0); info.u16(5); info.u8(2); info.u8(4); info.u32(0);
+        info.u64(kTuSignature); info.u32(0);   // trailer, then no DIEs
+        info.patch32(lenAt,
+                     static_cast<uint32_t>(info.tell() - lenAt - 4));
+        emitPointCu(info, pool);
+        const DwarfInfo di = parseDwarfSections(info.b, abbrev, pool.b,
+                                                {});
+        CHECK(di.typeUnits.empty());
+        CHECK(di.funcs.count(0x2000) == 1);
+        CHECK(di.ok);
+    }
+    // Malformed: DW_UT_type whose root DIE is not DW_TAG_type_unit is
+    // rejected by the tag check.
+    {
+        Buf info;
+        const size_t lenAt = info.tell();
+        info.u32(0); info.u16(5); info.u8(2); info.u8(4); info.u32(0);
+        info.u64(kTuSignature); info.u32(0);
+        info.uleb(1);                    // compile_unit DIE, not type_unit
+        info.u32(pool.cuC); info.u32(0x1000); info.u32(0x40);
+        info.u8(0); info.u8(0);
+        info.patch32(lenAt, static_cast<uint32_t>(info.tell() - lenAt - 4));
+        const DwarfInfo di = parseDwarfSections(info.b, abbrev, pool.b,
+                                                {});
+        CHECK(di.typeUnits.empty());
+        CHECK(di.classes.empty());
+        CHECK(!di.ok);
+    }
+}
+
 int main() {
     testBitfields();
     testPreDwarf5();
@@ -5334,6 +5627,7 @@ int main() {
     testInlineSites();
     testClassAndSpec();
     testSplitDwarf();
+    testTypeUnits();
     testLineApi();
     testDwarfTypes();
     testDebugNames();

@@ -481,10 +481,14 @@ struct DwarfPackageIndex {
     const DwarfPkgUnit* findByInfoOffset(uint64_t off) const;
 };
 
-// The split-DWARF (.dwo) side of a parse: the same twelve sections as the
-// primary set, taken from the .debug_*.dwo variants (or the .dwp package
-// sections). Empty spans mean "not supplied"; a stream with an empty
-// `info` or `abbrev` is skipped entirely.
+// The split-DWARF (.dwo) section set of a parse: the same sections as
+// the primary set, taken from the .debug_*.dwo variants
+// (or the .dwp package sections). Empty spans mean "not supplied"; a
+// stream with an empty `info`/`types` AND `abbrev` combination is
+// skipped entirely — a stream is usable when it has .debug_abbrev plus
+// at least one unit-DIE section (.debug_info for DWARF5, which carries
+// DW_UT_type/DW_UT_split_type units inline, or .debug_types for
+// DWARF4).
 struct DwarfDwoSections {
     std::span<const uint8_t> info;
     std::span<const uint8_t> abbrev;
@@ -498,6 +502,11 @@ struct DwarfDwoSections {
     std::span<const uint8_t> rnglists;
     std::span<const uint8_t> names;
     std::span<const uint8_t> aranges;
+    // DWARF4 .debug_types unit stream (appended last so positional
+    // initializers of the original twelve fields stay valid). DWARF5
+    // type units ride `info` via DW_UT_type/DW_UT_split_type instead,
+    // so this is normally empty for v5 producers.
+    std::span<const uint8_t> types;
 };
 
 // One skeleton/split unit's .dwo linkage: the DW_AT_dwo_name (or GNU
@@ -560,6 +569,35 @@ struct DwarfDwoFileSet {
     std::vector<DwarfAuxFile> files;
     std::vector<DwarfDwoSections> streams;
     std::vector<DwarfDwoFileLink> links;  // parallel to streams
+};
+
+// One type unit (DW_UT_type / DW_UT_split_type in DWARF5 .debug_info —
+// including .debug_info.dwo — or any unit in a DWARF4 .debug_types
+// section) recovered during the DIE walk. `signature` is the unit
+// header's 8-byte type signature — the value DW_FORM_ref_sig8
+// attributes carry when a DIE references this unit's type; `typeOffset`
+// is the header's type_offset field, the offset of the type DIE the
+// unit describes, in the same unit-start-relative convention as DIE
+// offsets (Die::offset). `infoOffset`/`streamId` use the same
+// (possibly infoBias-shifted) .debug_info-space key convention as
+// DwarfInfo::cuNames/cuStreamIds. `name` is the unit DIE's DW_AT_name
+// (the type unit name, e.g. the qualified type spelling producers
+// emit; "" when absent).
+//
+// Type-unit DIEs feed the same harvest products compile units do —
+// DwarfInfo::classes, types.byName/types.enums/types.typedefs — but
+// produce no functions, inline sites, or line rows. Cross-unit
+// resolution is NOT performed: a DW_FORM_ref_sig8 attribute keeps its
+// signature in the DIE table internally but type resolution treats it
+// as unresolvable (same degradation as before type units were parsed).
+// The signature/typeOffset pair recorded here is the hook a future
+// resolver needs.
+struct DwarfTypeUnit {
+    uint64_t signature = 0;
+    uint64_t typeOffset = 0;
+    uint64_t infoOffset = 0;
+    uint64_t streamId = 0;
+    std::string name;
 };
 
 struct DwarfInfo {
@@ -643,7 +681,14 @@ struct DwarfInfo {
     // no functions, classes, or enums — so consumers holding only a CU
     // offset (e.g. an aranges cuOffset) can still name the stream whose
     // .debug_{loc,rng}lists section its DIE-referenced offsets index.
+    // Type units are recorded here too (same key space).
     std::unordered_map<uint64_t, uint64_t> cuStreamIds;
+    // Type units (DW_UT_type/DW_UT_split_type, or DWARF4 .debug_types
+    // units) in parse order, one entry per successfully walked unit.
+    // Their DIEs already fed classes/types.typedefs/types.enums/
+    // types.byName; this table carries the signature bookkeeping
+    // DW_FORM_ref_sig8 references resolve through (see DwarfTypeUnit).
+    std::vector<DwarfTypeUnit> typeUnits;
     // Function entry address -> candidate name spellings recovered by
     // resolving nameIndex hits through funcDieAddrs. Built once after
     // the index decode; each address's spellings are sorted for
@@ -665,7 +710,7 @@ struct DwarfInfo {
     // diagnostics.
     std::vector<DwarfLocList> locLists;
     std::vector<DwarfRangeList> rngLists;
-    bool ok = false;  // at least one compile unit parsed
+    bool ok = false;  // at least one unit (compile or type) parsed
 
     // Last .debug_line row at or before `addr` (rows are address-sorted);
     // nullptr when there is no row at or before it.
@@ -744,8 +789,15 @@ struct DwarfInfo {
 // are supplied, the package index is decoded into DwarfInfo::cuIndex/
 // tuIndex, skeleton dwo_id signatures that resolve are recorded in
 // dwoLinks, and the .dwo-side unit stream is parsed alongside the primary
-// one — see the DwarfDwoSections/DwarfPackageIndex docs. Other
-// unsupported forms abandon the current compile unit only.
+// one — see the DwarfDwoSections/DwarfPackageIndex docs. DWARF5 type
+// units (DW_UT_type/DW_UT_split_type) parse inline in every unit stream
+// — their type DIEs feed the same classes/typedefs/enums/TypeFactory
+// tables compile units do, and their signatures land in
+// DwarfInfo::typeUnits; `typesSec` is the DWARF4 .debug_types unit
+// stream (every unit there is a type unit — the section is the marker,
+// there is no unit_type field). Each .dwo stream may likewise carry a
+// .debug_types section (DwarfDwoSections::types) for DWARF4 split
+// type units. Other unsupported unit types are skipped by unit length.
 //
 // Cross-file resolution IS performed when the ElfFile carries a source
 // path (ElfFile::load/loadRaw record it; sourcePath()): skeleton
@@ -846,7 +898,8 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> cuIndexSec = {},
                              std::span<const uint8_t> tuIndexSec = {},
                              DwarfDwoSections dwo = {},
-                             std::span<const DwarfDwoSections> extraDwos = {});
+                             std::span<const DwarfDwoSections> extraDwos = {},
+                             std::span<const uint8_t> typesSec = {});
 
 // Renders a DWARF location-expression bytecode stream (a DwarfLocEntry's
 // `expr`, or a DW_FORM_exprloc payload) as a readable "; "-separated

@@ -722,7 +722,9 @@ std::optional<std::span<const uint8_t>> imageDwarfSection(
 // the cheap probe gating the full DWARF parse.
 bool imageHasDwarfInfo(const BinaryImage& img) {
     return img.sectionBytes(".debug_info") ||
-           img.sectionBytes(".debug_info.dwo");
+           img.sectionBytes(".debug_info.dwo") ||
+           img.sectionBytes(".debug_types") ||
+           img.sectionBytes(".debug_types.dwo");
 }
 
 // Runs the span-based DWARF parser over the image's debug sections.
@@ -746,6 +748,10 @@ DwarfInfo parseImageDwarf(const BinaryImage& img) {
     const auto rnglistsSec = pick(".debug_rnglists");
     const auto namesSec = pick(".debug_names");
     const auto arangesSec = pick(".debug_aranges");
+    // DWARF4 type units: .debug_types is a separate section (DWARF5 type
+    // units arrive inside .debug_info via DW_UT_type). pick()'s ".dwo"
+    // fallback covers .debug_types.dwo — mirrors parseDwarf(ElfFile).
+    const auto typesSec = pick(".debug_types");
     // .dwp package index sections are never ".dwo"-suffixed; parse them
     // whenever present so DwarfInfo::cuIndex/tuIndex expose the tables
     // even when no .dwo DIE sections accompany them — mirrors
@@ -769,6 +775,7 @@ DwarfInfo parseImageDwarf(const BinaryImage& img) {
             return s ? *s : std::span<const uint8_t>{};
         };
         dwo.info = dpick(".debug_info");
+        dwo.types = dpick(".debug_types");
         dwo.abbrev = dpick(".debug_abbrev");
         dwo.str = dpick(".debug_str");
         dwo.lineStr = dpick(".debug_line_str");
@@ -784,7 +791,7 @@ DwarfInfo parseImageDwarf(const BinaryImage& img) {
     return parseDwarfSections(
         infoSec, abbrevSec, strSec, lineStrSec, lineSec, loclistsSec,
         addrSec, locSec, strOffsetsSec, rnglistsSec, namesSec, arangesSec,
-        cuIndexSec, tuIndexSec, dwo);
+        cuIndexSec, tuIndexSec, dwo, {}, typesSec);
 }
 
 // DWARF register number -> dc IR register id for `arch`. Returns -1 for

@@ -27,6 +27,7 @@ constexpr uint64_t kTagFormalParameter = 0x05;
 constexpr uint64_t kTagPointerType = 0x0f;
 constexpr uint64_t kTagReferenceType = 0x10;
 constexpr uint64_t kTagCompileUnit = 0x11;
+constexpr uint64_t kTagTypeUnit = 0x41;  // DWARF5 type-unit root DIE
 constexpr uint64_t kTagStructureType = 0x13;
 constexpr uint64_t kTagSubroutineType = 0x15;
 constexpr uint64_t kTagTypedef = 0x16;
@@ -289,7 +290,7 @@ bool parseAbbrevTable(std::span<const uint8_t> sec, uint32_t offset,
 
 // ---- DIE records ------------------------------------------------------------
 
-enum class AttrKind : uint8_t { None, U64, Str, Ref };
+enum class AttrKind : uint8_t { None, U64, Str, Ref, RefSig };
 
 struct AttrVal {
     AttrKind kind = AttrKind::None;
@@ -361,6 +362,14 @@ struct CuContext {
     // spellings resolve their byte width through it (widthOfTypeName).
     const std::unordered_map<std::string, DwarfTypedef>* typedefs =
         nullptr;
+    // Type-unit bookkeeping (DW_UT_type/DW_UT_split_type in DWARF5
+    // .debug_info streams, or any unit in a DWARF4 .debug_types stream —
+    // `typeSection` marks the latter). `typeSignature`/`typeDieOffset`
+    // are the unit header's trailing fields; typeDieOffset uses the
+    // same unit-start-relative convention as Die::offset.
+    bool isTypeUnit = false;
+    uint64_t typeSignature = 0;
+    uint64_t typeDieOffset = 0;
 };
 
 std::string strAt(std::span<const uint8_t> sec, uint32_t off) {
@@ -472,7 +481,19 @@ bool readAttrVal(Reader& r, uint64_t form, const CuContext& cu, AttrVal& out) {
         case kFormBlock: { const uint64_t n = r.uleb(); const auto b = r.take(n); out.bytes.assign(b.begin(), b.end()); return r.ok; }
         case kFormExprloc: { const uint64_t n = r.uleb(); const auto b = r.take(n); out.bytes.assign(b.begin(), b.end()); return r.ok; }
         case kFormData16: r.skip(16); out.u = 0; out.kind = AttrKind::U64; return r.ok;
-        case kFormRefSig8: r.skip(8); out.u = 0; out.kind = AttrKind::U64; return r.ok;
+        case kFormRefSig8: {
+            // DW_FORM_ref_sig8: an 8-byte type-unit signature selecting a
+            // DW_UT_type/DW_UT_split_type unit (DWARF5; also emitted by
+            // GNU producers for DWARF4 .debug_types). The referenced type
+            // DIE is the one at that unit's type_offset. Kept as RefSig —
+            // distinct from Ref so CU-relative DIE lookups never mistake
+            // the signature for an offset; cross-unit resolution is not
+            // performed (the signature survives for consumers via
+            // DwarfInfo::typeUnits).
+            out.u = r.u64();
+            out.kind = AttrKind::RefSig;
+            return r.ok;
+        }
         case kFormRefSup4: out.u = r.u32(); out.kind = AttrKind::U64; return r.ok;
         case kFormStrpSup: out.u = r.u32(); out.kind = AttrKind::U64; return r.ok;
         case kFormRefSup8: r.skip(8); out.u = 0; out.kind = AttrKind::U64; return r.ok;
@@ -1554,6 +1575,92 @@ void collectCuEnums(DwarfInfo& info, const CuContext& cu,
         }
         if (en.members.empty()) continue;
         info.types.enums.emplace(nm, std::move(en));
+    }
+}
+
+// Named aggregate DIEs: class/struct/union metadata — byte size,
+// base classes (DW_TAG_inheritance -> resolved type name +
+// subobject offset), data members, member-function declaration
+// names, and the `_vptr$*` vtable slot. Feeds DwarfTypes (the
+// TypeFactory lattice built by buildCuTypes) and future struct-recovery
+// consumers; per-parameter member layouts already flow through
+// DwarfParam::structMembers. Shared by compile units and type units —
+// a type unit's whole payload is these DIEs.
+void collectCuClasses(DwarfInfo& info, const CuContext& cu) {
+    for (const auto& d : cu.dies) {
+        if (d.tag != kTagClassType && d.tag != kTagStructureType &&
+            d.tag != kTagUnionType)
+            continue;
+        const auto nm = d.attrs.find(kAttrName);
+        if (nm == d.attrs.end()) continue;
+        DwarfClassInfo ci;
+        ci.name = resolveStr(cu, nm->second);
+        if (ci.name.empty()) continue;
+        ci.tag = d.tag;
+        const auto bs = d.attrs.find(kAttrByteSize);
+        if (bs != d.attrs.end() && bs->second.kind == AttrKind::U64 &&
+            bs->second.u <= static_cast<uint64_t>(
+                                  std::numeric_limits<int64_t>::max()))
+            ci.byteSize = static_cast<int64_t>(bs->second.u);
+        const auto cit = cu.children.find(d.offset);
+        if (cit != cu.children.end()) {
+            for (uint32_t cii : cit->second) {
+                const Die& cd2 = cu.dies[cii];
+                if (cd2.tag == kTagInheritance &&
+                    ci.baseClasses.size() < 256) {
+                    const auto bt = cd2.attrs.find(kAttrType);
+                    if (bt != cd2.attrs.end() &&
+                        bt->second.kind == AttrKind::Ref) {
+                        std::unordered_set<uint32_t> visiting;
+                        const Die* bd = peelQualifiers(
+                            cu, static_cast<uint32_t>(bt->second.u), 0,
+                            visiting);
+                        if (bd &&
+                            (bd->tag == kTagClassType ||
+                             bd->tag == kTagStructureType ||
+                             bd->tag == kTagUnionType)) {
+                            const std::string bn = aggregateName(cu, *bd);
+                            if (!bn.empty()) {
+                                ci.baseClasses.push_back(bn);
+                                // Base-subobject offset; -1 marks
+                                // "not stated" (primary base at 0 is
+                                // the documented approximation).
+                                const auto bloc = cd2.attrs.find(
+                                    kAttrDataMemberLocation);
+                                ci.baseOffsets.push_back(
+                                    bloc != cd2.attrs.end() &&
+                                            bloc->second.kind ==
+                                                AttrKind::U64 &&
+                                            bloc->second.u <=
+                                                (uint64_t{1} << 20)
+                                        ? static_cast<int64_t>(
+                                              bloc->second.u)
+                                        : -1);
+                            }
+                        }
+                    }
+                } else if (cd2.tag == kTagSubprogram &&
+                           ci.memberFunctions.size() < 256) {
+                    const auto mn = cd2.attrs.find(kAttrName);
+                    if (mn != cd2.attrs.end()) {
+                        const std::string mnn = resolveStr(cu, mn->second);
+                        if (!mnn.empty())
+                            ci.memberFunctions.push_back(mnn);
+                    }
+                }
+            }
+        }
+        // Data members via the shared aggregate walk (same recovery
+        // depth as DwarfParam::structMembers), then pick out the
+        // compiler-emitted vtable pointer slot.
+        collectAggregateMembers(cu, d, ci.members);
+        for (const auto& m : ci.members) {
+            if (m.name.rfind("_vptr$", 0) == 0) {
+                ci.vtableMember = m.name;
+                break;
+            }
+        }
+        info.classes.push_back(std::move(ci));
     }
 }
 
@@ -3425,7 +3532,8 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> cuIndexSec,
                              std::span<const uint8_t> tuIndexSec,
                              DwarfDwoSections dwo,
-                             std::span<const DwarfDwoSections> extraDwos) {
+                             std::span<const DwarfDwoSections> extraDwos,
+                             std::span<const uint8_t> typesSec) {
     DwarfInfo info;
     // .debug_names presence is reported even when the DIE sections are
     // absent (the index alone cannot produce hits without .debug_info,
@@ -3440,7 +3548,12 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
     // malformed index simply leaves ok == false.
     info.cuIndex = parsePackageIndex(cuIndexSec, false);
     info.tuIndex = parsePackageIndex(tuIndexSec, true);
-    const bool havePrimary = !infoSec.empty() && !abbrevSec.empty();
+    // A usable primary side needs .debug_abbrev plus at least one
+    // unit-DIE section: .debug_info (DWARF5 compile/skeleton/split
+    // units AND DW_UT_type/DW_UT_split_type units) or .debug_types
+    // (DWARF4 type units — every unit there is a type unit).
+    const bool havePrimary =
+        !abbrevSec.empty() && (!infoSec.empty() || !typesSec.empty());
     // Every usable .dwo unit stream: the `dwo` argument (in-image or
     // caller-supplied second stream) first, then each extraDwos entry
     // (cross-file .dwo files). A stream needs both .debug_info and
@@ -3451,7 +3564,11 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
     };
     std::vector<DwoStream> streams;
     const auto addStream = [&](const DwarfDwoSections& s) {
-        if (s.info.empty() || s.abbrev.empty()) return;
+        // A stream needs .debug_abbrev plus at least one unit-DIE
+        // section — .debug_info(.dwo) for DWARF5 (compile + type units
+        // share it) or .debug_types for DWARF4 type units.
+        if (s.abbrev.empty() || (s.info.empty() && s.types.empty()))
+            return;
         // .debug_info-space keys bias per stream so the primary stream
         // (offsets as-is), the in-image/caller dwo stream, and every
         // file stream can never collide: stream i keys at
@@ -3480,7 +3597,8 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                               std::span<const uint8_t> locSec,
                               std::span<const uint8_t> strOffsetsSec,
                               std::span<const uint8_t> rnglistsSec,
-                              uint64_t infoBias) {
+                              uint64_t infoBias,
+                              bool typeSection = false) {
     Reader r{infoSec};
     while (r.ok && r.pos + 4 <= r.d.size()) {
         const size_t unitStart = r.pos;
@@ -3513,13 +3631,20 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             addrSize = r.u8();
         }
         if (!r.ok || unitEnd <= r.pos) break;
-        // DW_UT_compile = 1. Split DWARF unit types share the same header
-        // layout and are parsed like compile units: DW_UT_skeleton (4)
-        // contributes dwo-name references (its DIEs carry no addresses),
-        // DW_UT_split_compile (5) is the .dwo-side unit that carries the
-        // real code DIEs when .debug_info.dwo sections are supplied.
-        // Type/split units (2/3) have different headers and stay skipped.
-        if (version >= 5 && unitType != 1 && unitType != 4 && unitType != 5) {
+        // DW_UT_compile = 1 shares the CU path with DW_UT_skeleton (4)
+        // and DW_UT_split_compile (5): skeleton contributes dwo-name
+        // references (its DIEs carry no addresses), split_compile is the
+        // .dwo-side unit carrying the real code DIEs. DW_UT_type (2) and
+        // DW_UT_split_type (6) are type units — same leading header plus
+        // a type_signature/type_offset trailer; their DIEs feed only the
+        // type tables (see the harvest branch below). In a .debug_types
+        // stream (`typeSection`) every pre-v5 unit is a type unit — the
+        // section itself is the marker, there is no unit_type field —
+        // while v5 units still self-identify through unit_type.
+        const bool isTypeUnit =
+            version >= 5 ? (unitType == 2 || unitType == 6) : typeSection;
+        if (version >= 5 && unitType != 1 && unitType != 2 &&
+            unitType != 4 && unitType != 5 && unitType != 6) {
             r.pos = unitEnd;
             r.limit = r.d.size();
             continue;
@@ -3530,6 +3655,23 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             r.pos = unitEnd;
             r.limit = r.d.size();
             continue;
+        }
+        // Type-unit header trailer (DWARF5 type units, and DWARF4
+        // .debug_types units which share the same layout): the 8-byte
+        // type_signature followed by type_offset (offset_size bytes —
+        // 4 here since dwarf64 is rejected above).
+        uint64_t typeSignature = 0;
+        uint64_t typeDieOffset = 0;
+        if (isTypeUnit) {
+            typeSignature = r.u64();
+            typeDieOffset = r.u32();
+            if (!r.ok) {
+                // Truncated trailer: abandon this unit only.
+                r.pos = unitEnd;
+                r.limit = r.d.size();
+                r.ok = true;
+                continue;
+            }
         }
         CuContext cu;
         cu.debugStr = strSec;
@@ -3548,6 +3690,9 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         // quotient is the stream's namespace id for loc/rng lists.
         cu.streamId = infoBias / kDwoInfoBias;
         cu.typedefs = &info.types.typedefs;
+        cu.isTypeUnit = isTypeUnit;
+        cu.typeSignature = typeSignature;
+        cu.typeDieOffset = typeDieOffset;
 
         AbbrevTable abbrevs;
         if (!parseAbbrevTable(abbrevSec, abbrevOff, abbrevs)) {
@@ -3621,11 +3766,14 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                     {std::move(dn), dsig, std::move(compDir)});
         }
 
-        // A well-formed CU's first DIE is the compile-unit DIE; every
-        // base/stmt_list attribute below is read from it unconditionally,
-        // so a crafted leading DIE of another tag would misdirect all
-        // downstream resolution for the unit.
-        if (cu.dies.front().tag != kTagCompileUnit)
+        // A well-formed unit's first DIE is its unit DIE — the
+        // compile-unit DIE for CUs, DW_TAG_type_unit for type units.
+        // Every base/stmt_list attribute below is read from it
+        // unconditionally, so a crafted leading DIE of another tag
+        // would misdirect all downstream resolution for the unit.
+        const uint64_t wantTag =
+            cu.isTypeUnit ? kTagTypeUnit : kTagCompileUnit;
+        if (cu.dies.front().tag != wantTag)
             continue;
 
         // CU -> parse-stream back-pointer, keyed like cuNames (the
@@ -3633,8 +3781,31 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         // CU — named or not — resolves to the stream whose
         // .debug_{loc,rng}lists section its DIE-referenced offsets
         // index. Recorded before the DIE harvest so even CUs whose
-        // units produced no functions still map.
+        // units produced no functions still map. Type units record here
+        // too (same key space; they never reference loc/rng lists).
         info.cuStreamIds[cu.infoOffset] = cu.streamId;
+
+        // Type units carry type DIEs only — no code, line program, or
+        // loc/rng lists. Harvest the shared type tables (typedefs,
+        // named aggregates, enums, the TypeFactory lattice) and record
+        // the signature bookkeeping DW_FORM_ref_sig8 references resolve
+        // through, then skip the compile-unit harvest entirely.
+        if (cu.isTypeUnit) {
+            DwarfTypeUnit tu;
+            tu.signature = cu.typeSignature;
+            tu.typeOffset = cu.typeDieOffset;
+            tu.infoOffset = cu.infoOffset;
+            tu.streamId = cu.streamId;
+            const auto tnm = cu.dies.front().attrs.find(kAttrName);
+            if (tnm != cu.dies.front().attrs.end())
+                tu.name = resolveStr(cu, tnm->second);
+            info.typeUnits.push_back(std::move(tu));
+            collectCuTypedefs(info, cu);
+            collectCuClasses(info, cu);
+            buildCuTypes(info, cu);
+            info.ok = true;
+            continue;
+        }
 
         // .debug_aranges maps code addresses back to this CU's header
         // offset; keep the CU DIE's DW_AT_name (primary source file) so
@@ -3810,7 +3981,11 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                 const std::string rt = resolveType(
                     cu, static_cast<uint32_t>(tt->second.u), 0, visiting);
                 if (!rt.empty()) { f.hasRetType = true; f.retType = rt; }
-            } else {
+            } else if (tt == sigDie->attrs.end()) {
+                // No DW_AT_type at all -> void. A present-but-unresolved
+                // reference (e.g. DW_FORM_ref_sig8 into a type unit, or a
+                // dangling ref) leaves both flags clear instead of
+                // mislabeling the return as void.
                 f.returnsVoid = true;
             }
             // Formal parameters: direct children of the signature DIE in
@@ -4171,89 +4346,9 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             info.inlineSites.push_back(std::move(s));
         }
 
-        // Named aggregate DIEs: class/struct/union metadata — byte size,
-        // base classes (DW_TAG_inheritance -> resolved type name +
-        // subobject offset), data members, member-function declaration
-        // names, and the `_vptr$*` vtable slot. Feeds DwarfTypes (the
-        // TypeFactory lattice built below) and future struct-recovery
-        // consumers; per-parameter member layouts already flow through
-        // DwarfParam::structMembers.
-        for (const auto& d : cu.dies) {
-            if (d.tag != kTagClassType && d.tag != kTagStructureType &&
-                d.tag != kTagUnionType)
-                continue;
-            const auto nm = d.attrs.find(kAttrName);
-            if (nm == d.attrs.end()) continue;
-            DwarfClassInfo ci;
-            ci.name = resolveStr(cu, nm->second);
-            if (ci.name.empty()) continue;
-            ci.tag = d.tag;
-            const auto bs = d.attrs.find(kAttrByteSize);
-            if (bs != d.attrs.end() && bs->second.kind == AttrKind::U64 &&
-                bs->second.u <= static_cast<uint64_t>(
-                                      std::numeric_limits<int64_t>::max()))
-                ci.byteSize = static_cast<int64_t>(bs->second.u);
-            const auto cit = cu.children.find(d.offset);
-            if (cit != cu.children.end()) {
-                for (uint32_t cii : cit->second) {
-                    const Die& cd2 = cu.dies[cii];
-                    if (cd2.tag == kTagInheritance &&
-                        ci.baseClasses.size() < 256) {
-                        const auto bt = cd2.attrs.find(kAttrType);
-                        if (bt != cd2.attrs.end() &&
-                            bt->second.kind == AttrKind::Ref) {
-                            std::unordered_set<uint32_t> visiting;
-                            const Die* bd = peelQualifiers(
-                                cu, static_cast<uint32_t>(bt->second.u), 0,
-                                visiting);
-                            if (bd &&
-                                (bd->tag == kTagClassType ||
-                                 bd->tag == kTagStructureType ||
-                                 bd->tag == kTagUnionType)) {
-                                const std::string bn = aggregateName(cu, *bd);
-                                if (!bn.empty()) {
-                                    ci.baseClasses.push_back(bn);
-                                    // Base-subobject offset; -1 marks
-                                    // "not stated" (primary base at 0 is
-                                    // the documented approximation).
-                                    const auto bloc = cd2.attrs.find(
-                                        kAttrDataMemberLocation);
-                                    ci.baseOffsets.push_back(
-                                        bloc != cd2.attrs.end() &&
-                                                bloc->second.kind ==
-                                                    AttrKind::U64 &&
-                                                bloc->second.u <=
-                                                    (uint64_t{1} << 20)
-                                            ? static_cast<int64_t>(
-                                                  bloc->second.u)
-                                            : -1);
-                                }
-                            }
-                        }
-                    } else if (cd2.tag == kTagSubprogram &&
-                               ci.memberFunctions.size() < 256) {
-                        const auto mn = cd2.attrs.find(kAttrName);
-                        if (mn != cd2.attrs.end()) {
-                            const std::string mnn =
-                                resolveStr(cu, mn->second);
-                            if (!mnn.empty())
-                                ci.memberFunctions.push_back(mnn);
-                        }
-                    }
-                }
-            }
-            // Data members via the shared aggregate walk (same recovery
-            // depth as DwarfParam::structMembers), then pick out the
-            // compiler-emitted vtable pointer slot.
-            collectAggregateMembers(cu, d, ci.members);
-            for (const auto& m : ci.members) {
-                if (m.name.rfind("_vptr$", 0) == 0) {
-                    ci.vtableMember = m.name;
-                    break;
-                }
-            }
-            info.classes.push_back(std::move(ci));
-        }
+        // Named aggregate DIEs -> DwarfClassInfo records (shared with
+        // the type-unit path above via collectCuClasses).
+        collectCuClasses(info, cu);
 
         // TypeFactory lattice over this CU's aggregate DIEs (must run
         // while `cu` is alive — DIE offsets are CU-relative).
@@ -4267,10 +4362,18 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
     }
     };
 
-    if (havePrimary)
+    if (havePrimary) {
         runUnits(infoSec, abbrevSec, strSec, lineStrSec, lineSec,
                  loclistsSec, addrSec, locSec, strOffsetsSec, rnglistsSec,
                  0);
+        // DWARF4 .debug_types: a parallel unit stream in which every
+        // pre-v5 unit is a type unit (typeSection selects that header
+        // variant; DWARF5 type units already arrive inside infoSec via
+        // DW_UT_type/DW_UT_split_type and need no separate stream).
+        runUnits(typesSec, abbrevSec, strSec, lineStrSec, lineSec,
+                 loclistsSec, addrSec, locSec, strOffsetsSec, rnglistsSec,
+                 0, true);
+    }
     // Split-DWARF second streams: .debug_*.dwo sections (in-image or
     // caller-supplied) plus cross-file .dwo files carry the real code
     // DIEs skeleton units point at. Every self-delimiting unit in each
@@ -4283,6 +4386,11 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         runUnits(st.sec.info, st.sec.abbrev, st.sec.str, st.sec.lineStr,
                  st.sec.line, st.sec.loclists, st.sec.addr, st.sec.loc,
                  st.sec.strOffsets, st.sec.rnglists, st.bias);
+        // .debug_types inside a .dwo file: DWARF4 split type units.
+        // (DWARF5 type units live in .debug_info(.dwo) itself.)
+        runUnits(st.sec.types, st.sec.abbrev, st.sec.str, st.sec.lineStr,
+                 st.sec.line, st.sec.loclists, st.sec.addr, st.sec.loc,
+                 st.sec.strOffsets, st.sec.rnglists, st.bias, true);
     }
     std::sort(info.inlineSites.begin(), info.inlineSites.end(),
               [](const DwarfInlineSite& a, const DwarfInlineSite& b) {
@@ -5783,6 +5891,7 @@ DwarfDwoSections dwoStreamFromSections(
                                 : std::span<const uint8_t>{};
     };
     s.info = get(".debug_info");
+    s.types = get(".debug_types");
     s.abbrev = get(".debug_abbrev");
     s.str = get(".debug_str");
     s.lineStr = get(".debug_line_str");
@@ -6094,6 +6203,10 @@ DwarfInfo parseDwarf(const ElfFile& elf) {
     // pick() already falls back to the ".dwo"-suffixed name, covering
     // .debug_names.dwo for split-DWARF images.
     const auto namesSec = pick(".debug_names");
+    // DWARF4 type units: .debug_types is a separate section (DWARF5
+    // moved them into .debug_info as DW_UT_type units). pick()'s
+    // ".dwo" fallback also covers .debug_types.dwo for split images.
+    const auto typesSec = pick(".debug_types");
     // .dwp package index sections are never ".dwo"-suffixed; parse them
     // whenever present so DwarfInfo::cuIndex/tuIndex expose the tables
     // even when no .dwo DIE sections accompany them.
@@ -6116,6 +6229,7 @@ DwarfInfo parseDwarf(const ElfFile& elf) {
             return s ? *s : std::span<const uint8_t>{};
         };
         dwo.info = dpick(".debug_info");
+        dwo.types = dpick(".debug_types");
         dwo.abbrev = dpick(".debug_abbrev");
         dwo.str = dpick(".debug_str");
         dwo.lineStr = dpick(".debug_line_str");
@@ -6132,7 +6246,7 @@ DwarfInfo parseDwarf(const ElfFile& elf) {
         return parseDwarfSections(
             infoSec, abbrevSec, strSec, lineStrSec, lineSec, loclistsSec,
             addrSec, locSec, strOffsetsSec, rnglistsSec, namesSec,
-            arangesSec, cuIndexSec, tuIndexSec, dwo, extra);
+            arangesSec, cuIndexSec, tuIndexSec, dwo, extra, typesSec);
     };
     DwarfInfo info = runParse({});
     // Cross-file resolution: skeleton DW_AT_dwo_name references become
