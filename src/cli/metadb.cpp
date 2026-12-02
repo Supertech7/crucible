@@ -261,7 +261,9 @@ int exportMetaTargets(const std::string& outPath,
 
 int runMetaExport(const CliOptions& opt, const ProgramView& view,
                   const std::vector<const ElfSymbol*>& functions,
-                  const MetaExportTypes* types) {
+                  const MetaExportTypes* types,
+                  const std::unordered_map<Addr, std::string>*
+                      nameOverrides) {
     if (opt.metaExportPath.empty()) return 0;
     std::vector<SigBuildTarget> targets;
     std::unordered_map<Addr, FunctionExtras> typeSeeds;
@@ -269,13 +271,21 @@ int runMetaExport(const CliOptions& opt, const ProgramView& view,
     size_t nameSkipped = 0;
     for (const ElfSymbol* s : functions) {
         if (!s || s->value == 0 || !seen.insert(s->value).second) continue;
-        if (!metaExportableName(s->name, s->value)) {
+        // Post-list renames (plugin rename_function session overrides)
+        // win over the symbol-table spelling — same precedence the
+        // emitter gives them via flushMutations' fn.name rewrite.
+        std::string name = s->name;
+        if (nameOverrides) {
+            const auto nit = nameOverrides->find(s->value);
+            if (nit != nameOverrides->end()) name = nit->second;
+        }
+        if (!metaExportableName(name, s->value)) {
             ++nameSkipped;
             continue;
         }
         SigBuildTarget t;
         t.addr = s->value;
-        t.name = s->name;
+        t.name = std::move(name);
         t.size = s->size;
         targets.push_back(std::move(t));
         if (types) {

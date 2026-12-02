@@ -803,6 +803,13 @@ struct PluginBridge {
     // runFunction loop and before --save/emitProgram.
     void flushMutations(std::vector<dc::Function>& built,
                         dc::TypeOverrides& typeOverrides);
+
+    // Session rename overrides accumulated by plugin rename_function
+    // calls (addr -> name), or nullptr when inactive/unbound. The
+    // post-plugin --meta-export re-export consumes this so exported
+    // record names match what emission produced.
+    const std::unordered_map<dc::Addr, std::string>* renameOverrides()
+        const;
 };
 
 struct CliSessionCache {
@@ -1160,7 +1167,8 @@ size_t applySigHitNames(const std::vector<SigHit>& hits,
 // edits ARE included on decompile runs via a second export pass after
 // the db merge — inventory early-returns keep the pre-merge view
 // because the db is not open on those paths — and session plugin
-// mutations are never included). The --image path passes
+// set_type mutations ARE included on decompile runs via a third export
+// pass after PluginBridge::flushMutations). The --image path passes
 // the post-merge maps on the decompile path and nullptr on inventory
 // early-return paths (its --type/DWARF merge runs after function
 // selection). A nullptr map contributes nothing; functions with no
@@ -1174,10 +1182,15 @@ struct MetaExportTypes {
 
 // View-driven export over the pipeline's effective function list
 // (post-naming; only non-fallback names are written). No-op when
-// opt.metaExportPath is empty. Returns a process exit code.
+// opt.metaExportPath is empty. `nameOverrides` (optional, addr -> name)
+// supplies post-export-list renames — currently only plugin
+// rename_function session overrides, which never touch the symbol
+// tables runMetaExport reads. Returns a process exit code.
 int runMetaExport(const CliOptions& opt, const dc::ProgramView& view,
                   const std::vector<const dc::ElfSymbol*>& functions,
-                  const MetaExportTypes* types = nullptr);
+                  const MetaExportTypes* types = nullptr,
+                  const std::unordered_map<dc::Addr, std::string>*
+                      nameOverrides = nullptr);
 // --reproj export: names from the database's functions/symbols tables
 // (analyst renames included), bytes through `view`. Returns a process
 // exit code.

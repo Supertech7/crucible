@@ -2365,7 +2365,8 @@ int runImagePipeline(const CliOptions& opt,
     // ---- --meta-export FILE (decompile path): every type channel is now
     // final (--type, PDB sigs, --retypes layouts, DWARF, spelling seeds,
     // --meta-import fallback seeds). Inventory runs already exported
-    // above; plugin session mutations below stay session-only.
+    // above; the post-plugin re-export below overwrites this file when
+    // plugins mutated session state.
     if (opt.reprojPath.empty() && !metaExportInventory &&
         !opt.metaExportPath.empty()) {
         std::unique_ptr<SigCandidateView> metaBuildView;
@@ -2405,6 +2406,38 @@ int runImagePipeline(const CliOptions& opt,
     if (plugins.active) {
         for (const dc::Function& fn : built) plugins.runFunction(fn, arch);
         plugins.flushMutations(built, typeOverrides);
+    }
+
+    // ---- --meta-export FILE (post-plugin): the export above ran before
+    // plugin passes, so plugin v2 mutations (rename_function, set_type)
+    // were missing. flushMutations folded them into `built` names and
+    // `typeOverrides`; re-export once more — only when a plugin
+    // actually mutated session state (buildResig per function is not
+    // free). This path has no .reproj, so the file is the only record
+    // of session plugin mutations; add_comment was refused UNSUPPORTED
+    // during the pass and is not a funcmeta channel anyway.
+    if (plugins.active && opt.reprojPath.empty() &&
+        !opt.metaExportPath.empty() && !metaExportInventory) {
+        const auto* pluginRenames = plugins.renameOverrides();
+        const bool pluginMutated =
+            pluginRenames != nullptr &&
+            (!pluginRenames->empty() ||
+             (plugins.ctx && !plugins.ctx->typeOverrides().empty()));
+        if (pluginMutated) {
+            std::unique_ptr<SigCandidateView> metaBuildView;
+            const ProgramView* metaPv = &view;
+            if (!discovered.empty()) {
+                metaBuildView =
+                    std::make_unique<SigCandidateView>(view, discovered);
+                metaPv = metaBuildView.get();
+            }
+            MetaExportTypes metaTypes{&typeOverrides, &structOverrides,
+                                      &regNames, &frameSlots};
+            const int metaRc =
+                runMetaExport(opt, *metaPv, functions, &metaTypes,
+                              pluginRenames);
+            if (metaRc != 0) return metaRc;
+        }
     }
 
     const dc::EmitDocument outputDoc = dc::emitProgram(

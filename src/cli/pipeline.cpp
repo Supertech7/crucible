@@ -430,7 +430,7 @@ int PluginBridge::init(BinaryImage img,
     } else {
         std::cerr << "note: --plugin v2 mutations are session-only "
                      "(no .reproj attached; --db-decompile FILE persists "
-                     "them)\n";
+                     "them, --meta-export FILE records them)\n";
     }
     active = true;
     return 0;
@@ -473,6 +473,12 @@ void PluginBridge::flushMutations(std::vector<Function>& built,
         // signature the plugin just persisted there).
         for (const auto& [addr, ov] : ovs) typeOverrides[addr] = ov;
     }
+}
+
+const std::unordered_map<Addr, std::string>*
+PluginBridge::renameOverrides() const {
+    if (!active || !ctx) return nullptr;
+    return &ctx->renameOverrides();
 }
 
 // Runs the once-per-context emission-metadata merge: --load
@@ -1892,8 +1898,9 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     // maps — plus applyDbRenames has already rewritten the symbol-table
     // names the export reads. Re-export over the same function list so
     // the file carries the db-aware view, overwriting the early
-    // pre-merge export above. Runs before plugins load, so session-only
-    // plugin mutations stay unexported exactly like every other path.
+    // pre-merge export above. Runs before plugins load; the post-plugin
+    // re-export below overwrites it again when plugins actually mutated
+    // session state.
     // Inventory early-returns never reach here (the db is not opened on
     // those paths), so their pre-merge export stands — .reproj remains
     // the db-aware export for inventory invocations.
@@ -1948,6 +1955,37 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     if (plugins.active) {
         for (const dc::Function& fn : built) plugins.runFunction(fn, viewArch);
         plugins.flushMutations(built, typeOverrides);
+    }
+
+    // ---- --meta-export FILE (post-plugin): every earlier export ran
+    // before plugins loaded, so plugin v2 mutations (rename_function,
+    // set_type) were missing from the file. flushMutations has now
+    // folded them into `built` names and `typeOverrides`; re-export once
+    // more — only when a plugin actually mutated session state, since
+    // buildResig per function is not free. Plugin add_comment edits are
+    // not a funcmeta channel (the format carries no comments) and stay
+    // db-only, exactly like every other comment source. With
+    // --db-decompile the same edits also persisted through the plugin
+    // context's second WAL connection, so a later --reproj export sees
+    // them too; without a db this file is their only record. Inventory
+    // early-returns never reach this point (plugins load only on the
+    // decompile path).
+    if (plugins.active && !opt.metaExportPath.empty() &&
+        opt.reprojPath.empty()) {
+        const auto* pluginRenames = plugins.renameOverrides();
+        const bool pluginMutated =
+            pluginRenames != nullptr &&
+            (!pluginRenames->empty() ||
+             (plugins.ctx && !plugins.ctx->typeOverrides().empty()));
+        if (pluginMutated) {
+            MetaExportTypes metaTypes{&ctx.typeOverrides,
+                                      &ctx.structOverrides, &ctx.regNames,
+                                      &ctx.frameSlots};
+            const int metaRc =
+                runMetaExport(opt, *elf, functions, &metaTypes,
+                              pluginRenames);
+            if (metaRc != 0) return metaRc;
+        }
     }
 
     // --save FILE: serialize the final recovered metadata — post-merge

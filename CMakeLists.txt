@@ -42,6 +42,7 @@ add_library(dc
     src/passes/opaque_predicates.cpp
     src/passes/deobf_cfg.cpp
     src/passes/callconsts.cpp
+    src/passes/retconsts.cpp
     src/emit.cpp
     src/emit/emit_types.cpp
     src/emit/emit_recover.cpp
@@ -2757,6 +2758,20 @@ if(Python3_Interpreter_FOUND)
                 --elf ${DC_FIXTURE})
     set_tests_properties(metadb_cli PROPERTIES
         FIXTURES_REQUIRED "sample_elf;stripped_elf" TIMEOUT 120)
+
+    # Plugin session mutations in funcmeta exports: the dc_test_plugin
+    # sample's v2 pass renames complex functions ("_cx") and sets a
+    # signature override; a decompile-run --meta-export must carry the
+    # rename in the record name and the set_type signature in "types",
+    # and --meta-import must round-trip both onto stripped.elf.
+    add_test(NAME metadb_plugin_cli
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_metadb.py
+                --decomp $<TARGET_FILE:riscv-decomp>
+                --elf ${DC_FIXTURE}
+                --plugin $<TARGET_FILE:dc_test_plugin>)
+    set_tests_properties(metadb_plugin_cli PROPERTIES
+        FIXTURES_REQUIRED "sample_elf;stripped_elf" TIMEOUT 180)
 
     # DWARF-derived type channels in funcmeta exports: sample.elf gains a
     # synthesized .debug_info describing sum_to as int32_t(int32_t alpha,

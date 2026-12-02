@@ -30,10 +30,17 @@ def run(cmd, expect_rc=0):
 
 
 def main():
-    if len(sys.argv) != 5:
-        fail("usage: check_metadb.py --decomp PATH --elf PATH")
-    decomp = Path(sys.argv[sys.argv.index("--decomp") + 1])
-    elf = Path(sys.argv[sys.argv.index("--elf") + 1])
+    args = sys.argv[1:]
+    plugin = None
+    if "--plugin" in args:
+        i = args.index("--plugin")
+        plugin = args[i + 1]
+        del args[i:i + 2]
+    if len(args) != 4:
+        fail("usage: check_metadb.py --decomp PATH --elf PATH "
+             "[--plugin DLL]")
+    decomp = Path(args[args.index("--decomp") + 1])
+    elf = Path(args[args.index("--elf") + 1])
     stripped = elf.with_name("stripped.elf")
     if not stripped.exists():
         fail(f"stripped fixture missing: {stripped}")
@@ -266,6 +273,47 @@ def main():
         if not dbinv.exists():
             fail("--list --db-decompile --meta-export wrote no file\n"
                  f"stderr:\n{proc.stderr}")
+
+        # ---- --plugin + --meta-export: the sample plugin's v2 mutation
+        # pass renames complex functions ("_cx" suffix) and sets a
+        # signature override. Plugins only run on the decompile path, so
+        # this uses --func (not --list); the post-plugin re-export must
+        # carry the rename in the record's name field and the set_type
+        # signature in its "types" payload, and --meta-import must
+        # round-trip both onto the stripped twin.
+        if plugin:
+            pdb_ = Path(td) / "meta_plugin.json"
+            proc = run([str(decomp), "--plugin", plugin,
+                        "--meta-export", str(pdb_), "--func", "0x1018",
+                        str(elf)])
+            if not pdb_.exists():
+                fail("--plugin --meta-export wrote no file\n"
+                     f"stderr:\n{proc.stderr}")
+            prows = [json.loads(l) for l in pdb_.read_text().splitlines()
+                     if l.strip()]
+            prow = next((r for r in prows[1:]
+                         if isinstance(r, dict)
+                         and r.get("addr") == "0x1018"), None)
+            if prow is None:
+                fail("plugin export missing the 0x1018 row\n"
+                     f"stderr:\n{proc.stderr}")
+            if prow.get("name") != "sum_to_cx":
+                fail("plugin rename_function did not reach the export "
+                     f"(name={prow.get('name')!r})")
+            if not isinstance(prow.get("types"), str) or not prow["types"]:
+                fail("plugin set_type did not reach the export "
+                     f"'types' payload: {prow}")
+            int(prow["types"], 16)  # sanity: decodable hex payload
+            # Round-trip: pattern match on the stripped twin recovers
+            # the plugin name AND the plugin signature.
+            proc = run([str(decomp), "--meta-import", str(pdb_),
+                        "--func", "0x1018", str(stripped)])
+            if "int32_t sum_to_cx(int32_t a0, int32_t a1)" \
+                    not in proc.stdout:
+                fail("plugin mutations did not round-trip through "
+                     "--meta-import\n"
+                     f"stdout:\n{proc.stdout[:2000]}\n"
+                     f"stderr:\n{proc.stderr[:2000]}")
 
         # ---- error paths ----
         bad = run([str(decomp), "--meta-import",

@@ -47,6 +47,7 @@ uint64_t g_lastEvent = UINT64_MAX;
 uint64_t g_lastEventAddr = 0;
 uint64_t g_commentsAdded = 0;
 uint64_t g_renamesDone = 0;
+uint64_t g_typesSet = 0;
 uint64_t g_v2Runs = 0;
 uint64_t g_lastBlocks = 0;
 uint64_t g_backendRc = UINT64_MAX;   // register_arch_backend_v2 rc
@@ -68,6 +69,7 @@ void reportStats() {
     g_host->set_stat(g_host->user, "last_event_addr", g_lastEventAddr);
     g_host->set_stat(g_host->user, "comments_added", g_commentsAdded);
     g_host->set_stat(g_host->user, "renames_done", g_renamesDone);
+    g_host->set_stat(g_host->user, "types_set", g_typesSet);
     g_host->set_stat(g_host->user, "v2_pass_runs", g_v2Runs);
     g_host->set_stat(g_host->user, "last_blocks", g_lastBlocks);
     g_host->set_stat(g_host->user, "arch_backend_rc", g_backendRc);
@@ -135,6 +137,20 @@ void annotateComplex(dc_host_api* host, void* /*user*/,
         } else {
             char msg[128];
             std::snprintf(msg, sizeof msg, "rename_function rc=%d", rrc);
+            host->log(host->user, 2, msg);
+        }
+    }
+    // Signature override: exercises the third v2 mutation channel. The
+    // grammar mirrors --type/ScriptContext::setType; applied at
+    // emission (and, on db-attached hosts, persisted via retype).
+    if (host->set_type) {
+        const int32_t trc = host->set_type(
+            host->user, view->func_addr, "int32_t(int32_t,int32_t)");
+        if (trc == DC_PLUGIN_OK) {
+            ++g_typesSet;
+        } else {
+            char msg[128];
+            std::snprintf(msg, sizeof msg, "set_type rc=%d", trc);
             host->log(host->user, 2, msg);
         }
     }
