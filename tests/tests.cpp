@@ -18889,7 +18889,7 @@ void testDeobfuscateControlFlowRecovery() {
         CHECK(pb && pb->term.target == 0x4000 && pb->stmts.size() == 2);
     }
 
-    // ---- >16 distinct states: edges still collapse, no deletion ----
+    // ---- >64 distinct states: edges still collapse, no deletion ----
     {
         dc::Function fn;
         fn.name = "recMany";
@@ -18899,13 +18899,13 @@ void testDeobfuscateControlFlowRecovery() {
         dc::BasicBlock d;
         d.id = 0; d.start = 0x2000; d.end = 0x2004;
         std::vector<std::pair<int64_t, dc::Addr>> cases;
-        for (int i = 0; i < 17; ++i)
+        for (int i = 0; i < 65; ++i)
             cases.push_back({i, dc::Addr(0x4000 + i * 0x10)});
         d.term = swTerm(dc::rv::S0, cases, 0x5000);
         d.succ = {};
         fn.blocks.push_back(d);
-        // 17 predecessors, each assigning a distinct state.
-        for (int i = 0; i < 17; ++i) {
+        // 65 predecessors, each assigning a distinct state.
+        for (int i = 0; i < 65; ++i) {
             dc::BasicBlock p;
             p.id = static_cast<int>(fn.blocks.size());
             p.start = dc::Addr(0x8000 + i * 0x100);
@@ -18915,7 +18915,7 @@ void testDeobfuscateControlFlowRecovery() {
             p.succ = {0};
             fn.blocks.push_back(p);
         }
-        for (int i = 0; i < 17; ++i)
+        for (int i = 0; i < 65; ++i)
             fn.blocks.push_back(retBlock(
                 static_cast<int>(fn.blocks.size()),
                 dc::Addr(0x4000 + i * 0x10)));
@@ -18923,15 +18923,63 @@ void testDeobfuscateControlFlowRecovery() {
             static_cast<int>(fn.blocks.size()), 0x5000));
         fn.entry = 1;  // first predecessor block (index 1)
         dc::deobfuscateControlFlow(fn);
-        // Every edge resolved per-edge, but 17 > kMaxDispatchStates so
+        // Every edge resolved per-edge, but 65 > kMaxDispatchStates so
         // the (now unreachable) dispatcher is NOT deleted.
         const dc::BasicBlock* db = findStart(fn, 0x2000);
         CHECK(db && db->term.kind == dc::TermKind::IndirectJump &&
               db->term.isSwitch);
         const dc::BasicBlock* p0 = findStart(fn, 0x8000);
         CHECK(p0 && p0->term.target == 0x4000);
-        const dc::BasicBlock* p16 = findStart(fn, 0x8000 + 16 * 0x100);
-        CHECK(p16 && p16->term.target == dc::Addr(0x4000 + 16 * 0x10));
+        const dc::BasicBlock* p64 = findStart(fn, 0x8000 + 64 * 0x100);
+        CHECK(p64 && p64->term.target == dc::Addr(0x4000 + 64 * 0x10));
+    }
+
+    // ---- 32-state machine: above the old 16-state cap, fully recovers ----
+    // Same shape as recMany but within kMaxDispatchStates: every incoming
+    // edge resolves, the dispatcher is provably unreachable, and it is
+    // deleted — the flattened machine becomes a direct CFG.
+    {
+        dc::Function fn;
+        fn.name = "rec32";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock d;
+        d.id = 0; d.start = 0x2000; d.end = 0x2004;
+        std::vector<std::pair<int64_t, dc::Addr>> cases;
+        for (int i = 0; i < 32; ++i)
+            cases.push_back({i, dc::Addr(0x4000 + i * 0x10)});
+        d.term = swTerm(dc::rv::S0, cases, 0x5000);
+        d.succ = {};
+        fn.blocks.push_back(d);
+        for (int i = 0; i < 32; ++i) {
+            dc::BasicBlock p;
+            p.id = static_cast<int>(fn.blocks.size());
+            p.start = dc::Addr(0x8000 + i * 0x100);
+            p.end = p.start + 4;
+            p.stmts = {immAssign(dc::rv::S0, i)};
+            p.term = jumpTo(0x2000);
+            p.succ = {0};
+            fn.blocks.push_back(p);
+        }
+        for (int i = 0; i < 32; ++i)
+            fn.blocks.push_back(retBlock(
+                static_cast<int>(fn.blocks.size()),
+                dc::Addr(0x4000 + i * 0x10)));
+        fn.blocks.push_back(retBlock(
+            static_cast<int>(fn.blocks.size()), 0x5000));
+        fn.entry = 1;  // first predecessor block (index 1)
+        dc::deobfuscateControlFlow(fn);
+        // All 32 states resolved and the orphaned dispatcher deleted.
+        CHECK(findStart(fn, 0x2000) == nullptr);
+        const dc::BasicBlock* p0 = findStart(fn, 0x8000);
+        const dc::BasicBlock* p17 = findStart(fn, 0x8000 + 17 * 0x100);
+        const dc::BasicBlock* p31 = findStart(fn, 0x8000 + 31 * 0x100);
+        CHECK(p0 && p0->term.kind == dc::TermKind::Jump &&
+              p0->term.target == 0x4000);
+        CHECK(p17 && p17->term.kind == dc::TermKind::Jump &&
+              p17->term.target == dc::Addr(0x4000 + 17 * 0x10));
+        CHECK(p31 && p31->term.kind == dc::TermKind::Jump &&
+              p31->term.target == dc::Addr(0x4000 + 31 * 0x10));
     }
 
     // ---- masked index And(Reg(s0), 3): state resolves through mask ----

@@ -549,10 +549,14 @@ void foldDuplicatedCondEdges(Function& fn, const ArchInfo& arch) {
 // fn.entry, the function has no unresolved indirect jump (whose targets
 // are unknowable), and at most kMaxDispatchStates distinct Imm state
 // values were resolved (a hard budget on the flattened-machine size we
-// attempt to recover). Dominance of the dispatcher over its arms is NOT
-// required: deleting an unreachable block cannot change semantics, and
-// every surviving edge was retargeted by its own proof.
-constexpr int kMaxDispatchStates = 16;
+// attempt to recover). The cap bounds only the deletion decision —
+// per-edge retargeting is proven independently and its cost is already
+// O(dispatchers x blocks), so the budget exists to keep recovered
+// machines reviewable, not to bound solver or rewrite work. Dominance
+// of the dispatcher over its arms is NOT required: deleting an
+// unreachable block cannot change semantics, and every surviving edge
+// was retargeted by its own proof.
+constexpr int kMaxDispatchStates = 64;
 constexpr size_t kMaxDispatchBodyStmts = 32;
 
 // The dispatch index expression reduced to what this pass can reason
@@ -842,7 +846,7 @@ void resolveConstantDispatch(Function& fn, const ArchInfo& arch) {
 //     are supported by copying their statements into fully-dispatching
 //     predecessors; switch-source predecessors are retargeted per case
 //     entry. When every incoming edge resolves the orphaned dispatcher
-//     is deleted — bounded flattened state-machine recovery (<=16
+//     is deleted — bounded flattened state-machine recovery (<=64
 //     distinct states, provable unreachability required). Unresolved
 //     predecessors keep the dispatcher edge.
 //
