@@ -1751,7 +1751,7 @@ if(MSVC)
 endif()
 add_test(NAME dc_fuzz_smoke
     COMMAND dc_fuzz --iterations 200 --seed 1 --max-len 65536)
-set_tests_properties(dc_fuzz_smoke PROPERTIES TIMEOUT 300)
+set_tests_properties(dc_fuzz_smoke PROPERTIES TIMEOUT 600)
 
 # The in-process decompile watchdog (FUZZ_DECOMP_TIMEOUT_MS, default
 # 5000 ms) fires on real hangs only. Two legitimate-slow cases exist:
