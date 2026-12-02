@@ -1459,7 +1459,7 @@ bool smtEnsure(SmtFoldCtx& c) {
         c.smtDead = true;
         return false;
     }
-    sr.value.setTimeoutMs(kSmtTimeoutMs);
+    sr.value.setTimeoutMs(solverTimeoutMs(kSmtTimeoutMs));
     c.smt.emplace(std::move(sr.value));
     c.tr = std::make_unique<SmtExprTranslator>(*c.smt, c.word);
     return c.tr != nullptr;

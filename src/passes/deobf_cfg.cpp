@@ -421,7 +421,7 @@ void foldDuplicatedCondEdges(Function& fn, const ArchInfo& arch) {
             if (!smt) {
                 auto sr = SmtSolver::create();
                 if (!sr.ok) return;  // no solver: nothing can be proven
-                sr.value.setTimeoutMs(kCfgTimeoutMs);
+                sr.value.setTimeoutMs(detail::solverTimeoutMs(kCfgTimeoutMs));
                 smt.emplace(std::move(sr.value));
             }
             // One translator per obligation: the edge condition and the

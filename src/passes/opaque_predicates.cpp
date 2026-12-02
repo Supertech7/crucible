@@ -175,7 +175,7 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
         if (!smt) {
             auto sr = SmtSolver::create();
             if (!sr.ok) return;  // no solver: nothing can be proven
-            sr.value.setTimeoutMs(kOpaqueTimeoutMs);
+            sr.value.setTimeoutMs(solverTimeoutMs(kOpaqueTimeoutMs));
             smt.emplace(std::move(sr.value));
         }
         // One translator per proof obligation (see smt_expr.hpp): fresh

@@ -11,6 +11,7 @@
 #include "dc/ssa.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -555,6 +556,25 @@ void collectConstRegions(const Function& fn, const ConstDomInfo& dom,
                          const ProgramView& elf, int bi,
                          std::vector<ConstCand>& elems,
                          std::vector<ConstInitRegion>& out, const ArchInfo& arch = rv32Arch());
+
+// DC_SMT_TIMEOUT_MS overrides every solver pass's per-check wall-clock
+// budget (each pass keeps its own k*TimeoutMs fallback, ~100ms). The
+// override exists so oversubscribed machines — e.g. ctest -j on a busy
+// box — don't flake proof-dependent tests: a trivially-provable query can
+// exceed 100ms wall-clock under load and flip a pass to its conservative
+// no-fold path. Unset/invalid/0 keeps the pass default. Read once.
+inline unsigned solverTimeoutMs(unsigned fallbackMs) {
+    static const unsigned overrideMs = [] {
+        const char* s = std::getenv("DC_SMT_TIMEOUT_MS");
+        if (!s || !*s) return 0u;
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(s, &end, 10);
+        return (end && *end == '\0' && v > 0 && v <= 60000ul)
+                   ? static_cast<unsigned>(v)
+                   : 0u;
+    }();
+    return overrideMs ? overrideMs : fallbackMs;
+}
 
 }  // namespace detail
 

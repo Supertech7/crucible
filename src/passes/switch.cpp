@@ -900,7 +900,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             if (!smt) {
                 auto sr = SmtSolver::create();
                 if (sr.ok) {
-                    sr.value.setTimeoutMs(kSmtTimeoutMs);
+                    sr.value.setTimeoutMs(solverTimeoutMs(kSmtTimeoutMs));
                     smt.emplace(std::move(sr.value));
                 }
             }

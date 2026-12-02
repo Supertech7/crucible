@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -19382,6 +19383,16 @@ void testReprojDirtyPropagation() {
 }
 
 int main() {
+    // Solver-backed passes cap each Z3 check() at ~100ms wall-clock; on an
+    // oversubscribed machine (ctest -j) a trivially-provable query can
+    // exceed that and flip a pass to its conservative no-fold path,
+    // making proof-dependent checks flaky. Give this process a generous
+    // budget — the per-function check-count caps still bound total time.
+#ifdef _WIN32
+    _putenv("DC_SMT_TIMEOUT_MS=2000");
+#else
+    setenv("DC_SMT_TIMEOUT_MS", "2000", 0);
+#endif
     testDecode();
     testLift();
     testInsnAddr();

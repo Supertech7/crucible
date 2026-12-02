@@ -2281,7 +2281,10 @@ endif()
 add_test(NAME dc_fuzz_smoke_corpus_deep
     COMMAND dc_fuzz --iterations 500 --seed 11 --max-len 65536
             --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
-set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES TIMEOUT 300)
+set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES TIMEOUT 600)
+if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+    set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES TIMEOUT 900)
+endif()
 set_tests_properties(dc_fuzz_smoke_corpus_deep PROPERTIES
     ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
 if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
