@@ -96,6 +96,17 @@ struct DwarfFunc {
     Addr lowPc = 0;
     Addr highPc = 0;
     bool hasHighPc = false;
+    // Owning parse-stream id — the CU this function's DIEs were parsed
+    // from, numbered like DwarfLocList::stream: 0 for the primary
+    // .debug_info stream, then each .dwo stream in parse order (in-image
+    // dwo first, then cross-file .dwo files). A function's DIEs come
+    // from exactly one CU of one stream, so the parser always sets this
+    // unambiguously; pass it as the `stream` argument of
+    // locListAt/rngListAt/locValueAt — or use locValueForFunc — to
+    // resolve this function's DIE-referenced loc/rng list section
+    // offsets, which are only unique within the owning stream's
+    // .debug_{loc,rng}lists section.
+    uint64_t streamId = 0;
     bool hasRetType = false;    // retType resolved to the canonical vocabulary
     std::string retType;
     bool returnsVoid = false;   // concrete subprogram with no DW_AT_type
@@ -127,6 +138,9 @@ struct DwarfInlineSite {
     Addr lowPc = 0;
     Addr highPc = 0;  // exclusive end of the primary span; see hasHighPc
     bool hasHighPc = false;
+    // Owning parse-stream id — same numbering and semantics as
+    // DwarfFunc::streamId (the CU the instance DIE was parsed from).
+    uint64_t streamId = 0;
     // Discontiguous spans from DW_AT_ranges (DW_FORM_rnglistx/sec_offset
     // resolved through the CU's .debug_rnglists contribution). Empty when
     // the site used plain low_pc/high_pc.
@@ -622,6 +636,14 @@ struct DwarfInfo {
     // (primary source file name), recorded during the DIE walk. Keys match
     // DwarfArange::cuOffset; only non-empty names are stored.
     std::unordered_map<uint64_t, std::string> cuNames;
+    // CU -> owning parse-stream back-pointer: .debug_info header offset
+    // (the same biased key space as cuNames/funcDieAddrs) -> stream id
+    // (see DwarfFunc::streamId). Recorded for every CU whose unit DIE
+    // passed the compile-unit tag check — including CUs that produced
+    // no functions, classes, or enums — so consumers holding only a CU
+    // offset (e.g. an aranges cuOffset) can still name the stream whose
+    // .debug_{loc,rng}lists section its DIE-referenced offsets index.
+    std::unordered_map<uint64_t, uint64_t> cuStreamIds;
     // Function entry address -> candidate name spellings recovered by
     // resolving nameIndex hits through funcDieAddrs. Built once after
     // the index decode; each address's spellings are sorted for
@@ -660,6 +682,11 @@ struct DwarfInfo {
     // arange, the CU offset is unknown, or the CU DIE has no DW_AT_name.
     const std::string* cuNameForAddr(Addr addr) const;
 
+    // The parse-stream id owning the CU whose .debug_info header sits
+    // at `infoOffset` (cuStreamIds key space — biased for .dwo
+    // streams), or nullptr when no parsed CU claims that offset.
+    const uint64_t* streamIdForCu(uint64_t infoOffset) const;
+
     // The decoded location/range list starting at section offset `offset`
     // (.debug_loclists/.debug_loc and .debug_rnglists respectively) in
     // parse stream `stream` (see DwarfLocList::stream; 0 = primary),
@@ -678,6 +705,13 @@ struct DwarfInfo {
     DwarfLocValue locValueAt(uint64_t offset, uint64_t addr,
                              const DwarfLocEvalCtx& ctx = {},
                              uint64_t stream = 0) const;
+    // locValueAt routed through the function's own stream
+    // back-pointer: equivalent to locValueAt(offset, addr, ctx,
+    // f.streamId). The honest entry point for consumers holding a
+    // DwarfFunc rather than a raw stream id.
+    DwarfLocValue locValueForFunc(const DwarfFunc& f, uint64_t offset,
+                                  uint64_t addr,
+                                  const DwarfLocEvalCtx& ctx = {}) const;
 
     // .debug_names lookups: exact string match against `nameIndex`.
     // Returns every candidate DIE the name refers to (declaration and
@@ -791,7 +825,12 @@ void loadDwoFiles(const DwarfInfo& info, const std::string& imagePath,
 // stream id so equal offsets in different files resolve to the right
 // tables. DIE-side resolution (DW_FORM_loclistx/rnglistx/sec_offset,
 // addrx, strx) always used the owning stream's section spans and is
-// unaffected.
+// unaffected. The CU -> stream direction is also recoverable:
+// DwarfFunc::streamId / DwarfInlineSite::streamId carry the id on each
+// harvested DIE product, and DwarfInfo::cuStreamIds maps every parsed
+// CU's (possibly biased) .debug_info header offset to its stream —
+// locValueForFunc is the convenience wrapper that feeds a DwarfFunc's
+// streamId into locValueAt.
 DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                              std::span<const uint8_t> abbrevSec,
                              std::span<const uint8_t> strSec,

@@ -6,6 +6,7 @@
 #include "dc/dwarf.hpp"
 #include "dc/emit.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -267,6 +268,13 @@ void checkFunc(const dc::DwarfInfo& info) {
     CHECK(it != info.funcs.end());
     if (it == info.funcs.end()) return;
     const dc::DwarfFunc& f = it->second;
+    // Single-stream parse: the function's CU back-pointer is the base
+    // stream, and the CU itself maps to stream 0 at .debug_info offset 0.
+    CHECK(f.streamId == 0);
+    CHECK(info.cuStreamIds.size() == 1);
+    const uint64_t* sid = info.streamIdForCu(0);
+    CHECK(sid != nullptr && *sid == 0);
+    CHECK(info.streamIdForCu(0x1000) == nullptr);
     CHECK(f.hasRetType);
     CHECK(f.retType == "int32_t");
     CHECK(f.srcFile == "test.c");
@@ -1633,6 +1641,7 @@ void testInlineSites() {
     CHECK(di.inlineSites.size() == 2);
     if (di.inlineSites.size() == 2) {
         const DwarfInlineSite& s0 = di.inlineSites[0];
+        CHECK(s0.streamId == 0);   // single-stream parse
         CHECK(s0.lowPc == 0x2010);
         CHECK(s0.hasHighPc);
         CHECK(s0.highPc == 0x2020);
@@ -4727,6 +4736,22 @@ void checkDwoFunc(const dc::DwarfInfo& di) {
     const auto it = di.funcs.find(0x2000);
     CHECK(it != di.funcs.end());
     if (it == di.funcs.end()) return;
+    // Both callers parse exactly one .dwo stream after the primary:
+    // the function's DIEs live in stream 1, and the CU map holds the
+    // skeleton (stream 0) plus the .dwo CU (stream 1).
+    CHECK(it->second.streamId == 1);
+    CHECK(di.cuStreamIds.size() == 2);
+    {
+        std::vector<uint64_t> sids;
+        for (const auto& kv : di.cuStreamIds) sids.push_back(kv.second);
+        std::sort(sids.begin(), sids.end());
+        CHECK(sids.size() == 2 && sids[0] == 0 && sids[1] == 1);
+        // Every recorded offset resolves back through streamIdForCu.
+        for (const auto& kv : di.cuStreamIds) {
+            const uint64_t* back = di.streamIdForCu(kv.first);
+            CHECK(back != nullptr && *back == kv.second);
+        }
+    }
     CHECK(it->second.hasRetType);
     CHECK(it->second.retType == "int32_t");
     CHECK(it->second.paramsComplete);
@@ -5100,6 +5125,19 @@ void testCrossFileDwoListStreams() {
           fb1 == -16);
     CHECK(it2 != di.funcs.end() && spilledFb(it2->second, fb2) &&
           fb2 == -24);
+    // Stream back-pointers: each function names the .dwo stream its
+    // DIEs/locations belong to (one.dwo = 1, two.dwo = 2), and the CU
+    // map agrees — two skeleton CUs on stream 0 plus one CU per .dwo.
+    CHECK(it1 != di.funcs.end() && it1->second.streamId == 1);
+    CHECK(it2 != di.funcs.end() && it2->second.streamId == 2);
+    CHECK(di.cuStreamIds.size() == 4);
+    {
+        std::vector<uint64_t> sids;
+        for (const auto& kv : di.cuStreamIds) sids.push_back(kv.second);
+        std::sort(sids.begin(), sids.end());
+        CHECK(sids.size() == 4 && sids[0] == 0 && sids[1] == 0 &&
+              sids[2] == 1 && sids[3] == 2);
+    }
     // The exposed tables keep BOTH files' lists at offset 16, namespaced
     // by stream (skeleton = 0, one.dwo = 1, two.dwo = 2).
     CHECK(di.locLists.size() == 2);
@@ -5133,11 +5171,24 @@ void testCrossFileDwoListStreams() {
     CHECK(di.locListAt(16) == nullptr);
     CHECK(di.locListAt(16, 0) == nullptr);
     CHECK(di.rngListAt(16, 0) == nullptr);
-    // locValueAt evaluates through the right stream's list.
+    // locValueAt evaluates through the right stream's list — both via
+    // the explicit stream id and through each function's own
+    // streamId back-pointer (locValueForFunc).
     const DwarfLocValue v1 = di.locValueAt(16, 0x2005, {}, 1);
     const DwarfLocValue v2 = di.locValueAt(16, 0x3005, {}, 2);
     CHECK(v1.kind == DwarfLocKind::FrameSlot && v1.offset == -16);
     CHECK(v2.kind == DwarfLocKind::FrameSlot && v2.offset == -24);
+    const DwarfLocValue w1 =
+        di.locValueForFunc(it1->second, 16, 0x2005);
+    const DwarfLocValue w2 =
+        di.locValueForFunc(it2->second, 16, 0x3005);
+    CHECK(w1.kind == DwarfLocKind::FrameSlot && w1.offset == -16);
+    CHECK(w2.kind == DwarfLocKind::FrameSlot && w2.offset == -24);
+    // ...and the back-pointer form cannot cross streams: func A's id
+    // resolves file A's list, so querying file B's address range
+    // through func A still reads A's (empty there) coverage — Unknown.
+    CHECK(di.locValueForFunc(it1->second, 16, 0x3005).kind ==
+          DwarfLocKind::Unknown);
 }
 
 void testCrossFileDwoElf() {

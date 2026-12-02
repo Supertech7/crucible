@@ -3628,6 +3628,14 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         if (cu.dies.front().tag != kTagCompileUnit)
             continue;
 
+        // CU -> parse-stream back-pointer, keyed like cuNames (the
+        // possibly infoBias-shifted .debug_info header offset) so every
+        // CU — named or not — resolves to the stream whose
+        // .debug_{loc,rng}lists section its DIE-referenced offsets
+        // index. Recorded before the DIE harvest so even CUs whose
+        // units produced no functions still map.
+        info.cuStreamIds[cu.infoOffset] = cu.streamId;
+
         // .debug_aranges maps code addresses back to this CU's header
         // offset; keep the CU DIE's DW_AT_name (primary source file) so
         // addr -> CU -> file attribution works even for functions whose
@@ -3774,6 +3782,9 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             // resolution for every location collected below.
             const AttrVal* frameBase = findFrameBase(cu, d, sigDie);
             DwarfFunc f;
+            // CU -> stream back-pointer: this DIE's loc/rng list offsets
+            // resolve against cu.streamId's .debug_{loc,rng}lists section.
+            f.streamId = cu.streamId;
             f.lowPc = static_cast<uint32_t>(fnLo);
             const auto hi = d.attrs.find(kAttrHighPc);
             if (hi != d.attrs.end() && hi->second.kind == AttrKind::U64) {
@@ -4016,6 +4027,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         for (const auto& d : cu.dies) {
             if (d.tag != kTagInlinedSubroutine) continue;
             DwarfInlineSite s;
+            s.streamId = cu.streamId;
             const auto lo = d.attrs.find(kAttrLowPc);
             if (lo != d.attrs.end() && lo->second.kind == AttrKind::U64)
                 s.lowPc = static_cast<Addr>(lo->second.u);
@@ -4427,6 +4439,11 @@ const std::string* DwarfInfo::cuNameForAddr(Addr addr) const {
     if (!r) return nullptr;
     const auto it = cuNames.find(r->cuOffset);
     return it == cuNames.end() ? nullptr : &it->second;
+}
+
+const uint64_t* DwarfInfo::streamIdForCu(uint64_t infoOffset) const {
+    const auto it = cuStreamIds.find(infoOffset);
+    return it == cuStreamIds.end() ? nullptr : &it->second;
 }
 
 const DwarfLocList* DwarfInfo::locListAt(uint64_t offset,
@@ -5537,6 +5554,12 @@ DwarfLocValue DwarfInfo::locValueAt(uint64_t offset, uint64_t addr,
     const DwarfLocList* l = locListAt(offset, stream);
     if (!l) return DwarfLocValue{};
     return evalLocListAt(*l, addr, ctx);
+}
+
+DwarfLocValue DwarfInfo::locValueForFunc(const DwarfFunc& f,
+                                         uint64_t offset, uint64_t addr,
+                                         const DwarfLocEvalCtx& ctx) const {
+    return locValueAt(offset, addr, ctx, f.streamId);
 }
 
 namespace {

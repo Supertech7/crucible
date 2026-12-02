@@ -12953,6 +12953,13 @@ void testDwarfPackage() {
             pkgIdx, {}, dwo);
         CHECK(di.ok);
         CHECK(di.funcs.count(0x9000) == 1);   // harvested from .dwo stream
+        // CU -> stream back-pointers: the skeleton CU owns stream 0,
+        // the in-image .dwo stream owns stream 1.
+        {
+            const auto dit = di.funcs.find(0x9000);
+            CHECK(dit != di.funcs.end() && dit->second.streamId == 1);
+            CHECK(di.cuStreamIds.size() == 2);
+        }
         CHECK(di.dwoNames.size() == 1);
         if (!di.dwoNames.empty()) CHECK(di.dwoNames[0] == "cu.dwo");
         CHECK(di.dwoRefs.size() == 1);
