@@ -2419,16 +2419,14 @@ struct SlaPspecView {
 
 SlaPspecView* slaPspecViewFor(const SlaDecodedSpec* s) {
     static std::mutex mu;
-    static std::unordered_map<const SlaDecodedSpec*,
-                              std::unique_ptr<SlaPspecView>> views;
     {
         std::lock_guard<std::mutex> lock(mu);
-        auto it = views.find(s);
-        if (it != views.end()) return it->second.get();
+        if (s->pspecViewCache)
+            return static_cast<SlaPspecView*>(s->pspecViewCache.get());
     }
-    // Build outside the global lock (read-only on spec), then publish;
-    // racing builders produce identical content (same pattern as
-    // slaRegFileFor).
+    // Build outside the lock (read-only on spec), then publish into
+    // the spec-owned cache; racing builders produce identical content
+    // (same pattern as slaRegFileFor).
     auto v = std::make_unique<SlaPspecView>();
     if (s->hasPspec) {
         for (const auto& sym : s->pspec.defaultSymbols) {
@@ -2470,8 +2468,9 @@ SlaPspecView* slaPspecViewFor(const SlaDecodedSpec* s) {
     }
     {
         std::lock_guard<std::mutex> lock(mu);
-        auto [it, inserted] = views.emplace(s, std::move(v));
-        return it->second.get();
+        if (!s->pspecViewCache)
+            s->pspecViewCache = std::shared_ptr<void>(std::move(v));
+        return static_cast<SlaPspecView*>(s->pspecViewCache.get());
     }
 }
 
@@ -2761,17 +2760,17 @@ inline bool slaNameUsable(const std::string& n) {
     return true;
 }
 
-// spec pointer -> its register file. The spec must outlive the backend
-// (same contract as SlaBackend); the file is built once under a global
-// mutex, then mutated under the file's own mutex.
+// spec -> its register file, cached on the spec itself (see
+// pspecViewCache/regFileCache in SlaDecodedSpec). The spec must
+// outlive the backend (same contract as SlaBackend); the file is
+// built once under a global mutex, then mutated under the file's own
+// mutex.
 inline SlaRegFile* slaRegFileFor(const SlaDecodedSpec* s) {
     static std::mutex mu;
-    static std::unordered_map<const SlaDecodedSpec*,
-                              std::unique_ptr<SlaRegFile>> files;
     {
         std::lock_guard<std::mutex> lock(mu);
-        auto it = files.find(s);
-        if (it != files.end()) return it->second.get();
+        if (s->regFileCache)
+            return static_cast<SlaRegFile*>(s->regFileCache.get());
     }
     // Build outside the global lock (symbol scan is read-only on spec),
     // then publish. Two racing builders produce identical content; the
@@ -2808,8 +2807,9 @@ inline SlaRegFile* slaRegFileFor(const SlaDecodedSpec* s) {
     }
     {
         std::lock_guard<std::mutex> lock(mu);
-        auto [it, inserted] = files.emplace(s, std::move(f));
-        return it->second.get();
+        if (!s->regFileCache)
+            s->regFileCache = std::shared_ptr<void>(std::move(f));
+        return static_cast<SlaRegFile*>(s->regFileCache.get());
     }
 }
 

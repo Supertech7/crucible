@@ -401,6 +401,16 @@ struct SlaDecodedSpec {
     bool hasPspec = false;
     SleighPspec pspec;
 
+    // Internal resolved-view caches (pspec symbol/block table and the
+    // register file), owned by this spec instance. They used to live in
+    // address-keyed global maps: a new spec reusing a destroyed spec's
+    // address inherited the stale view (wrong pspec annotations /
+    // register names). shared_ptr<void> keeps the concrete cache types
+    // private to sla_decode.cpp; the pointed-to objects are immutable
+    // after publication (SlaRegFile mutates only under its own mutex).
+    mutable std::shared_ptr<void> pspecViewCache;
+    mutable std::shared_ptr<void> regFileCache;
+
     const SlaDecSymbol* symbol(uint32_t id) const;
     const SlaDecodedSpaceInfo* space(int64_t unique) const;
     // PcodeOp ordinal -> mnemonic (PcodeOp.getMnemonic table, 0..74).
