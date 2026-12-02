@@ -1157,8 +1157,10 @@ size_t applySigHitNames(const std::vector<SigHit>& hits,
 // emit-channel override maps holding the fully-merged view
 // (mergeEmissionMetadata runs before export on the ELF path, so
 // DWARF/project-derived channels ARE included; --db-decompile analyst
-// edits and session plugin mutations are not — the db is not open and
-// plugins are not loaded at the export point). The --image path passes
+// edits ARE included on decompile runs via a second export pass after
+// the db merge — inventory early-returns keep the pre-merge view
+// because the db is not open on those paths — and session plugin
+// mutations are never included). The --image path passes
 // the post-merge maps on the decompile path and nullptr on inventory
 // early-return paths (its --type/DWARF merge runs after function
 // selection). A nullptr map contributes nothing; functions with no

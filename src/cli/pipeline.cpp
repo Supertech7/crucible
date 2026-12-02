@@ -1006,11 +1006,15 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         // Run the once-per-context emission merge NOW so the exported
         // "types" payloads carry the fully-merged view: DWARF-derived
         // signatures/struct layouts/register names/frame slots plus
-        // --type/--load/retypes/meta-import channels — everything except
-        // --db-decompile analyst edits (the db is not open yet; that
-        // combo keeps the pre-merge export, and .reproj remains the
-        // db-aware export) and session plugin mutations. Skipped when the
-        // flag is absent so --list/etc. never pay for parseDwarf.
+        // --type/--load/retypes/meta-import channels. With
+        // --db-decompile the merge is skipped here (the db is not open
+        // yet — it opens below, after the inventory early-returns), so
+        // this early pass exports the pre-merge type view; decompile
+        // runs then RE-export after the db merge below, overwriting the
+        // file with the db-aware view. Inventory early-returns keep the
+        // pre-merge export (documented limitation: the db is never
+        // opened on those paths). Skipped when the flag is absent so
+        // --list/etc. never pay for parseDwarf.
         if (!ctx.metaDone && !opt.metaExportPath.empty() &&
             opt.dbDecompilePath.empty()) {
             const int metaMergeRc =
@@ -1881,6 +1885,24 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         const int metaMergeRc = mergeEmissionMetadata(
             ctx, viewArch, dbDecomp ? &*dbDecomp : nullptr, &dbComments);
         if (metaMergeRc != 0) return metaMergeRc;
+    }
+    // ---- --meta-export FILE (decompile path, --db-decompile only): the
+    // db is open and mergeEmissionMetadata has folded its analyst
+    // channels (fn_type_ retypes, functions.proto extras) into the emit
+    // maps — plus applyDbRenames has already rewritten the symbol-table
+    // names the export reads. Re-export over the same function list so
+    // the file carries the db-aware view, overwriting the early
+    // pre-merge export above. Runs before plugins load, so session-only
+    // plugin mutations stay unexported exactly like every other path.
+    // Inventory early-returns never reach here (the db is not opened on
+    // those paths), so their pre-merge export stands — .reproj remains
+    // the db-aware export for inventory invocations.
+    if (opt.reprojPath.empty() && !opt.dbDecompilePath.empty() &&
+        !opt.metaExportPath.empty()) {
+        MetaExportTypes metaTypes{&ctx.typeOverrides, &ctx.structOverrides,
+                                  &ctx.regNames, &ctx.frameSlots};
+        const int metaRc = runMetaExport(opt, *elf, functions, &metaTypes);
+        if (metaRc != 0) return metaRc;
     }
     mergeDwarfLineCoverage(ctx, built);
 

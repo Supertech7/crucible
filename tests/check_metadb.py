@@ -223,6 +223,50 @@ def main():
             fail("reproj re-export lost the types payload\n"
                  f"stderr:\n{proc.stderr}")
 
+        # ---- --db-decompile + --meta-export: on decompile runs the db
+        # is open before the export pass, so the "types" payloads carry
+        # the db's analyst channels (the fn_type_ retype seed imported
+        # into reproj3 above) instead of the pre-merge view. The export
+        # must also see the db-applied renames (sum_to, not sub_1018).
+        dbexp = Path(td) / "meta_dbdecomp.json"
+        proc = run([str(decomp), "--db-decompile", str(reproj3),
+                    "--meta-export", str(dbexp), "--func", "0x1018",
+                    str(stripped)])
+        if not dbexp.exists():
+            fail("--db-decompile --meta-export wrote no file\n"
+                 f"stderr:\n{proc.stderr}")
+        erows = [json.loads(l) for l in dbexp.read_text().splitlines()
+                 if l.strip()]
+        erow = next((r for r in erows[1:]
+                     if isinstance(r, dict)
+                     and r.get("name") == "sum_to"), None)
+        if erow is None:
+            fail("db-decompile export missing db-renamed 'sum_to' row\n"
+                 f"stderr:\n{proc.stderr}")
+        if not isinstance(erow.get("types"), str) or not erow["types"]:
+            fail("db-decompile export lost the db type channels\n"
+                 f"row: {erow}")
+        int(erow["types"], 16)  # sanity: decodable hex payload
+
+        # Round-trip: the db-sourced seed reproduces the retyped
+        # signature on a fresh stripped import.
+        proc = run([str(decomp), "--meta-import", str(dbexp), "--func",
+                    "0x1018", str(stripped)])
+        if "int32_t sum_to(int32_t a0, int32_t a1)" not in proc.stdout:
+            fail("db-decompile export did not round-trip the db "
+                 "signature\n"
+                 f"stdout:\n{proc.stdout[:2000]}")
+
+        # Inventory early-return keeps the pre-db export: the file is
+        # still written even though the db is never opened on --list.
+        dbinv = Path(td) / "meta_dbdecomp_list.json"
+        proc = run([str(decomp), "--db-decompile", str(reproj3),
+                    "--meta-export", str(dbinv), "--list",
+                    str(stripped)])
+        if not dbinv.exists():
+            fail("--list --db-decompile --meta-export wrote no file\n"
+                 f"stderr:\n{proc.stderr}")
+
         # ---- error paths ----
         bad = run([str(decomp), "--meta-import",
                    str(Path(td) / "nope.json"), "--func", "0x1018",
