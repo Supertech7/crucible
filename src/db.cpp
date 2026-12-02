@@ -60,6 +60,7 @@ constexpr const char* kSchemaVersionKey = "schema_version";
 // Defined in the PB (de)serialization block near the bottom of this file
 // (functions.proto format, shared with serializeExtras).
 bool deserializeExtras(std::span<const uint8_t> d, FunctionExtras& out);
+std::vector<uint8_t> serializeExtras(const FunctionExtras& e);
 
 std::string nowString() {
     return std::to_string(static_cast<long long>(std::time(nullptr)));
@@ -1827,6 +1828,21 @@ Result<std::optional<FunctionExtras>> ReprojDb::functionExtras(Addr addr) {
             "functionExtras: malformed functions.proto blob at " +
             editHex(addr));
     return Result<std::optional<FunctionExtras>>::success(std::move(out));
+}
+
+Result<void> ReprojDb::setFunctionExtras(Addr addr,
+                                         const FunctionExtras& e) {
+    return withTx(("set function extras " + editHex(addr)).c_str(),
+                  [&]() -> Result<void> {
+        auto existing = getFunction(addr);
+        if (!existing) return Result<void>::failure(existing.error);
+        if (!existing->has_value())
+            return Result<void>::failure(
+                "setFunctionExtras: no function at " + editHex(addr));
+        FunctionRow fn = existing->value();
+        fn.proto = serializeExtras(e);
+        return upsertFunction(fn);
+    });
 }
 
 Result<bool> ReprojDb::deleteFunction(Addr addr) {
@@ -3835,6 +3851,23 @@ std::vector<uint8_t> serializeExtras(const FnExtras& e) {
     return std::move(w.buf);
 }
 }  // namespace
+
+// Public codec wrappers (dc/db.hpp): the functions.proto extras blob is
+// also the dc-funcmeta "types" payload, so metadb.cpp round-trips the
+// identical channel set without a second serialization.
+Result<std::vector<uint8_t>> serializeFunctionExtras(
+    const FunctionExtras& e) {
+    return Result<std::vector<uint8_t>>::success(serializeExtras(e));
+}
+
+Result<FunctionExtras> deserializeFunctionExtras(
+    std::span<const uint8_t> d) {
+    FunctionExtras out;
+    if (!deserializeExtras(d, out))
+        return Result<FunctionExtras>::failure(
+            "malformed functions.proto extras blob");
+    return Result<FunctionExtras>::success(std::move(out));
+}
 
 Result<void> ReprojDb::importProject(const ProjectData& project) {
     return withTx("import project", [&]() -> Result<void> {

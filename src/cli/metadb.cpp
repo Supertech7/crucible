@@ -15,13 +15,22 @@
 // Format (one JSON object per line, dc::Json subset):
 //   {"format":"dc-funcmeta","version":1}            <- header, line 1
 //   {"name":"add","addr":"0x00001004","size":16,
-//    "arch":0,"crc":4660,"pat":"<hex>","mask":"<hex>"}
+//    "arch":0,"crc":4660,"pat":"<hex>","mask":"<hex>",
+//    "types":"<hex>"}                          <- optional
 // arch is the numeric dc::ArchId; addr is a "0x"-hex string (source
 // provenance only — matching is position-independent); size is the
 // source function extent in bytes (0 = unknown). pat/mask are lowercase
 // hex of the resig pattern/significance mask. tails/features/tailRefs
 // are NOT exported: tail references are positional within one bundle
 // and meaningless across databases (documented limitation).
+//
+// "types" (v1 extension, additive — old records simply lack it and old
+// readers ignore it) is lowercase hex of a functions.proto extras blob
+// (dc::serializeFunctionExtras) carrying the function's recovered TYPE
+// channels only: signature override, per-register struct layouts,
+// register names, and frame slots. Source locations and line marks are
+// deliberately not exported. The blob is bounded (<= 48 KiB decoded);
+// records with no type channels omit the field entirely.
 //
 // Match semantics: matchResig's kept-byte agreement >= 0.90 with the
 // CRC-16 prefilter — exact-pattern self-matches score 1.0. Ambiguity:
@@ -40,6 +49,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -52,6 +62,9 @@ constexpr uint32_t kMetaVersion = 1;
 constexpr size_t kMaxMetaEntries = 1u << 20;
 constexpr size_t kMaxMetaPatLen = 4096;
 constexpr size_t kMaxMetaNameLen = 1024;
+// Decoded "types" payload cap (functions.proto extras blob). 48 KiB is
+// generous — real per-function extras are hundreds of bytes.
+constexpr size_t kMaxMetaTypesBytes = 48 * 1024;
 
 std::string hexEncode(const std::vector<uint8_t>& v) {
     static const char* digs = "0123456789abcdef";
@@ -113,14 +126,58 @@ bool metaExportableName(const std::string& name, Addr addr) {
     return true;
 }
 
+// True when the extras carry at least one TYPE channel worth exporting
+// (source locations / line marks are not type info and never seed).
+bool extrasHasTypes(const FunctionExtras& e) {
+    return e.sig.has_value() || !e.structs.empty() ||
+           !e.regNames.empty() || !e.frameSlots.empty();
+}
+
+// "0x%llx" — same spelling db.cpp's editHex() uses for fn_type_ meta
+// keys (kept local: dbemit.cpp's dbHex is anonymous-namespace).
+std::string metaHexAddr(Addr addr) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%llx",
+                  static_cast<unsigned long long>(addr));
+    return buf;
+}
+
+// Collect the emit-channel type overrides for one address into the
+// functions.proto extras shape (type channels only — loc/marks are
+// never populated here).
+FunctionExtras collectExportExtras(Addr addr, const MetaExportTypes& t) {
+    FunctionExtras e;
+    if (t.sig) {
+        const auto it = t.sig->find(addr);
+        if (it != t.sig->end()) e.sig = it->second;
+    }
+    if (t.structs) {
+        const auto it = t.structs->find(addr);
+        if (it != t.structs->end()) e.structs = it->second;
+    }
+    if (t.regNames) {
+        const auto it = t.regNames->find(addr);
+        if (it != t.regNames->end()) e.regNames = it->second;
+    }
+    if (t.frameSlots) {
+        const auto it = t.frameSlots->find(addr);
+        if (it != t.frameSlots->end()) e.frameSlots = it->second;
+    }
+    return e;
+}
+
 // Shared export tail: build one resig entry per target (single-target
 // bundle calls keep entry<->target pairing exact — the multi-target
 // buildResig overload skips failures, which would misalign the addr
-// provenance records), then write the JSON-lines file.
+// provenance records), then write the JSON-lines file. `typeSeeds`
+// (optional) maps target address -> functions.proto-format extras;
+// matching records gain a "types" hex field.
 int exportMetaTargets(const std::string& outPath,
                       const ProgramView& view,
                       const std::vector<SigBuildTarget>& targets,
-                      size_t nameSkipped) {
+                      size_t nameSkipped,
+                      const std::unordered_map<Addr, FunctionExtras>*
+                          typeSeeds = nullptr) {
     ResigBuildOptions bopt;
     ResigBundle bundle;
     bundle.version = 2;
@@ -152,6 +209,7 @@ int exportMetaTargets(const std::string& outPath,
     header.set("format", Json::stringV(kMetaFormat));
     header.set("version", Json::numberV(kMetaVersion));
     out << jsonDump(header) << "\n";
+    size_t typed = 0;
     for (size_t i = 0; i < bundle.entries.size(); ++i) {
         const ResigEntry& e = bundle.entries[i];
         Json row = Json::objectV();
@@ -166,6 +224,16 @@ int exportMetaTargets(const std::string& outPath,
         row.set("crc", Json::numberV(e.crc));
         row.set("pat", Json::stringV(hexEncode(e.bytes)));
         row.set("mask", Json::stringV(hexEncode(e.mask)));
+        if (typeSeeds) {
+            const auto it = typeSeeds->find(addrs[i]);
+            if (it != typeSeeds->end() && extrasHasTypes(it->second)) {
+                auto blob = serializeFunctionExtras(it->second);
+                if (blob && blob->size() <= kMaxMetaTypesBytes) {
+                    row.set("types", Json::stringV(hexEncode(*blob)));
+                    ++typed;
+                }
+            }
+        }
         out << jsonDump(row) << "\n";
     }
     if (!out) {
@@ -176,7 +244,8 @@ int exportMetaTargets(const std::string& outPath,
     std::cerr << "meta-export: " << outPath << ": "
               << bundle.entries.size() << " entries ("
               << targets.size() << " targets, " << nameSkipped
-              << " name-skipped, " << failed << " build-failed)\n";
+              << " name-skipped, " << failed << " build-failed, "
+              << typed << " typed)\n";
     if (bundle.entries.empty()) {
         std::cerr << "warning: --meta-export " << outPath
                   << ": no signatures produced\n";
@@ -191,9 +260,11 @@ int exportMetaTargets(const std::string& outPath,
 // ---------------------------------------------------------------------------
 
 int runMetaExport(const CliOptions& opt, const ProgramView& view,
-                  const std::vector<const ElfSymbol*>& functions) {
+                  const std::vector<const ElfSymbol*>& functions,
+                  const MetaExportTypes* types) {
     if (opt.metaExportPath.empty()) return 0;
     std::vector<SigBuildTarget> targets;
+    std::unordered_map<Addr, FunctionExtras> typeSeeds;
     std::unordered_set<Addr> seen;
     size_t nameSkipped = 0;
     for (const ElfSymbol* s : functions) {
@@ -207,9 +278,14 @@ int runMetaExport(const CliOptions& opt, const ProgramView& view,
         t.name = s->name;
         t.size = s->size;
         targets.push_back(std::move(t));
+        if (types) {
+            FunctionExtras e = collectExportExtras(s->value, *types);
+            if (extrasHasTypes(e)) typeSeeds[s->value] = std::move(e);
+        }
     }
     return exportMetaTargets(opt.metaExportPath, view, targets,
-                             nameSkipped);
+                             nameSkipped,
+                             typeSeeds.empty() ? nullptr : &typeSeeds);
 }
 
 // --meta-export with --reproj: names come from the database's functions
@@ -225,6 +301,7 @@ int runMetaExportFromDb(ReprojDb& db, const ProgramView& view,
         return 1;
     }
     std::vector<SigBuildTarget> targets;
+    std::unordered_map<Addr, FunctionExtras> typeSeeds;
     std::unordered_set<Addr> seen;
     size_t nameSkipped = 0;
     for (const FunctionRow& row : *rows) {
@@ -251,15 +328,57 @@ int runMetaExportFromDb(ReprojDb& db, const ProgramView& view,
         t.name = std::move(name);
         t.size = row.end > row.addr ? row.end - row.addr : 0;
         targets.push_back(std::move(t));
+
+        // Type payload: functions.proto extras (struct layouts, reg
+        // names, frame slots — loc/marks are not type info) plus the
+        // retype signature. The fn_type_ meta -> types blob is the
+        // authoritative signature channel in .reproj; a proto-carried
+        // sig only seeds when no retype exists.
+        FunctionExtras ex;
+        if (auto fex = db.functionExtras(row.addr); fex && fex->has_value()) {
+            const FunctionExtras& cur = **fex;
+            ex.structs = cur.structs;
+            ex.regNames = cur.regNames;
+            ex.frameSlots = cur.frameSlots;
+            ex.sig = cur.sig;
+        }
+        if (auto tidMeta = db.getMeta("fn_type_" + metaHexAddr(row.addr));
+            tidMeta && tidMeta->has_value()) {
+            try {
+                const uint64_t tid = std::stoull(**tidMeta, nullptr, 10);
+                if (auto blob = db.getType(tid);
+                    blob && blob->has_value() && !blob->value().empty()) {
+                    const std::vector<uint8_t>& bytes = blob->value();
+                    const std::string sig(reinterpret_cast<const char*>(
+                                              bytes.data()),
+                                          bytes.size());
+                    dc::SigOverride ov;
+                    std::string sigError;
+                    if (parseSigOverride(sig, ov, sigError)) {
+                        ex.sig = std::move(ov);
+                    }
+                }
+            } catch (...) {
+                // Unparseable meta value: fall through with proto sig.
+            }
+        }
+        if (extrasHasTypes(ex)) typeSeeds[row.addr] = std::move(ex);
     }
-    return exportMetaTargets(outPath, view, targets, nameSkipped);
+    return exportMetaTargets(outPath, view, targets, nameSkipped,
+                             typeSeeds.empty() ? nullptr : &typeSeeds);
 }
 
 // ---------------------------------------------------------------------------
 // Codec (JSON lines — see header comment for the format contract)
 // ---------------------------------------------------------------------------
 
-Result<ResigBundle> loadMetaDbFile(const std::string& path) {
+// `typeSeeds` (optional out) receives one slot per bundle entry,
+// parallel to ResigBundle::entries: the raw "types" payload bytes, or
+// empty when the record carried none. Payloads are validated here
+// (hex + functions.proto codec + size cap) so consumers can trust them.
+Result<ResigBundle> loadMetaDbFile(
+    const std::string& path,
+    std::vector<std::vector<uint8_t>>* typeSeeds = nullptr) {
     std::ifstream f(path, std::ios::binary);
     if (!f)
         return Result<ResigBundle>::failure("cannot open " + path);
@@ -327,6 +446,25 @@ Result<ResigBundle> loadMetaDbFile(const std::string& path) {
             e.bytes.size() > kMaxMetaPatLen || e.mask.size() != e.bytes.size())
             return Result<ResigBundle>::failure(
                 path + ": bad pattern on line " + std::to_string(i + 1));
+        std::vector<uint8_t> typesBlob;
+        const Json* types = row.find("types");
+        if (types) {
+            // Optional v1 extension: hex functions.proto extras blob.
+            // Absent = no type info; present-but-malformed fails the
+            // line like every other field (strict codec).
+            if (types->type != Json::Type::Str ||
+                types->str.size() > kMaxMetaTypesBytes * 2)
+                return Result<ResigBundle>::failure(
+                    path + ": bad types field on line " +
+                        std::to_string(i + 1));
+            if (!hexDecode(types->str, typesBlob) ||
+                typesBlob.empty() || typesBlob.size() > kMaxMetaTypesBytes ||
+                !deserializeFunctionExtras(typesBlob))
+                return Result<ResigBundle>::failure(
+                    path + ": bad types payload on line " +
+                        std::to_string(i + 1));
+        }
+        if (typeSeeds) typeSeeds->push_back(std::move(typesBlob));
         bundle.entries.push_back(std::move(e));
     }
     return Result<ResigBundle>::success(std::move(bundle));
@@ -371,7 +509,8 @@ int runMetaImportMatch(const std::string& path,
                        const dc::ProgramView& view,
                        MetaImportOutcome& out) {
     out = MetaImportOutcome{};
-    auto bundle = loadMetaDbFile(path);
+    std::vector<std::vector<uint8_t>> typeSeeds;
+    auto bundle = loadMetaDbFile(path, &typeSeeds);
     if (!bundle) {
         std::cerr << "error: --meta-import " << path << ": "
                   << bundle.error << "\n";
@@ -386,6 +525,7 @@ int runMetaImportMatch(const std::string& path,
         return 1;
     }
     out.hits = filterAmbiguousMetaHits(*hits, out.ambiguous);
+    out.typeSeeds = std::move(typeSeeds);
     return 0;
 }
 
@@ -413,6 +553,141 @@ void printMetaMatchReport(const std::string& path,
                   << static_cast<unsigned long long>(h.addr) << std::dec
                   << " score=" << score << "\n";
     }
+}
+
+namespace {
+
+// Fallback-only SigOverride merge: adopt `src` fields only where `dst`
+// is unset, mirroring the field-wise precedence the DWARF/project merge
+// uses (an explicit retType/params claim always wins over the seed).
+bool seedSigFallback(SigOverride& dst, const SigOverride& src) {
+    bool changed = false;
+    if (!dst.hasRetType && src.hasRetType) {
+        dst.hasRetType = true;
+        dst.retType = src.retType;
+        changed = true;
+    }
+    if (!dst.hasParams && src.hasParams) {
+        dst.hasParams = true;
+        dst.params = src.params;
+        dst.variadic = src.variadic;
+        changed = true;
+    }
+    // A `void` spec carries no retType: adopt returnsValue=false only
+    // when dst has no return-type claim of its own.
+    if (!src.returnsValue && dst.returnsValue && !dst.hasRetType) {
+        dst.returnsValue = false;
+        changed = true;
+    }
+    return changed;
+}
+
+// Merge `seed` into `cur` fill-if-absent (per channel; structs/regNames
+// per register). Returns true when anything changed. `sigBlocked`
+// suppresses only the signature channel (an authoritative fn_type_
+// retype already exists in the db).
+bool mergeExtrasFallback(FunctionExtras& cur, const FunctionExtras& seed,
+                         bool sigBlocked) {
+    bool changed = false;
+    if (!sigBlocked && seed.sig) {
+        SigOverride merged = cur.sig.value_or(SigOverride{});
+        if (seedSigFallback(merged, *seed.sig)) {
+            cur.sig = std::move(merged);
+            changed = true;
+        }
+    }
+    for (const auto& [reg, so] : seed.structs) {
+        if (cur.structs.emplace(reg, so).second) changed = true;
+    }
+    for (const auto& [reg, nm] : seed.regNames) {
+        if (cur.regNames.emplace(reg, nm).second) changed = true;
+    }
+    if (cur.frameSlots.empty() && !seed.frameSlots.empty()) {
+        cur.frameSlots = seed.frameSlots;
+        changed = true;
+    }
+    return changed;
+}
+
+// Best (first, score-sorted) surviving hit per target address — the
+// same hit that wins the fallback rename also donates its type seed.
+void collectSeedAddrs(const std::vector<SigHit>& hits,
+                      const std::vector<std::vector<uint8_t>>& typeSeeds,
+                      std::unordered_map<Addr, const std::vector<uint8_t>*>& out) {
+    for (const SigHit& h : hits) {
+        if (h.entryIndex == static_cast<size_t>(-1) ||
+            h.entryIndex >= typeSeeds.size())
+            continue;
+        const std::vector<uint8_t>& blob = typeSeeds[h.entryIndex];
+        if (blob.empty()) continue;
+        out.emplace(h.addr, &blob);
+    }
+}
+
+}  // namespace
+
+bool applyMetaTypeSeed(Addr addr, std::span<const uint8_t> blob,
+                       TypeOverrides& typeOverrides,
+                       StructOverrides& structOverrides,
+                       FnRegNames& regNames,
+                       FnFrameSlots& frameSlots) {
+    auto ex = deserializeFunctionExtras(blob);
+    if (!ex) {
+        std::cerr << "warning: --meta-import: skipping malformed types "
+                     "payload at 0x" << std::hex
+                  << static_cast<unsigned long long>(addr) << std::dec
+                  << "\n";
+        return false;
+    }
+    const FunctionExtras& e = *ex;
+    bool changed = false;
+    if (e.sig) {
+        const auto it = typeOverrides.find(addr);
+        SigOverride merged =
+            it != typeOverrides.end() ? it->second : SigOverride{};
+        if (seedSigFallback(merged, *e.sig)) {
+            typeOverrides[addr] = std::move(merged);
+            changed = true;
+        }
+    }
+    for (const auto& [reg, so] : e.structs) {
+        if (structOverrides[addr].emplace(reg, so).second) changed = true;
+    }
+    for (const auto& [reg, nm] : e.regNames) {
+        if (regNames[addr].emplace(reg, nm).second) changed = true;
+    }
+    const auto fit = frameSlots.find(addr);
+    if ((fit == frameSlots.end() || fit->second.empty()) &&
+        !e.frameSlots.empty()) {
+        frameSlots[addr] = e.frameSlots;
+        changed = true;
+    }
+    return changed;
+}
+
+size_t applyMetaTypesToDb(ReprojDb& db, const MetaImportOutcome& outcome) {
+    std::unordered_map<Addr, const std::vector<uint8_t>*> seeds;
+    collectSeedAddrs(outcome.hits, outcome.typeSeeds, seeds);
+    size_t applied = 0;
+    for (const auto& [addr, blobPtr] : seeds) {
+        auto fn = db.getFunction(addr);
+        if (!fn || !fn->has_value()) continue;  // no row to attach to
+        // An existing fn_type_ retype is authoritative for the sig
+        // channel — never seed proto sig over it.
+        bool sigBlocked = false;
+        if (auto tid = db.getMeta("fn_type_" + metaHexAddr(addr));
+            tid && tid->has_value() && !(**tid).empty())
+            sigBlocked = true;
+        FunctionExtras cur;
+        if (auto ex = db.functionExtras(addr); ex && ex->has_value())
+            cur = **ex;
+        auto seed = deserializeFunctionExtras(*blobPtr);
+        if (!seed) continue;  // validated at load; defensive only
+        if (!mergeExtrasFallback(cur, *seed, sigBlocked)) continue;
+        if (!db.setFunctionExtras(addr, cur)) continue;
+        ++applied;
+    }
+    return applied;
 }
 
 }  // namespace clidetail

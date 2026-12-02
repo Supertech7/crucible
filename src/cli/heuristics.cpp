@@ -938,6 +938,7 @@ dc::Result<std::vector<SigHit>> matchSigCorpusAny(
             h.score = m.score;
             h.tailHits = m.tailHits;
             h.tailTotal = m.tailTotal;
+            h.entryIndex = m.entry;
             hits.push_back(std::move(h));
         }
         return dc::Result<std::vector<SigHit>>::success(

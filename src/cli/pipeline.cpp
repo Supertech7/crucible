@@ -301,6 +301,17 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
         ctx.metaCorpus = std::move(mo.corpus);
         ctx.metaHits = std::move(mo.hits);
         ctx.metaAmbiguous = mo.ambiguous;
+        // Type payloads ride along for the metaDone emission merge —
+        // applied there (not here) so DWARF/project/--type/--db-
+        // decompile channels are all populated first and keep winning.
+        for (const SigHit& h : ctx.metaHits) {
+            if (h.entryIndex == static_cast<size_t>(-1) ||
+                h.entryIndex >= mo.typeSeeds.size())
+                continue;
+            const std::vector<uint8_t>& blob = mo.typeSeeds[h.entryIndex];
+            if (!blob.empty())
+                ctx.metaTypeSeeds.emplace(h.addr, blob);
+        }
     }
 
     // Heuristic `main` naming for stripped _start images: detects the single
@@ -547,7 +558,13 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     // own function names inside reprojBuildCore instead, so guard it
     // out here exactly like the --sig deferral above.
     if (opt.reprojPath.empty()) {
-        const int metaRc = runMetaExport(opt, *elf, functions);
+        // Type channels populated so far (--type/--load project); the
+        // DWARF-derived merge happens lazily at emission time, so those
+        // types are intentionally not exported here (documented v1
+        // limitation — .reproj export carries the full set).
+        MetaExportTypes metaTypes{&ctx.typeOverrides, &ctx.structOverrides,
+                                  &ctx.regNames, &ctx.frameSlots};
+        const int metaRc = runMetaExport(opt, *elf, functions, &metaTypes);
         if (metaRc != 0) return metaRc;
     }
 
@@ -1797,6 +1814,16 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             }
         }
     }
+    // --meta-import type seeds LAST: fill-if-absent into every channel
+    // above (explicit --type/--load/DWARF/project/--db-decompile/plugin
+    // data always wins — same trust model as the fallback renames).
+    if (!ctx.metaTypeSeeds.empty()) {
+        for (const auto& [addr, blob] : ctx.metaTypeSeeds) {
+            if (applyMetaTypeSeed(addr, blob, typeOverrides,
+                                  structOverrides, regNames, frameSlots))
+                ++ctx.metaTypesApplied;
+        }
+    }
     ctx.metaDone = true;
     }
 
@@ -1924,6 +1951,9 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         printMetaMatchReport(ctx.metaImportPath, *ctx.metaCorpus,
                              ctx.metaHits, ctx.metaAmbiguous, ctx.metaRenamed,
                              elf->arch());
+        if (ctx.metaTypesApplied)
+            std::cerr << "meta: " << ctx.metaTypesApplied
+                      << " type seed(s) applied\n";
     }
     std::cerr << ctx.langInfo.hint << "\n";
     return failures == 0 ? 0 : 1;

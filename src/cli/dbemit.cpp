@@ -184,6 +184,12 @@ Result<void> mergeDbOverrides(ReprojDb& db, PipelineContext& ctx,
                 ctx.structOverrides[fr.addr][reg] = so;
             for (const auto& [reg, nm] : e.regNames)
                 ctx.regNames[fr.addr][reg] = nm;
+            // functions.proto sig channel: previously serialized but
+            // never read (retype() uses fn_type_ meta instead). Now
+            // honored field-wise — db data is the strongest channel,
+            // so src wins per mergeSigDb; --meta-import only seeds it
+            // when no fn_type_ retype exists.
+            if (e.sig) mergeSigDb(ctx.typeOverrides[fr.addr], *e.sig);
             if (!e.frameSlots.empty())
                 ctx.frameSlots[fr.addr] = e.frameSlots;
             if (e.loc) ctx.sourceLocs[fr.addr] = *e.loc;

@@ -44,6 +44,7 @@
 #include <mutex>
 #include <optional>
 #include <regex>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -636,6 +637,10 @@ struct SigHit {
     // bundles without resolved refs).
     size_t tailHits = 0;
     size_t tailTotal = 0;
+    // .resig bundle entry index this hit was produced from — indexes
+    // MetaImportOutcome::typeSeeds for the "types" payload. ~size_t(0)
+    // for DCSG corpora and non-resig match paths.
+    size_t entryIndex = static_cast<size_t>(-1);
 };
 struct SigCorpusAny {
     bool isResig = false;
@@ -707,6 +712,14 @@ struct PipelineContext {
     std::vector<SigHit> metaHits;
     size_t metaAmbiguous = 0;
     size_t metaRenamed = 0;
+    // --meta-import recovered type payloads (serialized functions.proto
+    // FunctionExtras blobs, dc::deserializeFunctionExtras format),
+    // addr -> blob, for surviving hits only (best hit per address).
+    // Applied as fallback-only seeds in the metaDone emission merge —
+    // after DWARF/project/--type/--db-decompile so every explicit
+    // channel wins. See metadb.cpp.
+    std::unordered_map<dc::Addr, std::vector<uint8_t>> metaTypeSeeds;
+    size_t metaTypesApplied = 0;
 
     // DWARF parse shared between buildContext's .debug_names naming pass
     // and runPipeline's emission-metadata merge (populated lazily: only
@@ -1129,11 +1142,26 @@ size_t applySigHitNames(const std::vector<SigHit>& hits,
 // the format and match semantics.
 // ---------------------------------------------------------------------------
 
+// Optional per-function type-payload source for --meta-export: the
+// emit-channel override maps populated so far on the calling path
+// (--type/--load-project/PDB on the ELF path — DWARF-derived channels
+// merge lazily at emission time and are NOT included; the --image path
+// passes nullptr because its --type parsing runs after the export
+// point). A nullptr map contributes nothing; functions with no type
+// channels simply omit the record's "types" field.
+struct MetaExportTypes {
+    const dc::TypeOverrides* sig = nullptr;
+    const dc::StructOverrides* structs = nullptr;
+    const dc::FnRegNames* regNames = nullptr;
+    const dc::FnFrameSlots* frameSlots = nullptr;
+};
+
 // View-driven export over the pipeline's effective function list
 // (post-naming; only non-fallback names are written). No-op when
 // opt.metaExportPath is empty. Returns a process exit code.
 int runMetaExport(const CliOptions& opt, const dc::ProgramView& view,
-                  const std::vector<const dc::ElfSymbol*>& functions);
+                  const std::vector<const dc::ElfSymbol*>& functions,
+                  const MetaExportTypes* types = nullptr);
 // --reproj export: names from the database's functions/symbols tables
 // (analyst renames included), bytes through `view`. Returns a process
 // exit code.
@@ -1145,10 +1173,34 @@ struct MetaImportOutcome {
     SigCorpusAny corpus;
     std::vector<SigHit> hits;
     size_t ambiguous = 0;
+    // Serialized functions.proto FunctionExtras blobs parallel to
+    // corpus.resig.entries (empty vector = the record carried no
+    // "types" payload; always empty for DCSG corpora). Consumed via
+    // SigHit::entryIndex — see applyMetaTypeSeed/applyMetaTypesToDb.
+    std::vector<std::vector<uint8_t>> typeSeeds;
 };
 int runMetaImportMatch(const std::string& path,
                        const dc::ProgramView& view,
                        MetaImportOutcome& out);
+
+// Fallback-only application of one serialized FunctionExtras blob
+// (functions.proto format — MetaImportOutcome::typeSeeds /
+// PipelineContext::metaTypeSeeds) into the emission override maps:
+// fills only channels and signature fields no explicit source set, so
+// --type/DWARF/project/--db-decompile data always wins. Malformed blobs
+// are skipped with a stderr warning. Returns true when at least one
+// channel/field was adopted.
+bool applyMetaTypeSeed(dc::Addr addr, std::span<const uint8_t> blob,
+                       dc::TypeOverrides& typeOverrides,
+                       dc::StructOverrides& structOverrides,
+                       dc::FnRegNames& regNames,
+                       dc::FnFrameSlots& frameSlots);
+
+// .reproj --meta-import type seeding: merges each surviving hit's type
+// payload fill-if-absent into the function's functions.proto extras
+// (an existing fn_type_ retype always keeps the signature channel).
+// Returns the number of functions seeded.
+size_t applyMetaTypesToDb(ReprojDb& db, const MetaImportOutcome& outcome);
 // Equal-top-score different-name groups at one address are dropped and
 // counted in `ambiguous`; everything else keeps score order.
 std::vector<SigHit> filterAmbiguousMetaHits(const std::vector<SigHit>& hits,

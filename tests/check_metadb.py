@@ -126,6 +126,103 @@ def main():
             fail("no meta renames reported on --reproj import\n"
                  f"stderr:\n{proc.stderr}")
 
+        # ---- "types" payload: export carries recovered type channels,
+        # import applies them as fallback-only seeds ----
+        typed = Path(td) / "meta_typed.json"
+        proc = run([str(decomp), "--meta-export", str(typed),
+                    "--type", "sum_to=int32_t(int32_t,int32_t)",
+                    "--list", str(elf)])
+        trows = [json.loads(l) for l in typed.read_text().splitlines()
+                 if l.strip()]
+        trow = next(r for r in trows[1:]
+                    if isinstance(r, dict) and r.get("name") == "sum_to")
+        if not isinstance(trow.get("types"), str) or not trow["types"]:
+            fail("typed export: sum_to row lacks a 'types' payload\n"
+                 f"row: {trow}")
+        int(trow["types"], 16)  # sanity: decodable hex payload
+        for r in trows[1:]:
+            if isinstance(r, dict) and r.get("name") != "sum_to" \
+                    and "types" in r:
+                fail(f"untyped function {r.get('name')} gained 'types'")
+
+        # Round-trip: the seeded signature reaches the emitted C on the
+        # stripped twin (inferred form has a single parameter).
+        proc = run([str(decomp), "--meta-import", str(typed), "--func",
+                    "0x1018", str(stripped)])
+        if "int32_t sum_to(int32_t a0, int32_t a1)" not in proc.stdout:
+            fail("type seed did not reach emitted signature\n"
+                 f"stdout:\n{proc.stdout[:2000]}")
+        if "type seed(s) applied" not in proc.stderr:
+            fail("no type-seed report on stderr\n"
+                 f"stderr:\n{proc.stderr}")
+
+        # Fallback precedence: an explicit --type on the target wins
+        # over the imported seed (same trust model as names).
+        proc = run([str(decomp), "--meta-import", str(typed),
+                    "--type", "0x1018=uint32_t(uint32_t)", "--func",
+                    "0x1018", str(stripped)])
+        if "uint32_t sum_to(uint32_t a0)" not in proc.stdout:
+            fail("explicit --type did not win over meta type seed\n"
+                 f"stdout:\n{proc.stdout[:2000]}")
+        if "int32_t a1" in proc.stdout:
+            fail("meta seed overrode explicit --type params\n"
+                 f"stdout:\n{proc.stdout[:2000]}")
+
+        # Old-format records (no "types" key) still parse and match —
+        # names land, signatures stay inferred.
+        oldfmt = Path(td) / "meta_oldfmt.json"
+        oldfmt.write_text("\n".join(
+            json.dumps({k: v for k, v in json.loads(l).items()
+                        if k != "types"})
+            for l in typed.read_text().splitlines() if l.strip()) + "\n")
+        proc = run([str(decomp), "--meta-import", str(oldfmt), "--func",
+                    "0x1018", str(stripped)])
+        if "sum_to(" not in proc.stdout:
+            fail("old-format DB lost the name match\n"
+                 f"stdout:\n{proc.stdout[:2000]}")
+        if "int32_t a1" in proc.stdout:
+            fail("old-format record unexpectedly carried type info\n"
+                 f"stdout:\n{proc.stdout[:2000]}")
+
+        # Malformed "types" payload -> hard load error.
+        badt = Path(td) / "meta_badt.json"
+        brows = [json.loads(l) for l in typed.read_text().splitlines()
+                 if l.strip()]
+        for r in brows:
+            if isinstance(r, dict) and r.get("name") == "sum_to":
+                r["types"] = "zz"
+        badt.write_text("\n".join(json.dumps(r) for r in brows) + "\n")
+        bad = run([str(decomp), "--meta-import", str(badt), "--func",
+                   "0x1018", str(stripped)], expect_rc=1)
+        if "error:" not in bad.stderr:
+            fail("malformed types payload printed no error\n"
+                 f"stderr:\n{bad.stderr}")
+
+        # .reproj path: seeds land in functions.proto extras (visible
+        # through --db-decompile) and re-export through --meta-export.
+        reproj3 = Path(td) / "typed.reproj"
+        proc = run([str(decomp), "--reproj", str(reproj3),
+                    "--meta-import", str(typed), str(stripped)])
+        if "type seed(s) applied" not in proc.stderr:
+            fail("no type seeds reported on --reproj import\n"
+                 f"stderr:\n{proc.stderr}")
+        proc = run([str(decomp), "--db-decompile", str(reproj3),
+                    "--func", "0x1018", str(stripped)])
+        if "int32_t sum_to(int32_t a0, int32_t a1)" not in proc.stdout:
+            fail("db-seeded types missing from --db-decompile output\n"
+                 f"stdout:\n{proc.stdout[:2000]}")
+        typed2 = Path(td) / "meta_typed2.json"
+        proc = run([str(decomp), "--reproj", str(reproj3),
+                    "--meta-export", str(typed2), str(stripped)])
+        t2 = [json.loads(l) for l in typed2.read_text().splitlines()
+              if l.strip()]
+        t2row = next((r for r in t2[1:]
+                      if isinstance(r, dict)
+                      and r.get("name") == "sum_to"), None)
+        if not t2row or not t2row.get("types"):
+            fail("reproj re-export lost the types payload\n"
+                 f"stderr:\n{proc.stderr}")
+
         # ---- error paths ----
         bad = run([str(decomp), "--meta-import",
                    str(Path(td) / "nope.json"), "--func", "0x1018",

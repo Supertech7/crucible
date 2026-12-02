@@ -211,6 +211,18 @@ struct FunctionExtras {
     std::vector<LineMark> marks;
 };
 
+// functions.proto extras codec (implemented in db.cpp next to
+// serializeExtras/deserializeExtras). The blob is the versioned LE
+// format stored in functions.proto; it is also the payload of the
+// dc-funcmeta "types" field (metadb.cpp) so .reproj extras and
+// cross-binary type seeds share one serialization. serialize fails
+// only on impossible input; deserialize fails on malformed/truncated
+// blobs (unknown trailing bytes are tolerated for forward compat).
+Result<std::vector<uint8_t>> serializeFunctionExtras(
+    const FunctionExtras& e);
+Result<FunctionExtras> deserializeFunctionExtras(
+    std::span<const uint8_t> d);
+
 // Row count for one database table (see ReprojDb::tableCounts).
 struct DbTableCount {
     std::string table;
@@ -277,6 +289,12 @@ public:
     // nullopt when no function row exists or its proto blob is empty;
     // fails on a malformed blob (version mismatch / truncated fields).
     Result<std::optional<FunctionExtras>> functionExtras(Addr addr);
+    // Replaces the functions.proto extras blob of the function at `addr`
+    // (upsertFunction on the existing row; other FunctionRow fields are
+    // preserved). Fails when no function row exists at `addr` — callers
+    // seeding extras for unmatched addresses must check getFunction()
+    // first. Used by --meta-import type seeding (metadb.cpp).
+    Result<void> setFunctionExtras(Addr addr, const FunctionExtras& e);
 
     // ---- symbols ----
     // Priority-aware upsert keyed by (addr, name): an existing row is only

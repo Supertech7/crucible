@@ -1495,6 +1495,10 @@ int runImagePipeline(const CliOptions& opt,
     std::vector<SigHit> metaHits;
     size_t metaAmbiguous = 0;
     size_t metaRenamed = 0;
+    size_t metaTypesApplied = 0;
+    // addr -> serialized functions.proto extras, collected below and
+    // applied as fallback-only seeds after the emission-metadata merge.
+    std::unordered_map<dc::Addr, std::vector<uint8_t>> metaTypeSeeds;
     bool metaLoaded = false;
     if (!opt.metaImportPath.empty() && opt.reprojPath.empty()) {
         std::unique_ptr<SigCandidateView> metaView;
@@ -1513,6 +1517,13 @@ int runImagePipeline(const CliOptions& opt,
         metaCorpus = std::move(mo.corpus);
         metaHits = std::move(mo.hits);
         metaAmbiguous = mo.ambiguous;
+        for (const SigHit& h : metaHits) {
+            if (h.entryIndex == static_cast<size_t>(-1) ||
+                h.entryIndex >= mo.typeSeeds.size())
+                continue;
+            const std::vector<uint8_t>& blob = mo.typeSeeds[h.entryIndex];
+            if (!blob.empty()) metaTypeSeeds.emplace(h.addr, blob);
+        }
         metaLoaded = true;
     }
 
@@ -2327,6 +2338,14 @@ int runImagePipeline(const CliOptions& opt,
             }
         }
     }
+    // --meta-import type seeds LAST (same slot as the ELF path's
+    // metaDone merge): fill-if-absent so --type/PDB/DWARF/retypes data
+    // always wins.
+    for (const auto& [addr, blob] : metaTypeSeeds) {
+        if (applyMetaTypeSeed(addr, blob, typeOverrides, structOverrides,
+                              regNames, frameSlots))
+            ++metaTypesApplied;
+    }
     if (lang.go) {
         for (const dc::Function& fn : built)
             goPclnLineInfo(*lang.go, fn, sourceLocs, lineMarks);
@@ -2394,6 +2413,9 @@ int runImagePipeline(const CliOptions& opt,
     if (metaLoaded) {
         printMetaMatchReport(opt.metaImportPath, metaCorpus, metaHits,
                              metaAmbiguous, metaRenamed, view.arch());
+        if (metaTypesApplied)
+            std::cerr << "meta: " << metaTypesApplied
+                      << " type seed(s) applied\n";
     }
     if (!pdbHint.empty()) std::cerr << pdbHint << "\n";
     std::cerr << lang.hint << "\n";

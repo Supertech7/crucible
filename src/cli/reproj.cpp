@@ -707,6 +707,7 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
     // the analysis, same rule as --sig.
     MetaImportOutcome metaOutcome;
     size_t metaRenamed = 0;
+    size_t metaTypesApplied = 0;
     const bool metaRequested = !opt.metaImportPath.empty();
     if (metaRequested) {
         std::unique_ptr<SigCandidateView> metaView;
@@ -841,6 +842,13 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
         if (sigRequested) applySigHitNamesToDb(db, sigHits);
         if (metaRequested) {
             metaRenamed = applySigHitNamesToDb(db, metaOutcome.hits);
+            // Recovered type payloads seed the database's functions.proto
+            // extras fill-if-absent (an existing fn_type_ retype keeps
+            // the signature channel) — same fallback-only trust model
+            // as the names above, and likewise only on a database this
+            // invocation just analyzed.
+            metaTypesApplied =
+                applyMetaTypesToDb(db, metaOutcome);
         }
     }
     const int rc = printTableCounts(db);
@@ -851,6 +859,9 @@ int reprojBuildCore(const CliOptions& opt, const dc::BinaryImage& img,
         printMetaMatchReport(opt.metaImportPath, metaOutcome.corpus,
                              metaOutcome.hits, metaOutcome.ambiguous,
                              metaRenamed, view.arch());
+        if (metaTypesApplied)
+            std::cerr << "meta: " << metaTypesApplied
+                      << " type seed(s) applied\n";
     }
     // --meta-export FILE with --reproj: export the database's learned
     // function names (analyst renames included) as a dc-funcmeta DB.
