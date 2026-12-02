@@ -37,7 +37,10 @@
 //     suppressed — documented), and SIGTRAPs get a real
 //     classification: a software-breakpoint hit on a worker (shared
 //     mm for clone threads) is restored/rewound on THAT tid and
-//     re-armed after a per-tid single-step; foreign SIGTRAPs are
+//     re-armed after a per-tid single-step; a bp stays matched as
+//     "ours" while ANY tid still owes its re-arm step
+//     (bpRearmHolds), so a second tid's already-in-flight int3 trap
+//     is never misclassified foreign; foreign SIGTRAPs are
 //     forwarded first-chance. threads() lists every known traced
 //     tid; pc/sp/contextOk are filled for tids that are
 //     ptrace-stopped at call time — after a reportable stop the
@@ -573,6 +576,19 @@ struct PtraceDebuggerBackend::Impl {
     std::unordered_map<Addr, std::array<uint8_t, 4>> bpOrig;
     std::vector<Addr> bpArmed;
     std::vector<Addr> bpPendingRearm;
+    // Outstanding "hit, bytes restored, owes a single-step before
+    // re-arm" holds per bp address, counted across the leader
+    // (bpPendingRearm) AND every worker tid (tidPendingRearm). The
+    // int3/brk byte is restored the moment the FIRST tid's trap is
+    // classified, so a second tid whose trap was already in flight
+    // arrives while the address sits in NEITHER bpArmed NOR any
+    // armed list — yet it is still OUR breakpoint, not a foreign
+    // trap (forwarding that SIGTRAP would kill the thread group).
+    // SIGTRAP classification therefore matches the trap PC against
+    // bpArmed OR bpRearmHolds, and the bp may only be re-patched
+    // once EVERY holding tid has stepped the restored insn
+    // (releaseRearm re-arms at count 0).
+    std::unordered_map<Addr, uint32_t> bpRearmHolds;
     Addr lastBpHit = 0;
 
     size_t bpInsnLen() const {
@@ -715,6 +731,18 @@ struct PtraceDebuggerBackend::Impl {
     // Re-arms a single bp address (shared by the leader's
     // bpPendingRearm path and per-tid worker re-arms).
     void rearmAddr(Addr a);
+    // Drops one outstanding re-arm hold on `a`; the bp is re-armed
+    // only when the LAST holder (leader or worker tid) has stepped
+    // the restored insn — concurrent hits on the same bp by several
+    // tids must all pass the address before the int3/brk goes back.
+    void releaseRearm(Addr a);
+    // True when `a` names a known software bp: currently armed, or
+    // parked awaiting re-arm by the leader or any worker tid.
+    // SIGTRAP classification uses this so an in-flight second hit
+    // is not mistaken for a foreign trap.
+    bool bpAddrKnown(Addr a) const {
+        return addrIn(bpArmed, a) || bpRearmHolds.count(a) != 0;
+    }
     // Registers bpOrig's bytes back into the debuggee (destructor /
     // clearBreakpoints path).
     void restoreAllBreakpoints();
@@ -1348,13 +1376,12 @@ void PtraceDebuggerBackend::Impl::dropTid(pid_t t) {
     stepTids.erase(t);
     drsArmed.erase(t);
     // A tid that dies with a breakpoint parked in tidPendingRearm
-    // will never run its re-arm step — re-arm immediately instead
-    // of leaving the bp silently disarmed (the restored insn is
-    // moot: the tid is gone; other tids hitting the bp get a fresh
-    // trap either way).
+    // will never run its re-arm step — release its holds instead
+    // of leaving the bp silently disarmed. releaseRearm re-arms
+    // only once every OTHER holder has stepped too.
     auto pi = tidPendingRearm.find(t);
     if (pi != tidPendingRearm.end()) {
-        for (Addr a : pi->second) rearmAddr(a);
+        for (Addr a : pi->second) releaseRearm(a);
         tidPendingRearm.erase(pi);
     }
     tidTgid.erase(t);
@@ -1606,6 +1633,14 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                     const uint8_t* patch = bpInsnPatch();
                     bpArmed.clear();
                     bpPendingRearm.clear();
+                    // execve replaced every tid's mm: parked
+                    // re-arm holds reference the OLD image's
+                    // addresses — drop them (and the per-tid parked
+                    // lists; tids still mid-step simply CONT on
+                    // their step trap). The rebuild loop below
+                    // re-arms every still-mapped bp fresh.
+                    bpRearmHolds.clear();
+                    tidPendingRearm.clear();
                     for (auto it = bpOrig.begin(); it != bpOrig.end();) {
                         if (pmemRead(it->first, it->second.data(), blen) &&
                             pmemWrite(it->first, patch, blen)) {
@@ -1691,9 +1726,28 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                     watchpoints.empty() ? 0u : peekDr6(w);
                 if ((d6w & 0xFULL) != 0) {
                     RegFile wr{};
-                    const Addr wpc =
-                        readRegsInto(w, wr) ? regPcOf(wr) : 0;
-                    noteWatchHits(w, wpc, d6w);
+                    // The hitting tid can be mid-death: a
+                    // thread-group exit (leader exit_group, fatal
+                    // signal) racing this already-queued stop kills
+                    // the tid between the DR6 read and GETREGS, so
+                    // readRegsInto fails ESRCH. Retry briefly for
+                    // transient failures; a still-unreadable tid is
+                    // gone — its DR6 hit is real but its pc is
+                    // unknowable, so consume the trap WITHOUT
+                    // recording a pc=0 phantom hit (recording one
+                    // used to flake consumers that expect a real
+                    // pc). DR6 is cleared best-effort so stale bits
+                    // cannot re-fire on this tid's next stop.
+                    bool rok = false;
+                    for (int att = 0; att < 3 && !rok; ++att) {
+                        rok = readRegsInto(w, wr);
+                        if (!rok && att < 2) usleep(1000);
+                    }
+                    if (rok) {
+                        noteWatchHits(w, regPcOf(wr), d6w);
+                    } else {
+                        clearDr6(w);
+                    }
                     watchFired = true;
                 }
 #endif
@@ -1713,7 +1767,7 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                 if (stepTids.erase(w) > 0) {
                     auto it = tidPendingRearm.find(w);
                     if (it != tidPendingRearm.end()) {
-                        for (Addr a : it->second) rearmAddr(a);
+                        for (Addr a : it->second) releaseRearm(a);
                         tidPendingRearm.erase(it);
                     }
                     if (ptrace(PTRACE_CONT, w, nullptr, nullptr) < 0)
@@ -1725,19 +1779,28 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                     const Addr pcv = regPcOf(r);
                     const size_t blen = bpInsnLen();
                     Addr bpAddr = 0;
-                    if (pcv >= blen && addrIn(bpArmed, pcv - blen)) {
+                    // Match against bpArmed OR bpRearmHolds: a bp
+                    // parked by an earlier hit (this tid's own
+                    // in-flight step aside) has its int3 already
+                    // restored, so a second tid's in-flight trap
+                    // lands here while the address is disarmed —
+                    // it is still our breakpoint, not foreign.
+                    if (pcv >= blen && bpAddrKnown(pcv - blen)) {
                         bpAddr = pcv - blen;
-                    } else if (addrIn(bpArmed, pcv)) {
+                    } else if (bpAddrKnown(pcv)) {
                         bpAddr = pcv;
                     }
                     if (bpAddr != 0) {
                         // Same dance as the leader path, but parked
-                        // per-tid: restore bytes, rewind THIS tid's
-                        // pc, then single-step it once and re-arm
-                        // when its step trap arrives. The leader's
-                        // bpPendingRearm is untouched — a bp parked
-                        // for the leader must be stepped by the
-                        // leader before re-arm.
+                        // per-tid: restore bytes (a no-op write when
+                        // the bp is already parked — the bytes were
+                        // restored by the FIRST hitter), rewind THIS
+                        // tid's pc, then single-step it once. The
+                        // bp re-arms only after EVERY tid holding a
+                        // re-arm for it has stepped (bpRearmHolds),
+                        // so a tid that has not yet executed the
+                        // restored insn cannot be re-trapped by a
+                        // premature re-patch.
                         auto it = bpOrig.find(bpAddr);
                         const std::array<uint8_t, 4> orig =
                             it != bpOrig.end() ? it->second
@@ -1748,8 +1811,10 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                         }
                         vecErase(bpArmed, bpAddr);
                         std::vector<Addr>& pend = tidPendingRearm[w];
-                        if (!addrIn(pend, bpAddr))
+                        if (!addrIn(pend, bpAddr)) {
                             pend.push_back(bpAddr);
+                            ++bpRearmHolds[bpAddr];
+                        }
                         regSetPcOf(r, bpAddr);
                         writeRegsFrom(w, r);
                         lastBpHit = bpAddr;
@@ -1825,9 +1890,13 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
             const Addr pcv = curPc();
             const size_t blen = bpInsnLen();
             Addr bpAddr = 0;
-            if (pcv >= blen && addrIn(bpArmed, pcv - blen)) {
+            // Same extended match as the worker path: a bp parked
+            // awaiting re-arm (bpRearmHolds) still owns traps at its
+            // address — the leader's own trap may have been in
+            // flight while a worker's hit restored the bytes.
+            if (pcv >= blen && bpAddrKnown(pcv - blen)) {
                 bpAddr = pcv - blen;
-            } else if (addrIn(bpArmed, pcv)) {
+            } else if (bpAddrKnown(pcv)) {
                 bpAddr = pcv;
             }
             if (bpAddr != 0) {
@@ -1842,8 +1911,10 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                     lastError = ptraceErr("breakpoint restore");
                 }
                 vecErase(bpArmed, bpAddr);
-                if (!addrIn(bpPendingRearm, bpAddr))
+                if (!addrIn(bpPendingRearm, bpAddr)) {
                     bpPendingRearm.push_back(bpAddr);
+                    ++bpRearmHolds[bpAddr];
+                }
                 curSetPc(bpAddr);
                 setRegs();
                 lastBpHit = bpAddr;
@@ -1950,8 +2021,17 @@ void PtraceDebuggerBackend::Impl::rearmAddr(Addr a) {
 }
 
 void PtraceDebuggerBackend::Impl::rearmBreakpoints() {
-    for (Addr a : bpPendingRearm) rearmAddr(a);
+    for (Addr a : bpPendingRearm) releaseRearm(a);
     bpPendingRearm.clear();
+}
+
+void PtraceDebuggerBackend::Impl::releaseRearm(Addr a) {
+    auto it = bpRearmHolds.find(a);
+    if (it == bpRearmHolds.end()) return;  // stale/duplicate release
+    if (--it->second == 0) {
+        bpRearmHolds.erase(it);
+        rearmAddr(a);
+    }
 }
 
 void PtraceDebuggerBackend::Impl::restoreAllBreakpoints() {
@@ -1961,6 +2041,8 @@ void PtraceDebuggerBackend::Impl::restoreAllBreakpoints() {
     }
     bpArmed.clear();
     bpPendingRearm.clear();
+    bpRearmHolds.clear();
+    tidPendingRearm.clear();
 }
 
 void PtraceDebuggerBackend::Impl::loadSymbolsFor(
@@ -3300,6 +3382,12 @@ bool PtraceDebuggerBackend::removeBreakpoint(Addr addr) {
         vecErase(im.bpArmed, addr);
     }
     vecErase(im.bpPendingRearm, addr);
+    // Drop every outstanding re-arm hold on the removed bp —
+    // leader AND per-tid worker parks — so bpRearmHolds cannot
+    // leak a stale entry (bpAddrKnown would otherwise keep
+    // matching this address as a "known" bp forever).
+    im.bpRearmHolds.erase(addr);
+    for (auto& kv : im.tidPendingRearm) vecErase(kv.second, addr);
     im.bpOrig.erase(oi);
     im.lastBpHit = 0;
     return true;
@@ -3316,6 +3404,8 @@ void PtraceDebuggerBackend::clearBreakpoints() {
     else {
         im.bpArmed.clear();
         im.bpPendingRearm.clear();
+        im.bpRearmHolds.clear();
+        im.tidPendingRearm.clear();
     }
     im.bpOrig.clear();
     im.lastBpHit = 0;
@@ -3700,9 +3790,9 @@ PtraceDebuggerBackend::~PtraceDebuggerBackend() {
             if (!im.readRegsInto(d.tid, r)) continue;
             const Addr pcv = regPcOf(r);
             Addr bpAddr = 0;
-            if (pcv >= blen && addrIn(im.bpArmed, pcv - blen)) {
+            if (pcv >= blen && im.bpAddrKnown(pcv - blen)) {
                 bpAddr = pcv - blen;
-            } else if (addrIn(im.bpArmed, pcv)) {
+            } else if (im.bpAddrKnown(pcv)) {
                 bpAddr = pcv;
             }
             if (bpAddr == 0) continue;

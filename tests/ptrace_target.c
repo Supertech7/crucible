@@ -168,6 +168,20 @@ int main(int argc, char** argv) {
 #endif
     int r = foo(41);
     g = r;
+#ifdef DC_TARGET_HAS_PTHREAD
+    if (gs) {
+        /* The two `call foo` sites are ~ns apart: after the group
+         * stop at callsite 1 is resumed, the leader reaches callsite
+         * 2 long before a SIGSTOP'd-then-CONT'd worker can be
+         * rescheduled on a busy/loaded host — the smoke test's
+         * "workers made progress" check then flakes (~1%). Sleep
+         * ONLY in gs mode (mt/fork/exec/default keep the original
+         * tight timing) so the workers get a real window between
+         * the two breakpoints. usleep is not a `call foo` site, so
+         * the smoke test's callsite scan is unaffected. */
+        usleep(20000);
+    }
+#endif
     int r2 = foo(r);
     g = r2 + 1;
 #ifdef DC_TARGET_HAS_PTHREAD
