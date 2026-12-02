@@ -615,9 +615,16 @@ void testAbruptDisconnectSurvives() {
     }
 
     // The server survived: existing client still works, and a fresh
-    // client can connect + ping.
+    // client can connect + ping. The RST'd sockets above are reaped
+    // asynchronously — under load they can still count against
+    // maxClients briefly, so poll for a slot instead of assuming
+    // instant reaping.
     CHECK(cA->ping());
-    auto cB = connectClient("bob", *started, nullptr);
+    std::unique_ptr<CollabClient> cB;
+    waitFor([&] {
+        cB = connectClient("bob", *started, nullptr);
+        return cB != nullptr;
+    });
     CHECK(cB);
     if (cB) {
         CHECK(cB->ping());
