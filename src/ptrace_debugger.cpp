@@ -616,6 +616,10 @@ struct PtraceDebuggerBackend::Impl {
     // their pending stops in deferredStops (bounded drain, no
     // classification). No-op for single-tracee sessions.
     void haltAll();
+    // True when haltAll()'s drain already reaped the leader's exit
+    // status into deferredStops - the tid is dead but unreported, so
+    // a CONT/STEP would fail ESRCH. Marks alive=false, consumes entry.
+    bool leaderExitPending();
 
     // Re-arms every bp parked in bpPendingRearm (the restored insn
     // has now executed). Called after each completed step.
@@ -1198,6 +1202,28 @@ void PtraceDebuggerBackend::Impl::haltAll() {
             deferredStops.push_back({w, status});
         if (w != pid && hasTid(w)) covered.insert(w);
     }
+}
+
+
+// Leader exit already reaped by haltAll()'s WNOHANG drain sits in
+// deferredStops unclassified; the tid is dead, so issuing
+// PTRACE_CONT/PTRACE_SINGLESTEP on it fails ESRCH. Surface it as
+// ProcessExit semantics instead of a spurious error.
+bool PtraceDebuggerBackend::Impl::leaderExitPending() {
+    for (auto it = deferredStops.begin(); it != deferredStops.end(); ++it) {
+        if (it->tid == pid && (WIFEXITED(it->status) || WIFSIGNALED(it->status))) {
+            if (WIFSIGNALED(it->status)) {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf),
+                              "tracee killed by signal %d", WTERMSIG(it->status));
+                lastError = buf;
+            }
+            deferredStops.erase(it);
+            alive = false;
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---- event pump ---------------------------------------------------------------
@@ -2365,6 +2391,12 @@ DebugRunResult PtraceDebuggerBackend::stepN(uint64_t n) {
         res.rc = 1;
         return res;
     }
+    if (im.leaderExitPending()) {
+        res.rc = 1;
+        res.pc = pc();
+        res.steps = im.steps;
+        return res;
+    }
     if (!im.regsValid) im.getRegs();
     if (!im.regsValid) {
         res.rc = -1;
@@ -2380,6 +2412,16 @@ DebugRunResult PtraceDebuggerBackend::stepN(uint64_t n) {
         if (ptrace(PTRACE_SINGLESTEP, im.pid, nullptr,
                    reinterpret_cast<void*>(static_cast<long>(inject))) < 0) {
             im.stepRequested = false;
+            if (errno == ESRCH) {
+                int st = 0;
+                const pid_t r =
+                    waitpid(im.pid, &st, __WALL | WNOHANG);
+                if (r == im.pid && (WIFEXITED(st) || WIFSIGNALED(st))) {
+                    im.alive = false;
+                    res.rc = 1;
+                    break;
+                }
+            }
             im.lastError = ptraceErr("PTRACE_SINGLESTEP");
             res.rc = -1;
             break;
@@ -2427,6 +2469,14 @@ DebugRunResult PtraceDebuggerBackend::run(uint64_t maxSteps) {
         res.rc = 1;
         return res;
     }
+    // A leader exit drained by haltAll() into deferredStops is dead
+    // but unreported - CONT would fail ESRCH. Surface as exit.
+    if (im.leaderExitPending()) {
+        res.rc = 1;
+        res.pc = pc();
+        res.steps = im.steps;
+        return res;
+    }
     if (!im.regsValid) im.getRegs();
     if (!im.regsValid) {
         res.rc = -1;
@@ -2449,6 +2499,28 @@ DebugRunResult PtraceDebuggerBackend::run(uint64_t maxSteps) {
     im.pendingSignal = 0;
     if (ptrace(PTRACE_CONT, im.pid, nullptr,
                reinterpret_cast<void*>(static_cast<long>(inject))) < 0) {
+        if (errno == ESRCH) {
+            // Leader may have exited with its status still in the
+            // kernel (not yet drained by haltAll). Reap it as a
+            // normal process exit instead of a spurious error.
+            int st = 0;
+            const pid_t r =
+                waitpid(im.pid, &st, __WALL | WNOHANG);
+            if (r == im.pid && (WIFEXITED(st) || WIFSIGNALED(st))) {
+                im.alive = false;
+                if (WIFSIGNALED(st)) {
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf),
+                                  "tracee killed by signal %d",
+                                  WTERMSIG(st));
+                    im.lastError = buf;
+                }
+                res.rc = 1;
+                res.pc = pc();
+                res.steps = im.steps;
+                return res;
+            }
+        }
         im.lastError = ptraceErr("PTRACE_CONT");
         res.rc = -1;
         res.pc = pc();
