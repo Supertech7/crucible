@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -311,6 +312,8 @@ struct Die {
     std::unordered_map<uint64_t, AttrVal> attrs;
 };
 
+struct TypeUnitPool;
+
 struct CuContext {
     std::vector<Die> dies;
     std::unordered_map<uint32_t, uint32_t> byOffset;  // die offset -> index
@@ -370,6 +373,25 @@ struct CuContext {
     bool isTypeUnit = false;
     uint64_t typeSignature = 0;
     uint64_t typeDieOffset = 0;
+    // Cross-unit type-reference resolver: every unit context points at
+    // the parse-wide pool of type-unit DIE tables so DW_FORM_ref_sig8
+    // attributes (kind RefSig) can hop into the signature's type unit.
+    // nullptr only for contexts built outside parseDwarfSections.
+    const TypeUnitPool* typePool = nullptr;
+};
+
+// DIE tables of every successfully walked type unit, kept alive for the
+// whole parseDwarfSections call so DW_FORM_ref_sig8 references resolve
+// regardless of unit order — a compile unit may precede the type unit
+// it references, and .dwo streams parse after the primary stream. Built
+// by a dedicated pre-pass (harvestTypeUnits) before any compile-unit
+// harvest runs; `bySignature` maps the 8-byte type signature to the
+// unit's index in `units`. Signature collisions keep the first unit —
+// signatures are content hashes, so a duplicate is a producer bug and
+// picking deterministically is more honest than merging layouts.
+struct TypeUnitPool {
+    std::vector<std::unique_ptr<CuContext>> units;
+    std::unordered_map<uint64_t, size_t> bySignature;
 };
 
 std::string strAt(std::span<const uint8_t> sec, uint32_t off) {
@@ -622,11 +644,84 @@ uint32_t firstChild(const CuContext& cu, uint32_t parentOff, uint64_t tag) {
     return 0xffffffffu;
 }
 
-uint32_t typeAttrRef(const Die& d) {
+// ---- cross-unit type references (DW_FORM_ref_sig8) -------------------------
+//
+// DIE offsets are only meaningful together with the CuContext whose DIE
+// table they index. A type reference therefore resolves to a (cu, off)
+// pair: DW_FORM_ref* stays inside the referencing unit; DW_FORM_ref_sig8
+// (AttrKind::RefSig) carries an 8-byte type-unit signature and lands on
+// the type_offset DIE of the matching unit in CuContext::typePool.
+
+struct TypeTarget {
+    const CuContext* cu = nullptr;
+    uint32_t off = 0xffffffffu;
+};
+
+// A resolved DIE plus its owning unit context (peelQualifiers and
+// structPointee can cross units through ref_sig8 hops).
+struct CuDie {
+    const CuContext* cu = nullptr;
+    const Die* d = nullptr;
+};
+
+// Cycle-detection set for type walks: DIE identity, not offset — the
+// same offset legitimately names different DIEs in different units, so
+// an offset-keyed set would report false cycles on cross-unit hops.
+using TypeVisitSet = std::unordered_set<const Die*>;
+
+// Resolves a type attribute VALUE (already extracted from its DIE) to
+// its target. Ref resolves CU-locally; RefSig looks the signature up in
+// cu.typePool and lands on that unit's type_offset DIE. Returns false
+// for absent/unsupported kinds and for references that cannot be
+// resolved — unknown signature, missing pool, or a type_offset that
+// does not name a DIE in the unit (truncated/malformed unit). Callers
+// degrade exactly like an unresolvable DW_AT_type; nothing is guessed.
+bool attrTypeTarget(const CuContext& cu, const AttrVal& v,
+                    TypeTarget& out) {
+    if (v.kind == AttrKind::Ref) {
+        out = {&cu, static_cast<uint32_t>(v.u)};
+        return true;
+    }
+    if (v.kind == AttrKind::RefSig && cu.typePool != nullptr) {
+        const auto si = cu.typePool->bySignature.find(v.u);
+        if (si == cu.typePool->bySignature.end()) return false;
+        const CuContext* tcu = cu.typePool->units[si->second].get();
+        // type_offset shares Die::offset's unit-start-relative
+        // convention (both measure from the unit_length field), so it
+        // indexes dieAt directly; bound it to u32 like every other DIE
+        // offset and require it to name a real DIE.
+        if (tcu->typeDieOffset > 0xffffffffull) return false;
+        const uint32_t off = static_cast<uint32_t>(tcu->typeDieOffset);
+        if (dieAt(*tcu, off) == nullptr) return false;
+        out = {tcu, off};
+        return true;
+    }
+    return false;
+}
+
+// attrTypeTarget on a DIE's DW_AT_type attribute.
+bool typeAttrTarget(const CuContext& cu, const Die& d, TypeTarget& out) {
     const auto it = d.attrs.find(kAttrType);
-    return it != d.attrs.end() && it->second.kind == AttrKind::Ref
-               ? static_cast<uint32_t>(it->second.u)
-               : 0xffffffffu;
+    return it != d.attrs.end() && attrTypeTarget(cu, it->second, out);
+}
+
+// typeAttrTarget plus the historical first-child fallback for
+// typedef/qualifier DIEs whose referent the spec (and GCC) allows as a
+// child DIE. The fallback applies only when DW_AT_type is absent or
+// carries a non-reference form; a present-but-unresolvable ref_sig8
+// stays unresolved rather than guessing at a child DIE.
+TypeTarget typeTargetOrChild(const CuContext& cu, const Die& d) {
+    const auto it = d.attrs.find(kAttrType);
+    if (it != d.attrs.end()) {
+        TypeTarget t;
+        if (attrTypeTarget(cu, it->second, t)) return t;
+        if (it->second.kind == AttrKind::Ref ||
+            it->second.kind == AttrKind::RefSig)
+            return {};
+    }
+    const uint32_t ci = firstChild(cu, d.offset, ~0ull);
+    if (ci == 0xffffffffu) return {};
+    return {&cu, cu.dies[ci].offset};
 }
 
 // True when a sanitized typedef name may be used as an emitted alias
@@ -655,30 +750,26 @@ bool typedefAliasName(const std::string& alias) {
 // `my_handle *` keeps the canonical `int32_t *` spelling isPtrType and
 // pointer arithmetic rely on.
 std::string resolveType(const CuContext& cu, uint32_t off, int depth,
-                        std::unordered_set<uint32_t>& visiting,
-                        bool aliasTypedefs = true) {
+                        TypeVisitSet& visiting, bool aliasTypedefs = true) {
     if (off == 0xffffffffu || depth > 24) return {};
-    if (!visiting.insert(off).second) return {};
-    struct Guard {
-        std::unordered_set<uint32_t>& s; uint32_t k;
-        ~Guard() { s.erase(k); }
-    } guard{visiting, off};
-
     const Die* d = dieAt(cu, off);
     if (!d) return {};
+    if (!visiting.insert(d).second) return {};
+    struct Guard {
+        TypeVisitSet& s; const Die* k;
+        ~Guard() { s.erase(k); }
+    } guard{visiting, d};
 
     switch (d->tag) {
         case kTagTypedef: {
             // GCC carries the referent in DW_AT_type; the spec allows a
-            // child DIE instead — accept either.
-            uint32_t tref = typeAttrRef(*d);
-            if (tref == 0xffffffffu) {
-                const uint32_t ci = firstChild(cu, d->offset, ~0ull);
-                if (ci == 0xffffffffu) return {};
-                tref = cu.dies[ci].offset;
-            }
+            // child DIE instead — accept either. DW_FORM_ref_sig8
+            // referents resolve through the type-unit pool.
+            const TypeTarget tr = typeTargetOrChild(cu, *d);
+            if (!tr.cu) return {};
             const std::string tgt =
-                resolveType(cu, tref, depth + 1, visiting, aliasTypedefs);
+                resolveType(*tr.cu, tr.off, depth + 1, visiting,
+                            aliasTypedefs);
             // Alias spelling only for non-pointer targets: a typedef to
             // `T *` must keep the canonical spelling so isPtrType /
             // ptrElemSize / pointer-arithmetic rendering still see the
@@ -702,13 +793,9 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
         case kTagRestrictType: {
             // GCC carries the referent in DW_AT_type; the spec allows a
             // child DIE instead — accept either.
-            uint32_t tref = typeAttrRef(*d);
-            if (tref == 0xffffffffu) {
-                const uint32_t ci = firstChild(cu, d->offset, ~0ull);
-                if (ci == 0xffffffffu) return {};
-                tref = cu.dies[ci].offset;
-            }
-            return resolveType(cu, tref, depth + 1, visiting,
+            const TypeTarget tr = typeTargetOrChild(cu, *d);
+            if (!tr.cu) return {};
+            return resolveType(*tr.cu, tr.off, depth + 1, visiting,
                                aliasTypedefs);
         }
         case kTagBaseType: {
@@ -742,13 +829,16 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
                      : size == 4 ? "int32_t" : "int64_t");
         }
         case kTagPointerType: {
-            const uint32_t tref = typeAttrRef(*d);
-            if (tref == 0xffffffffu) return "uint8_t *";  // void*
+            TypeTarget tr;
+            const auto tt = d->attrs.find(kAttrType);
+            if (tt == d->attrs.end() ||
+                !attrTypeTarget(cu, tt->second, tr))
+                return "uint8_t *";  // void*/unresolvable pointee
             // Canonical element spelling (typedefs peeled): `my_handle *`
             // params print `int32_t *` — pointer-ness must stay visible
             // to isPtrType and the element-size arithmetic.
             const std::string elem =
-                resolveType(cu, tref, depth + 1, visiting, false);
+                resolveType(*tr.cu, tr.off, depth + 1, visiting, false);
             if (elem.empty() || elem.find('*') != std::string::npos) return {};
             // The canonical vocabulary has no int8_t*/int16_t*/uint32_t*
             // element types; normalize to the closest printable form.
@@ -773,10 +863,13 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
             // Array parameters decay to pointers in the ABI. The element
             // type is the array DIE's own DW_AT_type; its children are only
             // subrange bound DIEs.
-            const uint32_t tref = typeAttrRef(*d);
-            if (tref == 0xffffffffu) return {};
+            TypeTarget tr;
+            const auto tt = d->attrs.find(kAttrType);
+            if (tt == d->attrs.end() ||
+                !attrTypeTarget(cu, tt->second, tr))
+                return {};
             const std::string elem =
-                resolveType(cu, tref, depth + 1, visiting, false);
+                resolveType(*tr.cu, tr.off, depth + 1, visiting, false);
             if (elem.empty() || elem.find('*') != std::string::npos) return {};
             if (elem == "int8_t" || elem == "uint8_t") return "uint8_t *";
             if (elem == "int16_t" || elem == "uint16_t") return "uint16_t *";
@@ -805,10 +898,11 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
                     }
                 }
             }
-            const uint32_t et = typeAttrRef(*d);
-            if (et != 0xffffffffu) {
+            TypeTarget et;
+            const auto eti = d->attrs.find(kAttrType);
+            if (eti != d->attrs.end() && attrTypeTarget(cu, eti->second, et)) {
                 const std::string u =
-                    resolveType(cu, et, depth + 1, visiting);
+                    resolveType(*et.cu, et.off, depth + 1, visiting);
                 if (!u.empty()) return u;
             }
             uint64_t esz = 0;
@@ -828,51 +922,52 @@ std::string resolveType(const CuContext& cu, uint32_t off, int depth,
 }
 
 // Unwraps typedef/qualifier DIEs down to the DIE carrying the real type.
-const Die* peelQualifiers(const CuContext& cu, uint32_t off, int depth,
-                          std::unordered_set<uint32_t>& visiting) {
-    if (off == 0xffffffffu || depth > 24) return nullptr;
-    if (!visiting.insert(off).second) return nullptr;
-    struct Guard {
-        std::unordered_set<uint32_t>& s; uint32_t k;
-        ~Guard() { s.erase(k); }
-    } guard{visiting, off};
+// The result carries its owning unit context: ref_sig8 hops can land in
+// a type unit, so the returned DIE is only meaningful together with
+// `cu`. nullptr.d marks failure.
+CuDie peelQualifiers(const CuContext& cu, uint32_t off, int depth,
+                     TypeVisitSet& visiting) {
+    if (off == 0xffffffffu || depth > 24) return {};
     const Die* d = dieAt(cu, off);
-    if (!d) return nullptr;
+    if (!d) return {};
+    if (!visiting.insert(d).second) return {};
+    struct Guard {
+        TypeVisitSet& s; const Die* k;
+        ~Guard() { s.erase(k); }
+    } guard{visiting, d};
     switch (d->tag) {
         case kTagTypedef:
         case kTagConstType:
         case kTagVolatileType:
         case kTagRestrictType: {
-            uint32_t tref = typeAttrRef(*d);
-            if (tref == 0xffffffffu) {
-                const uint32_t ci = firstChild(cu, d->offset, ~0ull);
-                if (ci == 0xffffffffu) return nullptr;
-                tref = cu.dies[ci].offset;
-            }
-            return peelQualifiers(cu, tref, depth + 1, visiting);
+            const TypeTarget tr = typeTargetOrChild(cu, *d);
+            if (!tr.cu) return {};
+            return peelQualifiers(*tr.cu, tr.off, depth + 1, visiting);
         }
         default:
-            return d;
+            return {&cu, d};
     }
 }
 
 // When `off` is (through typedefs/qualifiers) a pointer to an aggregate
-// DIE, returns that DIE; nullptr otherwise. By-value aggregates and
-// pointers to non-aggregate types are not struct candidates. Anonymous
-// aggregates qualify too — collectStructMembers assigns them a synthetic
-// layout tag (aggregateLayoutName) so `struct { ... } *p` parameters
-// recover member names like named tags do.
-const Die* structPointee(const CuContext& cu, uint32_t off) {
-    std::unordered_set<uint32_t> visiting;
-    const Die* d = peelQualifiers(cu, off, 0, visiting);
-    if (!d || d->tag != kTagPointerType) return nullptr;
-    const uint32_t tref = typeAttrRef(*d);
-    if (tref == 0xffffffffu) return nullptr;  // void*
+// DIE, returns that DIE and its owning unit context; {nullptr,nullptr}
+// otherwise. By-value aggregates and pointers to non-aggregate types are
+// not struct candidates. Anonymous aggregates qualify too —
+// collectStructMembers assigns them a synthetic layout tag
+// (aggregateLayoutName) so `struct { ... } *p` parameters recover member
+// names like named tags do. The pointee may live in a type unit reached
+// through DW_FORM_ref_sig8.
+CuDie structPointee(const CuContext& cu, uint32_t off) {
+    TypeVisitSet visiting;
+    const CuDie pd = peelQualifiers(cu, off, 0, visiting);
+    if (!pd.d || pd.d->tag != kTagPointerType) return {};
+    TypeTarget tr;
+    if (!typeAttrTarget(*pd.cu, *pd.d, tr)) return {};  // void*/dangling
     visiting.clear();
-    const Die* e = peelQualifiers(cu, tref, 0, visiting);
-    if (!e || (e->tag != kTagStructureType && e->tag != kTagUnionType &&
-               e->tag != kTagClassType))
-        return nullptr;
+    const CuDie e = peelQualifiers(*tr.cu, tr.off, 0, visiting);
+    if (!e.d || (e.d->tag != kTagStructureType &&
+                 e.d->tag != kTagUnionType && e.d->tag != kTagClassType))
+        return {};
     return e;
 }
 
@@ -933,8 +1028,15 @@ int64_t memberBitOffset(const CuContext& cu, const Die& md,
         locBytes < 0 || typeAttr == nullptr)
         return -1;
     int typeBits = 0;
-    if (typeAttr->kind == AttrKind::Ref)
-        typeBits = typeWidthBytes(cu, static_cast<uint32_t>(typeAttr->u)) * 8;
+    if (typeAttr != nullptr &&
+        (typeAttr->kind == AttrKind::Ref ||
+         typeAttr->kind == AttrKind::RefSig)) {
+        // The referent may live in a type unit (ref_sig8); measure the
+        // width against the resolved DIE's own unit context.
+        TypeTarget tr;
+        if (attrTypeTarget(cu, *typeAttr, tr))
+            typeBits = typeWidthBytes(*tr.cu, tr.off) * 8;
+    }
     if (typeBits <= 0 || typeBits > 64) return -1;
     const uint64_t boff = bo->second.u;
     // Subtract form: `boff + bitSize` could wrap u64 for a crafted huge
@@ -997,12 +1099,19 @@ void collectAggregateMembers(const CuContext& cu, const Die& sd,
         if (bitOff >= 0 &&
             (m.bitOffset + m.bitSize > (int64_t{1} << 23)))
             continue;
-        if (mt != md.attrs.end() && mt->second.kind == AttrKind::Ref) {
-            std::unordered_set<uint32_t> visiting;
-            const std::string tt = resolveType(
-                cu, static_cast<uint32_t>(mt->second.u), 0, visiting);
-            m.type = tt;
-            m.width = widthOfTypeName(tt, cu.addrSize, cu.typedefs);
+        if (mt != md.attrs.end()) {
+            // DW_AT_type may be a CU-local ref or a cross-unit
+            // ref_sig8 into a type unit; resolve either to its target
+            // unit's DIE table.
+            TypeTarget tr;
+            if (attrTypeTarget(cu, mt->second, tr)) {
+                TypeVisitSet visiting;
+                const std::string tt = resolveType(
+                    *tr.cu, tr.off, 0, visiting);
+                m.type = tt;
+                m.width = widthOfTypeName(tt, tr.cu->addrSize,
+                                          tr.cu->typedefs);
+            }
         }
         out.push_back(std::move(m));
     }
@@ -1056,15 +1165,16 @@ bool readParamDie(const CuContext& cu, const Die& pd, DwarfParam& prm) {
     const auto nm = pd.attrs.find(kAttrName);
     if (nm != pd.attrs.end()) prm.name = resolveStr(cu, nm->second);
     const auto pt = pd.attrs.find(kAttrType);
-    if (pt == pd.attrs.end() || pt->second.kind != AttrKind::Ref)
-        return false;
-    std::unordered_set<uint32_t> visiting;
-    prm.type = resolveType(cu, static_cast<uint32_t>(pt->second.u), 0,
-                           visiting);
+    if (pt == pd.attrs.end()) return false;
+    // DW_FORM_ref_sig8 parameters resolve through the type-unit pool;
+    // a dangling signature fails here exactly like an unresolvable ref.
+    TypeTarget tgt;
+    if (!attrTypeTarget(cu, pt->second, tgt)) return false;
+    TypeVisitSet visiting;
+    prm.type = resolveType(*tgt.cu, tgt.off, 0, visiting);
     if (prm.type.empty()) return false;
-    if (const Die* sd =
-            structPointee(cu, static_cast<uint32_t>(pt->second.u)))
-        collectStructMembers(cu, *sd, prm);
+    const CuDie sd = structPointee(*tgt.cu, tgt.off);
+    if (sd.d) collectStructMembers(*sd.cu, *sd.d, prm);
     return true;
 }
 
@@ -1118,14 +1228,14 @@ uint64_t attrU64(const Die& d, uint64_t attr, uint64_t fallback = 0) {
 // addrSize, base types carry DW_AT_byte_size, everything else (arrays,
 // aggregates, unknown) reports 0.
 int typeWidthBytes(const CuContext& cu, uint32_t off) {
-    std::unordered_set<uint32_t> visiting;
-    const Die* d = peelQualifiers(cu, off, 0, visiting);
-    if (!d) return 0;
-    if (d->tag == kTagPointerType || d->tag == kTagReferenceType)
-        return cu.addrSize;
-    if (d->tag == kTagBaseType) {
-        const auto it = d->attrs.find(kAttrByteSize);
-        if (it != d->attrs.end() && it->second.kind == AttrKind::U64 &&
+    TypeVisitSet visiting;
+    const CuDie rd = peelQualifiers(cu, off, 0, visiting);
+    if (!rd.d) return 0;
+    if (rd.d->tag == kTagPointerType || rd.d->tag == kTagReferenceType)
+        return rd.cu->addrSize;
+    if (rd.d->tag == kTagBaseType) {
+        const auto it = rd.d->attrs.find(kAttrByteSize);
+        if (it != rd.d->attrs.end() && it->second.kind == AttrKind::U64 &&
             it->second.u <= 8)
             return static_cast<int>(it->second.u);
     }
@@ -1152,38 +1262,33 @@ int typeWidthBytes(const CuContext& cu, uint32_t off) {
 //      with the declared size.
 
 struct DwarfTypeCtx {
-    const CuContext& cu;
     TypeFactory& tf;
     std::unordered_map<std::string, TypeId>& byName;  // cross-CU
-    std::unordered_map<uint32_t, TypeId> die2id;      // CU-local
+    // DIE -> TypeId. Keyed by DIE identity, not offset: member types can
+    // hop into type units through ref_sig8, where the same offset names
+    // a different DIE.
+    std::unordered_map<const Die*, TypeId> die2id;
     int ptrBits = 32;
 
     static bool isAggregateTag(uint64_t tag) {
         return tag == kTagStructureType || tag == kTagUnionType ||
                tag == kTagClassType;
     }
-    bool isNamedAggregate(const Die& d) const {
+    static bool isNamedAggregate(const Die& d) {
         return isAggregateTag(d.tag) &&
                d.attrs.find(kAttrName) != d.attrs.end();
     }
 
-    // DW_AT_type reference, falling back to the first child DIE for the
-    // qualifier/typedef forms that carry their referent there.
-    static uint32_t typeRefOrChild(const CuContext& cu, const Die& d) {
-        const uint32_t t = typeAttrRef(d);
-        if (t != 0xffffffffu) return t;
-        const uint32_t ci = firstChild(cu, d.offset, ~0ull);
-        return ci == 0xffffffffu ? 0xffffffffu : cu.dies[ci].offset;
-    }
-
     // Forward shell for a named aggregate DIE, deduped by tag name across
-    // the whole DwarfInfo (names are not namespace-qualified).
-    TypeId shellFor(const Die& d) {
+    // the whole DwarfInfo (names are not namespace-qualified). `cu` is
+    // the DIE's owning unit — aggregates reached through ref_sig8 live
+    // in type units, not the entry CU.
+    TypeId shellFor(const CuContext& cu, const Die& d) {
         const std::string name = aggregateName(cu, d);
         if (name.empty()) return kInvalidTypeId;
         const auto it = byName.find(name);
         if (it != byName.end()) {
-            die2id[d.offset] = it->second;
+            die2id[&d] = it->second;
             return it->second;
         }
         const TypeId id = d.tag == kTagUnionType
@@ -1191,7 +1296,7 @@ struct DwarfTypeCtx {
                               : tf.getIncompleteStruct(name);
         if (!tf.valid(id)) return kInvalidTypeId;
         byName.emplace(name, id);
-        die2id[d.offset] = id;
+        die2id[&d] = id;
         return id;
     }
 
@@ -1224,7 +1329,7 @@ struct DwarfTypeCtx {
     // DW_TAG_subrange_type child: DW_AT_count, else
     // DW_AT_upper_bound - DW_AT_lower_bound + 1; kUnknownArrayCount when
     // the bound is dynamic (exprloc/block forms) or absent.
-    uint64_t arrayCount(const Die& d) const {
+    uint64_t arrayCount(const CuContext& cu, const Die& d) const {
         const auto cit = cu.children.find(d.offset);
         if (cit == cu.children.end()) return kUnknownArrayCount;
         for (uint32_t ci : cit->second) {
@@ -1251,12 +1356,13 @@ struct DwarfTypeCtx {
         return kUnknownArrayCount;
     }
 
-    TypeId enumTypeId(const Die& d, int depth,
-                      std::unordered_set<uint32_t>& visiting) {
+    TypeId enumTypeId(const CuContext& cu, const Die& d, int depth,
+                      TypeVisitSet& visiting) {
         TypeId underlying = kInvalidTypeId;
-        const uint32_t t = typeAttrRef(d);
-        if (t != 0xffffffffu)
-            underlying = typeOf(t, depth + 1, visiting);
+        TypeTarget tr;
+        const auto eti = d.attrs.find(kAttrType);
+        if (eti != d.attrs.end() && attrTypeTarget(cu, eti->second, tr))
+            underlying = typeOf(*tr.cu, tr.off, depth + 1, visiting);
         if (!tf.valid(underlying)) {
             // DWARF4 enums commonly carry byte_size+encoding instead of
             // DW_AT_type; signed int is the safe default.
@@ -1271,26 +1377,28 @@ struct DwarfTypeCtx {
         return tf.getEnum(nm, underlying);
     }
 
-    // DIE offset -> TypeId. Mirrors resolveType()'s coverage but produces
-    // lattice nodes; unresolvable leaves return kInvalidTypeId and the
-    // member collector substitutes width-preserving fallbacks.
-    TypeId typeOf(uint32_t off, int depth,
-                  std::unordered_set<uint32_t>& visiting) {
+    // (cu, DIE offset) -> TypeId. Mirrors resolveType()'s coverage but
+    // produces lattice nodes; unresolvable leaves return kInvalidTypeId
+    // and the member collector substitutes width-preserving fallbacks.
+    // `cu` is the unit owning `off` — member types reached through
+    // ref_sig8 recurse into type units with their own context.
+    TypeId typeOf(const CuContext& cu, uint32_t off, int depth,
+                  TypeVisitSet& visiting) {
         if (off == 0xffffffffu || depth > 24) return kInvalidTypeId;
-        if (!visiting.insert(off).second) return kInvalidTypeId;
-        struct Guard {
-            std::unordered_set<uint32_t>& s;
-            uint32_t k;
-            ~Guard() { s.erase(k); }
-        } guard{visiting, off};
         const Die* d = dieAt(cu, off);
         if (!d) return kInvalidTypeId;
+        if (!visiting.insert(d).second) return kInvalidTypeId;
+        struct Guard {
+            TypeVisitSet& s;
+            const Die* k;
+            ~Guard() { s.erase(k); }
+        } guard{visiting, d};
         switch (d->tag) {
             case kTagTypedef: {
-                const uint32_t t = typeRefOrChild(cu, *d);
+                const TypeTarget tr = typeTargetOrChild(cu, *d);
                 const TypeId target =
-                    t == 0xffffffffu ? kInvalidTypeId
-                                     : typeOf(t, depth + 1, visiting);
+                    !tr.cu ? kInvalidTypeId
+                           : typeOf(*tr.cu, tr.off, depth + 1, visiting);
                 if (!tf.valid(target)) return kInvalidTypeId;
                 const std::string nm = aggregateName(cu, *d);
                 return nm.empty() ? target : tf.getTypedef(nm, target);
@@ -1298,39 +1406,47 @@ struct DwarfTypeCtx {
             case kTagConstType:
             case kTagVolatileType:
             case kTagRestrictType: {
-                const uint32_t t = typeRefOrChild(cu, *d);
-                return t == 0xffffffffu
-                           ? kInvalidTypeId
-                           : typeOf(t, depth + 1, visiting);
+                const TypeTarget tr = typeTargetOrChild(cu, *d);
+                return !tr.cu ? kInvalidTypeId
+                              : typeOf(*tr.cu, tr.off, depth + 1,
+                                       visiting);
             }
             case kTagBaseType:
                 return baseTypeId(*d);
             case kTagPointerType:
             case kTagReferenceType: {
-                const uint32_t t = typeAttrRef(*d);
-                TypeId elem = t == 0xffffffffu
-                                  ? tf.getVoid()
-                                  : typeOf(t, depth + 1, visiting);
+                TypeTarget tr;
+                const auto tt = d->attrs.find(kAttrType);
+                const bool have =
+                    tt != d->attrs.end() &&
+                    attrTypeTarget(cu, tt->second, tr);
+                TypeId elem =
+                    !have ? tf.getVoid()
+                          : typeOf(*tr.cu, tr.off, depth + 1, visiting);
                 // Pointer size is arch-determined regardless of pointee;
                 // an opaque pointee keeps sizeOf/alignOf honest.
                 if (!tf.valid(elem)) elem = tf.getOpaque("dw-pointee");
                 return tf.getPointer(elem);
             }
             case kTagArrayType: {
-                const uint32_t t = typeAttrRef(*d);
+                TypeTarget tr;
+                const auto tt = d->attrs.find(kAttrType);
+                const bool have =
+                    tt != d->attrs.end() &&
+                    attrTypeTarget(cu, tt->second, tr);
                 const TypeId elem =
-                    t == 0xffffffffu ? kInvalidTypeId
-                                     : typeOf(t, depth + 1, visiting);
+                    !have ? kInvalidTypeId
+                          : typeOf(*tr.cu, tr.off, depth + 1, visiting);
                 if (!tf.valid(elem)) return kInvalidTypeId;
-                return tf.getArray(elem, arrayCount(*d));
+                return tf.getArray(elem, arrayCount(cu, *d));
             }
             case kTagEnumerationType:
-                return enumTypeId(*d, depth, visiting);
+                return enumTypeId(cu, *d, depth, visiting);
             case kTagStructureType:
             case kTagUnionType:
             case kTagClassType:
-                if (isNamedAggregate(*d)) return shellFor(*d);
-                return unnamedAggregate(*d, depth, visiting);
+                if (isNamedAggregate(*d)) return shellFor(cu, *d);
+                return unnamedAggregate(cu, *d, depth, visiting);
             default:
                 return kInvalidTypeId;
         }
@@ -1339,21 +1455,22 @@ struct DwarfTypeCtx {
     // Anonymous aggregate (no DW_AT_name): build its members inline and
     // intern the resulting record — structural interning still dedupes
     // identical layouts, but there is no tag name for byName.
-    TypeId unnamedAggregate(const Die& d, int depth,
-                            std::unordered_set<uint32_t>& visiting) {
+    TypeId unnamedAggregate(const CuContext& cu, const Die& d, int depth,
+                            TypeVisitSet& visiting) {
         std::vector<StructMember> mem;
         uint64_t endBits = 0;
-        collectMembers(d, mem, endBits, depth, visiting);
+        collectMembers(cu, d, mem, endBits, depth, visiting);
         return d.tag == kTagUnionType ? tf.getUnion("", std::move(mem))
                                       : tf.getStruct("", std::move(mem));
     }
 
     // DW_TAG_member / DW_TAG_inheritance children of aggregate `agg` ->
     // StructMember records with explicit bit offsets. `endBits` accumulates
-    // the highest occupied bit for the byte_size pad computation.
-    void collectMembers(const Die& agg, std::vector<StructMember>& out,
-                        uint64_t& endBits, int depth,
-                        std::unordered_set<uint32_t>& visiting) {
+    // the highest occupied bit for the byte_size pad computation. `cu`
+    // is the aggregate's owning unit (type units included).
+    void collectMembers(const CuContext& cu, const Die& agg,
+                        std::vector<StructMember>& out, uint64_t& endBits,
+                        int depth, TypeVisitSet& visiting) {
         const auto cit = cu.children.find(agg.offset);
         if (cit == cu.children.end()) return;
         for (uint32_t ci : cit->second) {
@@ -1390,20 +1507,19 @@ struct DwarfTypeCtx {
                     offBits = loc->second.u * 8;
                 }
                 TypeId mtype = kInvalidTypeId;
-                if (mt != md.attrs.end() && mt->second.kind == AttrKind::Ref)
-                    mtype = typeOf(static_cast<uint32_t>(mt->second.u),
-                                   depth + 1, visiting);
+                TypeTarget mtr;
+                const bool haveMt =
+                    mt != md.attrs.end() &&
+                    attrTypeTarget(cu, mt->second, mtr);
+                if (haveMt)
+                    mtype = typeOf(*mtr.cu, mtr.off, depth + 1, visiting);
                 if (!tf.valid(mtype)) {
                     // The type DAG can't express this member (function
                     // pointer, subroutine, exotic form): keep the member
                     // with a width-preserving stand-in so explicit offsets
                     // and sizeOf() stay useful.
                     const int w =
-                        mt != md.attrs.end() &&
-                                mt->second.kind == AttrKind::Ref
-                            ? typeWidthBytes(cu,
-                                             static_cast<uint32_t>(mt->second.u))
-                            : 0;
+                        haveMt ? typeWidthBytes(*mtr.cu, mtr.off) : 0;
                     mtype = w > 0 ? tf.getInt(static_cast<unsigned>(w) * 8,
                                               true)
                                   : tf.getOpaque("dw-member");
@@ -1426,18 +1542,21 @@ struct DwarfTypeCtx {
             // Base class subobject -> by-value member named after the base
             // tag at its DW_AT_data_member_location (0 when absent).
             const auto bt = md.attrs.find(kAttrType);
-            if (bt == md.attrs.end() || bt->second.kind != AttrKind::Ref)
+            TypeTarget btr;
+            if (bt == md.attrs.end() ||
+                !attrTypeTarget(cu, bt->second, btr))
                 continue;
-            const uint32_t bref = static_cast<uint32_t>(bt->second.u);
-            std::unordered_set<uint32_t> bvis;
-            const Die* bd = peelQualifiers(cu, bref, 0, bvis);
+            TypeVisitSet bvis;
+            const CuDie bd = peelQualifiers(*btr.cu, btr.off, 0, bvis);
             TypeId btype = kInvalidTypeId;
             std::string bname;
-            if (bd && isAggregateTag(bd->tag)) {
-                btype = isNamedAggregate(*bd) ? shellFor(*bd)
-                                              : typeOf(bref, depth + 1,
-                                                       visiting);
-                bname = aggregateName(cu, *bd);
+            if (bd.d && isAggregateTag(bd.d->tag)) {
+                btype = isNamedAggregate(*bd.d) ? shellFor(*bd.cu, *bd.d)
+                                                : typeOf(*bd.cu,
+                                                         bd.d->offset,
+                                                         depth + 1,
+                                                         visiting);
+                bname = aggregateName(*bd.cu, *bd.d);
             }
             if (!tf.valid(btype)) continue;
             if (bname.empty()) bname = "__base";
@@ -1500,10 +1619,11 @@ void collectCuTypedefs(DwarfInfo& info, const CuContext& cu) {
         const std::string alias = sanitizeName(raw);
         if (!typedefAliasName(alias) || info.types.typedefs.count(alias))
             continue;
-        const uint32_t t = DwarfTypeCtx::typeRefOrChild(cu, d);
-        if (t == 0xffffffffu) continue;
-        std::unordered_set<uint32_t> visiting;
-        const std::string underlying = resolveType(cu, t, 0, visiting);
+        const TypeTarget t = typeTargetOrChild(cu, d);
+        if (!t.cu) continue;
+        TypeVisitSet visiting;
+        const std::string underlying =
+            resolveType(*t.cu, t.off, 0, visiting);
         if (underlying.empty()) continue;
         info.types.typedefs.emplace(alias,
                                     DwarfTypedef{alias, underlying});
@@ -1536,8 +1656,8 @@ void collectCuEnums(DwarfInfo& info, const CuContext& cu,
         en.byteSize = byteSize;
         // Intern the enum into the lattice (also covers enums unreachable
         // from any member type) and recover the underlying spelling.
-        std::unordered_set<uint32_t> visiting;
-        const TypeId eid = ctx.enumTypeId(d, 0, visiting);
+        TypeVisitSet visiting;
+        const TypeId eid = ctx.enumTypeId(cu, d, 0, visiting);
         TypeId underlying = kInvalidTypeId;
         if (ctx.tf.valid(eid) && ctx.tf.kind(eid) == TypeKind::Enum)
             underlying = ctx.tf.type(eid).child;
@@ -1609,17 +1729,18 @@ void collectCuClasses(DwarfInfo& info, const CuContext& cu) {
                 if (cd2.tag == kTagInheritance &&
                     ci.baseClasses.size() < 256) {
                     const auto bt = cd2.attrs.find(kAttrType);
+                    TypeTarget btr;
                     if (bt != cd2.attrs.end() &&
-                        bt->second.kind == AttrKind::Ref) {
-                        std::unordered_set<uint32_t> visiting;
-                        const Die* bd = peelQualifiers(
-                            cu, static_cast<uint32_t>(bt->second.u), 0,
-                            visiting);
-                        if (bd &&
-                            (bd->tag == kTagClassType ||
-                             bd->tag == kTagStructureType ||
-                             bd->tag == kTagUnionType)) {
-                            const std::string bn = aggregateName(cu, *bd);
+                        attrTypeTarget(cu, bt->second, btr)) {
+                        TypeVisitSet visiting;
+                        const CuDie bd = peelQualifiers(
+                            *btr.cu, btr.off, 0, visiting);
+                        if (bd.d &&
+                            (bd.d->tag == kTagClassType ||
+                             bd.d->tag == kTagStructureType ||
+                             bd.d->tag == kTagUnionType)) {
+                            const std::string bn =
+                                aggregateName(*bd.cu, *bd.d);
                             if (!bn.empty()) {
                                 ci.baseClasses.push_back(bn);
                                 // Base-subobject offset; -1 marks
@@ -1668,11 +1789,11 @@ void collectCuClasses(DwarfInfo& info, const CuContext& cu) {
 // parseDwarfSections while `cu` is alive; aggregates referenced but defined
 // in a later CU still resolve through the shared byName map.
 void buildCuTypes(DwarfInfo& info, const CuContext& cu) {
-    DwarfTypeCtx ctx{cu, info.types.tf, info.types.byName, {},
+    DwarfTypeCtx ctx{info.types.tf, info.types.byName, {},
                      cu.addrSize * 8};
     // Pass 1: forward shells for every named aggregate DIE.
     for (const auto& d : cu.dies)
-        if (ctx.isNamedAggregate(d)) ctx.shellFor(d);
+        if (ctx.isNamedAggregate(d)) ctx.shellFor(cu, d);
     // Enum recovery is independent of aggregates — run it even when the
     // CU carries no named struct/union/class DIEs.
     collectCuEnums(info, cu, ctx);
@@ -1697,13 +1818,13 @@ void buildCuTypes(DwarfInfo& info, const CuContext& cu) {
             }
         }
         if (!hasSize && !hasMembers) continue;
-        const auto dit = ctx.die2id.find(d.offset);
+        const auto dit = ctx.die2id.find(&d);
         if (dit == ctx.die2id.end()) continue;
         const TypeId id = dit->second;
         std::vector<StructMember> mem;
         uint64_t endBits = 0;
-        std::unordered_set<uint32_t> visiting;
-        ctx.collectMembers(d, mem, endBits, 0, visiting);
+        TypeVisitSet visiting;
+        ctx.collectMembers(cu, d, mem, endBits, 0, visiting);
         // Honor DW_AT_byte_size: a trailing `_pad` bitfield member covers
         // alignment/tail padding the member list doesn't reach, so
         // sizeOf() reports the declared size.
@@ -1727,7 +1848,7 @@ void buildCuTypes(DwarfInfo& info, const CuContext& cu) {
             // identical complete type already exists.
             const std::string nm = aggregateName(cu, d);
             if (!nm.empty()) ctx.byName[nm] = done;
-            ctx.die2id[d.offset] = done;
+            ctx.die2id[&d] = done;
         }
         // kInvalidTypeId (e.g. a crafted by-value containment cycle): the
         // shell stays forward-declared — a usable, if incomplete, type.
@@ -3497,6 +3618,123 @@ DwarfPackageIndex parsePackageIndex(std::span<const uint8_t> sec,
     return out;
 }
 
+// ---- type-unit pool (DW_FORM_ref_sig8 resolution) ---------------------------
+//
+// Pre-pass over one unit stream that walks ONLY type units into `pool`.
+// It runs before any compile-unit harvest so ref_sig8 attributes resolve
+// regardless of unit order: a CU may precede its type unit in the same
+// stream, live in .debug_types (parsed after .debug_info), or sit in a
+// .dwo stream parsed after the primary one. Non-type units are skipped
+// by unit_length without a DIE walk; the main pass re-parses every unit
+// (type units included) for the regular harvest, so this pass only
+// fills the pool — it never touches DwarfInfo products. Header handling
+// mirrors runUnits' exactly: same unit_type selection, same truncated-
+// trailer and wrong-root-tag rejection.
+void harvestTypeUnits(TypeUnitPool& pool,
+                      std::span<const uint8_t> infoSec,
+                      std::span<const uint8_t> abbrevSec,
+                      std::span<const uint8_t> strSec,
+                      std::span<const uint8_t> strOffsetsSec,
+                      uint64_t infoBias, bool typeSection,
+                      const std::unordered_map<std::string, DwarfTypedef>*
+                          typedefs) {
+    if (infoSec.empty() || abbrevSec.empty()) return;
+    Reader r{infoSec};
+    while (r.ok && r.pos + 4 <= r.d.size()) {
+        const size_t unitStart = r.pos;
+        const uint32_t unitLength = r.u32();
+        if (!r.ok || unitLength == 0 || unitLength == 0xffffffffu) break;
+        const size_t unitEnd = r.pos + unitLength;
+        if (unitEnd > r.d.size()) break;
+        r.limit = unitEnd;
+        const uint16_t version = r.u16();
+        if (!r.ok || version < 2 || version > 5) {
+            r.pos = unitEnd;
+            r.limit = r.d.size();
+            continue;
+        }
+        uint8_t unitType = 0;
+        uint32_t abbrevOff = 0;
+        uint8_t addrSize = 4;
+        if (version >= 5) {
+            unitType = r.u8();
+            addrSize = r.u8();
+            abbrevOff = r.u32();
+        } else {
+            abbrevOff = r.u32();
+            addrSize = r.u8();
+        }
+        if (!r.ok || unitEnd <= r.pos || addrSize < 1 || addrSize > 8) {
+            r.pos = unitEnd;
+            r.limit = r.d.size();
+            r.ok = true;
+            continue;
+        }
+        const bool isTypeUnit =
+            version >= 5 ? (unitType == 2 || unitType == 6) : typeSection;
+        if (!isTypeUnit) {
+            r.pos = unitEnd;
+            r.limit = r.d.size();
+            r.ok = true;
+            continue;
+        }
+        // Type-unit header trailer: 8-byte signature + type_offset
+        // (offset_size bytes; dwarf64 is rejected above, so 4).
+        const uint64_t sig = r.u64();
+        const uint64_t typeDieOffset = r.u32();
+        if (!r.ok) {
+            r.pos = unitEnd;
+            r.limit = r.d.size();
+            r.ok = true;
+            continue;
+        }
+        CuContext cu;
+        cu.debugStr = strSec;
+        cu.strOffsets = strOffsetsSec;
+        cu.addrSize = addrSize;
+        cu.offsetSize = 4;
+        cu.version = version;
+        cu.infoOffset = static_cast<uint64_t>(unitStart) + infoBias;
+        cu.streamId = infoBias / kDwoInfoBias;
+        cu.typedefs = typedefs;
+        cu.isTypeUnit = true;
+        cu.typeSignature = sig;
+        cu.typeDieOffset = typeDieOffset;
+        cu.typePool = &pool;
+        AbbrevTable abbrevs;
+        if (!parseAbbrevTable(abbrevSec, abbrevOff, abbrevs)) {
+            r.pos = unitEnd;
+            r.limit = r.d.size();
+            r.ok = true;
+            continue;
+        }
+        const bool walked =
+            walkDies(r, unitStart, unitEnd, abbrevs, cu, 0xffffffffu, 0);
+        r.pos = unitEnd;
+        r.limit = r.d.size();
+        r.ok = true;  // a malformed unit abandons only itself
+        if (!walked || cu.dies.empty() ||
+            cu.dies.front().tag != kTagTypeUnit)
+            continue;
+        // Same strx/addrx base recovery the main pass applies: strx*
+        // attribute values inside the unit resolve lazily through
+        // cu.strOffsetsBase once the unit DIE's DW_AT_str_offsets_base
+        // is known (addrx forms in type DIEs are left raw — they never
+        // feed type resolution).
+        {
+            const auto& cd = cu.dies.front();
+            const auto sb = cd.attrs.find(kAttrStrOffsetsBase);
+            if (sb != cd.attrs.end() && sb->second.kind == AttrKind::U64)
+                cu.strOffsetsBase = sb->second.u;
+        }
+        // First signature wins on collision (see TypeUnitPool docs).
+        if (pool.bySignature.count(sig) != 0) continue;
+        const size_t idx = pool.units.size();
+        pool.bySignature.emplace(sig, idx);
+        pool.units.push_back(std::make_unique<CuContext>(std::move(cu)));
+    }
+}
+
 }  // namespace
 
 const DwarfPkgUnit* DwarfPackageIndex::find(uint64_t signature) const {
@@ -3581,6 +3819,29 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
     addStream(dwo);
     for (const auto& s : extraDwos) addStream(s);
     if (!havePrimary && streams.empty()) return info;
+
+    // Cross-unit type resolution: harvest every type unit's DIE table
+    // into a pool BEFORE any compile-unit signature/local resolution
+    // runs, so DW_FORM_ref_sig8 attributes resolve no matter where the
+    // referenced unit sits — later in the same stream, in .debug_types
+    // (a separate stream parsed after .debug_info), or in a .dwo stream.
+    // The main pass below re-walks every unit for the regular harvest;
+    // this pre-pass only fills the pool.
+    TypeUnitPool tuPool;
+    if (havePrimary) {
+        harvestTypeUnits(tuPool, infoSec, abbrevSec, strSec,
+                         strOffsetsSec, 0, false, &info.types.typedefs);
+        harvestTypeUnits(tuPool, typesSec, abbrevSec, strSec,
+                         strOffsetsSec, 0, true, &info.types.typedefs);
+    }
+    for (const auto& st : streams) {
+        harvestTypeUnits(tuPool, st.sec.info, st.sec.abbrev, st.sec.str,
+                         st.sec.strOffsets, st.bias, false,
+                         &info.types.typedefs);
+        harvestTypeUnits(tuPool, st.sec.types, st.sec.abbrev, st.sec.str,
+                         st.sec.strOffsets, st.bias, true,
+                         &info.types.typedefs);
+    }
 
     // Parses one .debug_info-style unit stream into `info`. The eleven
     // section spans mirror the primary arguments; `infoBias` is added to
@@ -3690,6 +3951,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
         // quotient is the stream's namespace id for loc/rng lists.
         cu.streamId = infoBias / kDwoInfoBias;
         cu.typedefs = &info.types.typedefs;
+        cu.typePool = &tuPool;
         cu.isTypeUnit = isTypeUnit;
         cu.typeSignature = typeSignature;
         cu.typeDieOffset = typeDieOffset;
@@ -3976,16 +4238,18 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                 f.highPc = static_cast<uint32_t>(rngEnd);
             }
             const auto tt = sigDie->attrs.find(kAttrType);
-            if (tt != sigDie->attrs.end() && tt->second.kind == AttrKind::Ref) {
-                std::unordered_set<uint32_t> visiting;
-                const std::string rt = resolveType(
-                    cu, static_cast<uint32_t>(tt->second.u), 0, visiting);
-                if (!rt.empty()) { f.hasRetType = true; f.retType = rt; }
-            } else if (tt == sigDie->attrs.end()) {
-                // No DW_AT_type at all -> void. A present-but-unresolved
-                // reference (e.g. DW_FORM_ref_sig8 into a type unit, or a
-                // dangling ref) leaves both flags clear instead of
-                // mislabeling the return as void.
+            if (tt != sigDie->attrs.end()) {
+                // DW_FORM_ref_sig8 return types resolve through the
+                // type-unit pool; a present-but-unresolvable reference
+                // leaves both flags clear (no void mislabel).
+                TypeTarget rt_tgt;
+                if (attrTypeTarget(cu, tt->second, rt_tgt)) {
+                    TypeVisitSet visiting;
+                    const std::string rt = resolveType(
+                        *rt_tgt.cu, rt_tgt.off, 0, visiting);
+                    if (!rt.empty()) { f.hasRetType = true; f.retType = rt; }
+                }
+            } else {
                 f.returnsVoid = true;
             }
             // Formal parameters: direct children of the signature DIE in
@@ -4098,36 +4362,44 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                     const auto loc = vd.attrs.find(kAttrLocation);
                     const auto tp = vd.attrs.find(kAttrType);
                     if (nm == vd.attrs.end() || loc == vd.attrs.end() ||
-                        tp == vd.attrs.end() || tp->second.kind != AttrKind::Ref)
+                        tp == vd.attrs.end())
                         continue;
                     DwarfLocal base;
                     base.name = resolveStr(cu, nm->second);
                     if (base.name.empty()) continue;
-                    std::unordered_set<uint32_t> visiting;
-                    const uint32_t tref =
-                        static_cast<uint32_t>(tp->second.u);
-                    base.type = resolveType(cu, tref, 0, visiting);
-                    base.width = typeWidthBytes(cu, tref);
+                    // Local type refs may be CU-local or cross-unit
+                    // (ref_sig8); everything below runs against the
+                    // resolved target's own unit context.
+                    TypeTarget tgt;
+                    if (!attrTypeTarget(cu, tp->second, tgt)) continue;
+                    TypeVisitSet visiting;
+                    base.type = resolveType(*tgt.cu, tgt.off, 0, visiting);
+                    base.width = typeWidthBytes(*tgt.cu, tgt.off);
                     if (base.type.empty()) continue;
                     if (base.width <= 0) {
                         // By-value aggregate local: keep the member layout
                         // so `s0 - (base - off)` accesses print `v.member`.
                         visiting.clear();
-                        const Die* ad = peelQualifiers(cu, tref, 0, visiting);
-                        if (!ad || (ad->tag != kTagStructureType &&
-                                    ad->tag != kTagUnionType &&
-                                    ad->tag != kTagClassType))
+                        const CuDie ad =
+                            peelQualifiers(*tgt.cu, tgt.off, 0, visiting);
+                        if (!ad.d ||
+                            (ad.d->tag != kTagStructureType &&
+                             ad.d->tag != kTagUnionType &&
+                             ad.d->tag != kTagClassType))
                             continue;
                         // Named or anonymous aggregates both qualify;
                         // anonymous ones get a synthetic layout tag.
-                        base.structName = aggregateLayoutName(cu, *ad);
-                        collectAggregateMembers(cu, *ad, base.structMembers);
+                        base.structName =
+                            aggregateLayoutName(*ad.cu, *ad.d);
+                        collectAggregateMembers(*ad.cu, *ad.d,
+                                                base.structMembers);
                         if (base.structMembers.empty()) {
                             base.structName.clear();
                             continue;
                         }
-                        const auto bs = ad->attrs.find(kAttrByteSize);
-                        if (bs != ad->attrs.end() && bs->second.kind == AttrKind::U64)
+                        const auto bs = ad.d->attrs.find(kAttrByteSize);
+                        if (bs != ad.d->attrs.end() &&
+                            bs->second.kind == AttrKind::U64)
                             base.structSize = static_cast<int>(bs->second.u);
                         base.type = "struct " + base.structName;
                         base.width = base.structSize;
@@ -4138,13 +4410,13 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                         // resolveType already spelled the pointer type
                         // canonically (`int32_t *`), so the aggregate
                         // identity survives only on the DIE.
-                        const Die* pd = structPointee(cu, tref);
-                        if (pd) {
-                            collectAggregateMembers(cu, *pd,
+                        const CuDie pd = structPointee(*tgt.cu, tgt.off);
+                        if (pd.d) {
+                            collectAggregateMembers(*pd.cu, *pd.d,
                                                     base.pointeeMembers);
                             if (!base.pointeeMembers.empty())
                                 base.pointeeName =
-                                    aggregateLayoutName(cu, *pd);
+                                    aggregateLayoutName(*pd.cu, *pd.d);
                         }
                     }
                     std::vector<LocCand> cands;
@@ -4272,15 +4544,16 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                             s.name = resolveStr(cu, nm->second);
                     }
                     const auto tt = cd2->attrs.find(kAttrType);
-                    if (!s.hasRetType && tt != cd2->attrs.end() &&
-                        tt->second.kind == AttrKind::Ref) {
-                        std::unordered_set<uint32_t> visiting;
-                        const std::string rt = resolveType(
-                            cu, static_cast<uint32_t>(tt->second.u), 0,
-                            visiting);
-                        if (!rt.empty()) {
-                            s.hasRetType = true;
-                            s.retType = rt;
+                    if (!s.hasRetType && tt != cd2->attrs.end()) {
+                        TypeTarget rt_tgt;
+                        if (attrTypeTarget(cu, tt->second, rt_tgt)) {
+                            TypeVisitSet visiting;
+                            const std::string rt = resolveType(
+                                *rt_tgt.cu, rt_tgt.off, 0, visiting);
+                            if (!rt.empty()) {
+                                s.hasRetType = true;
+                                s.retType = rt;
+                            }
                         }
                     }
                     if (s.declFile.empty()) {

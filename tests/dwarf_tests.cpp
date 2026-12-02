@@ -5392,6 +5392,13 @@ std::vector<uint8_t> makeTuAbbrev() {
     pair(b, 0x0b, 0x0b);                               // byte_size data1
     pair(b, 0x3e, 0x0b);                               // encoding data1
     pair(b, 0, 0);
+    b.uleb(8); b.uleb(0x0f); b.u8(0);                  // pointer_type
+    pair(b, 0x49, 0x20);                               // type ref_sig8
+    pair(b, 0, 0);
+    b.uleb(9); b.uleb(0x05); b.u8(0);                  // formal_parameter
+    pair(b, 0x03, 0x0e);
+    pair(b, 0x49, 0x20);                               // type ref_sig8
+    pair(b, 0, 0);
     b.uleb(0);
     return b.b;
 }
@@ -5458,6 +5465,48 @@ void emitPointCu(Buf& b, const TuPool& s) {
     b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
 }
 
+// Emits a DWARF5 CU whose use(p) subprogram at [0x2000,+0x20) returns
+// `retSig` and takes `p` typed through a CU-local pointer DIE whose own
+// DW_AT_type is DW_FORM_ref_sig8 `pointeeSig` — exercising the
+// CU-pointer -> signature -> TU-struct hop for parameter member layouts.
+void emitPointPtrCu(Buf& b, const TuPool& s, uint64_t retSig,
+                    uint64_t pointeeSig) {
+    const size_t unitStart = b.tell();
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(5); b.u8(1); b.u8(4); b.u32(0);
+    b.uleb(1); b.u32(s.cuC);                     // CU DIE
+    b.u32(0x1000); b.u32(0x40);                  // low_pc, high_pc off
+    const size_t ptrPos = b.tell();
+    b.uleb(8); b.u64(pointeeSig);                // ptr DIE: -> ref_sig8
+    const uint32_t ptrRef =
+        static_cast<uint32_t>(ptrPos - unitStart);
+    b.uleb(5);                                   // subprogram children
+    b.u32(0x2000); b.u32(0x20);                  // low_pc, high_pc off
+    b.u64(retSig);                               // return type ref_sig8
+    b.uleb(6); b.u32(s.p); b.u32(ptrRef);        // param p : ref4 -> ptr
+    b.u8(0);                                     // end subprogram
+    b.u8(0);                                     // end CU
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+}
+
+// Emits a CU whose subprogram return type AND sole parameter are both
+// DW_FORM_ref_sig8 values that match no parsed type unit — the honest
+// degradation case (no ret type, paramsComplete=false).
+void emitDanglingCu(Buf& b, const TuPool& s) {
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(5); b.u8(1); b.u8(4); b.u32(0);
+    b.uleb(1); b.u32(s.cuC);
+    b.u32(0x1000); b.u32(0x40);
+    b.uleb(5);
+    b.u32(0x2000); b.u32(0x20);
+    b.u64(0xDEADBEEFCAFEBABEull);                // unknown return sig
+    b.uleb(9); b.u32(s.p);
+    b.u64(0x1234567890ABCDEFull);                // unknown param sig
+    b.u8(0);
+    b.u8(0);
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+}
+
 void checkPointTypeUnit(const dc::DwarfInfo& di, uint64_t tuInfoOff,
                         uint64_t tuTypeOffset) {
     using namespace dc;
@@ -5508,13 +5557,16 @@ void testTypeUnits() {
             (void)off;
             CHECK(nm == "cu.c");  // TU name goes to typeUnits, not cuNames
         }
-        // The CU still harvests; its ref_sig8 return type stays
-        // unresolved but no longer mislabels the function as void.
+        // The CU still harvests; its ref_sig8 return type now resolves
+        // through the type-unit pool. The canonical vocabulary has no
+        // struct spelling, so the aggregate degrades to int32_t — the
+        // same spelling a CU-local struct return produces.
         CHECK(di.funcs.size() == 1);
         const auto it = di.funcs.find(0x2000);
         CHECK(it != di.funcs.end());
         if (it != di.funcs.end()) {
-            CHECK(!it->second.hasRetType);
+            CHECK(it->second.hasRetType);
+            CHECK(it->second.retType == "int32_t");
             CHECK(!it->second.returnsVoid);
             CHECK(it->second.paramsComplete);
             CHECK(it->second.params.size() == 1);
@@ -5536,6 +5588,9 @@ void testTypeUnits() {
         checkPointTypeUnit(di, tuOff, 29);
         CHECK(di.cuStreamIds.count(cuOff) == 1);
         CHECK(di.funcs.count(0x2000) == 1);
+        // CU-before-TU ordering resolves identically.
+        const auto it = di.funcs.find(0x2000);
+        if (it != di.funcs.end()) CHECK(it->second.hasRetType);
     }
     // DW_UT_split_type (6) parses identically.
     {
@@ -5576,6 +5631,9 @@ void testTypeUnits() {
         CHECK(di.funcs.count(0x2000) == 1);
         checkPointTypeUnit(di, 0, 28);
         CHECK(di.cuStreamIds.count(cuOff) == 1);
+        // .debug_types TUs resolve ref_sig8 the same as DW_UT_type ones.
+        const auto it = di.funcs.find(0x2000);
+        if (it != di.funcs.end()) CHECK(it->second.hasRetType);
     }
     // Malformed: a type unit with no DIEs (unit_length ends right after
     // the type_offset trailer) is skipped without disturbing the
@@ -5613,6 +5671,87 @@ void testTypeUnits() {
     }
 }
 
+// Cross-unit DW_FORM_ref_sig8 resolution: a CU parameter whose type is a
+// CU-local pointer DIE referencing the type unit's struct by signature
+// must recover the pointee's member layout, and a dangling signature
+// must degrade honestly.
+void testRefSigResolution() {
+    using namespace dc;
+    const TuPool pool;
+    const auto abbrev = makeTuAbbrev();
+    // TU first, then a CU taking `Point *p` (pointer DIE -> ref_sig8)
+    // and returning <ref_sig8 Point>: param spelling, pointee members,
+    // and return type must all resolve.
+    {
+        Buf info;
+        emitPointTypeUnit(info, pool, 5);
+        emitPointPtrCu(info, pool, kTuSignature, kTuSignature);
+        const DwarfInfo di = parseDwarfSections(info.b, abbrev, pool.b,
+                                                {});
+        CHECK(di.funcs.size() == 1);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it == di.funcs.end()) return;
+        const DwarfFunc& f = it->second;
+        CHECK(f.hasRetType);
+        CHECK(f.retType == "int32_t");
+        CHECK(!f.returnsVoid);
+        CHECK(f.paramsComplete);
+        CHECK(f.params.size() == 1);
+        if (f.params.empty()) return;
+        const DwarfParam& p = f.params[0];
+        CHECK(p.name == "p");
+        CHECK(p.type == "int32_t *");
+        CHECK(p.structName == "Point");
+        CHECK(p.structMembers.size() == 2);
+        if (p.structMembers.size() == 2) {
+            CHECK(p.structMembers[0].name == "x");
+            CHECK(p.structMembers[0].offset == 0);
+            CHECK(p.structMembers[0].type == "int32_t");
+            CHECK(p.structMembers[1].name == "y");
+            CHECK(p.structMembers[1].offset == 4);
+        }
+    }
+    // Same, but the type unit lives in DWARF4 .debug_types while the CU
+    // is in .debug_info — the cross-section-stream case.
+    {
+        Buf info;
+        emitPointPtrCu(info, pool, kTuSignature, kTuSignature);
+        Buf types;
+        emitPointTypeUnit(types, pool, 4);
+        const DwarfInfo di = parseDwarfSections(
+            info.b, abbrev, pool.b, {}, {}, {}, {}, {}, {}, {}, {},
+            {}, {}, {}, {}, {}, types.b);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it == di.funcs.end()) return;
+        CHECK(it->second.paramsComplete);
+        CHECK(it->second.params.size() == 1);
+        if (!it->second.params.empty()) {
+            CHECK(it->second.params[0].type == "int32_t *");
+            CHECK(it->second.params[0].structName == "Point");
+        }
+    }
+    // Negative: signatures matching no parsed unit stay degraded —
+    // no return type, paramsComplete=false, nothing guessed.
+    {
+        Buf info;
+        emitPointTypeUnit(info, pool, 5);   // TU present but unreferenced
+        emitDanglingCu(info, pool);
+        const DwarfInfo di = parseDwarfSections(info.b, abbrev, pool.b,
+                                                {});
+        CHECK(di.funcs.size() == 1);
+        const auto it = di.funcs.find(0x2000);
+        CHECK(it != di.funcs.end());
+        if (it == di.funcs.end()) return;
+        const DwarfFunc& f = it->second;
+        CHECK(!f.hasRetType);
+        CHECK(!f.returnsVoid);
+        CHECK(!f.paramsComplete);
+        CHECK(f.params.empty());
+    }
+}
+
 int main() {
     testBitfields();
     testPreDwarf5();
@@ -5628,6 +5767,7 @@ int main() {
     testClassAndSpec();
     testSplitDwarf();
     testTypeUnits();
+    testRefSigResolution();
     testLineApi();
     testDwarfTypes();
     testDebugNames();

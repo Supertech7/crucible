@@ -587,11 +587,14 @@ struct DwarfDwoFileSet {
 // Type-unit DIEs feed the same harvest products compile units do —
 // DwarfInfo::classes, types.byName/types.enums/types.typedefs — but
 // produce no functions, inline sites, or line rows. Cross-unit
-// resolution is NOT performed: a DW_FORM_ref_sig8 attribute keeps its
-// signature in the DIE table internally but type resolution treats it
-// as unresolvable (same degradation as before type units were parsed).
-// The signature/typeOffset pair recorded here is the hook a future
-// resolver needs.
+// resolution IS performed internally: DW_FORM_ref_sig8 attributes
+// resolve through a signature -> type-unit index built from every
+// parsed type unit (see DwarfInfo::typeUnits for the bookkeeping), so
+// parameters/return types/members typed by signature reach consumers
+// exactly like CU-local DW_AT_type references. A signature that
+// matches no parsed unit — or a type_offset that does not name a DIE —
+// degrades honestly (paramsComplete=false / no return type), never
+// guessing.
 struct DwarfTypeUnit {
     uint64_t signature = 0;
     uint64_t typeOffset = 0;
