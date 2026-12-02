@@ -689,6 +689,25 @@ struct PtraceDebuggerBackend::Impl {
     // status into deferredStops - the tid is dead but unreported, so
     // a CONT/STEP would fail ESRCH. Marks alive=false, consumes entry.
     bool leaderExitPending();
+    // True when the leader's exit status is still sitting in the
+    // kernel wait queue (waitpid has not consumed it). Peeks with
+    // WNOWAIT first — a live, stopped leader is never disturbed —
+    // then consumes the status, marks alive=false and records
+    // lastError for signal deaths. Covers the case where the
+    // leader was killed by a thread-group exit (a worker's fatal
+    // signal terminates every tid, including a ptrace-stopped
+    // leader) AFTER its last reported stop: without this, the next
+    // run()/stepN() fails GETREGS/CONT with ESRCH and reports a
+    // spurious rc -1 forever because the queued exit is never
+    // reached (every call bails before waitForStop).
+    bool consumeLeaderExit();
+    // Definitive liveness probe for the leader TID: GETREGS
+    // succeeds on a live ptrace-stopped tid and fails ESRCH once
+    // the tid is gone. Used to classify ptrace-op failures on the
+    // leader (GETREGS/CONT/SINGLESTEP ESRCH or EINVAL while the
+    // exit status is still in flight) as process exit rather than
+    // a spurious rc -1.
+    bool leaderTidDead();
 
     // Re-arms every bp parked in bpPendingRearm (the restored insn
     // has now executed). Called after each completed step.
@@ -1429,6 +1448,39 @@ bool PtraceDebuggerBackend::Impl::leaderExitPending() {
     return false;
 }
 
+bool PtraceDebuggerBackend::Impl::consumeLeaderExit() {
+    if (!alive || pid <= 0) return false;
+    // Peek without consuming: a live leader that is merely stopped
+    // (the normal state at run()/stepN() entry) must not lose a
+    // pending stop status to this check.
+    int pst = 0;
+    pid_t pr = waitpid(pid, &pst, __WALL | WNOHANG | WNOWAIT);
+    if (pr != pid || !(WIFEXITED(pst) || WIFSIGNALED(pst)))
+        return false;
+    int st = 0;
+    pid_t r = 0;
+    do {
+        r = waitpid(pid, &st, __WALL);
+    } while (r < 0 && errno == EINTR);
+    if (r != pid || !(WIFEXITED(st) || WIFSIGNALED(st)))
+        return false;  // status vanished between peek and take
+    alive = false;
+    if (WIFSIGNALED(st)) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf),
+                      "tracee killed by signal %d", WTERMSIG(st));
+        lastError = buf;
+    }
+    return true;
+}
+
+bool PtraceDebuggerBackend::Impl::leaderTidDead() {
+    if (!alive || pid <= 0) return false;
+    RegFile probe{};
+    if (readRegsInto(pid, probe)) return false;
+    return errno == ESRCH;
+}
+
 // ---- event pump ---------------------------------------------------------------
 
 StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
@@ -1735,6 +1787,19 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
             // Refresh the cached register file for classification.
             if (!getRegs()) {
                 stepRequested = false;
+                // The leader may have been killed by a thread-group
+                // exit (a worker's fatal signal takes the whole
+                // group down, including this stopped tid) between
+                // waitpid and GETREGS — surface the pending exit as
+                // ProcessExit instead of a spurious Exception. The
+                // exit status may still be in flight, so also probe
+                // liveness directly: ESRCH on the leader tid is
+                // definitive proof it is gone.
+                if (consumeLeaderExit() || leaderExitPending() ||
+                    leaderTidDead()) {
+                    haltAll();
+                    return StopKind::ProcessExit;
+                }
                 haltAll();
                 return StopKind::Exception;
             }
@@ -1855,6 +1920,11 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
         if (stepping) {
             pendingSignal = sig;
             getRegs();  // best-effort: report the post-stop pc
+            if (consumeLeaderExit() || leaderExitPending() ||
+                leaderTidDead()) {
+                haltAll();
+                return StopKind::ProcessExit;
+            }
             haltAll();
             return StopKind::Exception;
         }
@@ -2787,8 +2857,23 @@ DebugRunResult PtraceDebuggerBackend::stepN(uint64_t n) {
         res.steps = im.steps;
         return res;
     }
+    // Same thread-group-exit case as run(): a dead leader with its
+    // exit status still queued must report ProcessExit, not -1.
+    if (im.consumeLeaderExit()) {
+        res.rc = 1;
+        res.pc = pc();
+        res.steps = im.steps;
+        return res;
+    }
     if (!im.regsValid) im.getRegs();
     if (!im.regsValid) {
+        if (im.consumeLeaderExit() || im.leaderExitPending() ||
+            im.leaderTidDead()) {
+            res.rc = 1;
+            res.pc = pc();
+            res.steps = im.steps;
+            return res;
+        }
         res.rc = -1;
         return res;
     }
@@ -2811,6 +2896,20 @@ DebugRunResult PtraceDebuggerBackend::stepN(uint64_t n) {
                     res.rc = 1;
                     break;
                 }
+                // Exit status still in flight — probe liveness:
+                // ESRCH on the leader tid is definitive.
+                if (im.consumeLeaderExit() || im.leaderExitPending() ||
+                    im.leaderTidDead()) {
+                    res.rc = 1;
+                    break;
+                }
+            }
+            // Non-ESRCH failures (e.g. EINVAL on a just-killed tid):
+            // same dead-leader check before reporting an error.
+            if (im.consumeLeaderExit() || im.leaderExitPending() ||
+                im.leaderTidDead()) {
+                res.rc = 1;
+                break;
             }
             im.lastError = ptraceErr("PTRACE_SINGLESTEP");
             res.rc = -1;
@@ -2867,8 +2966,28 @@ DebugRunResult PtraceDebuggerBackend::run(uint64_t maxSteps) {
         res.steps = im.steps;
         return res;
     }
+    // Leader killed by a thread-group exit (e.g. a worker's fatal
+    // signal) after its last reported stop: its exit status sits in
+    // the kernel queue while alive is still true — surface Process
+    // Exit instead of failing the first ptrace op below with ESRCH.
+    if (im.consumeLeaderExit()) {
+        res.rc = 1;
+        res.pc = pc();
+        res.steps = im.steps;
+        return res;
+    }
     if (!im.regsValid) im.getRegs();
     if (!im.regsValid) {
+        // GETREGS failure on the leader means it died between stops;
+        // report exit whenever the death is confirmable — the exit
+        // status may still be in flight, so probe liveness too.
+        if (im.consumeLeaderExit() || im.leaderExitPending() ||
+            im.leaderTidDead()) {
+            res.rc = 1;
+            res.pc = pc();
+            res.steps = im.steps;
+            return res;
+        }
         res.rc = -1;
         return res;
     }
@@ -2910,6 +3029,17 @@ DebugRunResult PtraceDebuggerBackend::run(uint64_t maxSteps) {
                 res.steps = im.steps;
                 return res;
             }
+        }
+        // CONT failed: the exit status may not be visible to
+        // waitpid(pid) yet (still in flight), so give the kernel
+        // queue AND a direct liveness probe one more look before
+        // reporting a spurious error.
+        if (im.consumeLeaderExit() || im.leaderExitPending() ||
+            im.leaderTidDead()) {
+            res.rc = 1;
+            res.pc = pc();
+            res.steps = im.steps;
+            return res;
         }
         im.lastError = ptraceErr("PTRACE_CONT");
         res.rc = -1;
