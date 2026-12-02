@@ -57,6 +57,7 @@ void CollabSession::teardown() {
     rows_.clear();
     dismissedSeqs_.clear();
     lastFingerprint_.clear();
+    lastPeersFingerprint_.clear();
     modeDesc_.clear();
 }
 
@@ -124,6 +125,9 @@ void CollabSession::openServer(const QString& author,
         return;
     }
     client_ = std::move(client.value);
+    // Baseline ephemeral presence: peers see this session immediately
+    // (fire-and-forget; a proto-0 server simply never relays it).
+    (void)client_->sendPresenceJson("{\"view\":\"decompile\"}");
     modeDesc_ = QStringLiteral("server %1:%2%3")
                     .arg(host)
                     .arg(port)
@@ -185,6 +189,7 @@ void CollabSession::closeSession() {
     teardown();
     if (wasOpen) {
         emit conflictsChanged({}, QString());
+        emit peersChanged({});
         emit sessionClosed();
     }
 }
@@ -194,6 +199,28 @@ void CollabSession::shutdown() { closeSession(); }
 void CollabSession::refresh() { rescan(); }
 
 void CollabSession::rescan() {
+    // Ephemeral presence roster (server mode only). peers() takes the
+    // client's dedicated presence mutex — independent of the engine
+    // lock taken below, so this is safe outside clientLock.
+    QList<PeerRow> peers;
+    if (client_) {
+        for (const auto& p : client_->peers()) {
+            peers.push_back({QString::fromStdString(p.author),
+                             QString::fromStdString(p.stateJson)});
+        }
+    }
+    QString pfp;
+    for (const auto& p : peers) {
+        pfp += p.author;
+        pfp += QLatin1Char('\x1f');
+        pfp += p.stateJson;
+        pfp += QLatin1Char('\n');
+    }
+    if (pfp != lastPeersFingerprint_) {
+        lastPeersFingerprint_ = pfp;
+        emit peersChanged(peers);
+    }
+
     dc::SyncEngine* eng = engine();
     if (!eng) {
         if (!rows_.isEmpty()) {
@@ -449,6 +476,20 @@ void CollabSession::resolveConflict(quint64 loserSeq, int action) {
                           .arg(*r));
             return;
         }
+    }
+}
+
+void CollabSession::sendPresence(const QString& stateJson) {
+    if (!client_) {
+        emit sessionNote(QStringLiteral(
+            "presence requires a server session (file mode has no "
+            "peers)"));
+        return;
+    }
+    auto r = client_->sendPresenceJson(stateJson.toStdString());
+    if (!r) {
+        emit sessionNote(QStringLiteral("presence: %1")
+                             .arg(QString::fromStdString(r.error)));
     }
 }
 

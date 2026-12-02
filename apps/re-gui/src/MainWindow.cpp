@@ -25,6 +25,8 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QInputDialog>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
@@ -467,6 +469,29 @@ void MainWindow::onFunctionActivated(dc::Addr addr) {
     if (!controller_->hasImage() || addr == 0) return;
     activeAddr_ = addr;
     if (aiDock_) aiDock_->setCurrentFunction(addr);
+
+    // Ephemeral collab presence (proto >= 1): tell peers which
+    // function this analyst is viewing. Fire-and-forget — a no-op
+    // when the Collaboration dock has no server session.
+    if (collabDock_) {
+        const dc::Addr entry = controller_->functionEntryFor(addr);
+        QString fname;
+        for (const auto& f : controller_->functions()) {
+            if (f.addr == entry) {
+                fname = f.name;
+                break;
+            }
+        }
+        if (fname.isEmpty())
+            fname = QStringLiteral("0x%1").arg(entry, 0, 16);
+        QJsonObject state;
+        state[QStringLiteral("view")] = QStringLiteral("decompile");
+        state[QStringLiteral("func")] = fname;
+        state[QStringLiteral("addr")] =
+            QStringLiteral("0x%1").arg(entry, 0, 16);
+        collabDock_->setLocalPresence(QString::fromUtf8(
+            QJsonDocument(state).toJson(QJsonDocument::Compact)));
+    }
 
     // All heavyweight queries run on the controller's worker pool;
     // results land in the *Finished slots which drop stale addrs.

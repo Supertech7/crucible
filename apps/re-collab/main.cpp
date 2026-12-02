@@ -709,6 +709,21 @@ int cmdSync(const Args& a) {
         return 1;
     }
     const size_t logSize = (*client)->engine().log().size();
+
+    // Ephemeral presence (proto >= 1): best-effort roster snapshot.
+    // Presence is per-connection UI state — printed for information
+    // only, never persisted to the .reops sidecar.
+    const auto plist = (*client)->peers();
+    if (!plist.empty()) {
+        std::cout << "peers online: " << plist.size() << "\n";
+        for (const auto& p : plist) {
+            std::cout << "  " << p.author;
+            if (!p.stateJson.empty() && p.stateJson != "{}")
+                std::cout << "  " << p.stateJson;
+            std::cout << "\n";
+        }
+    }
+
     (*client)->disconnect();
 
     auto saved = (*client)->engine().saveSidecar();

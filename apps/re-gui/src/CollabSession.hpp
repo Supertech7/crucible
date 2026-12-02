@@ -90,6 +90,16 @@ public:
         KeepBoth = 2,    // comments only: resubmit under another kind
     };
 
+    // One connected peer's ephemeral presence (proto >= 1 wire
+    // protocol — see include/dc/collab_server.hpp). `stateJson` is the
+    // peer's last reported state object verbatim ("" when the peer
+    // joined but never reported state). Presence is per-connection
+    // and NEVER part of the op log / .reops sidecar.
+    struct PeerRow {
+        QString author;
+        QString stateJson;
+    };
+
     // One conflicted op (the loser) plus its live winner, flattened
     // for the table. `loserSeq` is the stable row identity — op seqs
     // are unique for the life of the log.
@@ -135,6 +145,12 @@ public slots:
     // Results arrive via resolutionFinished; the table refreshes
     // afterwards either way.
     void resolveConflict(quint64 loserSeq, int action);
+    // Broadcast an ephemeral presence update to the other connected
+    // clients (server mode only — CollabClient::sendPresenceJson).
+    // `stateJson` must be a JSON object, e.g.
+    // {"view":"decompile","func":"main","addr":"0x401000"}.
+    // Fire-and-forget; failures surface via sessionNote.
+    void sendPresence(const QString& stateJson);
 
 signals:
     // Emitted once per open attempt (ok=false carries the reason).
@@ -146,6 +162,13 @@ signals:
                           const QString& summary);
     // Emitted after every resolveConflict attempt.
     void resolutionFinished(bool ok, const QString& message);
+    // Full snapshot of connected peers' ephemeral presence (server
+    // mode only; empty in file mode / when disconnected). Emitted by
+    // the 1.5 s poll only when the roster changed.
+    void peersChanged(const QList<PeerRow>& peers);
+    // Informational one-liner for the dock's status label (presence
+    // send failures, etc.).
+    void sessionNote(const QString& text);
 
 private:
     struct RowData {
@@ -192,6 +215,9 @@ private:
     QVector<RowData> rows_;
     QSet<quint64> dismissedSeqs_;  // KeepWinner'd loser seqs
     QString lastFingerprint_;
+    // Last emitted presence roster fingerprint (rescan() emits
+    // peersChanged only on change).
+    QString lastPeersFingerprint_;
 
     class QTimer* pollTimer_ = nullptr;
 };

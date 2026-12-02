@@ -9,6 +9,8 @@
 //   * same-function rename conflict -> deterministic LWW winner on
 //     server AND both clients
 //   * disconnect/reconnect delta sync (since watermark)
+//   * ephemeral presence: peer_join/presence/peer_leave relay,
+//     roster snapshot for late joiners, op log untouched
 //   * malformed JSON / oversize line / unknown op -> error frames,
 //     never a crash
 #include "dc/collab_server.hpp"
@@ -23,6 +25,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -388,12 +391,104 @@ void testMalformedAndOversizeFrames() {
     // Server dtor stops threads; db closes with it.
 }
 
+// Finds a peer by author in a peers() snapshot (nullopt when absent).
+// Returns BY VALUE: peers() yields a temporary vector, so a pointer
+// into it would dangle.
+std::optional<CollabPresencePeer> findPeer(
+    const std::vector<CollabPresencePeer>& peers,
+    const std::string& author) {
+    for (const auto& p : peers) {
+        if (p.author == author) return p;
+    }
+    return std::nullopt;
+}
+
+void testPresenceRelay() {
+    TempDir td("presence");
+    ReprojDb dbS = openSeededDb(td.file("s.reproj"));
+    ReprojDb dbA = openSeededDb(td.file("a.reproj"));
+    ReprojDb dbB = openSeededDb(td.file("b.reproj"));
+    CollabServer server(std::move(dbS), "server");
+    auto started = server.start(0);
+    CHECK(started);
+    if (!started) return;
+
+    auto cA = connectClient("alice", *started, &dbA);
+    auto cB = connectClient("bob", *started, &dbB);
+    CHECK(cA && cB);
+    if (!cA || !cB) return;
+
+    // Late-joiner snapshot: bob's roster already contains alice's
+    // peer_join (sent right after bob's welcome).
+    CHECK(waitFor([&] {
+        return findPeer(cB->peers(), "alice").has_value();
+    }));
+    // A client never sees its OWN join/presence echoed back.
+    CHECK(!findPeer(cA->peers(), "alice").has_value());
+
+    // Alice reports cursor/function state; bob receives it verbatim.
+    CHECK(cA->sendPresenceJson(
+        "{\"func\":\"f1\",\"view\":\"decompile\",\"cursor\":\"0x1000\"}"));
+    CHECK(waitFor([&] {
+        const auto p = findPeer(cB->peers(), "alice");
+        return p.has_value() &&
+               p->stateJson.find("\"f1\"") != std::string::npos &&
+               p->stateJson.find("0x1000") != std::string::npos;
+    }));
+
+    // Presence is ephemeral: it must NOT enter the op log anywhere —
+    // not on the relaying client, not on the server engine, and not
+    // in the .reops sidecar format (ops only).
+    {
+        std::lock_guard<std::mutex> lkS(server.mutex());
+        CHECK(server.engine().log().size() == 0);
+    }
+    {
+        std::lock_guard<std::mutex> lkB(cB->mutex());
+        CHECK(cB->engine().log().size() == 0);
+    }
+
+    // Malformed presence state is rejected client-side (not a JSON
+    // object) — and the connection stays usable.
+    CHECK(!cA->sendPresenceJson("not json"));
+    CHECK(!cA->sendPresenceJson("[1,2]"));
+    CHECK(cA->ping());
+
+    // Presence before hello is rejected by the server.
+    {
+        std::string err;
+        auto conn = GdbTcpConn::connect("127.0.0.1", *started, err);
+        CHECK(conn != nullptr);
+        if (conn) {
+            const std::string frame =
+                "{\"op\":\"presence\",\"state\":{\"x\":1}}\n";
+            CHECK(conn->write(
+                reinterpret_cast<const uint8_t*>(frame.data()),
+                frame.size()));
+            const std::string line = readRawLine(*conn);
+            CHECK(line.find("expected hello first") !=
+                  std::string::npos);
+        }
+    }
+
+    // Alice disconnects -> peer_leave -> bob's roster drops her.
+    cA->disconnect();
+    CHECK(waitFor([&] {
+        return !findPeer(cB->peers(), "alice").has_value();
+    }));
+
+    cB->disconnect();
+    CHECK(dbA.close());
+    CHECK(dbB.close());
+}
+
 }  // namespace
 
 int main() {
     testHelloSubmitBroadcastPull();
     testConflictDeterministicWinner();
     testReconnectDeltaSync();
+    testPresenceRelay();
     testMalformedAndOversizeFrames();
 
     if (failures == 0) {

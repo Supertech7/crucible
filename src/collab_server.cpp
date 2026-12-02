@@ -743,8 +743,16 @@ bool parseOpsArray(const Json* arr, std::vector<Operation>& ops,
 
 struct CollabServer::Session {
     intptr_t sock = kInvalidSock;
+    // Peer identity + ephemeral presence. `author`/`presenceState`/
+    // `hasPresence` are written on this session's own thread but READ
+    // by OTHER sessions' threads while broadcasting under
+    // clientsMutex_ — every cross-thread access must hold
+    // clientsMutex_ (the session's own thread may read them
+    // lock-free since it is the only writer).
     std::string author;
-    bool helloSeen = false;
+    std::atomic<bool> helloSeen{false};
+    Json presenceState;   // last {"op":"presence"} state object
+    bool hasPresence = false;
     std::atomic<bool> dead{false};
     std::atomic<bool> sockDone{false};  // close-once guard
     std::mutex sendMu;
@@ -990,6 +998,22 @@ void CollabServer::sessionMain(Session* s) {
         }
         break;  // EOF / error / oversize: close the session
     }
+    // Ephemeral presence: a hello'd peer leaving the roster. Other
+    // clients track peers by author — tell them this one is gone.
+    // clients_ may already have been moved out by stop() (shutdown:
+    // nobody left to notify), so the broadcast is a no-op then.
+    if (s->helloSeen.load(std::memory_order_relaxed)) {
+        std::string leave = "{\"op\":\"peer_leave\",\"author\":\"";
+        appendEscaped(leave, s->author);
+        leave += "\"}";
+        std::lock_guard<std::mutex> lk(clientsMutex_);
+        for (auto& c : clients_) {
+            if (c.get() != s &&
+                !c->dead.load(std::memory_order_relaxed)) {
+                sendFrame(c.get(), leave);
+            }
+        }
+    }
     // Remove from clients_ and close the socket exactly once. The
     // Session object itself is owned by the clients_ vector; erase
     // destroys it — but `s` is `this` thread's session, so we must not
@@ -1049,14 +1073,21 @@ void CollabServer::handleLine(Session* s, const std::string& line) {
                 return;
             }
         }
+        // Optional client proto (informational only — presence is
+        // always offered by this server; old clients ignore the new
+        // frame types). Absent/invalid values are tolerated.
+        if (const Json* f = j.find("proto")) {
+            uint64_t clientProto = 0;
+            (void)jsonToU64(f, clientProto);  // recorded nowhere: v1 is additive
+        }
         std::string welcome;
         {
             std::lock_guard<std::mutex> lk(engineMutex_);
-            s->author = author;
-            s->helloSeen = true;
             welcome = "{\"op\":\"welcome\",\"author\":\"";
             appendEscaped(welcome, engine_.authorId());
-            welcome += "\",\"maxSeq\":";
+            welcome += "\",\"proto\":";
+            welcome += std::to_string(kCollabProtoVersion);
+            welcome += ",\"maxSeq\":";
             welcome += std::to_string(engine_.log().maxSeq());
             welcome += ",\"ops\":[";
             const auto delta = engine_.opsSince(since);
@@ -1067,10 +1098,55 @@ void CollabServer::handleLine(Session* s, const std::string& line) {
             welcome += "]}";
         }
         sendFrame(s, welcome);
+
+        // Ephemeral presence roster (proto >= 1). Peer identity +
+        // presence state live OUTSIDE the engine — per-connection,
+        // never persisted, never LWW-merged. author/presenceState are
+        // read by other sessions' broadcast loops under
+        // clientsMutex_, so writes happen under the same mutex.
+        {
+            std::lock_guard<std::mutex> clk(clientsMutex_);
+            s->author = author;
+            s->helloSeen.store(true, std::memory_order_relaxed);
+            std::string join = "{\"op\":\"peer_join\",\"author\":\"";
+            appendEscaped(join, author);
+            join += "\"}";
+            // Every hello'd peer joins the newcomer's roster (join
+            // frame always; presence frame only when the peer has
+            // reported state).
+            std::vector<std::pair<std::string, std::string>> roster;
+            for (auto& c : clients_) {
+                if (c.get() == s ||
+                    c->dead.load(std::memory_order_relaxed) ||
+                    !c->helloSeen.load(std::memory_order_relaxed)) {
+                    continue;
+                }
+                sendFrame(c.get(), join);
+                roster.emplace_back(
+                    c->author,
+                    c->hasPresence ? jsonDump(c->presenceState)
+                                  : std::string());
+            }
+            for (const auto& [peerAuthor, state] : roster) {
+                std::string f = "{\"op\":\"peer_join\",\"author\":\"";
+                appendEscaped(f, peerAuthor);
+                f += "\"}";
+                sendFrame(s, f);
+                if (!state.empty()) {
+                    std::string pf =
+                        "{\"op\":\"presence\",\"author\":\"";
+                    appendEscaped(pf, peerAuthor);
+                    pf += "\",\"state\":";
+                    pf += state;
+                    pf += "}";
+                    sendFrame(s, pf);
+                }
+            }
+        }
         return;
     }
 
-    if (!s->helloSeen) {
+    if (!s->helloSeen.load(std::memory_order_relaxed)) {
         sendFrame(s, errorFrameJson("expected hello first"));
         return;
     }
@@ -1094,6 +1170,48 @@ void CollabServer::handleLine(Session* s, const std::string& line) {
             frame = opsFrameJson("ops", engine_.opsSince(since));
         }
         sendFrame(s, frame);
+        return;
+    }
+
+    if (op == "presence") {
+        // Ephemeral per-connection state: relayed verbatim to the
+        // OTHER clients, stored on the session for late-joiner
+        // snapshots. Never touches engine_/OpLog/.reops/LWW.
+        Json state;
+        state.type = Json::Type::Obj;
+        if (const Json* st = j.find("state")) {
+            if (st->type != Json::Type::Obj) {
+                sendFrame(s, errorFrameJson(
+                    "presence: \"state\" must be a JSON object"));
+                return;
+            }
+            state = *st;
+        }
+        const std::string stateText = jsonDump(state);
+        // Cap relayed state well under the line limit: presence is
+        // high-frequency UI data, not a payload channel.
+        if (stateText.size() > 65536) {
+            sendFrame(s, errorFrameJson("presence: state too large"));
+            return;
+        }
+        std::string frame = "{\"op\":\"presence\",\"author\":\"";
+        appendEscaped(frame, s->author);
+        frame += "\",\"state\":";
+        frame += stateText;
+        frame += "}";
+        {
+            // clientsMutex_ guards presenceState/hasPresence against
+            // the roster reads in the hello branch.
+            std::lock_guard<std::mutex> clk(clientsMutex_);
+            s->presenceState = state;
+            s->hasPresence = true;
+            for (auto& c : clients_) {
+                if (c.get() != s &&
+                    !c->dead.load(std::memory_order_relaxed)) {
+                    sendFrame(c.get(), frame);
+                }
+            }
+        }
         return;
     }
 
@@ -1269,6 +1387,19 @@ void CollabClient::handleServerFrame(const std::string& line) {
         cv_.notify_all();
         return;
     }
+    if (op == "peer_join" || op == "peer_leave" || op == "presence") {
+        std::string author, stateText;
+        jsonToStr(j.find("author"), author);
+        if (op == "presence") {
+            const Json* st = j.find("state");
+            if (st && st->type == Json::Type::Obj)
+                stateText = jsonDump(*st);
+            else
+                stateText = "{}";
+        }
+        notePresenceFrame(op, author, stateText);
+        return;
+    }
     // "welcome" post-handshake and unknown frames: ignore. A wholly
     // malformed frame is noted for lastError() but does not kill the
     // connection (the server is expected to be well-formed; tolerate
@@ -1320,6 +1451,8 @@ Result<std::unique_ptr<CollabClient>> CollabClient::connect(
     appendEscaped(hello, authorId);
     hello += "\",\"since\":";
     hello += std::to_string(since);
+    hello += ",\"proto\":";
+    hello += std::to_string(kCollabProtoVersion);
     hello += "}";
     if (!writeLineRaw(client->sock_, hello)) {
         closeSock(client->sock_);
@@ -1365,7 +1498,30 @@ Result<std::unique_ptr<CollabClient>> CollabClient::connect(
                 auto rep = client->engine_.merge(ops);
                 (void)rep;
             }
+            // Advertised protocol version: presence frames are only
+            // sent when the server reports proto >= 1. Absent "proto"
+            // = legacy (0) server.
+            uint64_t proto = 0;
+            if (const Json* pf = j.find("proto"))
+                (void)jsonToU64(pf, proto);
+            client->serverProto_.store(proto,
+                                       std::memory_order_relaxed);
             welcomed = true;
+        } else if (op == "peer_join" || op == "peer_leave" ||
+                   op == "presence") {
+            // Presence frames can overtake the welcome on the wire
+            // (the server sends the roster snapshot right after it);
+            // apply them now instead of dropping them in the
+            // handshake loop.
+            std::string author, stateText;
+            jsonToStr(j.find("author"), author);
+            if (op == "presence") {
+                const Json* stateJ = j.find("state");
+                stateText = (stateJ && stateJ->type == Json::Type::Obj)
+                                ? jsonDump(*stateJ)
+                                : std::string("{}");
+            }
+            client->notePresenceFrame(op, author, stateText);
         } else if (op == "error") {
             std::string msg;
             jsonToStr(j.find("error"), msg);
@@ -1465,6 +1621,56 @@ Result<void> CollabClient::ping() {
     return request("{\"op\":\"ping\"}", [&] { return pongPending_; });
 }
 
+void CollabClient::notePresenceFrame(const std::string& op,
+                                     const std::string& author,
+                                     const std::string& stateJson) {
+    if (author.empty()) return;  // malformed: ignore silently
+    std::lock_guard<std::mutex> lk(presenceMu_);
+    if (op == "peer_leave") {
+        presencePeers_.erase(author);
+    } else if (op == "peer_join") {
+        // (Re)join resets any stale state — fresh presence frames
+        // follow when the peer reports them.
+        presencePeers_[author] = "";
+    } else {  // "presence"
+        presencePeers_[author] = stateJson;
+    }
+}
+
+std::vector<CollabPresencePeer> CollabClient::peers() const {
+    std::vector<CollabPresencePeer> out;
+    std::lock_guard<std::mutex> lk(presenceMu_);
+    out.reserve(presencePeers_.size());
+    for (const auto& [author, state] : presencePeers_) {
+        out.push_back({author, state});
+    }
+    return out;  // std::map order: sorted by author
+}
+
+Result<void> CollabClient::sendPresenceJson(const std::string& stateJson) {
+    if (!connected_.load(std::memory_order_relaxed)) {
+        return Result<void>::failure("not connected");
+    }
+    if (serverProto_.load(std::memory_order_relaxed) <
+        kCollabProtoVersion) {
+        return Result<void>::failure(
+            "server does not support presence (proto < " +
+            std::to_string(kCollabProtoVersion) + ")");
+    }
+    Json state;
+    if (!JsonParser::parse(stateJson, state) ||
+        state.type != Json::Type::Obj) {
+        return Result<void>::failure(
+            "presence state must be a JSON object");
+    }
+    const std::string norm = jsonDump(state);
+    if (norm.size() > 65536) {
+        return Result<void>::failure("presence state too large");
+    }
+    // Fire-and-forget: the protocol defines no presence ack.
+    return sendJson("{\"op\":\"presence\",\"state\":" + norm + "}");
+}
+
 std::string CollabClient::lastError() const {
     std::lock_guard<std::mutex> lk(cvMu_);
     return lastError_;
@@ -1473,6 +1679,11 @@ std::string CollabClient::lastError() const {
 void CollabClient::disconnect() {
     stop_.store(true, std::memory_order_relaxed);
     connected_.store(false, std::memory_order_relaxed);
+    serverProto_.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(presenceMu_);
+        presencePeers_.clear();
+    }
     intptr_t s = kInvalidSock;
     {
         std::lock_guard<std::mutex> lk(sendMu_);

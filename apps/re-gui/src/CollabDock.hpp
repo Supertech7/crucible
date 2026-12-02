@@ -30,6 +30,7 @@ class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
+class QListWidget;
 class QPushButton;
 class QTableWidget;
 class QThread;
@@ -46,6 +47,15 @@ public:
 
     // Row count of the conflict table (for --selftest-gui hooks).
     int conflictRowCount() const;
+    // Row count of the peers list (for --selftest-gui hooks).
+    int peerRowCount() const;
+
+    // Broadcast an ephemeral presence update (current function/view)
+    // to the other clients of the active server session. `stateJson`
+    // must be a JSON object; ignored (with a status note) in file
+    // mode or when disconnected. Safe to call from any thread —
+    // queued onto the session thread.
+    void setLocalPresence(const QString& stateJson);
 
 signals:
     // Double-click/Enter on a conflict row: navigate to `addr`.
@@ -62,6 +72,8 @@ private slots:
     void onSessionClosed();
     void onConflictsChanged(const QList<CollabSession::ConflictRow>& rows,
                             const QString& summary);
+    void onPeersChanged(const QList<CollabSession::PeerRow>& peers);
+    void onSessionNote(const QString& text);
     void onResolutionFinished(bool ok, const QString& message);
 
 private:
@@ -85,6 +97,11 @@ private:
     QPushButton* connectButton_ = nullptr;
     QPushButton* disconnectButton_ = nullptr;
     QLabel* statusLabel_ = nullptr;
+
+    // Presence roster (ephemeral, proto >= 1): connected peers with
+    // their last reported state (function/view/cursor when offered).
+    QLabel* peersLabel_ = nullptr;
+    QListWidget* peersList_ = nullptr;
 
     // Conflict table + actions.
     QTableWidget* table_ = nullptr;

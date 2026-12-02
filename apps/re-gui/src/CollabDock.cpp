@@ -9,8 +9,11 @@
 #include <QGroupBox>
 #include <QHeaderView>
 #include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -95,6 +98,17 @@ CollabDock::CollabDock(QWidget* parent)
     buttonRow->addWidget(statusLabel_, 1);
     connLayout->addLayout(buttonRow);
     layout->addWidget(connBox);
+
+    // ---- presence roster (ephemeral; server mode only) ----
+    peersLabel_ = new QLabel(QStringLiteral("Peers: 0"), box);
+    layout->addWidget(peersLabel_);
+    peersList_ = new QListWidget(box);
+    peersList_->setMaximumHeight(90);
+    peersList_->setToolTip(QStringLiteral(
+        "Live peers from the collab protocol's ephemeral presence "
+        "frames (never part of the .reops op log). State shows each "
+        "peer's last reported function/view/cursor when offered."));
+    layout->addWidget(peersList_);
 
     // ---- conflict table ----
     noteLabel_ = new QLabel(box);
@@ -214,6 +228,10 @@ CollabDock::CollabDock(QWidget* parent)
             &CollabDock::onSessionClosed);
     connect(session_, &CollabSession::conflictsChanged, this,
             &CollabDock::onConflictsChanged);
+    connect(session_, &CollabSession::peersChanged, this,
+            &CollabDock::onPeersChanged);
+    connect(session_, &CollabSession::sessionNote, this,
+            &CollabDock::onSessionNote);
     connect(session_, &CollabSession::resolutionFinished, this,
             &CollabDock::onResolutionFinished);
     connect(table_, &QTableWidget::itemSelectionChanged, this,
@@ -265,6 +283,16 @@ CollabDock::~CollabDock() {
 }
 
 int CollabDock::conflictRowCount() const { return table_->rowCount(); }
+
+int CollabDock::peerRowCount() const { return peersList_->count(); }
+
+void CollabDock::setLocalPresence(const QString& stateJson) {
+    if (session_) {
+        QMetaObject::invokeMethod(session_, "sendPresence",
+                                  Qt::QueuedConnection,
+                                  Q_ARG(QString, stateJson));
+    }
+}
 
 void CollabDock::onConnectClicked() {
     const QString author = authorEdit_->text().trimmed();
@@ -371,6 +399,57 @@ void CollabDock::onConflictsChanged(
                             ? QStringLiteral("no conflicted ops")
                             : summary);
     applySelectionState();
+}
+
+void CollabDock::onPeersChanged(
+    const QList<CollabSession::PeerRow>& peers) {
+    peersList_->clear();
+    for (const auto& p : peers) {
+        QString text = p.author;
+        if (!p.stateJson.isEmpty() && p.stateJson != QStringLiteral("{}")) {
+            // Presence state is an opaque JSON object; surface the
+            // well-known keys (func/view/cursor/addr/selection) and
+            // fall back to truncated raw JSON for anything else.
+            QJsonParseError perr;
+            const QJsonDocument doc = QJsonDocument::fromJson(
+                p.stateJson.toUtf8(), &perr);
+            QStringList parts;
+            if (!perr.error && doc.isObject()) {
+                const QJsonObject obj = doc.object();
+                for (const char* key :
+                     {"func", "view", "cursor", "addr", "selection",
+                      "name"}) {
+                    const QJsonValue v =
+                        obj.value(QLatin1String(key));
+                    if (v.isString() && !v.toString().isEmpty()) {
+                        parts << QStringLiteral("%1=%2")
+                                     .arg(QLatin1String(key),
+                                          v.toString());
+                    }
+                }
+            }
+            if (!parts.isEmpty()) {
+                text += QStringLiteral(" — ") + parts.join(
+                                                QStringLiteral(", "));
+            } else {
+                QString raw = p.stateJson;
+                if (raw.size() > 120) {
+                    raw.truncate(117);
+                    raw += QStringLiteral("...");
+                }
+                text += QStringLiteral(" — ") + raw;
+            }
+        } else {
+            text += QStringLiteral(" — (no state reported)");
+        }
+        peersList_->addItem(text);
+    }
+    peersLabel_->setText(QStringLiteral("Peers: %1").arg(peers.size()));
+}
+
+void CollabDock::onSessionNote(const QString& text) {
+    statusLabel_->setText(text);
+    emit statusMessage(QStringLiteral("collab: %1").arg(text));
 }
 
 void CollabDock::onResolutionFinished(bool ok,

@@ -32,10 +32,37 @@
 //       followed by {"op":"ops",...} broadcasts to OTHER clients.
 //   {"op":"ops","ops":[<op>,...]}        ->  (merged; broadcast to others)
 //   {"op":"ping"}                         ->  {"op":"pong"}
+//   {"op":"presence","state":{...}}    ->  {"op":"presence","author":A,
+//                                              "state":{...}} to OTHER
+//                                              clients (state is an
+//                                              opaque JSON object,
+//                                              relayed verbatim)
 //   anything malformed / unknown op       ->  {"op":"error","error":"..."}
 //
 //   <op> elements are exactly the .reops JSON-lines form produced by
 //   dc::operationToJson() / consumed by dc::parseOperationJson().
+//
+// Protocol versioning: hello MAY carry "proto":N and welcome ALWAYS
+// carries "proto":kCollabProtoVersion. Peers that predate versioning
+// send no "proto" and are treated as proto 0 — they never emit or
+// expect presence frames (a proto-0 server answers {"op":"presence"}
+// with an unknown-op error, so presence-capable clients check the
+// welcome "proto" before sending).
+//
+// Ephemeral presence (proto >= 1): per-CONNECTION state, orthogonal
+// to the op log. The server relays it; it is NEVER persisted to
+// .reops, NEVER merged via LWW, and NEVER replayed — a fresh client
+// only learns presence from the live roster snapshot sent right
+// after welcome. Frames:
+//   client -> server   {"op":"presence","state":{...}}   (optional
+//                        "state" object; absent = plain join ping)
+//   server -> clients  {"op":"peer_join","author":A}     (on hello)
+//                       {"op":"peer_leave","author":A}   (on disconnect)
+//                       {"op":"presence","author":A,"state":{...}}
+// A newly-connected client receives peer_join (+ latest presence
+// state, when reported) for every already-connected peer right after
+// its welcome frame. Presence frames carry no ack — they are
+// fire-and-forget by design (stale-tolerant UI data).
 //
 // Fuzz hardening: lines are capped at kCollabMaxLineBytes (1 MiB); the
 // envelope JSON parser has a depth cap (64); op payloads go through the
@@ -67,6 +94,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -79,6 +107,15 @@ namespace dc {
 // Max bytes per protocol line (envelope included). Lines longer than
 // this are rejected with an error frame and the connection is closed.
 inline constexpr size_t kCollabMaxLineBytes = 1024 * 1024;
+
+// Wire protocol version advertised in the hello/welcome "proto"
+// fields. This is the FIRST versioned revision: pre-versioning peers
+// carry no "proto" field and are treated as version 0 (op-log frames
+// only, no presence). Version 1 adds the ephemeral presence frames
+// documented above. The field is informational — a server accepts
+// hello from any proto and simply never sends presence to clients
+// that cannot parse it (old clients ignore unknown "op" frames).
+inline constexpr uint64_t kCollabProtoVersion = 1;
 
 struct CollabServerOptions {
     // Bind address: "127.0.0.1" (default, loopback only) or "0.0.0.0"
@@ -161,6 +198,18 @@ private:
     std::mutex engineMutex_;
 };
 
+// One connected peer's last-known ephemeral presence. `stateJson` is
+// the verbatim JSON object text of the peer's most recent
+// {"op":"presence","state":{...}} frame ("" when the peer joined but
+// never reported state). Presence is per-connection and may be stale
+// by frame latency; peers() reflects the LAST frame seen, nothing
+// more. The peer set excludes THIS client (the server never echoes a
+// client's own join/presence back to it).
+struct CollabPresencePeer {
+    std::string author;
+    std::string stateJson;
+};
+
 // Outcome of a {"op":"push"} ack.
 struct CollabPushResult {
     uint64_t applied = 0;      // ops whose effect ran on the server db
@@ -211,6 +260,22 @@ public:
     Result<size_t> pull(uint64_t since = 0);
     Result<void> ping();
 
+    // ---- ephemeral presence (proto >= 1) ----
+    // Broadcasts a presence update to the other connected clients.
+    // `stateJson` must be a JSON OBJECT (e.g. {"func":"main",
+    // "view":"decompile","cursor":"0x401000"}); it is validated,
+    // normalized, and relayed verbatim — the protocol treats it as
+    // opaque. Fire-and-forget: there is no presence ack. Fails when
+    // disconnected, when `stateJson` is not a JSON object / exceeds
+    // the 64 KiB state cap, or when the server's welcome frame did
+    // not advertise proto >= kCollabProtoVersion (presence would be
+    // answered with an unknown-op error anyway).
+    Result<void> sendPresenceJson(const std::string& stateJson);
+    // Snapshot of every peer seen via peer_join / presence /
+    // peer_leave frames since connect (sorted by author). Cleared on
+    // disconnect. Cheap enough to poll from a UI timer.
+    std::vector<CollabPresencePeer> peers() const;
+
     // Closes the socket and joins the reader thread. Idempotent; also
     // called by the destructor.
     void disconnect();
@@ -237,6 +302,15 @@ private:
     Result<void> request(const std::string& line, Pred pred);
     void readerMain();
     void handleServerFrame(const std::string& line);
+    // Applies one presence payload to presencePeers_. Shared by
+    // handleServerFrame() and the connect() handshake loop, which can
+    // consume presence frames before the welcome arrives. `op` is the
+    // frame's "op" value ("peer_join"/"peer_leave"/"presence"),
+    // `author` the peer id, `stateJson` the peer's state object as
+    // normalized JSON text ("" for join/leave frames).
+    void notePresenceFrame(const std::string& op,
+                           const std::string& author,
+                           const std::string& stateJson);
 
     std::string authorId_;
     SyncEngine engine_;
@@ -253,6 +327,17 @@ private:
 
     mutable std::mutex cvMu_;  // lastError() is const
     std::condition_variable cv_;
+
+    // ---- ephemeral presence state (proto >= 1) ----
+    // Server proto advertised in the welcome frame (0 = legacy server,
+    // no presence). Written once in connect() before the reader
+    // thread starts; read by sendPresenceJson() concurrently.
+    std::atomic<uint64_t> serverProto_{0};
+    // author -> last state JSON text ("" = joined, no state yet).
+    // Guarded by presenceMu_ — independent of mu_ so peers() never
+    // blocks on engine merges (and vice versa).
+    mutable std::mutex presenceMu_;
+    std::map<std::string, std::string> presencePeers_;
     // Control-frame state consumed by request():
     bool ackPending_ = false;
     CollabPushResult lastAck_;
