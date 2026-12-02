@@ -22,6 +22,17 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+// MSG_NOSIGNAL keeps a peer's abrupt disconnect (RST/close without
+// reading our last frame) from raising SIGPIPE: without it, send() on
+// a reset socket delivers SIGPIPE BEFORE returning EPIPE, and the
+// default disposition kills the whole process — one flapping GDB stub
+// client would take down the decompiler mid-session. Same convention
+// as src/collab_server.cpp and apps/re-server/tls.cpp. Defined as 0
+// where the platform lacks it (send flags then behave as before).
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 #endif
 
 #include <cstdio>
@@ -307,7 +318,7 @@ bool GdbTcpConn::write(const uint8_t* buf, size_t n) {
     while (sent < n) {
         const ssize_t w = send(fd,
                                reinterpret_cast<const char*>(buf) + sent,
-                               n - sent, 0);
+                               n - sent, MSG_NOSIGNAL);
         if (w < 0) {
             if (errno == EINTR) continue;
             return false;

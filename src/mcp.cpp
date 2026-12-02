@@ -56,6 +56,17 @@
 #include <sys/time.h>
 #define DC_POPEN  popen
 #define DC_PCLOSE pclose
+
+// MSG_NOSIGNAL keeps a peer's abrupt disconnect (RST/close without
+// reading our last frame) from raising SIGPIPE: without it, send() on
+// a reset socket delivers SIGPIPE BEFORE returning EPIPE, and the
+// default disposition kills the whole process — one flapping re-gui
+// bridge would take down the MCP server with it. Same convention as
+// src/collab_server.cpp and apps/re-server/tls.cpp. Defined as 0
+// where the platform lacks it (send flags then behave as before).
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 #endif
 
 namespace dc {
@@ -922,7 +933,16 @@ bool RpcChild::writeAll(const char* data, size_t n) {
         data += wrote;
         n -= wrote;
 #else
+        // A dead child closes the pipe's read end, and write() on it
+        // raises SIGPIPE — unlike send() there is no MSG_NOSIGNAL flag,
+        // so block the signal around the call and let EPIPE surface as
+        // an ordinary write error instead of killing the MCP server.
+        sigset_t blocked, prev;
+        sigemptyset(&blocked);
+        sigaddset(&blocked, SIGPIPE);
+        sigprocmask(SIG_BLOCK, &blocked, &prev);
         const ssize_t w = ::write(inFd_, data, n);
+        sigprocmask(SIG_SETMASK, &prev, nullptr);
         if (w <= 0) return false;
         data += w;
         n -= static_cast<size_t>(w);
@@ -2492,7 +2512,7 @@ bool guiConnect(GuiSession& g, const std::string& host, uint16_t port,
 
 bool guiSockSendAll(GuiSession& g, const char* data, size_t n) {
     while (n > 0) {
-        const ssize_t w = send(g.sock, data, n, 0);
+        const ssize_t w = send(g.sock, data, n, MSG_NOSIGNAL);
         if (w < 0) {
             if (errno == EINTR) continue;
             return false;
