@@ -2256,6 +2256,10 @@ set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES TIMEOUT 600)
 set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES
     ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
 if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+    # WSL-verified: Debug needs ~700s for the 1200-mutant corpus run —
+    # the flat 600s ceiling times out even solo. 1200s matches the
+    # ~2x headroom dc_fuzz_smoke_corpus_deep gets in non-Release.
+    set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES TIMEOUT 1200)
     set_tests_properties(dc_fuzz_smoke_corpus PROPERTIES
         ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=120000")
 endif()
