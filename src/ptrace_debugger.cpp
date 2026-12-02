@@ -46,8 +46,22 @@
 //     mid-resume honestly report contextOk=false. fork/vfork CHILDREN have a different mm:
 //     they are tracked and listed; readMemTid() can READ their
 //     address space (per-tid process_vm_readv//proc/<tid>/mem),
-//     but registers, breakpoints, watchpoints and writeMem still
-//     target the leader only (writes to other tracees unsupported).
+//     but registers, breakpoints and writeMem still target the
+//     leader only (writes to other tracees unsupported). DR
+//     watchpoints are the exception: DR0-DR3/DR7 are PER-THREAD,
+//     so the same watch set is programmed into EVERY traced tid's
+//     user debug area (PTRACE_POKEUSER u_debugreg[] works on any
+//     ptrace-stopped tid). Hits are classified per-tid in
+//     waitForStop: a leader hit surfaces as WatchHit (rc -5)
+//     immediately; a non-leader hit is recorded in watchHits()
+//     (WatchHit.pc = the hitting tid's pc) and reported as rc -5 at
+//     the NEXT leader reportable stop — a worker's trap cannot stop
+//     the session because the leader was never ptrace-stopped by
+//     it. Watch addresses are raw VAs: for
+//     fork/vfork children (a different mm) the same VA can alias
+//     an unrelated mapping, so a child hit is address-true but
+//     mm-ambiguous — documented, and clone threads (shared mm)
+//     are the precise case.
 //     PTRACE_EVENT_EXEC is handled per thread group: the leader's
 //     exec reloads leaderImg (symbols()/entry()), a fork/vfork
 //     child's exec reloads ITS procImages[tgid] entry — exposed via
@@ -60,7 +74,8 @@
 //   * single-step = PTRACE_SINGLESTEP; stepOver = call detect +
 //     return-address trap + free-run; stepOut = [rsp]/x30 heuristic;
 //     watchpoints = DR0-DR3/DR7/DR6 via PTRACE_POKEUSER on x86-64
-//     only; rewind honestly unsupported.
+//     only, armed on every traced tid (per-thread debug registers);
+//     rewind honestly unsupported.
 //
 // This file is __linux__-guarded (and x86_64/aarch64-host-guarded):
 // on other platforms open() fails with a clean error and every
@@ -542,6 +557,13 @@ struct PtraceDebuggerBackend::Impl {
     // True while a PTRACE_SINGLESTEP we issued is in flight — lets
     // waitForStop tell a completed step from a foreign SIGTRAP.
     bool stepRequested = false;
+    // Set when a NON-LEADER tid's DR watchpoint fired: the hit is
+    // already recorded in `hits` (with the hitting tid's pc), but
+    // a worker's trap cannot stop the session — the leader was
+    // never ptrace-stopped by it and keeps running. The next
+    // leader reportable stop returns WatchHit (rc -5) instead of
+    // its natural kind, so the hit surfaces exactly once.
+    bool watchReportPending = false;
 
     // Software-breakpoint state (same model as the Win32 backend):
     // bpOrig = known bps' original bytes (1 used on x86-64, up to 4
@@ -569,10 +591,14 @@ struct PtraceDebuggerBackend::Impl {
     };
     std::vector<Watchpoint> watchpoints;
     std::deque<WatchHit> hits;
-    // Whether the traced thread's DRs currently carry `watchpoints`.
-    // The kernel discards debug registers across execve, so exec
-    // events reset this and the next stop re-arms.
-    bool drsApplied = false;
+    // Tids whose DRs currently carry `watchpoints` (per-thread
+    // debug registers — the same set is programmed into every
+    // traced tid). The kernel discards debug registers across
+    // execve, so exec events erase the exec'ing tid here and it is
+    // re-armed at its next stop (ensureDrsArmed). Tids that were
+    // running when addWatchpoint ran fail POKEUSER (ESRCH) and are
+    // armed lazily the same way.
+    std::unordered_set<pid_t> drsArmed;
 
     // Lazily-enumerated committed regions (refreshed on each stop).
     bool regionsValid = false;
@@ -618,12 +644,17 @@ struct PtraceDebuggerBackend::Impl {
     void curSetPc(Addr pc);
 
     // Debug-register watchpoint plumbing (x86-64 only): program or
-    // clear DR0-DR3 + DR7 on the traced thread; read+clear DR6 hit
-    // bits and record WatchHits.
-    bool applyDrs();
-    uint32_t peekDr6() const;
-    void clearDr6();
-    void noteWatchHits();
+    // clear DR0-DR3 + DR7 on ONE traced tid; read+clear that tid's
+    // DR6 hit bits and record WatchHits attributed to it. DRs are
+    // per-thread, so every traced tid is armed independently —
+    // applyDrsAll() covers the known set, ensureDrsArmed() lazily
+    // arms tids discovered later or missed while running.
+    bool applyDrsFor(pid_t t);
+    bool applyDrsAll();        // every tid in `tids`; leader result
+    void ensureDrsArmed(pid_t t);
+    uint32_t peekDr6(pid_t t) const;
+    void clearDr6(pid_t t);
+    void noteWatchHits(pid_t t, Addr pc, uint32_t dr6);
 
     // The pending-stop event pump: blocks in waitpid until a
     // "reportable" stop (completed step, our breakpoint, watchpoint
@@ -1000,17 +1031,21 @@ constexpr int kDr6Idx = 6;
 constexpr int kDr7Idx = 7;
 #endif
 
-// Programs the current `watchpoints` set into the traced thread's
-// debug registers, or clears them all when the set is empty. Single
-// traced thread -> one application covers the whole session; the
-// kernel drops DRs on execve so callers re-apply after exec events
-// (drsApplied tracks that).
-bool PtraceDebuggerBackend::Impl::applyDrs() {
+// Programs the current `watchpoints` set into ONE traced thread's
+// debug registers, or clears them all when the set is empty.
+// DR0-DR7 are per-thread state: PTRACE_POKEUSER u_debugreg[] on any
+// ptrace-stopped tid arms THAT tid independently, so multi-tid
+// sessions get the same watch set everywhere. The kernel drops DRs
+// on execve — callers erase the tid from drsArmed on exec events
+// and ensureDrsArmed() re-arms at the tid's next stop. `t` must be
+// ptrace-stopped or the pokes fail ESRCH (callers treat that as
+// "arm later", not fatal).
+bool PtraceDebuggerBackend::Impl::applyDrsFor(pid_t t) {
 #ifdef DC_PTRACE_X64
     if (watchpoints.empty()) {
         // Clear all slots: zero DR0-3 and the watch fields of DR7.
         for (int i = 0; i < 4; ++i) {
-            if (ptrace(PTRACE_POKEUSER, pid,
+            if (ptrace(PTRACE_POKEUSER, t,
                        reinterpret_cast<void*>(drRegOff(i)),
                        nullptr) < 0) {
                 lastError = ptraceErr("PTRACE_POKEUSER(DR clear)");
@@ -1019,7 +1054,7 @@ bool PtraceDebuggerBackend::Impl::applyDrs() {
         }
         errno = 0;
         const long dr7 =
-            ptrace(PTRACE_PEEKUSER, pid,
+            ptrace(PTRACE_PEEKUSER, t,
                    reinterpret_cast<void*>(drRegOff(kDr7Idx)),
                    nullptr);
         if (dr7 == -1 && errno != 0) {
@@ -1028,19 +1063,19 @@ bool PtraceDebuggerBackend::Impl::applyDrs() {
         }
         // Preserve bits 8-15 (LE/GE/reserved), clear enables+fields.
         const long dr7New = dr7 & ~0xFFFF00FFL;
-        if (ptrace(PTRACE_POKEUSER, pid,
+        if (ptrace(PTRACE_POKEUSER, t,
                    reinterpret_cast<void*>(drRegOff(kDr7Idx)),
                    reinterpret_cast<void*>(dr7New)) < 0) {
             lastError = ptraceErr("PTRACE_POKEUSER(DR7 clear)");
             return false;
         }
-        drsApplied = false;
+        drsArmed.erase(t);
         return true;
     }
     // Read DR7 first (preserve non-watch bits), then program slots.
     errno = 0;
     long dr7 =
-        ptrace(PTRACE_PEEKUSER, pid,
+        ptrace(PTRACE_PEEKUSER, t,
                reinterpret_cast<void*>(drRegOff(kDr7Idx)),
                nullptr);
     if (dr7 == -1 && errno != 0) {
@@ -1052,7 +1087,7 @@ bool PtraceDebuggerBackend::Impl::applyDrs() {
         watchpoints.size() < 4 ? watchpoints.size() : 4;
     for (size_t i = 0; i < n; ++i) {
         const Watchpoint& w = watchpoints[i];
-        if (ptrace(PTRACE_POKEUSER, pid,
+        if (ptrace(PTRACE_POKEUSER, t,
                    reinterpret_cast<void*>(drRegOff(
                        static_cast<int>(i))),
                    reinterpret_cast<void*>(
@@ -1068,59 +1103,98 @@ bool PtraceDebuggerBackend::Impl::applyDrs() {
         dr7 |= static_cast<long>(drLenCode(w.size))
                << (18 + 4 * static_cast<int>(i));
     }
-    if (ptrace(PTRACE_POKEUSER, pid,
+    if (ptrace(PTRACE_POKEUSER, t,
                reinterpret_cast<void*>(drRegOff(kDr7Idx)),
                reinterpret_cast<void*>(dr7)) < 0) {
         lastError = ptraceErr("PTRACE_POKEUSER(DR7)");
         return false;
     }
-    drsApplied = true;
+    drsArmed.insert(t);
     return true;
 #else
-    (void)0;
+    (void)t;
     return false;  // aarch64: no user debug registers via ptrace
 #endif
 }
 
-uint32_t PtraceDebuggerBackend::Impl::peekDr6() const {
+// Arms (or disarms, when `watchpoints` is empty) EVERY known traced
+// tid. Returns the LEADER's result — worker failures (a tid that is
+// mid-resume and fails ESRCH, or one that died between waitpid and
+// poke) are tolerated: ensureDrsArmed() retries them at their next
+// stop, so coverage converges without failing the API call.
+bool PtraceDebuggerBackend::Impl::applyDrsAll() {
+#ifdef DC_PTRACE_X64
+    bool leaderOk = true;
+    for (pid_t t : tids) {
+        const bool ok = applyDrsFor(t);
+        if (!ok && t == pid) leaderOk = false;
+    }
+    return leaderOk;
+#else
+    return false;
+#endif
+}
+
+// Lazily arm `t` when the session has watchpoints and `t` is not
+// yet in drsArmed — called from waitForStop where `t` is guaranteed
+// ptrace-stopped (newly discovered tracees, tids that missed
+// applyDrsAll because they were running, and post-exec re-arms).
+// No-op otherwise; a failed poke simply retries at the next stop.
+void PtraceDebuggerBackend::Impl::ensureDrsArmed(pid_t t) {
+#ifdef DC_PTRACE_X64
+    if (t <= 0 || watchpoints.empty() || drsArmed.count(t) != 0)
+        return;
+    applyDrsFor(t);
+#endif
+}
+
+uint32_t PtraceDebuggerBackend::Impl::peekDr6(pid_t t) const {
 #ifdef DC_PTRACE_X64
     errno = 0;
     const long v =
-        ptrace(PTRACE_PEEKUSER, pid,
+        ptrace(PTRACE_PEEKUSER, t,
                reinterpret_cast<void*>(drRegOff(kDr6Idx)),
                nullptr);
     if (v == -1 && errno != 0) return 0;
     return static_cast<uint32_t>(v & 0xFFFFu);
 #else
+    (void)t;
     return 0;
 #endif
 }
 
-void PtraceDebuggerBackend::Impl::clearDr6() {
+void PtraceDebuggerBackend::Impl::clearDr6(pid_t t) {
 #ifdef DC_PTRACE_X64
     // DR6 B0-B3 (and BS) are write-1-to-clear: write back the read
     // value with the low flag bits set so they clear, preserving the
     // rest as read.
     errno = 0;
     const long v =
-        ptrace(PTRACE_PEEKUSER, pid,
+        ptrace(PTRACE_PEEKUSER, t,
                reinterpret_cast<void*>(drRegOff(kDr6Idx)),
                nullptr);
     if (v == -1 && errno != 0) return;
-    ptrace(PTRACE_POKEUSER, pid,
+    ptrace(PTRACE_POKEUSER, t,
            reinterpret_cast<void*>(drRegOff(kDr6Idx)),
            reinterpret_cast<void*>(v | 0x400FL));  // B0-B3 + BS
 #else
-    (void)0;
+    (void)t;
 #endif
 }
 
-// Record every set DR6.B0-B3 bit as a WatchHit, then clear the sticky
-// bits. Mirrors the Win32 backend's noteWatchHits: DR6 does not
-// record the access direction or exact address, so WatchHit.addr is
-// the watch base and write reflects the armed kind.
-void PtraceDebuggerBackend::Impl::noteWatchHits() {
-    const unsigned bits = peekDr6() & 0xFULL;
+// Record every set DR6.B0-B3 bit on tid `t` as a WatchHit, then
+// clear the sticky bits. Mirrors the Win32 backend's noteWatchHits:
+// DR6 does not record the access direction or exact address, so
+// WatchHit.addr is the watch base and write reflects the armed
+// kind. `pc` is the HITTING tid's pc (trap: pc is PAST the
+// accessing insn) — callers pass it because the leader's cached
+// register file does not describe worker tids. `dr6` is the DR6
+// value the caller ALREADY read for this stop — re-reading it here
+// can observe a different value (the bits must be consumed from
+// the same snapshot that classified the stop).
+void PtraceDebuggerBackend::Impl::noteWatchHits(pid_t t, Addr pc,
+                                                uint32_t dr6) {
+    const unsigned bits = dr6 & 0xFULL;
     if (bits == 0) return;
     for (int i = 0; i < 4; ++i) {
         if (!((bits >> i) & 1u)) continue;
@@ -1128,7 +1202,7 @@ void PtraceDebuggerBackend::Impl::noteWatchHits() {
         const Watchpoint& w = watchpoints[static_cast<size_t>(i)];
         WatchHit h{};
         h.watchAddr = w.addr;
-        h.pc = curPc();  // trap: pc is PAST the accessing insn
+        h.pc = pc;
         h.write = w.kind == WatchKind::Write;
         h.addr = w.addr;   // exact access address is not recoverable
         h.size = w.size;
@@ -1137,7 +1211,7 @@ void PtraceDebuggerBackend::Impl::noteWatchHits() {
     }
     if (hits.size() > 128) hits.erase(hits.begin(),
                                      hits.end() - 128);
-    clearDr6();
+    clearDr6(t);
 }
 
 // ---- multi-tid bookkeeping ---------------------------------------------------
@@ -1253,6 +1327,7 @@ void PtraceDebuggerBackend::Impl::dropTid(pid_t t) {
     }
     unprimed.erase(t);
     stepTids.erase(t);
+    drsArmed.erase(t);
     // A tid that dies with a breakpoint parked in tidPendingRearm
     // will never run its re-arm step — re-arm immediately instead
     // of leaving the bp silently disarmed (the restored insn is
@@ -1396,6 +1471,14 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                                   WTERMSIG(status));
                     lastError = buf;
                 }
+                if (watchReportPending) {
+                    // A worker tid's watchpoint fired and the leader
+                    // then exited before any other reportable stop:
+                    // surface the hit now (rc -5) — the process is
+                    // dead either way and the next run reports exit.
+                    watchReportPending = false;
+                    return StopKind::WatchHit;
+                }
                 return StopKind::ProcessExit;
             }
             // A worker/fork child exited — drop it and keep waiting
@@ -1404,6 +1487,12 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
             continue;
         }
         if (!WIFSTOPPED(status)) continue;
+        // Arm DR watchpoints on this tid when the session has any
+        // and they are not yet programmed (new tracee, tid that was
+        // running at addWatchpoint time, post-exec re-arm). The tid
+        // is ptrace-stopped here, so the pokes succeed; a failure
+        // just retries at the next stop.
+        ensureDrsArmed(w);
         const int sig = WSTOPSIG(status);
         const int event = status >> 16;  // ptrace event << 8 | SIGTRAP
         regionsValid = false;
@@ -1431,7 +1520,9 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                     // pid; for a same-group THREAD exec w is the
                     // surviving tid (the old leader tid is dead —
                     // register/breakpoint ops on it fail honestly).
-                    drsApplied = false;
+                    // execve dropped w's debug registers: mark it
+                    // unarmed and re-program below.
+                    drsArmed.erase(w);
                     symIndexBuilt = false;
                     // The image changed under us: the cached register
                     // file is stale (rip is the new entry/interpreter
@@ -1447,7 +1538,12 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                     // otherwise leave every symbol mis-rebased.
                     refreshExecImageFor(w, leaderImg);
                     ++leaderImageGen;
-                    if (!watchpoints.empty()) applyDrs();
+                    // Re-arm DR watchpoints on the exec'ing tid —
+                    // the kernel discarded its debug registers. For
+                    // a same-group thread exec w is the surviving
+                    // tid (arming it is strictly better than the old
+                    // leader-only poke, which targeted the dead tid).
+                    if (!watchpoints.empty()) applyDrsFor(w);
                     // Software breakpoints: execve replaced the whole
                     // address space, so nothing is patched anymore —
                     // every bpOrig byte record is stale. Re-capture the
@@ -1477,6 +1573,11 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                     // degrade to empty symbols + symbolNote inside —
                     // never fatal.
                     refreshExecImageFor(w, procImages[tg]);
+                    // execve dropped this child's debug registers
+                    // too — re-arm the shared watch set on it (it
+                    // is ptrace-stopped at this event stop).
+                    drsArmed.erase(w);
+                    if (!watchpoints.empty()) applyDrsFor(w);
                 }
                 // tg == 0: the child's tgid is unreadable — skip
                 // symbolization honestly rather than guess which
@@ -1522,12 +1623,41 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
         if (sig == SIGTRAP) {
             if (!leader) {
                 // ---- non-leader SIGTRAP --------------------------------
+                // DR watchpoint check FIRST (same ordering as the
+                // leader path): this tid's DR6 sticky bits must be
+                // cleared and recorded even when the stop turns out
+                // to be a breakpoint hit or a re-arm step. With DRs
+                // armed on every traced tid, a worker's watchpoint
+                // hit lands here as an ordinary SIGTRAP.
+                bool watchFired = false;
+#ifdef DC_PTRACE_X64
+                // Read DR6 ONCE for this stop and reuse the value:
+                // the classification and noteWatchHits must consume
+                // the same snapshot (adjacent PEEKUSER reads of DR6
+                // have been observed to disagree).
+                const unsigned d6w =
+                    watchpoints.empty() ? 0u : peekDr6(w);
+                if ((d6w & 0xFULL) != 0) {
+                    RegFile wr{};
+                    const Addr wpc =
+                        readRegsInto(w, wr) ? regPcOf(wr) : 0;
+                    noteWatchHits(w, wpc, d6w);
+                    watchFired = true;
+                }
+#endif
                 // Three cases: (a) the single-step we issued for
                 // breakpoint re-arm completed; (b) a software-
                 // breakpoint hit in this tid (clone threads share
                 // the leader's mm, so armed int3/brk patches are
                 // visible to them); (c) a foreign trap, forwarded
                 // first-chance like the leader's free-run path.
+                // A watchpoint hit on a WORKER tid cannot stop the
+                // session by itself — the leader is not ptrace-
+                // stopped by another tid's trap and keeps running.
+                // The hit is recorded above; watchReportPending
+                // makes the NEXT leader reportable stop surface as
+                // WatchHit (rc -5) instead of its natural kind.
+                if (watchFired) watchReportPending = true;
                 if (stepTids.erase(w) > 0) {
                     auto it = tidPendingRearm.find(w);
                     if (it != tidPendingRearm.end()) {
@@ -1580,6 +1710,17 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                         continue;
                     }
                 }
+                if (watchFired) {
+                    // Pure DR watchpoint hit on a non-leader tid:
+                    // DR6 was already read+cleared above and
+                    // WatchHit.pc is this tid's pc; the pending
+                    // report surfaces at the next leader stop. The
+                    // SIGTRAP was ours (a data breakpoint, not a
+                    // guest trap) — resume the tid with signal 0.
+                    if (ptrace(PTRACE_CONT, w, nullptr, nullptr) < 0)
+                        dropTid(w);
+                    continue;
+                }
                 // Foreign SIGTRAP on a worker thread: forward the
                 // signal (first-chance semantics, same as the
                 // leader's free-run path).
@@ -1605,8 +1746,10 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
             // breakpoint or a step).
             bool watchFired = false;
 #ifdef DC_PTRACE_X64
-            if (!watchpoints.empty() && (peekDr6() & 0xFULL) != 0) {
-                noteWatchHits();
+            const uint32_t d6l =
+                watchpoints.empty() ? 0u : peekDr6(pid);
+            if ((d6l & 0xFULL) != 0) {
+                noteWatchHits(pid, curPc(), d6l);
                 watchFired = true;
             }
 #endif
@@ -1641,20 +1784,37 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                 lastBpHit = bpAddr;
                 stepRequested = false;
                 haltAll();
+                if (watchReportPending) {
+                    // A worker tid's watchpoint fired while the
+                    // leader ran: report it now that the session is
+                    // stopped (the bp bookkeeping above already ran).
+                    watchReportPending = false;
+                    return StopKind::WatchHit;
+                }
                 return StopKind::BpHit;
             }
             if (stepRequested) {
                 stepRequested = false;
                 haltAll();
-                if (watchFired) {
-                    // The stepped insn also hit a watchpoint: it
-                    // completed AND the watch fired (data breakpoints
-                    // are traps — the access already happened).
+                if (watchFired || watchReportPending) {
+                    // The stepped insn also hit a watchpoint (or a
+                    // worker tid's did): it completed AND the watch
+                    // fired (data breakpoints are traps — the access
+                    // already happened).
+                    watchReportPending = false;
                     return StopKind::WatchHit;
                 }
                 return StopKind::StepDone;
             }
             if (watchFired) {
+                haltAll();
+                return StopKind::WatchHit;
+            }
+            if (watchReportPending) {
+                // Worker-tid watch hit pending: this foreign-trap
+                // stop is the first leader reportable stop since —
+                // surface the watch hit instead.
+                watchReportPending = false;
                 haltAll();
                 return StopKind::WatchHit;
             }
@@ -3124,10 +3284,18 @@ bool PtraceDebuggerBackend::addWatchpoint(Addr addr, uint32_t size,
         return false;
     }
     im.watchpoints.push_back({addr, size, kind});
-    if (!im.applyDrs()) {
-        // Programming the traced thread's DRs failed — drop the
-        // record rather than leave a watchpoint that can never fire.
+    // Arm the watch set on EVERY known traced tid (DRs are
+    // per-thread). applyDrsAll reports the leader's result; tids
+    // that fail (running -> ESRCH) are armed lazily by
+    // ensureDrsArmed at their next stop.
+    if (!im.applyDrsAll()) {
+        // Programming the leader's DRs failed — drop the record
+        // rather than leave a watchpoint that can never fire, then
+        // re-sync every tid to the shrunken set (a mid-loop failure
+        // could otherwise leave tids armed with different slot
+        // mappings -> misattributed hits).
         im.watchpoints.pop_back();
+        im.applyDrsAll();
         return false;
     }
     return true;
@@ -3142,13 +3310,14 @@ void PtraceDebuggerBackend::clearWatchpoints() {
     Impl& im = *impl_;
     if (im.watchpoints.empty()) return;
     im.watchpoints.clear();
-    im.applyDrs();  // empty set -> disarms the traced thread
+    im.applyDrsAll();  // empty set -> disarms every traced tid
 #endif
 }
 
 void PtraceDebuggerBackend::clearWatchHits() {
 #ifdef DC_PTRACE_LINUX
     impl_->hits.clear();
+    impl_->watchReportPending = false;
 #endif
 }
 
@@ -3416,10 +3585,10 @@ PtraceDebuggerBackend::~PtraceDebuggerBackend() {
     // undelivered signal is injected on detach so the tracee sees
     // the signal it was stopped for.
     im.restoreAllBreakpoints();
-    // Disarm DR watchpoints on the traced thread before detaching —
+    // Disarm DR watchpoints on EVERY traced tid before detaching —
     // debug registers would otherwise stay programmed.
     im.watchpoints.clear();
-    im.applyDrs();
+    im.applyDrsAll();
     // Detach EVERY known traced tid (leader + clone/fork/vfork
     // children), not just the leader — otherwise followed children
     // would stay attached/stopped. A surfaced-but-undelivered signal

@@ -342,6 +342,132 @@ static int runGs(const std::string& exe) {
     return failures ? 1 : 0;
 }
 
+// Worker watchpoint phase: launch `<exe> gs` — three pthread workers
+// spin incrementing gs_count[] slots; ONLY non-leader tids ever
+// write that memory (main writes `g`). A DR watchpoint on gs_count
+// can therefore only fire on a worker tid: the backend must have
+// armed the watch set on the worker's debug registers and routed
+// the hit back as a WatchHit stop (rc -5) with the hit recorded.
+// After clearWatchpoints the session must run cleanly to exit.
+static int runGsWatch(const std::string& exe) {
+    PtraceOpenParams params;
+    params.exePath = exe;
+    params.cmdArgs = {"gs"};
+    PtraceImageInfo info;
+    auto res = PtraceDebuggerBackend::open(params, info);
+    CHECK(res.has_value(), "gswatch open failed: %s",
+          res.has_value() ? "" : res.error.c_str());
+    if (!res.has_value()) return 1;
+    std::unique_ptr<IDebuggerBackend> dbg = std::move(res.value);
+    auto* pdbg = static_cast<PtraceDebuggerBackend*>(dbg.get());
+    const Addr mainAddr = findSym(dbg->symbols(), "main");
+    const Addr fooAddr = findSym(dbg->symbols(), "foo");
+    const Addr cntAddr = findSym(dbg->symbols(), "gs_count");
+    CHECK(mainAddr != 0 && fooAddr != 0 && cntAddr != 0,
+          "gswatch symbols missing (main=0x%" PRIx64 " foo=0x%" PRIx64
+          " gs_count=0x%" PRIx64 ")",
+          mainAddr, fooAddr, cntAddr);
+    if (mainAddr == 0 || fooAddr == 0 || cntAddr == 0) return 1;
+    const auto sites = findCallSites(*dbg, mainAddr, fooAddr, 2);
+    CHECK(sites.size() >= 1, "gswatch: no `call foo` site found");
+    if (sites.empty()) return 1;
+
+    // Pause the leader at the first `call foo`: the group halt
+    // leaves every worker ptrace-stopped AND gives them run time
+    // beforehand (without a stop, main reaches exit before the
+    // workers are even scheduled — no writes, no hits).
+    CHECK(dbg->addBreakpoint(sites[0]),
+          "gswatch addBreakpoint(cs1) failed: %s",
+          dbg->lastError().c_str());
+    DebugRunResult r = dbg->run(0);
+    CHECK(r.rc == -6 && dbg->pc() == sites[0],
+          "gswatch run->cs1 rc=%d pc=0x%" PRIx64 " err=%s", r.rc,
+          dbg->pc(), dbg->lastError().c_str());
+
+    // Arm the watch set while ALL tids are group-stopped: the DR
+    // pokes succeed on every worker tid, not just the leader.
+    // gs_count[0..2] (3 x 8 bytes = DR0-DR2) are written ONLY by
+    // the worker spins — the leader never touches them, so any
+    // hit is a non-leader hit. All three slots are armed because
+    // worker scheduling is nondeterministic: whichever worker gets
+    // CPU first during the window must land a watched write.
+    dbg->clearWatchHits();
+    bool armed = true;
+    for (int i = 0; i < 3 && armed; ++i)
+        armed = dbg->addWatchpoint(cntAddr + 8 * i, 8,
+                                   WatchKind::Write);
+    CHECK(armed, "gswatch addWatchpoint failed: %s",
+          dbg->lastError().c_str());
+    // A second breakpoint keeps the leader from racing to exit
+    // while the workers spin up their first watched write.
+    if (sites.size() >= 2)
+        CHECK(dbg->addBreakpoint(sites[1]),
+              "gswatch addBreakpoint(cs2) failed: %s",
+              dbg->lastError().c_str());
+
+    // Workers resume spinning; worker 0's next gs_count[0] write
+    // must surface as a WatchHit (rc -5). Leader breakpoint hits
+    // (rc -6) may interleave — keep running until the watch fires.
+    bool gotWatch = false;
+    for (int i = 0; i < 32 && !gotWatch; ++i) {
+        r = dbg->run(0);
+        if (r.rc == -5) gotWatch = true;
+        else if (r.rc == 1) break;  // exited without a hit — fail
+        if (i == 4 || i == 12) {
+            uint64_t c0 = 0, c1 = 0, c2 = 0;
+            dbg->readMem(cntAddr, 8, c0);
+            dbg->readMem(cntAddr + 8, 8, c1);
+            dbg->readMem(cntAddr + 16, 8, c2);
+            const auto th = pdbg->threads();
+            std::printf("info  gswatch i=%d rc=%d gs_count=%llu/%llu/%llu"
+                        " tids=%zu\n",
+                        i, r.rc,
+                        (unsigned long long)c0, (unsigned long long)c1,
+                        (unsigned long long)c2, th.size());
+        }
+    }
+    CHECK(gotWatch,
+          "gswatch: no worker watchpoint hit (last rc=%d err=%s)",
+          r.rc, dbg->lastError().c_str());
+    CHECK(!dbg->watchHits().empty(), "gswatch: watchHits empty");
+    if (!dbg->watchHits().empty()) {
+        const WatchHit& h = dbg->watchHits().back();
+        CHECK(h.watchAddr >= cntAddr && h.watchAddr < cntAddr + 24 &&
+                  (h.watchAddr - cntAddr) % 8 == 0,
+              "gswatch watchAddr=0x%" PRIx64
+              " want one of gs_count[0..2] @0x%" PRIx64,
+              h.watchAddr, cntAddr);
+        CHECK(h.pc != 0, "gswatch hit pc=0");
+        std::printf("info  gswatch hit: addr=0x%" PRIx64 " pc=0x%"
+                    PRIx64 " write=%d\n",
+                    h.addr, h.pc, h.write ? 1 : 0);
+    }
+    // The hitting tid should be among the stopped threads (group
+    // halt on the WatchHit stop parks every traced tid). If the
+    // hit only surfaced when the leader exited (watchReportPending
+    // on the exit path), the session is already dead and threads()
+    // is legitimately empty — the hit itself was still verified.
+    {
+        const auto th = pdbg->threads();
+        uint32_t stopped = 0;
+        for (const auto& t : th)
+            if (t.contextOk) ++stopped;
+        CHECK(th.empty() || (stopped == th.size()),
+              "gswatch: tids not group-stopped at watch hit "
+              "(%u/%zu)", stopped, th.size());
+    }
+
+    // Disarm everywhere, drop the callsite breakpoints, then run
+    // to exit: workers keep spinning (no more hits) until main
+    // sets gs_stop.
+    dbg->clearWatchpoints();
+    dbg->removeBreakpoint(sites[0]);
+    if (sites.size() >= 2) dbg->removeBreakpoint(sites[1]);
+    r = dbg->run(0);
+    CHECK(r.rc == 1, "gswatch run->exit rc=%d want 1", r.rc);
+    return failures ? 1 : 0;
+}
+
 // Fork-child phase: launch `<exe> fork` — the fixture forks a child
 // that writes a PRIVATE copy of `g` (0xC0FFEE) then parks in
 // pause(). PTRACE_O_TRACEFORK must auto-attach it: threads() lists a
@@ -817,6 +943,9 @@ int main(int argc, char** argv) {
 
     // ---------- group-stop phase ----------
     runGs(exe);
+
+    // ---------- worker-tid hardware watchpoint phase ----------
+    runGsWatch(exe);
 
     // ---------- fork-child read-only memory phase ----------
     runFork(exe);

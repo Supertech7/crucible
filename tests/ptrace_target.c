@@ -172,7 +172,17 @@ int main(int argc, char** argv) {
     g = r2 + 1;
 #ifdef DC_TARGET_HAS_PTHREAD
     if (mt) mt_stop = 1;
-    if (gs) gs_stop = 1;
+    if (gs) {
+        /* The two `call foo` sites above are ~ns apart, so without
+         * a pause the leader reaches exit before a descheduled
+         * worker ever writes gs_count — the smoke test's group-stop
+         * and worker-watchpoint phases would race thread scheduling.
+         * usleep keeps the leader out of ptrace stops (nanosleep is
+         * not a ptrace event) while the workers keep spinning, giving
+         * them a real window to run. */
+        usleep(30000);
+        gs_stop = 1;
+    }
 #endif
     return g & 0xff;
 }

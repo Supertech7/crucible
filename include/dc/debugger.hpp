@@ -796,12 +796,16 @@ struct PtraceProcImage {
 //     the old run-free behavior). haltAll() exposes the same group
 //     stop explicitly. Only the LEADER tid (the launching/attached
 //     thread) produces DebugRunResults; step/run/breakpoints/
-//     watchpoints act on it. Breakpoints/watchpoints/memory/
-//     registers apply to the leader's address space: clone threads
-//     share it (so armed int3/brk patches DO fire in workers and
-//     are handled), fork/vfork children do NOT (they are listed;
-//     their memory is readable read-only via readMemTid(), nothing
-//     else applies — they ARE group-stopped too while halted).
+//     watchpoints act on it. Breakpoints/memory/registers apply to
+//     the leader's address space: clone threads share it (so armed
+//     int3/brk patches DO fire in workers and are handled),
+//     fork/vfork children do NOT (they are listed; their memory is
+//     readable read-only via readMemTid(), nothing else applies —
+//     they ARE group-stopped too while halted). DR watchpoints are
+//     the exception: debug registers are per-thread, so the watch
+//     set IS armed on every traced tid (see the watchpoint notes
+//     below) — including fork children, where the watched VA can
+//     alias a different mapping in the child's mm (documented).
 //     threadCount() reports the leader thread group's OS count
 //     (/proc/<pid>/task) and excludes fork/vfork children.
 //   * Breakpoints are REAL trap patching: int3 (0xCC) on x86-64,
@@ -835,10 +839,28 @@ struct PtraceProcImage {
 //     the armed kind (DR6 does not record access direction). On
 //     aarch64 guests supportsWatchpoints() is honestly false —
 //     Linux exposes no user debug registers through ptrace there.
-//     Debug registers are programmed on the LEADER thread only at
-//     addWatchpoint/clearWatchpoints time and re-armed after exec
-//     events (the kernel discards DRs across execve) — worker
-//     threads run without watchpoints armed.
+//     Debug registers are per-thread, so the watch set is programmed
+//     into EVERY traced tid's user debug area (PTRACE_POKEUSER
+//     u_debugreg[]) — at addWatchpoint/clearWatchpoints time for all
+//     known tids, lazily at each tid's next stop for tids discovered
+//     later or missed while running (ensureDrsArmed), and re-armed
+//     after that tid's exec events (the kernel discards DRs across
+//     execve). A DR hit on the LEADER surfaces as a WatchHit stop
+//     (rc -5) immediately; a hit on a NON-LEADER tid cannot stop
+//     the session by itself (the leader was never ptrace-stopped by
+//     another tid's trap and keeps running), so it is recorded in
+//     watchHits() with the hitting tid's pc and the NEXT leader
+//     reportable stop returns WatchHit instead of its natural kind
+//     — worker hits surface once, at the next leader stop.
+//     Honest limits: watch addresses are raw VAs, so a
+//     fork/vfork child's hit is address-true but mm-ambiguous (the
+//     same VA may map unrelated memory in the child's mm — clone
+//     threads share the leader's mm and are precise); a tid that is
+//     running when addWatchpoint executes cannot be poked and is
+//     armed at its next stop, so accesses in that window are missed;
+//     and hits on tids whose SIGTRAP is consumed by breakpoint
+//     re-arm bookkeeping still record into watchHits() but surface
+//     only after the bookkeeping completes.
 //   * reset(entry,args) cannot re-prime a real process image: it
 //     records entry/args, clears breakpoints, sets pc=entry when
 //     entry!=0, and loads args per the host ABI — SysV rdi/rsi/rdx/
