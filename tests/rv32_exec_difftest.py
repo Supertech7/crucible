@@ -631,6 +631,21 @@ def compare(tag, ours, uni):
     return diffs
 
 
+def default_workdir(emu_path, prefix):
+    """mkdtemp under <emu dir>/difftest_work so case files live next to
+    the helper binary in the build tree rather than %TEMP%, where AV
+    scans / temp cleaners can delete or lock them mid-run under a
+    parallel `ctest -j` invocation. Falls back to the system temp dir
+    if the build-tree root cannot be created."""
+    root = os.path.join(os.path.dirname(os.path.abspath(emu_path)),
+                        'difftest_work')
+    try:
+        os.makedirs(root, exist_ok=True)
+        return tempfile.mkdtemp(prefix=prefix, dir=root)
+    except OSError:
+        return tempfile.mkdtemp(prefix=prefix)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--emu', required=True,
@@ -653,7 +668,8 @@ def main():
         print('SKIP: helper binary not found: %s' % args.emu)
         return 77
 
-    workdir = args.workdir or tempfile.mkdtemp(prefix='rv32_difftest_')
+    workdir = args.workdir or default_workdir(args.emu,
+                                              'rv32_difftest_')
     os.makedirs(workdir, exist_ok=True)
 
     # Pre-generate all cases, run Unicorn on each.
