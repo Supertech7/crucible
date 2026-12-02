@@ -23,8 +23,9 @@
 //     they stay ptrace-stopped (registers/memory inspectable through
 //     threads()/readMemTid) until the next resume, when waitForStop
 //     replays the deferred statuses through the normal classification
-//     path. NOT a true all-stop mode: the halt is bounded (~64ms
-//     quiet-drain cap) so tids in uninterruptible sleep may keep
+//     path. NOT a true all-stop mode: the halt is bounded (an
+//     adaptive quiet-drain cap with re-signals, ~sub-second worst
+//     case) so tids in uninterruptible sleep may keep
 //     running, deferred stops are classified lazily (a tid parked on
 //     an unclassified worker breakpoint hit is rewound at detach),
 //     and single-tracee sessions skip it entirely (byte-identical
@@ -1406,14 +1407,29 @@ void PtraceDebuggerBackend::Impl::dropTid(pid_t t) {
 
 // Best-effort all-stop: SIGSTOP every non-leader traced tid, then
 // drain their pending wait statuses into deferredStops. The drain
-// is WNOHANG + bounded (~512 polls x <=1ms) so a tid in
-// uninterruptible sleep cannot deadlock the session — tids that do
-// not stop in time simply keep running and report contextOk=false
-// in threads() (honest partial halt). Stops are NOT classified
-// here: waitForStop replays deferredStops through its normal path
-// on the next call, preserving every existing worker-stop semantic
-// (bp restore/rewind/step/re-arm, signal forwarding, event
-// consumption, exit reaping).
+// is WNOHANG + bounded: an adaptive quiet cap (~384 consecutive
+// empty polls, ~190ms+ of no progress) with up to two re-signal
+// rounds for still-uncovered tids and a 4096-poll hard cap, so a
+// tid in uninterruptible sleep cannot deadlock the session — tids
+// that do not stop in time simply keep running and report
+// contextOk=false in threads() (honest partial halt). The old
+// fixed ~64ms quiet cap could give up on a merely slow-to-stop tid
+// under artificial parallel load; progress (any reaped status)
+// still resets the quiet counter, so the extra budget is only
+// spent when coverage is genuinely stalled. Stops are NOT
+// classified here: waitForStop replays deferredStops through its
+// normal path on the next call, preserving every existing
+// worker-stop semantic (bp restore/rewind/step/re-arm, signal
+// forwarding, event consumption, exit reaping).
+//
+// Tids already parked in deferredStops are EXCLUDED from the
+// coverage target (and from the tkill sweep): their wait status
+// was already consumed by waitpid, so they are ptrace-stopped (or
+// dead) and a fresh SIGSTOP can never produce another report for
+// them. Counting them used to force a full quiet-cap timeout on
+// every halt — e.g. a tid whose exit status was parked for replay
+// stayed in `tids`, could never be "covered" by a new stop, and
+// reported contextOk=false even though it was already stopped.
 //
 // tkill (per-thread) is used instead of tgkill: tgkill would
 // SIGSTOP every thread in the group, including UNTRACED
@@ -1422,24 +1438,48 @@ void PtraceDebuggerBackend::Impl::dropTid(pid_t t) {
 // stopped. tkill only reaches tids we actually trace.
 void PtraceDebuggerBackend::Impl::haltAll() {
     if (!alive || pid == 0 || tids.size() <= 1) return;
+    std::unordered_set<pid_t> parked;
+    for (const DeferredStop& d : deferredStops) parked.insert(d.tid);
+    size_t want = 0;
     for (pid_t t : tids) {
-        if (t == pid) continue;
+        if (t == pid || parked.count(t) != 0) continue;
+        ++want;
         syscall(SYS_tkill, static_cast<long>(t), SIGSTOP);
     }
-    // Drain until every known non-leader tid has produced at least
-    // one status (a stop OR an exit — a tid that died mid-halt is
-    // covered too; its exit is classified on replay). Stops for
-    // tids outside `tids` (brand-new auto-attached children) are
-    // deferred as well — replay registers them via noteTid().
-    const size_t want = tids.size() - 1;
+    // Drain until every known non-leader tid that was actually
+    // signalled has produced at least one status (a stop OR an
+    // exit — a tid that died mid-halt is covered too; its exit is
+    // classified on replay). Stops for tids outside `tids`
+    // (brand-new auto-attached children) are deferred as well —
+    // replay registers them via noteTid().
     std::unordered_set<pid_t> covered;
-    int quiet = 0;  // consecutive polls with no new coverage
-    for (int spins = 0; spins < 512 && covered.size() < want; ++spins) {
+    int quiet = 0;       // consecutive polls with no new coverage
+    int resignals = 0;   // re-SIGSTOP rounds for still-running tids
+    for (int spins = 0; spins < 4096 && covered.size() < want; ++spins) {
         int status = 0;
         const pid_t w = waitpid(-1, &status, __WALL | WNOHANG);
         if (w == 0) {
             usleep(500);
-            if (++quiet > 128) break;  // ~64ms without progress
+            if (++quiet > 384) {
+                if (resignals >= 2) break;  // bounded: honest partial halt
+                // Coverage stalled with tids still outstanding:
+                // their first SIGSTOP may have raced a transient
+                // state (exec/exit in flight, or simply no CPU
+                // under load). Re-signal the uncovered tids once
+                // per round — tkill on an already-stopped tid is
+                // harmless — then keep draining with a fresh quiet
+                // budget. Two rounds bound the stall tolerance at
+                // ~3x the quiet cap.
+                ++resignals;
+                quiet = 0;
+                for (pid_t t : tids) {
+                    if (t == pid || covered.count(t) != 0 ||
+                        parked.count(t) != 0)
+                        continue;
+                    syscall(SYS_tkill, static_cast<long>(t), SIGSTOP);
+                }
+                continue;
+            }
             continue;
         }
         quiet = 0;
@@ -1449,7 +1489,11 @@ void PtraceDebuggerBackend::Impl::haltAll() {
         }
         if (deferredStops.size() < 4096)
             deferredStops.push_back({w, status});
-        if (w != pid && hasTid(w)) covered.insert(w);
+        // Only coverage for tids we still NEED counts: the leader,
+        // already-parked tids, and brand-new tracees reporting
+        // again must not satisfy `want` for a tid still running.
+        if (w != pid && parked.count(w) == 0 && hasTid(w))
+            covered.insert(w);
     }
 }
 

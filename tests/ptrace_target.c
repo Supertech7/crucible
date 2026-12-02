@@ -33,7 +33,11 @@
  * relies on that. On older libcs the mt mode degrades to the
  * single-threaded path rather than failing to link.
  */
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <unistd.h>
 
 #if defined(__GLIBC__) && \
@@ -102,31 +106,84 @@ static void gs_spawn(void) {
  * parks in pause() forever. The smoke test finds the child tid via
  * threads() (its tgid differs from the leader's) and reads the
  * marker through readMemTid(); it kills the tid during cleanup.
- * The parent sleeps first so the child is scheduled and has written
- * g before main reaches the first `call foo` site. */
+ * The parent waits on a pipe the child writes AFTER storing g, so
+ * the `call foo` sites are never reached before the child's private
+ * g write is done — a fixed sleep races the child's scheduling
+ * under parallel load. */
 static void fork_mode(void) {
+    int fds[2];
+    if (pipe(fds) != 0) {
+        /* No sync channel: keep the old bounded sleep fallback. */
+        pid_t c = fork();
+        if (c == 0) {
+            g = 0xC0FFEE;
+            for (;;) pause();
+        }
+        usleep(300000);
+        return;
+    }
     pid_t c = fork();
     if (c == 0) {
+        close(fds[0]);
         g = 0xC0FFEE;
+        /* Signal the parent only after g is stored, then park. */
+        char b = 'x';
+        (void)write(fds[1], &b, 1);
         for (;;) pause();
     }
-    usleep(300000);
+    close(fds[1]);
+    /* Bounded wait (~5s) for the child's marker write; POLLIN on
+     * data or POLLHUP/timeout both let the parent proceed — the
+     * smoke test reports any missing marker honestly. */
+    struct pollfd pfd;
+    pfd.fd = fds[0];
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    (void)poll(&pfd, 1, 5000);
+    close(fds[0]);
 }
 
 /* fork+exec mode (argv[1] == "forkexec", argv[2] = helper path):
  * fork a child that execl()s the helper in "hold" mode (it parks
  * after exec). PTRACE_O_TRACEFORK auto-attaches the child and its
  * PTRACE_EVENT_EXEC must reload the CHILD's per-process symbol
- * state (procImages[tgid]) — NOT the leader's. The parent sleeps so
- * the child completes exec before main reaches the `call foo`
- * sites; the smoke test kills the child tid during cleanup. */
+ * state (procImages[tgid]) — NOT the leader's. The parent waits for
+ * /proc/<pid>/exe to actually name the helper (bounded ~5s) instead
+ * of guessing with a fixed sleep: under parallel load the child may
+ * need far longer than 300ms to be scheduled through execve, and
+ * the smoke test asserts the child's post-exec symbol state at the
+ * first `call foo` breakpoint. The smoke test kills the child tid
+ * during cleanup. */
 static void forkexec_mode(const char* helper) {
     pid_t c = fork();
     if (c == 0) {
         execl(helper, helper, "hold", (char*)0);
         _exit(127);
     }
-    usleep(300000);
+    /* Poll /proc/<pid>/exe until it resolves to the helper image —
+     * the honest precondition for "the child has exec'd". Pre-exec
+     * it names THIS binary; a failed execl exits the child and the
+     * readlink simply never matches (bounded wait, then proceed —
+     * the smoke test reports the missing image honestly). */
+    char procExe[64];
+    snprintf(procExe, sizeof(procExe), "/proc/%d/exe", (int)c);
+    char canon[4096];
+    const char* resolved = realpath(helper, canon) ? canon : helper;
+    for (int i = 0; i < 5000; ++i) {
+        char buf[4096];
+        ssize_t n = readlink(procExe, buf, sizeof(buf) - 1);
+        if (n > 0) {
+            buf[n] = '\0';
+            /* /proc/<pid>/exe appends " (deleted)" for unlinked
+             * images — strip before comparing. */
+            char* del = strstr(buf, " (deleted)");
+            if (del != 0) *del = '\0';
+            if (strcmp(buf, helper) == 0 || strcmp(buf, resolved) == 0)
+                break;
+        }
+        if (kill(c, 0) != 0) break;  /* child gone — stop waiting */
+        usleep(1000);
+    }
 }
 
 int main(int argc, char** argv) {

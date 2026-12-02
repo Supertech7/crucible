@@ -788,7 +788,8 @@ struct PtraceProcImage {
 //     forwarded). tkill (not tgkill) is used so UNTRACED
 //     pre-existing threads of an attached process are never
 //     stranded stopped. Honest limits: the halt is best-effort and
-//     bounded (~64ms quiet-drain cap) — tids in uninterruptible
+//     bounded (adaptive quiet-drain cap with re-signals, ~sub-second
+//     worst case) — tids in uninterruptible
 //     sleep may keep running and report contextOk=false; parked
 //     stops are classified lazily, so a worker tid frozen on an
 //     unclassified breakpoint hit is rewound at detach; and
@@ -1030,9 +1031,9 @@ public:
     // same halt automatically on every reportable leader stop when
     // the session has more than one traced tid (the default
     // group-stop mode documented in the class notes). No-op for
-    // single-tracee sessions and off-Linux. Bounded (~64ms
-    // quiet-drain cap): tids that cannot stop in time keep running
-    // and honestly report contextOk=false.
+    // single-tracee sessions and off-Linux. Bounded (adaptive
+    // quiet-drain cap with re-signals): tids that cannot stop in
+    // time keep running and honestly report contextOk=false.
     void haltAll();
 
 private:

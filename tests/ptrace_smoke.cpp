@@ -627,36 +627,60 @@ static int runForkExec(const std::string& exe,
           "forkexec addBreakpoint(foo) failed: %s",
           dbg->lastError().c_str());
 
-    // Run until the leader hits foo. The child forked and exec'd
-    // while the leader ran — its fork/exec event stops are consumed
-    // inline by waitForStop before the breakpoint stop is reported.
-    // A few retries cover the (unlikely) case where the child's exec
-    // stop was still deferred when the leader's bp hit.
-    uint32_t childTid = 0;
-    PtraceProcImage cimg{};
-    bool gotChildImage = false;
-    for (int i = 0; i < 8 && !gotChildImage; ++i) {
-        DebugRunResult r = dbg->run(0);
-        if (r.rc == 1) break;  // leader exited — give up
-        const auto th = pdbg->threads();
-        for (const auto& t : th) {
-            std::printf("info  forkexec tid=%u tgid=%u ctx=%d cur=%d\n",
-                        t.tid, t.tgid, t.contextOk ? 1 : 0,
-                        t.isCurrent ? 1 : 0);
+    // Run until the leader stops (the foo breakpoint is preferred;
+    // a few extra runs cover foreign/signal stops surfacing first).
+    // The child's fork/exec event stops are consumed inline by
+    // waitForStop — or parked by the group halt and classified on
+    // the next pump — so its per-process image may already be
+    // refreshed by the time the first bp stop is reported.
+    DebugRunResult r = dbg->run(0);
+    for (int i = 0; i < 8 && r.rc != -6 && r.rc != 1; ++i)
+        r = dbg->run(0);
+    CHECK(r.rc == -6 && dbg->pc() == fooAddr,
+          "forkexec: leader did not reach foo bp (rc=%d pc=0x%" PRIx64
+          " err=%s)", r.rc, dbg->pc(), dbg->lastError().c_str());
+
+    // Find the fork child's tid: a traced tid whose tgid differs
+    // from the leader's (separate thread group).
+    auto findChildTid = [&]() -> uint32_t {
+        for (const auto& t : pdbg->threads()) {
+            if (!t.isCurrent && t.tgid != 0 && t.tgid != info.pid)
+                return t.tid;
         }
-        childTid = 0;
-        for (const auto& t : th) {
-            if (!t.isCurrent && t.tgid != 0 && t.tgid != info.pid) {
-                childTid = t.tid;
-                break;
-            }
-        }
-        if (childTid == 0) continue;
-        if (!pdbg->procImage(childTid, cimg)) continue;
-        if (findSym(cimg.symbols, "exec_helper_marker") != 0)
-            gotChildImage = true;
-    }
+        return 0;
+    };
+    uint32_t childTid = findChildTid();
     CHECK(childTid != 0, "forkexec: no separate-tgid child tid found");
+    PtraceProcImage cimg{};
+
+    // WAIT for the asserted condition instead of guessing with a
+    // fixed sleep: poll procImage(childTid) until the child's exec'd
+    // image is symbolized or a bounded ~5s budget expires. NOTE
+    // procImage() only reflects PTRACE_EVENT_EXEC stops that
+    // waitForStop has already classified, so each poll is paired
+    // with a single-step pump: stepN(1) services every pending
+    // ptrace event (the child's exec stop included) inside
+    // waitForStop while advancing the leader by ONE instruction —
+    // the traced child runs free the whole time. The fixture's
+    // forkexec_mode waits for /proc/<pid>/exe to name the helper
+    // before the leader reaches its call sites, so the exec is
+    // normally classified by the first pump; the budget only covers
+    // scheduling jitter under parallel load. The loop also ends
+    // early if the leader exits (rc 1) — the session is then dead
+    // and procImage can no longer report.
+    bool gotChildImage = false;
+    for (int i = 0; i < 5000 && !gotChildImage; ++i) {
+        if (childTid == 0) childTid = findChildTid();
+        if (childTid != 0 && pdbg->procImage(childTid, cimg) &&
+            !cimg.inherited &&
+            findSym(cimg.symbols, "exec_helper_marker") != 0) {
+            gotChildImage = true;
+            break;
+        }
+        const DebugRunResult s = dbg->stepN(1);
+        if (s.rc == 1) break;
+        usleep(1000);
+    }
     CHECK(gotChildImage,
           "forkexec: child exec image not symbolized "
           "(note=%s)", cimg.symbolNote.c_str());
@@ -691,8 +715,11 @@ static int runForkExec(const std::string& exe,
         usleep(100000);
     }
     dbg->removeBreakpoint(fooAddr);
-    DebugRunResult r = dbg->run(0);
-    CHECK(r.rc == 1, "forkexec run->exit rc=%d want 1", r.rc);
+    // The poll loop may have stepped the leader into foo's body or
+    // parked it on a second foo hit — run until the process exits.
+    DebugRunResult rx = dbg->run(0);
+    for (int i = 0; i < 8 && rx.rc != 1; ++i) rx = dbg->run(0);
+    CHECK(rx.rc == 1, "forkexec run->exit rc=%d want 1", rx.rc);
     return failures ? 1 : 0;
 }
 
