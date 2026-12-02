@@ -41,6 +41,7 @@ add_library(dc
     src/passes/mbam.cpp
     src/passes/opaque_predicates.cpp
     src/passes/deobf_cfg.cpp
+    src/passes/callconsts.cpp
     src/emit.cpp
     src/emit/emit_types.cpp
     src/emit/emit_recover.cpp

@@ -365,6 +365,32 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch = rv32Arch());
 // standalone.
 void deobfuscateControlFlow(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// Bounded interprocedural constant propagation for direct calls: when
+// every direct call site to a function G in `fns` passes the same Imm in
+// argument slot i, reads of G's i-th integer argument register are
+// rewritten to that constant while a forward must-analysis proves the
+// register still holds its entry value (no redefinition or call/syscall
+// clobber on any path), then the callee is re-simplified so the usual
+// folds collapse. Iterates to a bounded fixpoint so constants reaching a
+// callee's outgoing call arguments propagate to the next callee.
+//
+// Soundness: a slot propagates only when EVERY observed call edge agrees
+// (Call stmts with Imm callees, TailCall terminators, and Jump/Fall/
+// CondJump edges leaving the caller); any indirect call in the program
+// disables the pass for that round. The callee's emitted signature must
+// remain identical (params/returnsValue/fpReturn/variadic) or the
+// function is restored — call-site arity derives from a fresh unmodified
+// callee build, so a param-dropping rewrite would desynchronize output.
+// When `elf` is non-null, coverage is verified (every defined function
+// symbol present, entry inside a built function) and the pass does
+// nothing on partial selections; elf == nullptr asserts the vector is
+// the complete caller set. FP argument slots are never propagated.
+// Intended slot: program-level, after foldConstCalls and before
+// emission (wired in emitProgram).
+void propagateCallConstants(std::vector<Function>& fns,
+                            const ArchInfo& arch = rv32Arch(),
+                            const ProgramView* elf = nullptr);
+
 // Program-level constant folding: a `call f(consts)` consumed directly by
 // `return a0` becomes `return <value>` when f is a pure single-block leaf
 // present in `fns`. Runs after all selected functions are built and

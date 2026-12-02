@@ -19296,6 +19296,255 @@ void testDeobfCfgSsaLeaves() {
     }
 }
 
+// ---- bounded interprocedural constant propagation (callconsts.cpp) ------
+// Direct call sites whose argument slots are all proven constants seed the
+// callee's parameter registers; a forward must-analysis rewrites reads only
+// while the register still holds its entry value, and the callee's emitted
+// signature must survive unchanged or the rewrite is rolled back.
+void testPropagateCallConstants() {
+    using namespace dc;
+
+    const auto mkBlock = [](int id, Addr start, Addr end,
+                            std::vector<Stmt> stmts, Terminator term,
+                            std::vector<int> succ) {
+        BasicBlock b;
+        b.id = id; b.start = start; b.end = end;
+        b.stmts = std::move(stmts);
+        b.term = std::move(term);
+        b.succ = std::move(succ);
+        return b;
+    };
+    const auto jumpTo = [](Addr target) {
+        Terminator t; t.kind = TermKind::Jump; t.target = target; return t;
+    };
+    const auto condNe = [](const ExprPtr& l, const ExprPtr& r) {
+        return Expr::makeBin(BinOp::Ne, l, r);
+    };
+    // Recursive expr scans: does `e` contain an Imm leaf `v` / a Reg leaf
+    // `reg`? retValHas requires BOTH on the same return expression.
+    const auto exprHasImm = [](const ExprPtr& e, int32_t v,
+                               auto&& self) -> bool {
+        if (!e) return false;
+        if (e->kind == Expr::Kind::Imm && e->imm == v) return true;
+        if (e->kind == Expr::Kind::Bin)
+            return self(e->lhs, v, self) || self(e->rhs, v, self);
+        if (e->kind == Expr::Kind::Un) return self(e->lhs, v, self);
+        if (e->kind == Expr::Kind::Select)
+            return self(e->lhs, v, self) || self(e->rhs, v, self) ||
+                   self(e->selElse, v, self);
+        return false;
+    };
+    const auto exprHasRegR = [](const ExprPtr& e, uint32_t reg,
+                                auto&& self) -> bool {
+        if (!e) return false;
+        if (e->kind == Expr::Kind::Reg && e->reg == reg) return true;
+        if (e->kind == Expr::Kind::Bin)
+            return self(e->lhs, reg, self) || self(e->rhs, reg, self);
+        if (e->kind == Expr::Kind::Un) return self(e->lhs, reg, self);
+        if (e->kind == Expr::Kind::Select)
+            return self(e->lhs, reg, self) || self(e->rhs, reg, self) ||
+                   self(e->selElse, reg, self);
+        return false;
+    };
+    const auto retValHas = [&](const Function& fn, int32_t v, uint32_t reg) {
+        for (const auto& b : fn.blocks)
+            if (b.term.kind == TermKind::Return && b.term.retVal &&
+                exprHasImm(b.term.retVal, v, exprHasImm) &&
+                exprHasRegR(b.term.retVal, reg, exprHasRegR))
+                return true;
+        return false;
+    };
+    // True when some Assign writes `dst` an Imm `v`.
+    const auto assignImm = [&](const Function& fn, uint32_t dst, int32_t v) {
+        for (const auto& b : fn.blocks)
+            for (const auto& s : b.stmts)
+                if (s.kind == StmtKind::Assign && s.dst == dst && s.value &&
+                    s.value->kind == Expr::Kind::Imm && s.value->imm == v)
+                    return true;
+        return false;
+    };
+    // True when some expression position still reads `reg`.
+    const auto readsReg = [&](const Function& fn, uint32_t reg) {
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) {
+                std::unordered_set<uint32_t> r;
+                if (s.kind == StmtKind::Assign) collectReads(s.value, r);
+                else if (s.kind == StmtKind::Store) {
+                    collectReads(s.addr, r); collectReads(s.value, r);
+                    collectReads(s.mask, r);
+                } else if (s.kind == StmtKind::Call) {
+                    collectReads(s.callee, r);
+                    for (const auto& a : s.args) collectReads(a, r);
+                }
+                if (r.count(reg)) return true;
+            }
+            std::unordered_set<uint32_t> r;
+            collectReads(b.term.cond, r); collectReads(b.term.retVal, r);
+            collectReads(b.term.targetExpr, r); collectReads(b.term.switchIndex, r);
+            for (const auto& a : b.term.tailArgs) collectReads(a, r);
+            if (r.count(reg)) return true;
+        }
+        return false;
+    };
+    const auto callStmt = [](Addr target, std::vector<ExprPtr> args) {
+        auto c = Stmt::makeCall(Expr::makeImm(static_cast<int32_t>(target)),
+                                std::move(args));
+        c.resultUsed = true;
+        return c;
+    };
+
+    // Diamond callee preserving a0's liveness: `t0 = a0 + 3` folds under a
+    // proven a0, the merge reads a0 on a path where it was NOT redefined
+    // (b1 writes a0=99, b2 does not), so a0 stays a live-in parameter and
+    // the signature survives — `return a0 + 8` results.
+    const auto diamondCallee = [&](Addr addr, uint32_t deadVal) {
+        Function g;
+        g.name = "g"; g.address = addr; g.entry = 0;
+        Terminator cjt; cjt.kind = TermKind::CondJump;
+        cjt.target = addr + 0x10; cjt.fallthrough = addr + 0x20;
+        cjt.cond = condNe(Expr::makeReg(rv::A1), Expr::makeImm(0));
+        g.blocks = {
+            mkBlock(0, addr, addr + 4,
+                    {Stmt::makeAssign(rv::T0,
+                        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                      Expr::makeImm(3)))},
+                    cjt, {1, 2}),
+            mkBlock(1, addr + 0x10, addr + 0x14,
+                    {Stmt::makeAssign(rv::A0, Expr::makeImm(deadVal))},
+                    jumpTo(addr + 0x30), {3}),
+            mkBlock(2, addr + 0x20, addr + 0x24, {},
+                    jumpTo(addr + 0x30), {3}),
+            mkBlock(3, addr + 0x30, addr + 0x34, {},
+                    Terminator{}, {}),
+        };
+        g.blocks[3].term.kind = TermKind::Return;
+        g.blocks[3].term.retVal = Expr::makeBin(
+            BinOp::Add, Expr::makeReg(rv::A0), Expr::makeReg(rv::T0));
+        return g;
+    };
+    const auto simpleCaller = [&](Addr self, Addr callee,
+                                 std::vector<ExprPtr> args, const char* name) {
+        Function f;
+        f.name = name; f.address = self; f.entry = 0;
+        Terminator t; t.kind = TermKind::Return;
+        f.blocks = {mkBlock(0, self, self + 4, {callStmt(callee, std::move(args))},
+                            t, {})};
+        return f;
+    };
+
+    // ---- positive: single caller, agreeing constant --------------------
+    {
+        Function g = diamondCallee(0x1000, 99);
+        Function f = simpleCaller(0x2000, 0x1000,
+                                  {Expr::makeImm(5), Expr::makeReg(rv::A0)},
+                                  "f");
+        std::vector<Function> fns{g, f};
+        propagateCallConstants(fns);
+        // a0 = 5 reaches `a0 + 3` -> 8; the merge keeps a0 live so the
+        // signature is stable and the fold is kept.
+        CHECK(retValHas(fns[0], 8, rv::A0) || assignImm(fns[0], rv::T0, 8));
+        CHECK(readsReg(fns[0], rv::A0));  // param still genuinely used
+    }
+
+    // ---- two callers disagree on a0 -> no propagation ------------------
+    {
+        Function g = diamondCallee(0x1000, 99);
+        Function f1 = simpleCaller(0x2000, 0x1000,
+                                   {Expr::makeImm(5), Expr::makeReg(rv::A0)}, "f1");
+        Function f2 = simpleCaller(0x3000, 0x1000,
+                                   {Expr::makeImm(7), Expr::makeReg(rv::A0)}, "f2");
+        std::vector<Function> fns{g, f1, f2};
+        propagateCallConstants(fns);
+        CHECK(!assignImm(fns[0], rv::T0, 8));
+        CHECK(!retValHas(fns[0], 8, rv::A0));
+        // The original `a0 + 3` shape survives.
+        bool sawA0Plus3 = false;
+        for (const auto& b : fns[0].blocks)
+            for (const auto& s : b.stmts)
+                if (s.kind == StmtKind::Assign && s.dst == rv::T0 && s.value &&
+                    s.value->kind == Expr::Kind::Bin)
+                    sawA0Plus3 = true;
+        CHECK(sawA0Plus3);
+    }
+
+    // ---- an indirect call anywhere disables the whole pass -------------
+    {
+        Function g = diamondCallee(0x1000, 99);
+        Function f = simpleCaller(0x2000, 0x1000,
+                                  {Expr::makeImm(5), Expr::makeReg(rv::A0)}, "f");
+        Function ind;
+        ind.name = "ind"; ind.address = 0x4000; ind.entry = 0;
+        Terminator t; t.kind = TermKind::Return;
+        ind.blocks = {mkBlock(0, 0x4000, 0x4004,
+                              {Stmt::makeCall(Expr::makeReg(rv::T0), {})},
+                              t, {})};
+        std::vector<Function> fns{g, f, ind};
+        propagateCallConstants(fns);
+        CHECK(!assignImm(fns[0], rv::T0, 8));
+        CHECK(!retValHas(fns[0], 8, rv::A0));
+    }
+
+    // ---- signature-unstable callee is restored verbatim -----------------
+    // Single-block leaf `t0 = a0 + 3; return t0`: propagation would fold
+    // and drop a0 from the signature — call-site arity derives from a
+    // fresh callee build, so the rewrite must roll back.
+    {
+        Function h;
+        h.name = "h"; h.address = 0x5000; h.entry = 0;
+        Terminator t; t.kind = TermKind::Return;
+        t.retVal = Expr::makeReg(rv::T0);
+        h.blocks = {mkBlock(0, 0x5000, 0x5008,
+                            {Stmt::makeAssign(rv::T0,
+                                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                              Expr::makeImm(3)))},
+                            t, {})};
+        Function f = simpleCaller(0x6000, 0x5000, {Expr::makeImm(6)}, "f");
+        std::vector<Function> fns{h, f};
+        propagateCallConstants(fns);
+        // Rolled back: the a0 read survives, no Imm(9) folded into t0's def.
+        CHECK(!assignImm(fns[0], rv::T0, 9));
+        CHECK(readsReg(fns[0], rv::A0));
+    }
+
+    // ---- bounded chain: G's folded call arg feeds H's propagation ------
+    {
+        // G2 keeps a0 live through the merge (same diamond shape) while
+        // its call to H2 on the taken arm carries a0.
+        Function g2;
+        g2.name = "g2"; g2.address = 0x7000; g2.entry = 0;
+        Terminator cjt; cjt.kind = TermKind::CondJump;
+        cjt.target = 0x7010; cjt.fallthrough = 0x7020;
+        cjt.cond = condNe(Expr::makeReg(rv::A1), Expr::makeImm(0));
+        Terminator ret; ret.kind = TermKind::Return;
+        ret.retVal = Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                                   Expr::makeImm(1));
+        g2.blocks = {
+            mkBlock(0, 0x7000, 0x7004, {}, cjt, {1, 2}),
+            mkBlock(1, 0x7010, 0x7014,
+                    {callStmt(0x8000, {Expr::makeReg(rv::A0),
+                                       Expr::makeReg(rv::A1)})},
+                    jumpTo(0x7030), {3}),
+            mkBlock(2, 0x7020, 0x7024, {}, jumpTo(0x7030), {3}),
+            mkBlock(3, 0x7030, 0x7034, {}, ret, {}),
+        };
+        Function h2 = diamondCallee(0x8000, 77);
+        Function f = simpleCaller(0x9000, 0x7000,
+                                  {Expr::makeImm(5), Expr::makeReg(rv::A0)},
+                                  "f");
+        std::vector<Function> fns{g2, h2, f};
+        propagateCallConstants(fns);
+        // Round 1: G2's call arg a0 -> 5. Round 2: H2 sees a0 = 5.
+        bool argIs5 = false;
+        for (const auto& b : fns[0].blocks)
+            for (const auto& s : b.stmts)
+                if (s.kind == StmtKind::Call && !s.args.empty() && s.args[0] &&
+                    s.args[0]->kind == Expr::Kind::Imm && s.args[0]->imm == 5)
+                    argIs5 = true;
+        CHECK(argIs5);
+        CHECK(retValHas(fns[1], 8, rv::A0) || assignImm(fns[1], rv::T0, 8));
+    }
+}
+
 // ---- .reproj incremental-invalidation (dirty_functions) ------------------
 // Exercises the deepened dependency tracking in ReprojDb: signature
 // edits (retype) invalidate callers AND callees; byte/item edits
@@ -19584,6 +19833,7 @@ int main() {
     testDeobfuscateControlFlowRecovery();
     testFoldOpaquePredicatesSsa();
     testDeobfCfgSsaLeaves();
+    testPropagateCallConstants();
     testReprojDirtyPropagation();
     failures += runStrippedTests();
     failures += runSwitchTests();

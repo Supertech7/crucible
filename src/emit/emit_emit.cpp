@@ -5048,6 +5048,14 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         if (!csrs.empty()) out += "\n";
     }
 
+    // Bounded interprocedural constant propagation: direct call sites
+    // whose argument slots are all proven constants seed the callee's
+    // parameter registers for the callee's own folding passes. Runs before
+    // arity finalization and signature analysis so every consumer sees
+    // the specialized IR; the pass verifies whole-program coverage and
+    // keeps each callee's signature stable (partial exports are skipped).
+    propagateCallConstants(functions, arch, &elf);
+
     // Finalize call arities everywhere first, so prototypes and the bodies
     // emitted below are derived from identical argument counts. CSE runs
     // after it so extracted temps can never disturb argument setup.
