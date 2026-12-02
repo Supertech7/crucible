@@ -12,6 +12,8 @@
 //   * DR0-DR3/DR7/DR6 hardware watchpoints (x86-64)
 //   * /proc maps region enumeration + FP-chain stackTrace + ELF
 //     symbol naming
+//   * leader exec image reload AND fork-child exec re-symbolization
+//     (procImage per-process symbol state)
 //   * process-exit and detach paths
 //
 // Usage:
@@ -469,6 +471,105 @@ static std::string siblingHelper(const std::string& exe) {
     return "";
 }
 
+// Fork+exec phase: launch `<exe> forkexec <helper>` — the fixture
+// forks a child that execl()s the helper in "hold" mode (parks
+// forever after touching its globals). The child's
+// PTRACE_EVENT_EXEC must reload ITS OWN per-process symbol state:
+// procImage(childTid) must show the helper's symbols
+// (exec_helper_marker/g_helper), must NOT show the target's (foo),
+// and must report entry()!=0 — while the leader's symbols() stays
+// untouched (child execs never leak into the leader's table).
+// Before the exec the child reports the INHERITED leader image
+// (inherited=true). The child tid is killed during cleanup
+// (single-threaded fork child: tid==pid).
+static int runForkExec(const std::string& exe,
+                       const std::string& helper) {
+    PtraceOpenParams params;
+    params.exePath = exe;
+    params.cmdArgs = {"forkexec", helper};
+    PtraceImageInfo info;
+    auto res = PtraceDebuggerBackend::open(params, info);
+    CHECK(res.has_value(), "forkexec open failed: %s",
+          res.has_value() ? "" : res.error.c_str());
+    if (!res.has_value()) return 1;
+    std::unique_ptr<IDebuggerBackend> dbg = std::move(res.value);
+    auto* pdbg = static_cast<PtraceDebuggerBackend*>(dbg.get());
+    const Addr fooAddr = findSym(dbg->symbols(), "foo");
+    CHECK(fooAddr != 0, "forkexec: leader symbol 'foo' missing");
+    if (fooAddr == 0) return 1;
+    CHECK(dbg->addBreakpoint(fooAddr),
+          "forkexec addBreakpoint(foo) failed: %s",
+          dbg->lastError().c_str());
+
+    // Run until the leader hits foo. The child forked and exec'd
+    // while the leader ran — its fork/exec event stops are consumed
+    // inline by waitForStop before the breakpoint stop is reported.
+    // A few retries cover the (unlikely) case where the child's exec
+    // stop was still deferred when the leader's bp hit.
+    uint32_t childTid = 0;
+    PtraceProcImage cimg{};
+    bool gotChildImage = false;
+    for (int i = 0; i < 8 && !gotChildImage; ++i) {
+        DebugRunResult r = dbg->run(0);
+        if (r.rc == 1) break;  // leader exited — give up
+        const auto th = pdbg->threads();
+        for (const auto& t : th) {
+            std::printf("info  forkexec tid=%u tgid=%u ctx=%d cur=%d\n",
+                        t.tid, t.tgid, t.contextOk ? 1 : 0,
+                        t.isCurrent ? 1 : 0);
+        }
+        childTid = 0;
+        for (const auto& t : th) {
+            if (!t.isCurrent && t.tgid != 0 && t.tgid != info.pid) {
+                childTid = t.tid;
+                break;
+            }
+        }
+        if (childTid == 0) continue;
+        if (!pdbg->procImage(childTid, cimg)) continue;
+        if (findSym(cimg.symbols, "exec_helper_marker") != 0)
+            gotChildImage = true;
+    }
+    CHECK(childTid != 0, "forkexec: no separate-tgid child tid found");
+    CHECK(gotChildImage,
+          "forkexec: child exec image not symbolized "
+          "(note=%s)", cimg.symbolNote.c_str());
+    if (gotChildImage) {
+        CHECK(findSym(cimg.symbols, "g_helper") != 0,
+              "forkexec: child symbol 'g_helper' missing");
+        CHECK(findSym(cimg.symbols, "foo") == 0,
+              "forkexec: stale leader symbol 'foo' in child image");
+        CHECK(cimg.entry != 0, "forkexec: child entry=0");
+        CHECK(!cimg.isLeader, "forkexec: child reported isLeader");
+        CHECK(cimg.tgid != 0, "forkexec: child tgid=0");
+        CHECK(cimg.inherited == false,
+              "forkexec: post-exec child still marked inherited");
+        // The leader's symbol table must be UNTOUCHED by the child's
+        // exec — foo is still there and the helper's symbols are not.
+        CHECK(findSym(dbg->symbols(), "foo") != 0,
+              "forkexec: leader lost 'foo' after child exec");
+        CHECK(findSym(dbg->symbols(), "exec_helper_marker") == 0,
+              "forkexec: leader gained child symbol "
+              "'exec_helper_marker'");
+        // procImage on the leader tid reports the leader image.
+        PtraceProcImage limg{};
+        CHECK(pdbg->procImage(info.pid, limg) && limg.isLeader,
+              "forkexec: procImage(leader) not isLeader");
+        // Unknown tids are refused.
+        PtraceProcImage bogus{};
+        CHECK(!pdbg->procImage(999999, bogus),
+              "forkexec: procImage on unknown tid succeeded");
+    }
+    if (childTid != 0) {
+        kill(childTid, SIGKILL);
+        usleep(100000);
+    }
+    dbg->removeBreakpoint(fooAddr);
+    DebugRunResult r = dbg->run(0);
+    CHECK(r.rc == 1, "forkexec run->exit rc=%d want 1", r.rc);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--attach") == 0) {
         return runAttach(static_cast<uint32_t>(std::strtoul(argv[2],
@@ -724,6 +825,9 @@ int main(int argc, char** argv) {
     const std::string helper = siblingHelper(exe);
     if (!helper.empty()) {
         runExec(exe, helper);
+        // Same helper image, but exec'd by a fork CHILD: the
+        // backend must re-symbolize the child's own process image.
+        runForkExec(exe, helper);
     } else {
         std::printf("info  dc_ptrace_exec_helper not found — "
                     "exec phase skipped\n");

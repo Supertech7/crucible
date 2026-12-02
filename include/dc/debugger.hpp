@@ -734,6 +734,28 @@ struct PtraceStackFrame {
     uint64_t offset = 0;
 };
 
+// Symbol/bias state tracked for ONE traced process image — the
+// result of PtraceDebuggerBackend::procImage(). The leader's thread
+// group reports the same table symbols()/entry()/symbolNote() expose;
+// each fork/vfork child's own thread group reports the image loaded
+// for ITS /proc/<tid>/exe at its last PTRACE_EVENT_EXEC (or the
+// image it inherited from its forker when it has not exec'd).
+struct PtraceProcImage {
+    uint32_t tgid = 0;        // thread-group id this state belongs to
+    bool isLeader = false;    // true for the leader's thread group
+    uint64_t imageBase = 0;   // lowest exe map start (0 unknown)
+    uint64_t loadBias = 0;    // VA bias applied to ELF symbol values
+    Addr entry = 0;           // ELF entry VA of the current image
+    std::vector<std::pair<std::string, Addr>> symbols;
+    std::string symbolNote;   // same degrade policy as symbolNote()
+    // True when the reported state was INHERITED from another traced
+    // process (a fork/vfork child that has not exec'd, or whose
+    // forker's image it still shares). inherited + stale generation
+    // yields empty symbols + an explanatory symbolNote — the pre-exec
+    // image's symbols are gone once the leader re-execs.
+    bool inherited = false;
+};
+
 // PtraceDebuggerBackend — debugs REAL Linux processes through
 // ptrace(2)/process_vm_readv/writev (PTRACE_TRACEME launch or
 // PTRACE_ATTACH, PTRACE_SINGLESTEP/CONT, PTRACE_GETREGS/SETREGS +
@@ -825,12 +847,15 @@ struct PtraceStackFrame {
 //     (BinaryImage::loadElf64: .symtab/.dynsym -> symbols+exports),
 //     rebased by the /proc/<pid>/maps load bias so PIE executables
 //     resolve correctly. Stripped/unloadable images degrade to empty
-//     symbols + symbolNote(), never a failed open. On the leader's
-//     PTRACE_EVENT_EXEC the image is re-identified via
-//     /proc/<pid>/exe and symbols/loadBias/entry are reloaded for
-//     the NEW image (non-leader execs — fork/vfork children only —
-//     are not re-symbolized; their tids share no tracked image).
-//     Shared-library
+//     symbols + symbolNote(), never a failed open. On ANY traced
+//     tid's PTRACE_EVENT_EXEC the image is re-identified via
+//     /proc/<tid>/exe and symbols/loadBias/entry are reloaded for
+//     the NEW image — the leader's exec updates the state
+//     symbols()/entry() report, while a fork/vfork child's exec
+//     updates ITS OWN per-process image state (see procImage()
+//     below); the leader's table is never touched by a child's
+//     exec. A fork/vfork child that has not exec'd reports the
+//     image it inherited from its forker. Shared-library
 //     symbols are NOT loaded (documented).
 //   * stackTrace() is a frame-pointer chain walk only (x86-64 rbp,
 //     aarch64 x29) with module/symbol naming from the exe's ELF —
@@ -955,6 +980,25 @@ public:
     // unknown/dead tids, bad sizes, or unreadable addresses.
     bool readMemTid(uint32_t tid, Addr addr, uint32_t size,
                     uint64_t& out) const;
+
+    // procImage(tid, out): fills `out` with the symbol/bias state of
+    // the process (thread group) that owns `tid` — the only accessor
+    // that exposes a fork/vfork child's OWN image. The leader tid (or
+    // any clone thread, same tgid) reports the same table symbols()
+    // exposes (isLeader=true). A fork/vfork child reports the image
+    // loaded for its /proc/<tid>/exe at its last PTRACE_EVENT_EXEC —
+    // previously child execs left the backend with no symbol state
+    // at all. Before the child's first exec it reports the image
+    // INHERITED from its forker (inherited=true; while that image
+    // still matches the leader's, `symbols` is the leader's table —
+    // a fork copies the mm so the addresses are identical). Once the
+    // leader re-execs after the fork, an un-exec'd child's real image
+    // is the OLD one whose symbols are gone: inherited=true with
+    // empty symbols + an explanatory symbolNote (honest, never a
+    // crash). Returns false for unknown/dead tids or unreadable
+    // /proc state — check lastError()/symbolNote for detail.
+    // Backend-specific extension, same precedent as readMemTid().
+    bool procImage(uint32_t tid, PtraceProcImage& out) const;
 
     // haltAll(): explicit group stop — SIGSTOPs every non-leader
     // traced tid (tkill, per-thread) and parks their pending stops

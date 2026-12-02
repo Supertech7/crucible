@@ -22,6 +22,12 @@
  * read it via symbols()); the same two unconditional `call foo`
  * sites bracket the worker lifetime for the all-stop check.
  *
+ * argv[1] == "forkexec" (argv[2] = helper path) forks a child that
+ * execl()s the helper in "hold" mode — exercises the backend's
+ * per-process PTRACE_EVENT_EXEC symbol reload for non-leader tids.
+ * argv[1] == "fork" forks a child that writes a private copy of `g`
+ * then parks — exercises readMemTid() on a separate mm.
+ *
  * pthread_create needs no -pthread on glibc >= 2.34 (libpthread is
  * folded into libc); the CMake target cannot be edited, so this
  * relies on that. On older libcs the mt mode degrades to the
@@ -107,6 +113,22 @@ static void fork_mode(void) {
     usleep(300000);
 }
 
+/* fork+exec mode (argv[1] == "forkexec", argv[2] = helper path):
+ * fork a child that execl()s the helper in "hold" mode (it parks
+ * after exec). PTRACE_O_TRACEFORK auto-attaches the child and its
+ * PTRACE_EVENT_EXEC must reload the CHILD's per-process symbol
+ * state (procImages[tgid]) — NOT the leader's. The parent sleeps so
+ * the child completes exec before main reaches the `call foo`
+ * sites; the smoke test kills the child tid during cleanup. */
+static void forkexec_mode(const char* helper) {
+    pid_t c = fork();
+    if (c == 0) {
+        execl(helper, helper, "hold", (char*)0);
+        _exit(127);
+    }
+    usleep(300000);
+}
+
 int main(int argc, char** argv) {
     /* IMPORTANT: main must keep exactly the same two unconditional
      * `call foo` sites in both modes — the smoke test auto-detects
@@ -122,6 +144,11 @@ int main(int argc, char** argv) {
         execl(argv[2], argv[2], (char*)0);
         _exit(127);
     }
+    /* fork+exec mode: fork a child that execl()s argv[2] "hold" —
+     * the backend must re-symbolize the CHILD's image on its
+     * PTRACE_EVENT_EXEC while the leader keeps running this image. */
+    if (argc > 2 && strcmp(argv[1], "forkexec") == 0)
+        forkexec_mode(argv[2]);
     if (argc > 1 && strcmp(argv[1], "fork") == 0) fork_mode();
     const int mt =
 #ifdef DC_TARGET_HAS_PTHREAD

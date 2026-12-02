@@ -48,6 +48,11 @@
 //     address space (per-tid process_vm_readv//proc/<tid>/mem),
 //     but registers, breakpoints, watchpoints and writeMem still
 //     target the leader only (writes to other tracees unsupported).
+//     PTRACE_EVENT_EXEC is handled per thread group: the leader's
+//     exec reloads leaderImg (symbols()/entry()), a fork/vfork
+//     child's exec reloads ITS procImages[tgid] entry — exposed via
+//     procImage(); pre-exec children report the image inherited from
+//     their forker.
 //   * breakpoints are real trap patches — int3 (0xCC) on x86-64,
 //     `brk #0` on aarch64 — with restore-on-hit and re-arm after the
 //     restored instruction single-steps (same dance as the Win32
@@ -445,15 +450,36 @@ struct PtraceDebuggerBackend::Impl {
                                // attached thread — stepping, regs,
                                // memory and breakpoints target it)
     bool alive = false;        // process has not exited/been killed
-    Addr entry = 0;
-    uint64_t imageBase = 0;    // lowest exe map start (0 until known)
-    uint64_t loadBias = 0;     // VA bias applied to ELF symbol values
     std::vector<uint64_t> args;
-    std::vector<std::pair<std::string, Addr>> symbols;
-    // Symbol-lane diagnostic: "" when clean/fully loaded; a short note
-    // when the ELF symbol pass degraded (never fatal — same policy as
-    // Win32DebuggerBackend::symbolNote).
-    std::string symbolNote;
+
+    // Per-process image state. `leaderImg` is the leader thread
+    // group's image — the state symbols()/entry()/symbolNote() and
+    // stackTrace() report. `procImages` holds one entry per OTHER
+    // traced thread group (fork/vfork children — clone threads share
+    // the leader's tgid and are covered by leaderImg), keyed by tgid.
+    // A fork child's mm is a copy of its forker's at fork time, so the
+    // entry is SEEDED from the forking tid's effective image at
+    // discovery (inherited=true while it still matches the leader
+    // image generation; a full snapshot when the forker was itself a
+    // non-leader child). PTRACE_EVENT_EXEC on ANY traced tid refreshes
+    // that tid's group image via /proc/<tid>/exe + /proc/<tid>/maps —
+    // previously only the leader's exec reloaded symbols, leaving
+    // fork-child execs stale.
+    struct ProcImage {
+        uint64_t imageBase = 0;   // lowest exe map start (0 unknown)
+        uint64_t loadBias = 0;    // VA bias applied to ELF sym values
+        Addr entry = 0;           // ELF entry VA of the current image
+        std::vector<std::pair<std::string, Addr>> symbols;
+        std::string symbolNote;   // same degrade policy as leader
+        bool inherited = false;   // seeded image, no exec observed yet
+        uint64_t leaderGen = 0;   // leader image generation at seed
+    };
+    ProcImage leaderImg;
+    // Bumped on every leader-thread-group image reload; inherited
+    // child entries stamped with an older generation no longer match
+    // the leader's image (the leader exec'd after they forked).
+    uint64_t leaderImageGen = 0;
+    std::unordered_map<uint32_t, ProcImage> procImages;
     std::string lastError;
     uint64_t steps = 0;
 
@@ -606,12 +632,24 @@ struct PtraceDebuggerBackend::Impl {
     // stopped when this returns.
     StopKind waitForStop(bool stepping);
     // Multi-tid bookkeeping: noteTid registers a newly discovered
-    // tracee (tids + unprimed + tgid cache); hasTid/dropTid maintain
-    // the set; tgidOf reads /proc/<tid>/status (0 on failure).
+    // tracee (tids + unprimed + tgid cache + per-process image
+    // seeding); hasTid/dropTid maintain the set; tgidOf reads
+    // /proc/<tid>/status (0 on failure).
     bool hasTid(pid_t t) const;
-    void noteTid(pid_t t);
+    void noteTid(pid_t t, pid_t parentTid);
     void dropTid(pid_t t);
-    uint32_t tgidOf(pid_t t);
+    uint32_t tgidOf(pid_t t) const;
+    uint32_t leaderTgid() const;
+    // Effective image state for a tgid: &leaderImg for the leader's
+    // group, procImages[tg] otherwise (nullptr when untracked). An
+    // inherited entry still matching leaderImageGen resolves to
+    // &leaderImg — the child forked after the leader's last exec, so
+    // its mm IS a copy of the leader's current image.
+    const ProcImage* effectiveImage(uint32_t tg) const;
+    // Seeds procImages[childTg] from the forker's effective image
+    // (see noteTid). No-op for the leader's own tgid or when the
+    // group already has state.
+    void seedProcImage(uint32_t childTg, pid_t parentTid);
     // Group stop: SIGSTOP every non-leader traced tid and park
     // their pending stops in deferredStops (bounded drain, no
     // classification). No-op for single-tracee sessions.
@@ -634,11 +672,20 @@ struct PtraceDebuggerBackend::Impl {
     // rebased by loadBias. Never fails the session — problems land
     // in symbolNote.
     void loadSymbols(const std::string& exePath);
-    // PTRACE_EVENT_EXEC handling for the leader: execve replaced the
-    // whole mm, so recompute imageBase/loadBias/entry for the NEW
-    // /proc/<pid>/exe image and reload its symbols. Best-effort —
+    // Shared ELF-symbol lane behind loadSymbols()/refreshExecImageFor:
+    // fills `out`/`note` rebased by `bias`. Never fails — problems
+    // land in `note`.
+    void loadSymbolsFor(const std::string& exePath, uint64_t bias,
+                        std::vector<std::pair<std::string, Addr>>& out,
+                        std::string& note);
+    // PTRACE_EVENT_EXEC handling for ONE traced tid's process image:
+    // execve replaced that tid's whole mm, so recompute
+    // imageBase/loadBias/entry for the NEW /proc/<tid>/exe image and
+    // reload its symbols into `img`. Serves the leader (img ==
+    // leaderImg) and fork/vfork children (img == procImages[tgid])
+    // alike — /proc/<tid>/* resolves per thread group. Best-effort —
     // failures degrade to empty symbols + symbolNote, never fatal.
-    void refreshExecImage();
+    void refreshExecImageFor(pid_t t, ProcImage& img);
 #endif
 };
 
@@ -1099,7 +1146,7 @@ void PtraceDebuggerBackend::Impl::noteWatchHits() {
 // leader's tid). 0 on any failure. Threads of the main process
 // report tgid == leader pid; fork/vfork children report their own
 // pid as tgid.
-uint32_t PtraceDebuggerBackend::Impl::tgidOf(pid_t t) {
+uint32_t PtraceDebuggerBackend::Impl::tgidOf(pid_t t) const {
     char path[64];
     std::snprintf(path, sizeof(path), "/proc/%d/status",
                   static_cast<int>(t));
@@ -1124,14 +1171,80 @@ bool PtraceDebuggerBackend::Impl::hasTid(pid_t t) const {
     return false;
 }
 
-void PtraceDebuggerBackend::Impl::noteTid(pid_t t) {
+uint32_t PtraceDebuggerBackend::Impl::leaderTgid() const {
+    auto it = tidTgid.find(pid);
+    if (it != tidTgid.end()) return it->second;
+    return pid > 0 ? static_cast<uint32_t>(pid) : 0;
+}
+
+const PtraceDebuggerBackend::Impl::ProcImage*
+PtraceDebuggerBackend::Impl::effectiveImage(uint32_t tg) const {
+    if (tg == 0) return nullptr;
+    if (tg == leaderTgid()) return &leaderImg;
+    auto it = procImages.find(tg);
+    if (it == procImages.end()) return nullptr;
+    // A child forked after the leader's last exec shares the
+    // leader's CURRENT image — resolve through to it so seeding and
+    // procImage() see the live symbol table, not a stale copy.
+    if (it->second.inherited && it->second.leaderGen == leaderImageGen)
+        return &leaderImg;
+    return &it->second;
+}
+
+void PtraceDebuggerBackend::Impl::seedProcImage(uint32_t childTg,
+                                                pid_t parentTid) {
+    if (childTg == 0 || childTg == leaderTgid()) return;
+    if (procImages.find(childTg) != procImages.end()) return;
+    // Resolve the forking process's effective image. parentTid is
+    // the tid that reported the clone/fork/vfork event; 0 (the
+    // child's own initial stop surfacing first) falls back to the
+    // leader image as a best effort — documented approximation.
+    const ProcImage* src = nullptr;
+    if (parentTid != 0 && hasTid(parentTid)) {
+        uint32_t ptg = 0;
+        auto gi = tidTgid.find(parentTid);
+        ptg = gi != tidTgid.end() ? gi->second : tgidOf(parentTid);
+        src = effectiveImage(ptg);
+    }
+    if (src == nullptr) src = &leaderImg;
+    ProcImage& dst = procImages[childTg];
+    if (src == &leaderImg) {
+        // The child's mm is a copy of the leader's CURRENT image —
+        // track it as inherited; the symbol table resolves
+        // dynamically through effectiveImage() while the
+        // generations match (zero-copy: fork children are common
+        // enough that snapshotting up-to-256k symbols each is not).
+        dst.inherited = true;
+        dst.leaderGen = leaderImageGen;
+        dst.imageBase = leaderImg.imageBase;
+        dst.loadBias = leaderImg.loadBias;
+        dst.entry = leaderImg.entry;
+        dst.symbols.clear();
+        dst.symbolNote.clear();
+    } else {
+        // The forker was a non-leader child with its own (possibly
+        // stale-inherited) image: snapshot it — the child's mm is a
+        // frozen copy at fork time, so later execs of either process
+        // must not leak into this entry.
+        dst = *src;
+    }
+}
+
+void PtraceDebuggerBackend::Impl::noteTid(pid_t t, pid_t parentTid) {
     if (t <= 0 || hasTid(t)) return;
     tids.push_back(t);
     unprimed.insert(t);
-    tidTgid[t] = tgidOf(t);
+    const uint32_t tg = tgidOf(t);
+    tidTgid[t] = tg;
+    seedProcImage(tg, parentTid);
 }
 
 void PtraceDebuggerBackend::Impl::dropTid(pid_t t) {
+    uint32_t tg = 0;
+    {
+        auto gi = tidTgid.find(t);
+        if (gi != tidTgid.end()) tg = gi->second;
+    }
     for (size_t i = 0; i < tids.size(); ++i) {
         if (tids[i] == t) {
             tids.erase(tids.begin() + static_cast<long>(i));
@@ -1151,6 +1264,21 @@ void PtraceDebuggerBackend::Impl::dropTid(pid_t t) {
         tidPendingRearm.erase(pi);
     }
     tidTgid.erase(t);
+    // Last traced tid of a non-leader thread group is gone -> drop
+    // its per-process image state too (keeps procImages bounded; a
+    // pid cannot be re-forked while we still hold stale state for
+    // it, but tid reuse across sessions is impossible anyway).
+    if (tg != 0 && tg != leaderTgid()) {
+        bool any = false;
+        for (pid_t x : tids) {
+            auto xg = tidTgid.find(x);
+            if (xg != tidTgid.end() && xg->second == tg) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) procImages.erase(tg);
+    }
 }
 
 // ---- group stop ---------------------------------------------------------------
@@ -1257,7 +1385,7 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
         // A tid we have never seen is an auto-attached clone/fork/
         // vfork child (PTRACE_O_TRACE*). Register it; its initial
         // ptrace-generated stop is suppressed below.
-        if (!leader && !hasTid(w)) noteTid(w);
+        if (!leader && !hasTid(w)) noteTid(w, 0);
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
             if (leader) {
                 alive = false;
@@ -1283,46 +1411,76 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
         if (event != 0) {
             // Ptrace event stop. With TRACECLONE|TRACEFORK|TRACEVFORK
             // these now include CLONE/FORK/VFORK (new tracee id in
-            // PTRACE_GETEVENTMSG) and EXIT; TRACEEXEC still reports
-            // image changes. Only the LEADER's EXEC does the full
-            // reload dance — a non-leader exec shares nothing we
-            // track (different mm is impossible for threads; a
-            // fork child's exec is simply not symbolized).
-            if (event == PTRACE_EVENT_EXEC && leader) {
-                drsApplied = false;
-                symIndexBuilt = false;
-                // The image changed under us: the cached register
-                // file is stale (rip is the new entry/interpreter
-                // stop pc) — refresh it.
-                getRegs();
-#if defined(DC_PTRACE_X64)
-                getFpRegs();
-#endif
-                // exePath was captured at open; reload symbols AND
-                // the load bias/entry for the (possibly new) image —
-                // a differently-based exec target would otherwise
-                // leave every symbol mis-rebased.
-                refreshExecImage();
-                if (!watchpoints.empty()) applyDrs();
-                // Software breakpoints: execve replaced the whole
-                // address space, so nothing is patched anymore —
-                // every bpOrig byte record is stale. Re-capture the
-                // CURRENT bytes as the new originals and re-patch
-                // only the addresses still mapped/readable; bps that
-                // no longer resolve are dropped honestly.
-                const size_t blen = bpInsnLen();
-                const uint8_t* patch = bpInsnPatch();
-                bpArmed.clear();
-                bpPendingRearm.clear();
-                for (auto it = bpOrig.begin(); it != bpOrig.end();) {
-                    if (pmemRead(it->first, it->second.data(), blen) &&
-                        pmemWrite(it->first, patch, blen)) {
-                        bpArmed.push_back(it->first);
-                        ++it;
-                    } else {
-                        it = bpOrig.erase(it);
-                    }
+            // PTRACE_GETEVENTMSG) and EXIT; TRACEEXEC reports image
+            // changes for ANY traced tid. The exec'ing tid's whole mm
+            // was replaced: refresh the symbol/bias state of ITS
+            // thread group — leaderImg for the leader's group
+            // (including a same-group thread exec, where w is the
+            // surviving tid), procImages[tgid] for fork/vfork
+            // children. /proc/<tid>/exe + /proc/<tid>/maps resolve
+            // per thread group, so refreshExecImageFor serves both.
+            if (event == PTRACE_EVENT_EXEC) {
+                const uint32_t ltg = leaderTgid();
+                uint32_t tg = 0;
+                if (!leader) {
+                    auto gi = tidTgid.find(w);
+                    tg = gi != tidTgid.end() ? gi->second : tgidOf(w);
                 }
+                if (leader || tg == ltg) {
+                    // Leader-group exec. For a plain leader exec w ==
+                    // pid; for a same-group THREAD exec w is the
+                    // surviving tid (the old leader tid is dead —
+                    // register/breakpoint ops on it fail honestly).
+                    drsApplied = false;
+                    symIndexBuilt = false;
+                    // The image changed under us: the cached register
+                    // file is stale (rip is the new entry/interpreter
+                    // stop pc) — refresh it (best-effort: fails on a
+                    // dead leader tid after a thread exec).
+                    getRegs();
+#if defined(DC_PTRACE_X64)
+                    getFpRegs();
+#endif
+                    // exePath was captured at open; reload symbols AND
+                    // the load bias/entry for the (possibly new)
+                    // image — a differently-based exec target would
+                    // otherwise leave every symbol mis-rebased.
+                    refreshExecImageFor(w, leaderImg);
+                    ++leaderImageGen;
+                    if (!watchpoints.empty()) applyDrs();
+                    // Software breakpoints: execve replaced the whole
+                    // address space, so nothing is patched anymore —
+                    // every bpOrig byte record is stale. Re-capture the
+                    // CURRENT bytes as the new originals and re-patch
+                    // only the addresses still mapped/readable; bps that
+                    // no longer resolve are dropped honestly.
+                    const size_t blen = bpInsnLen();
+                    const uint8_t* patch = bpInsnPatch();
+                    bpArmed.clear();
+                    bpPendingRearm.clear();
+                    for (auto it = bpOrig.begin(); it != bpOrig.end();) {
+                        if (pmemRead(it->first, it->second.data(), blen) &&
+                            pmemWrite(it->first, patch, blen)) {
+                            bpArmed.push_back(it->first);
+                            ++it;
+                        } else {
+                            it = bpOrig.erase(it);
+                        }
+                    }
+                } else if (tg != 0) {
+                    // Fork/vfork CHILD exec'd into a new image:
+                    // refresh ITS process image — the leader's
+                    // symbols/bias are untouched (the child's mm is
+                    // private). procImages[tg] was seeded at
+                    // discovery; refreshExecImageFor replaces it with
+                    // the new image's state. Unresolvable execs
+                    // degrade to empty symbols + symbolNote inside —
+                    // never fatal.
+                    refreshExecImageFor(w, procImages[tg]);
+                }
+                // tg == 0: the child's tgid is unreadable — skip
+                // symbolization honestly rather than guess which
+                // image changed.
             } else if (event == PTRACE_EVENT_CLONE ||
                        event == PTRACE_EVENT_FORK ||
                        event == PTRACE_EVENT_VFORK) {
@@ -1332,7 +1490,7 @@ StopKind PtraceDebuggerBackend::Impl::waitForStop(bool stepping) {
                 unsigned long msg = 0;
                 if (ptrace(PTRACE_GETEVENTMSG, w, nullptr, &msg) == 0 &&
                     msg != 0 && msg != static_cast<unsigned long>(w))
-                    noteTid(static_cast<pid_t>(msg));
+                    noteTid(static_cast<pid_t>(msg), w);
             }
             // PTRACE_EVENT_EXIT and any other event: nothing to
             // classify — keep the tracee running.
@@ -1575,41 +1733,53 @@ void PtraceDebuggerBackend::Impl::restoreAllBreakpoints() {
     bpPendingRearm.clear();
 }
 
-void PtraceDebuggerBackend::Impl::loadSymbols(const std::string& exePath) {
-    symbols.clear();
-    symbolNote.clear();
+void PtraceDebuggerBackend::Impl::loadSymbolsFor(
+    const std::string& exePath, uint64_t bias,
+    std::vector<std::pair<std::string, Addr>>& out,
+    std::string& note) {
+    out.clear();
+    note.clear();
     // BinaryImage::loadElf64 parses ELF64 headers/program headers/
     // sections and .symtab/.dynsym. Non-ELF64 or unreadable inputs
     // degrade to empty symbols + a note — never fatal.
     auto imgRes = BinaryImage::loadElf64(exePath);
     if (!imgRes) {
-        symbolNote = "elf symbol load failed: " + imgRes.error;
+        note = "elf symbol load failed: " + imgRes.error;
         return;
     }
     const BinaryImage& img = imgRes.value;
     constexpr size_t kSymCap = 262144;
     for (const ImageSymbol& sym : img.symbols) {
-        if (symbols.size() >= kSymCap) break;
+        if (out.size() >= kSymCap) break;
         if (sym.kind == SymbolKind::External || sym.name.empty()) continue;
-        symbols.emplace_back(sym.name, loadBias + sym.value);
+        out.emplace_back(sym.name, bias + sym.value);
     }
     for (const ImageSymbol& sym : img.exports) {
-        if (symbols.size() >= kSymCap) break;
+        if (out.size() >= kSymCap) break;
         if (sym.name.empty()) continue;
-        symbols.emplace_back(sym.name, loadBias + sym.value);
+        out.emplace_back(sym.name, bias + sym.value);
     }
 }
 
-void PtraceDebuggerBackend::Impl::refreshExecImage() {
-    // /proc/<pid>/exe resolves to the NEW image — execve has already
-    // committed when the PTRACE_EVENT_EXEC stop is reported.
-    const std::string exe = exePathOf(pid);
+void PtraceDebuggerBackend::Impl::loadSymbols(const std::string& exePath) {
+    loadSymbolsFor(exePath, leaderImg.loadBias, leaderImg.symbols,
+                   leaderImg.symbolNote);
+}
+
+void PtraceDebuggerBackend::Impl::refreshExecImageFor(pid_t t,
+                                                     ProcImage& img) {
+    // /proc/<tid>/exe resolves to the NEW image of THAT tid's thread
+    // group — execve has already committed when the
+    // PTRACE_EVENT_EXEC stop is reported. Works for the leader and
+    // for fork/vfork children alike: each traced tid's /proc entries
+    // reflect its own mm.
+    img.inherited = false;
+    const std::string exe = exePathOf(t);
     if (exe.empty()) {
         // Cannot identify the new image at all: drop the stale
         // symbol table rather than mis-name frames.
-        symbols.clear();
-        symbolNote = "exec: /proc/<pid>/exe unreadable";
-        symIndexBuilt = false;
+        img.symbols.clear();
+        img.symbolNote = "exec: /proc/<tid>/exe unreadable";
         return;
     }
     // Recompute imageBase/loadBias/entry for the new image — same
@@ -1621,30 +1791,31 @@ void PtraceDebuggerBackend::Impl::refreshExecImage() {
         struct stat st {};
         if (stat(exe.c_str(), &st) == 0) {
             std::vector<MapEntry> maps;
-            if (readMaps(pid, maps)) {
+            if (readMaps(t, maps)) {
                 const auto mine = exeMaps(maps, st, canonPath(exe));
                 uint64_t lowest = ~uint64_t{0};
                 for (const MapEntry* m : mine) {
                     if (m->start < lowest) lowest = m->start;
                 }
                 if (lowest != ~uint64_t{0}) {
-                    imageBase = lowest;
-                    loadBias = lowest - einfo.minLoad;
+                    img.imageBase = lowest;
+                    img.loadBias = lowest - einfo.minLoad;
                 }
             }
         }
-        if (einfo.entry != 0) entry = einfo.entry + loadBias;
+        if (einfo.entry != 0) img.entry = einfo.entry + img.loadBias;
     }
     // Reload the symbol table rebased by the (possibly new) bias.
     // Non-ELF64 exec targets (interpreter scripts etc.) degrade to
-    // empty symbols + symbolNote inside loadSymbols — never fatal.
-    loadSymbols(exe);
+    // empty symbols + symbolNote inside loadSymbolsFor — never fatal.
+    loadSymbolsFor(exe, img.loadBias, img.symbols, img.symbolNote);
 }
 
 void PtraceDebuggerBackend::Impl::buildSymIndex() {
     symIndex.clear();
-    symIndex.reserve(symbols.size());
-    for (const auto& s : symbols) symIndex.emplace_back(s.second, s.first);
+    symIndex.reserve(leaderImg.symbols.size());
+    for (const auto& s : leaderImg.symbols)
+        symIndex.emplace_back(s.second, s.first);
     std::sort(symIndex.begin(), symIndex.end(),
               [](const std::pair<Addr, std::string>& a,
                  const std::pair<Addr, std::string>& b) {
@@ -1770,7 +1941,7 @@ Result<std::unique_ptr<IDebuggerBackend>> PtraceDebuggerBackend::open(
         exeReal = exeLink;
         if (exeRead != exeLink) exeReadPath = exeRead;
         im.alive = true;
-        im.entry = 0;  // unknown on attach
+        im.leaderImg.entry = 0;  // unknown on attach
         info.pid = params.pid;
         info.entry = 0;
         info.exePath = exeReal.empty() ? "<attached>" : exeReal;
@@ -1878,16 +2049,16 @@ Result<std::unique_ptr<IDebuggerBackend>> PtraceDebuggerBackend::open(
             if (m->start < lowest) lowest = m->start;
         }
         if (lowest != ~uint64_t{0}) {
-            im.imageBase = lowest;
-            im.loadBias = lowest - einfo.minLoad;
+            im.leaderImg.imageBase = lowest;
+            im.leaderImg.loadBias = lowest - einfo.minLoad;
         }
     }
-    info.imageBase = im.imageBase;
+    info.imageBase = im.leaderImg.imageBase;
 
     // Entry VA: e_entry is link-time; add the bias (0 for ET_EXEC).
     if (!params.pid) {
-        im.entry = einfo.entry + im.loadBias;
-        info.entry = im.entry;
+        im.leaderImg.entry = einfo.entry + im.leaderImg.loadBias;
+        info.entry = im.leaderImg.entry;
     }
 
     // Prime the register cache + regions while stopped at the
@@ -2294,6 +2465,65 @@ bool PtraceDebuggerBackend::readMemTid(uint32_t tid, Addr addr,
 #endif
 }
 
+bool PtraceDebuggerBackend::procImage(uint32_t tid,
+                                      PtraceProcImage& out) const {
+#ifdef DC_PTRACE_LINUX
+    const Impl& im = *impl_;
+    out = PtraceProcImage{};
+    if (!im.alive || im.pid == 0) return false;
+    const pid_t t = static_cast<pid_t>(tid);
+    // Only KNOWN traced tids resolve — same scope rule as readMemTid.
+    if (t <= 0 || !im.hasTid(t)) return false;
+    uint32_t tg = 0;
+    auto gi = im.tidTgid.find(t);
+    tg = gi != im.tidTgid.end() ? gi->second : im.tgidOf(t);
+    out.tgid = tg;
+    const Impl::ProcImage* img = nullptr;
+    if (t == im.pid || tg == im.leaderTgid()) {
+        img = &im.leaderImg;
+        out.isLeader = true;
+    } else {
+        auto it = im.procImages.find(tg);
+        if (it == im.procImages.end()) return false;
+        if (it->second.inherited &&
+            it->second.leaderGen == im.leaderImageGen) {
+            // Forked after the leader's last exec: the child's mm is
+            // a copy of the leader's CURRENT image — report the
+            // leader's live table (addresses are identical).
+            img = &im.leaderImg;
+            out.inherited = true;
+        } else if (it->second.inherited) {
+            // Forked BEFORE the leader's last exec and never exec'd
+            // itself: its real image is the OLD one — the leader's
+            // symbols no longer apply. Report the stored (empty)
+            // state with an honest note.
+            img = &it->second;
+            out.inherited = true;
+            out.imageBase = it->second.imageBase;
+            out.loadBias = it->second.loadBias;
+            out.entry = it->second.entry;
+            out.symbolNote =
+                "forked before the leader's last exec; the pre-exec "
+                "image's symbols are unavailable";
+            return true;
+        } else {
+            img = &it->second;
+            out.inherited = false;
+        }
+    }
+    if (img == nullptr) return false;
+    out.imageBase = img->imageBase;
+    out.loadBias = img->loadBias;
+    out.entry = img->entry;
+    out.symbols = img->symbols;
+    out.symbolNote = img->symbolNote;
+    return true;
+#else
+    (void)tid; (void)out;
+    return false;
+#endif
+}
+
 bool PtraceDebuggerBackend::writeMem(Addr addr, uint32_t size,
                                      uint64_t val) {
 #ifdef DC_PTRACE_LINUX
@@ -2357,7 +2587,7 @@ void PtraceDebuggerBackend::reset(Addr entry,
                                   const std::vector<uint64_t>& args) {
 #ifdef DC_PTRACE_LINUX
     Impl& im = *impl_;
-    im.entry = entry;
+    im.leaderImg.entry = entry;
     im.args = args;
     clearBreakpoints();
     if (!im.alive) return;
@@ -2940,7 +3170,7 @@ bool PtraceDebuggerBackend::enableReverse(uint64_t) { return false; }
 const std::vector<std::pair<std::string, Addr>>&
 PtraceDebuggerBackend::symbols() const {
 #ifdef DC_PTRACE_LINUX
-    return impl_->symbols;
+    return impl_->leaderImg.symbols;
 #else
     static const std::vector<std::pair<std::string, Addr>> kEmpty;
     return kEmpty;
@@ -2949,7 +3179,7 @@ PtraceDebuggerBackend::symbols() const {
 
 Addr PtraceDebuggerBackend::entry() const {
 #ifdef DC_PTRACE_LINUX
-    return impl_->entry;
+    return impl_->leaderImg.entry;
 #else
     return 0;
 #endif
@@ -2974,7 +3204,7 @@ std::string PtraceDebuggerBackend::lastError() const {
 
 std::string PtraceDebuggerBackend::symbolNote() const {
 #ifdef DC_PTRACE_LINUX
-    return impl_->symbolNote;
+    return impl_->leaderImg.symbolNote;
 #else
     return "";
 #endif
