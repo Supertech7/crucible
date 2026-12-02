@@ -235,6 +235,15 @@ int main(int argc, char** argv) {
             << std::flush;
     }
 
+    // POSIX: never let SIGPIPE kill the daemon. collab_server socket
+    // writes already pass MSG_NOSIGNAL, but other send() paths in this
+    // process (e.g. OpenSSL TLS record writes in tls.cpp) do not —
+    // ignoring the signal process-wide turns every stray write on a
+    // reset peer into a plain EPIPE/ECONNRESET error return instead.
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+
     // The CollabServer always binds loopback: in TLS mode it is the
     // inner plaintext endpoint the TLS front-end pipes to; in
     // plaintext mode it IS the public endpoint (--host applies).

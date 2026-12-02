@@ -140,6 +140,17 @@ int setNonBlocking(intptr_t fd, bool on) {
 
 #endif
 
+// MSG_NOSIGNAL keeps a peer's abrupt disconnect (RST/close without
+// reading our last frame) from raising SIGPIPE: without it, send() on
+// a reset socket delivers SIGPIPE BEFORE returning EPIPE, and the
+// default disposition kills the whole process — one flapping client
+// would take down the server (and every other session) with it. Same
+// convention as the TLS pump in apps/re-server/tls.cpp. Defined as 0
+// where the platform lacks it (send flags then behave as before).
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 bool sockSendAll(intptr_t sock, const char* data, size_t n) {
     size_t sent = 0;
     while (sent < n) {
@@ -150,7 +161,8 @@ bool sockSendAll(intptr_t sock, const char* data, size_t n) {
         sent += static_cast<size_t>(w);
 #else
         const int fd = static_cast<int>(sock);
-        const ssize_t w = send(fd, data + sent, n - sent, 0);
+        const ssize_t w =
+            send(fd, data + sent, n - sent, MSG_NOSIGNAL);
         if (w < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -1410,8 +1422,9 @@ void CollabClient::handleServerFrame(const std::string& line) {
     }
 }
 
-void CollabClient::readerMain() {
-    std::string pending;
+void CollabClient::readerMain(std::string pending) {
+    // `pending` is seeded by connect() with bytes already read past the
+    // welcome line; a fresh empty string is fine for any other caller.
     while (!stop_.load(std::memory_order_relaxed) &&
            connected_.load(std::memory_order_relaxed)) {
         std::string line, err;
@@ -1540,8 +1553,13 @@ Result<std::unique_ptr<CollabClient>> CollabClient::connect(
     }
 
     client->connected_.store(true, std::memory_order_relaxed);
-    client->reader_ =
-        std::thread([client = client.get()] { client->readerMain(); });
+    // Hand the reader thread any bytes already recv'd past the welcome
+    // line — the server sends the presence roster right after welcome,
+    // and a coalesced TCP segment would otherwise be silently dropped.
+    client->reader_ = std::thread(
+        [client = client.get(), pending = std::move(pending)] {
+            client->readerMain(std::move(pending));
+        });
     return Result<std::unique_ptr<CollabClient>>::success(
         std::move(client));
 }

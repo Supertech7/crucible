@@ -300,7 +300,10 @@ private:
     // disconnect or when an {"op":"error"} frame arrives first.
     template <typename Pred>
     Result<void> request(const std::string& line, Pred pred);
-    void readerMain();
+    // `pending` carries any bytes already recv'd past the welcome line
+    // during connect()'s handshake — frames the server sent right after
+    // welcome (e.g. the presence roster) must not be dropped.
+    void readerMain(std::string pending);
     void handleServerFrame(const std::string& line);
     // Applies one presence payload to presencePeers_. Shared by
     // handleServerFrame() and the connect() handshake loop, which can

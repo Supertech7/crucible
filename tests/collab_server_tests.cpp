@@ -18,6 +18,25 @@
 #include "dc/gdbtcp.hpp"
 #include "dc/image.hpp"
 
+// Raw-socket helpers for the abrupt-disconnect test below (GdbTcpConn
+// does not expose its socket for SO_LINGER).
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -129,6 +148,83 @@ std::string readRawLine(GdbTcpConn& conn) {
         if (out.size() > (8u << 20)) break;  // safety
     }
     return out;
+}
+
+// ---- raw loopback TCP helpers (abrupt-disconnect test) ----
+// CollabClient::disconnect() is an orderly FIN; to exercise the
+// server's write-to-dead-peer path (EPIPE / WSAECONNRESET, and on
+// POSIX the SIGPIPE that used to kill the process) the test needs a
+// peer that vanishes with RST: SO_LINGER {onoff=1, linger=0} + close.
+
+intptr_t rawTcpConnect(uint16_t port) {
+#ifdef _WIN32
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);  // idempotent; libdc may have done it
+    const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return -1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(s, reinterpret_cast<sockaddr*>(&addr),
+                  sizeof(addr)) != 0) {
+        closesocket(s);
+        return -1;
+    }
+    return static_cast<intptr_t>(s);
+#else
+    const int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(s, reinterpret_cast<sockaddr*>(&addr),
+                  sizeof(addr)) != 0) {
+        ::close(s);
+        return -1;
+    }
+    return static_cast<intptr_t>(s);
+#endif
+}
+
+void rawSendAll(intptr_t sock, const std::string& data) {
+#ifdef _WIN32
+    const SOCKET s = static_cast<SOCKET>(sock);
+    size_t sent = 0;
+    while (sent < data.size()) {
+        const int w = send(s, data.data() + sent,
+                           static_cast<int>(data.size() - sent), 0);
+        if (w == SOCKET_ERROR || w == 0) return;
+        sent += static_cast<size_t>(w);
+    }
+#else
+    const int fd = static_cast<int>(sock);
+    size_t sent = 0;
+    while (sent < data.size()) {
+        const ssize_t w = send(fd, data.data() + sent, data.size() - sent,
+                               MSG_NOSIGNAL);
+        if (w <= 0) return;
+        sent += static_cast<size_t>(w);
+    }
+#endif
+}
+
+// Abortive close: RST instead of FIN, so the peer's next read sees
+// ECONNRESET and its next write sees EPIPE/SIGPIPE (POSIX).
+void rawCloseRst(intptr_t sock) {
+    linger l{};
+    l.l_onoff = 1;
+    l.l_linger = 0;
+#ifdef _WIN32
+    setsockopt(static_cast<SOCKET>(sock), SOL_SOCKET, SO_LINGER,
+               reinterpret_cast<const char*>(&l), sizeof(l));
+    closesocket(static_cast<SOCKET>(sock));
+#else
+    setsockopt(static_cast<int>(sock), SOL_SOCKET, SO_LINGER, &l,
+               sizeof(l));
+    ::close(static_cast<int>(sock));
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +578,55 @@ void testPresenceRelay() {
     CHECK(dbB.close());
 }
 
+// Regression test for the SIGPIPE/EPIPE robustness fix: peers that
+// disconnect abruptly (RST) while the server still holds their
+// session must not kill or wedge the server. Each round connects a
+// batch of raw clients, sends hello, then RST-closes them all and
+// immediately pushes an op — the broadcast walks every still-registered
+// session, so any session whose reader thread has not yet reaped the
+// dead socket gets a write that fails with EPIPE/WSAECONNRESET (and,
+// pre-fix on POSIX, SIGPIPE). The server must keep serving.
+void testAbruptDisconnectSurvives() {
+    TempDir td("rst");
+    ReprojDb dbS = openSeededDb(td.file("s.reproj"));
+    ReprojDb dbA = openSeededDb(td.file("a.reproj"));
+    CollabServer server(std::move(dbS), "server");
+    auto started = server.start(0);
+    CHECK(started);
+    if (!started) return;
+    auto cA = connectClient("alice", *started, &dbA);
+    CHECK(cA);
+    if (!cA) return;
+
+    for (int round = 0; round < 8; ++round) {
+        std::vector<intptr_t> socks;
+        for (int i = 0; i < 16; ++i) {
+            const intptr_t s = rawTcpConnect(*started);
+            if (s < 0) break;
+            rawSendAll(s, "{\"op\":\"hello\",\"author\":\"rst" +
+                            std::to_string(round) + "_" +
+                            std::to_string(i) + "\",\"since\":0}\n");
+            socks.push_back(s);
+        }
+        for (const intptr_t s : socks) rawCloseRst(s);
+        CHECK(cA->submit(Operation::comment(0x1000, kCommentEol,
+                                            "rst" +
+                                                std::to_string(round))));
+    }
+
+    // The server survived: existing client still works, and a fresh
+    // client can connect + ping.
+    CHECK(cA->ping());
+    auto cB = connectClient("bob", *started, nullptr);
+    CHECK(cB);
+    if (cB) {
+        CHECK(cB->ping());
+        cB->disconnect();
+    }
+    cA->disconnect();
+    CHECK(dbA.close());
+}
+
 }  // namespace
 
 int main() {
@@ -490,6 +635,7 @@ int main() {
     testReconnectDeltaSync();
     testPresenceRelay();
     testMalformedAndOversizeFrames();
+    testAbruptDisconnectSurvives();
 
     if (failures == 0) {
         std::printf("collab_server tests: all checks passed\n");
