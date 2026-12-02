@@ -64,6 +64,7 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <thread>
 
 namespace dc {
@@ -87,6 +88,26 @@ std::vector<uint8_t> readImageHead(const std::string& path,
     if (n)
         f.read(reinterpret_cast<char*>(buf.data()),
                static_cast<std::streamsize>(n));
+    return buf;
+}
+
+// `size` bytes at absolute file offset `off` (short at EOF, empty on
+// open/seek failure) — the targeted follow-up read behind
+// dc::sleigh::SleighImageFetch for PE .opinion secondary probes whose
+// section raw data sits past the readImageHead window.
+std::vector<uint8_t> readImageRange(const std::string& path, uint64_t off,
+                                    uint64_t size) {
+    if (size == 0 || off > uint64_t{std::numeric_limits<int64_t>::max()} ||
+        size > uint64_t{std::numeric_limits<int64_t>::max()})
+        return {};
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return {};
+    f.seekg(static_cast<std::streamoff>(off));
+    if (!f) return {};
+    std::vector<uint8_t> buf(static_cast<size_t>(size));
+    f.read(reinterpret_cast<char*>(buf.data()),
+           static_cast<std::streamsize>(size));
+    buf.resize(static_cast<size_t>(f.gcount()));
     return buf;
 }
 
@@ -977,10 +998,30 @@ int runImagePipeline(const CliOptions& opt,
                 dc::sleigh::SleighOpinionChoice opinion;
                 if (opt.sleighVariant.empty() && !opt.rawBase) {
                     const auto head = readImageHead(opt.path);
+                    // PE secondary probes may need section raw data
+                    // past the 1 MiB head (Go build-id/buildinfo, COM
+                    // descriptor). The fetch callback supplies just
+                    // those ranges — lazily, only when a probe actually
+                    // misses inside `head` — bounded per-range and in
+                    // total so the fast path stays cheap.
+                    uint64_t fetchedBytes = 0;
+                    constexpr uint64_t kMaxRangeFetch = size_t{1} << 20;
+                    constexpr uint64_t kMaxTotalFetch = size_t{8} << 20;
+                    const dc::sleigh::SleighImageFetch fetch =
+                        [&](uint64_t off, uint64_t size,
+                            std::vector<uint8_t>& out) {
+                            if (size == 0 || size > kMaxRangeFetch ||
+                                fetchedBytes + size > kMaxTotalFetch)
+                                return false;
+                            out = readImageRange(opt.path, off, size);
+                            fetchedBytes += out.size();
+                            return !out.empty();
+                        };
                     const auto keys =
-                        dc::sleigh::sleighLoaderKeysFromImage(
+                        dc::sleigh::sleighLoaderKeysFromImageFetch(
                             std::span<const uint8_t>(head.data(),
-                                                     head.size()));
+                                                     head.size()),
+                            fetch);
                     if (keys.ok)
                         opinion = dc::sleigh::matchSleighOpinionForLdefs(
                             *lr, lr->dir, keys.loader, keys.primary,

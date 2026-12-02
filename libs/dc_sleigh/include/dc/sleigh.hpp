@@ -417,6 +417,7 @@
 #include "dc/result.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -1385,6 +1386,30 @@ struct SleighLoaderKeys {
 //     detectCompilerName), else "".
 //   Anything else -> ok=false.
 SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head);
+
+// Follow-up read callback for loader-key probes: invoked ONLY when a PE
+// secondary (compiler-family) probe needs file bytes that lie outside
+// `head` — e.g. section raw data past the caller's head window. `off`
+// is an absolute file offset (head always covers [0, head.size())),
+// `size` the wanted byte count (probes only ever request small bounded
+// windows: a section-table entry, the ~103-byte Go build-id note, the
+// first <=512 bytes of .data, the 72-byte COR20 header). Return false
+// on I/O failure; `out` may hold FEWER than `size` bytes at EOF — the
+// probe then treats the missing tail as absent, exactly like a
+// truncated `head`. The callback is never invoked for ELF or Mach-O
+// keys, and never when the data genuinely isn't there (a failed or
+// short fetch simply yields "" secondary — the never-guess policy is
+// unchanged).
+using SleighImageFetch =
+    std::function<bool(uint64_t off, uint64_t size,
+                       std::vector<uint8_t>& out)>;
+
+// sleighLoaderKeysFromImage with a fetch callback for the out-of-head
+// PE secondary probes described above. With an empty callback (or
+// none) the behavior is identical to sleighLoaderKeysFromImage: any
+// determination needing bytes outside `head` yields secondary="".
+SleighLoaderKeys sleighLoaderKeysFromImageFetch(
+    std::span<const uint8_t> head, const SleighImageFetch& fetch);
 
 // .opinion auto-discovery result: `rule` is a COPY (it does not alias
 // any parsed file); `language`/`compiler` point into `ldefs` and stay

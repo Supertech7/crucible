@@ -4845,13 +4845,96 @@ bool machoHasGoSection(std::span<const uint8_t> head, size_t off, bool be,
     return false;
 }
 
-// ---- PE compiler-opinion port (bounded to `head`) ----
+// ---- PE compiler-opinion port (bounded to `head` + fetch) ----
 //
 // Mirrors PeLoader.CompilerOpinion.getOpinion() — the heuristic that
 // produces the secondary key Ghidra queries .opinion files with. Only
-// the `family` string is reproduced; all reads are bounds-checked
-// against `head` (the first MiB callers supply). Anything that cannot
-// be proven from those bytes yields "" (absent), never a guess.
+// the `family` string is reproduced; all reads are bounds-checked.
+// Bytes inside `head` are used directly; bytes outside it are reached
+// ONLY through the optional SleighImageFetch callback (a targeted
+// follow-up read of the exact file range a probe needs — e.g. .text
+// raw data past the caller's 1 MiB head window). With no callback, or
+// when the fetch fails / hits EOF, the probe sees the bytes as absent
+// and the family stays "" — never a guess. ELF/Mach-O key sniffing
+// never uses the callback.
+
+// Largest single range the PE probes will ask the fetch callback for.
+// Every internal request is far smaller (<= ~10 KiB); the cap only
+// guards against a pathological section table.
+constexpr uint64_t kImgMaxFetch = uint64_t{1} << 20;
+
+// Sparse read view over an image: `head` covers file [0, head.size());
+// `fetch` (optional) supplies windows at arbitrary absolute file
+// offsets. Fetched windows are cached for the view's lifetime.
+struct ImgView {
+    std::span<const uint8_t> head;
+    const SleighImageFetch* fetch = nullptr;
+    mutable std::vector<std::pair<uint64_t, std::vector<uint8_t>>> xtra;
+
+    // Up to `n` bytes at absolute file offset `off`; *got receives the
+    // count actually available (short at EOF / failed fetch). Returns
+    // an empty span when nothing is available. Full in-head coverage
+    // never touches `fetch`; a partially-covered range is fetched
+    // whole so fixed-size fields straddling the head boundary still
+    // resolve.
+    std::span<const uint8_t> span(uint64_t off, uint64_t n,
+                                  uint64_t* got = nullptr) const {
+        if (got) *got = 0;
+        if (n == 0 || off > UINT64_MAX - n) return {};
+        if (off <= head.size() && n <= head.size() - off) {
+            if (got) *got = n;
+            return {head.data() + off, size_t(n)};
+        }
+        for (const auto& w : xtra) {
+            if (off >= w.first) {
+                const uint64_t rel = off - w.first;
+                if (rel <= w.second.size() &&
+                    n <= w.second.size() - rel) {
+                    if (got) *got = n;
+                    return {w.second.data() + rel, size_t(n)};
+                }
+            }
+        }
+        if (fetch && *fetch && n <= kImgMaxFetch) {
+            std::vector<uint8_t> buf;
+            if ((*fetch)(off, n, buf) && !buf.empty()) {
+                const uint64_t have = buf.size();
+                xtra.emplace_back(off, std::move(buf));
+                const uint64_t take = n < have ? n : have;
+                if (got) *got = take;
+                return {xtra.back().second.data(), size_t(take)};
+            }
+        }
+        // No fetch (or it failed): whatever `head` still covers.
+        if (off < head.size()) {
+            const uint64_t avail = head.size() - off;
+            const uint64_t take = n < avail ? n : avail;
+            if (got) *got = take;
+            return {head.data() + off, size_t(take)};
+        }
+        return {};
+    }
+
+    bool have(uint64_t off, uint64_t n) const {
+        uint64_t g = 0;
+        span(off, n, &g);
+        return g >= n;
+    }
+
+    // Little-endian reads; callers gate on have() first (same contract
+    // as keysRu16/keysRu32 on a plain span — 0 when short).
+    uint16_t ru16(uint64_t off) const {
+        const auto s = span(off, 2);
+        return s.size() >= 2 ? uint16_t(s[0]) | uint16_t(s[1]) << 8 : 0;
+    }
+    uint32_t ru32(uint64_t off) const {
+        const auto s = span(off, 4);
+        return s.size() >= 4
+                   ? uint32_t(s[0]) | uint32_t(s[1]) << 8 |
+                         uint32_t(s[2]) << 16 | uint32_t(s[3]) << 24
+                   : 0;
+    }
+};
 
 struct PeSection {
     uint32_t va = 0, vsz = 0, rawOff = 0, rawSz = 0;
@@ -4860,25 +4943,24 @@ struct PeSection {
 
 // PE section table: pe+24 is the optional header; the table follows it
 // at pe+24+SizeOfOptionalHeader, 40 bytes per IMAGE_SECTION_HEADER.
-std::vector<PeSection> peSections(std::span<const uint8_t> head,
-                                  uint32_t pe) {
+std::vector<PeSection> peSections(const ImgView& v, uint32_t pe) {
     std::vector<PeSection> out;
-    if (!keysHave(head, pe, 24)) return out;
-    const uint16_t nsects = keysRu16(head, pe + 6, false);
-    const uint16_t sizeOpt = keysRu16(head, pe + 20, false);
-    const size_t table = size_t(pe) + 24 + sizeOpt;
+    if (!v.have(pe, 24)) return out;
+    const uint16_t nsects = v.ru16(pe + 6);
+    const uint16_t sizeOpt = v.ru16(pe + 20);
+    const uint64_t table = uint64_t(pe) + 24 + sizeOpt;
     const size_t cap = std::min<size_t>(nsects, 256);  // sanity bound
     for (size_t i = 0; i < cap; ++i) {
-        const size_t s = table + i * 40;
-        if (!keysHave(head, s, 40)) break;
+        const auto s = v.span(table + i * 40, 40);
+        if (s.size() < 40) break;
         PeSection sec;
         size_t nl = 0;
-        while (nl < 8 && head[s + nl] != 0) ++nl;
-        sec.name.assign(reinterpret_cast<const char*>(head.data() + s), nl);
-        sec.vsz = keysRu32(head, s + 8, false);
-        sec.va = keysRu32(head, s + 12, false);
-        sec.rawSz = keysRu32(head, s + 16, false);
-        sec.rawOff = keysRu32(head, s + 20, false);
+        while (nl < 8 && s[nl] != 0) ++nl;
+        sec.name.assign(reinterpret_cast<const char*>(s.data()), nl);
+        sec.vsz = keysRu32(s, 8, false);
+        sec.va = keysRu32(s, 12, false);
+        sec.rawSz = keysRu32(s, 16, false);
+        sec.rawOff = keysRu32(s, 20, false);
         out.push_back(std::move(sec));
     }
     return out;
@@ -4904,9 +4986,9 @@ size_t peRvaToOff(const std::vector<PeSection>& secs, uint32_t rva) {
 
 // Optional-header magic at pe+24: 0x20b -> PE32+, anything else is
 // treated as 32-bit (Ghidra's "assuming 32-bit" fallback).
-bool peIs64(std::span<const uint8_t> head, uint32_t pe) {
-    if (!keysHave(head, pe, 26)) return false;
-    return keysRu16(head, pe + 24, false) == 0x20b;
+bool peIs64(const ImgView& v, uint32_t pe) {
+    if (!v.have(pe, 26)) return false;
+    return v.ru16(pe + 24) == 0x20b;
 }
 
 // IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR = 14; the directory table sits
@@ -4918,18 +5000,18 @@ size_t peComDescriptorDir(uint32_t pe, bool is64) {
 // PeLoader.CompilerOpinion.isCLI: COM descriptor's COR20 header must
 // have IMAGE_COR_FLAGS_ILONLY set and a null ManagedNativeHeader.
 // COR20 field offsets: Flags @16, ManagedNativeHeader dir VA @64.
-bool peIsCli(std::span<const uint8_t> head, uint32_t pe,
+bool peIsCli(const ImgView& v, uint32_t pe,
              const std::vector<PeSection>& secs) {
-    const bool is64 = peIs64(head, pe);
-    const size_t dd = peComDescriptorDir(pe, is64);
-    if (!keysHave(head, dd, 8)) return false;
-    const uint32_t rva = keysRu32(head, dd, false);
-    const uint32_t sz = keysRu32(head, dd + 4, false);
+    const bool is64 = peIs64(v, pe);
+    const uint64_t dd = peComDescriptorDir(pe, is64);
+    if (!v.have(dd, 8)) return false;
+    const uint32_t rva = v.ru32(dd);
+    const uint32_t sz = v.ru32(dd + 4);
     if (rva == 0 || sz == 0) return false;
     const size_t foff = peRvaToOff(secs, rva);
-    if (foff == SIZE_MAX || !keysHave(head, foff, 72)) return false;
-    const uint32_t flags = keysRu32(head, foff + 16, false);
-    const uint32_t mnhVa = keysRu32(head, foff + 64, false);
+    if (foff == SIZE_MAX || !v.have(foff, 72)) return false;
+    const uint32_t flags = v.ru32(foff + 16);
+    const uint32_t mnhVa = v.ru32(foff + 64);
     return (flags & 1) != 0 && mnhVa == 0;  // ILONLY && no native hdr
 }
 
@@ -4944,31 +5026,45 @@ constexpr uint8_t kGoBuildInfMagic[14] = {
     0xff, ' ', 'G', 'o', ' ', 'b', 'u', 'i', 'l', 'd', 'i', 'n', 'f',
     ':'};
 
-bool peBytesEq(std::span<const uint8_t> head, size_t off,
+bool peBytesEq(const ImgView& v, uint64_t off,
                const uint8_t* pat, size_t n) {
-    return keysHave(head, off, n) &&
-           std::equal(pat, pat + n, head.begin() + ptrdiff_t(off));
+    const auto s = v.span(off, n);
+    return s.size() >= n &&
+           std::equal(pat, pat + n, s.begin());
 }
 
-bool peIsGolang(std::span<const uint8_t> head,
+bool peIsGolang(const ImgView& v,
                 const std::vector<PeSection>& secs) {
     if (const PeSection* text = peFindSection(secs, ".text")) {
-        const size_t off = text->rawOff;
-        if (peBytesEq(head, off, kGoBuildIdMagic, sizeof(kGoBuildIdMagic)) &&
-            peBytesEq(head, off + 16 + 83, kGoBuildIdTrail,
-                      sizeof(kGoBuildIdTrail)))
+        // Go build-id note: 16-byte magic + 83-byte id + 4-byte
+        // trailing magic, all inside one bounded window at the
+        // section's raw file offset (which may sit past `head`).
+        uint64_t got = 0;
+        const size_t want = sizeof(kGoBuildIdMagic) + 83 +
+                            sizeof(kGoBuildIdTrail);
+        const auto s = v.span(text->rawOff, want, &got);
+        if (got >= want &&
+            std::equal(kGoBuildIdMagic,
+                       kGoBuildIdMagic + sizeof(kGoBuildIdMagic),
+                       s.begin()) &&
+            std::equal(kGoBuildIdTrail,
+                       kGoBuildIdTrail + sizeof(kGoBuildIdTrail),
+                       s.begin() + sizeof(kGoBuildIdMagic) + 83))
             return true;
     }
     if (const PeSection* data = peFindSection(secs, ".data")) {
-        const size_t begin = data->rawOff;
-        const size_t avail = std::min<size_t>(
-            data->rawSz, head.size() > begin ? head.size() - begin : 0);
-        const size_t limit = std::min<size_t>(avail, 512);
-        for (size_t pos = 0; pos + sizeof(kGoBuildInfMagic) <= limit;
-             ++pos) {
-            if (head[begin + pos] == kGoBuildInfMagic[0] &&
-                peBytesEq(head, begin + pos, kGoBuildInfMagic,
-                          sizeof(kGoBuildInfMagic)))
+        const uint64_t begin = data->rawOff;
+        const uint64_t want =
+            std::min<uint64_t>(data->rawSz, 512);
+        uint64_t got = 0;
+        const auto s = v.span(begin, want, &got);
+        const size_t limit = static_cast<size_t>(got);
+        for (size_t pos = 0;
+             pos + sizeof(kGoBuildInfMagic) <= limit; ++pos) {
+            if (s[pos] == kGoBuildInfMagic[0] &&
+                std::equal(kGoBuildInfMagic,
+                           kGoBuildInfMagic + sizeof(kGoBuildInfMagic),
+                           s.begin() + pos))
                 return true;
         }
     }
@@ -4977,10 +5073,11 @@ bool peIsGolang(std::span<const uint8_t> head,
 
 // The secondary family string PeLoader.CompilerOpinion.getOpinion
 // would produce; "" when the bytes needed for a determination are not
-// inside `head` (truncated input — never guessed).
-std::string peCompilerFamily(std::span<const uint8_t> head, uint32_t pe) {
-    if (!keysHave(head, pe, 24)) return "";
-    const std::vector<PeSection> secs = peSections(head, pe);
+// inside `v`'s view (truncated input — never guessed). Bytes outside
+// `head` are reached only via `v.fetch`.
+std::string peCompilerFamily(const ImgView& v, uint32_t pe) {
+    if (!v.have(pe, 24)) return "";
+    const std::vector<PeSection> secs = peSections(v, pe);
 
     enum class Off {
         kUnknown, kGccVs, kClang,
@@ -4990,7 +5087,7 @@ std::string peCompilerFamily(std::span<const uint8_t> head, uint32_t pe) {
     Off asmChoice = Off::kUnknown;
     Off errChoice = Off::kUnknown;
 
-    if (peIsCli(head, pe, secs)) return "cli";
+    if (peIsCli(v, pe, secs)) return "cli";
 
     // e_lfanew heuristics.
     if (pe == 0x80) {
@@ -4998,9 +5095,9 @@ std::string peCompilerFamily(std::span<const uint8_t> head, uint32_t pe) {
     } else if (pe == 0x78) {
         offsetChoice = Off::kClang;
     } else if (pe >= 0x80) {
-        if (!keysHave(head, 0x88, 8)) return "";
-        const uint32_t v1 = keysRu32(head, 0x80, false);
-        const uint32_t v2 = keysRu32(head, 0x84, false);
+        if (!v.have(0x88, 8)) return "";
+        const uint32_t v1 = v.ru32(0x80);
+        const uint32_t v2 = v.ru32(0x84);
         if (v1 != 0 && v2 != 0 && (v1 ^ v2) == 0x536e6144u)
             return "visualstudio";   // Rich header "DanS" XOR pair
         if (pe == 0x100) offsetChoice = Off::kBorlandPascal;
@@ -5009,24 +5106,26 @@ std::string peCompilerFamily(std::span<const uint8_t> head, uint32_t pe) {
     }
 
     // DOS stub asm at 0x40..0x140.
-    if (head.size() < 0x40 + 256) return "";
+    if (!v.have(0x40, 256)) return "";
     static const uint8_t kAsmBorland[16] = {
         0xba, 0x10, 0x00, 0x0e, 0x1f, 0xb4, 0x09, 0xcd,
         0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21, 0x90, 0x90};
     static const uint8_t kAsmGccVsClang[14] = {
         0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd,
         0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21};
-    if (peBytesEq(head, 0x40, kAsmBorland, sizeof(kAsmBorland))) {
+    if (peBytesEq(v, 0x40, kAsmBorland, sizeof(kAsmBorland))) {
         asmChoice = Off::kBorlandUnk;
-    } else if (peBytesEq(head, 0x40, kAsmGccVsClang,
+    } else if (peBytesEq(v, 0x40, kAsmGccVsClang,
                         sizeof(kAsmGccVsClang))) {
         asmChoice = Off::kGccVs;   // ambiguous GCC|VS|Clang marker
     }
 
     // Error string inside the stub window.
-    const uint8_t* asmB = head.data() + 0x40;
+    const auto stub = v.span(0x40, 256);
+    const uint8_t* asmB = stub.data();
+    const size_t stubLen = stub.size() < 256 ? stub.size() : 256;
     int errOff = -1;
-    for (int i = 0; i + 4 <= 256; ++i) {
+    for (size_t i = 0; i + 4 <= stubLen; ++i) {
         if (asmB[i] == 'T' && asmB[i + 1] == 'h' && asmB[i + 2] == 'i' &&
             asmB[i + 3] == 's') {
             errOff = i;
@@ -5043,8 +5142,8 @@ std::string peCompilerFamily(std::span<const uint8_t> head, uint32_t pe) {
             "This program cannot be run in DOS mode.$";
         auto eqStr = [&](const char* pat) {
             const size_t n = std::strlen(pat);
-            return keysHave(head, eo, n) &&
-                   std::equal(pat, pat + n, head.begin() + ptrdiff_t(eo));
+            return peBytesEq(v, eo,
+                             reinterpret_cast<const uint8_t*>(pat), n);
         };
         // Borland err string + a Borland e_lfanew -> early return of
         // the offset choice (Ghidra returns offsetChoice here).
@@ -5064,9 +5163,9 @@ std::string peCompilerFamily(std::span<const uint8_t> head, uint32_t pe) {
     // first branch may fall through to the section checks).
     if (errChoice == Off::kGccVs && asmChoice == Off::kGccVs &&
         pe == 0x80) {
-        if (peIsGolang(head, secs)) return "golang";
-        if (!keysHave(head, pe + 12, 4)) return "";
-        if (keysRu32(head, pe + 12, false) != 0) return "gcc";
+        if (peIsGolang(v, secs)) return "golang";
+        if (!v.have(pe + 12, 4)) return "";
+        if (v.ru32(pe + 12) != 0) return "gcc";
         // PointerToSymbolTable == 0 -> fall through to section checks.
     } else if ((offsetChoice == Off::kClang || errChoice == Off::kClang) &&
                asmChoice == Off::kGccVs) {
@@ -5086,7 +5185,8 @@ std::string peCompilerFamily(std::span<const uint8_t> head, uint32_t pe) {
 
 }  // namespace
 
-SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head) {
+SleighLoaderKeys sleighLoaderKeysFromImageFetch(
+    std::span<const uint8_t> head, const SleighImageFetch& fetch) {
     SleighLoaderKeys k;
     if (head.size() < 4) return k;
 
@@ -5123,8 +5223,11 @@ SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head) {
             // PeLoader.CompilerOpinion produces ("clang", "golang",
             // "visualstudio", "borlandcpp", "borlanddelphi", "gcc",
             // "cli", "unknown"); "" when the needed bytes are outside
-            // `head`.
-            k.secondary = peCompilerFamily(head, pe);
+            // `head` and the fetch callback cannot supply them. The
+            // callback fires lazily, only for out-of-head PE probe
+            // ranges — ELF/Mach-O keys never reach it.
+            ImgView v{head, &fetch};
+            k.secondary = peCompilerFamily(v, pe);
         }
         return k;
     }
@@ -5213,6 +5316,10 @@ SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head) {
         }
         return k;
     }
+}
+
+SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head) {
+    return sleighLoaderKeysFromImageFetch(head, {});
 }
 
 SleighOpinionChoice matchSleighOpinionForLdefs(

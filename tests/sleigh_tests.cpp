@@ -5271,6 +5271,200 @@ void testOpinionLoaderKeys() {
     }
 }
 
+// sleighLoaderKeysFromImageFetch: PE secondary probes fetch out-of-head
+// section raw data through the callback (targeted follow-up reads)
+// instead of silently degrading to "".
+void testOpinionLoaderKeysFetch() {
+    auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+        b[off] = uint8_t(v);
+        b[off + 1] = uint8_t(v >> 8);
+    };
+    auto put32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i) b[off + i] = uint8_t(v >> (8 * i));
+    };
+
+    // Synthetic PE32 (e_lfanew=0x80 -> GccVs offset choice, GCC/VS
+    // stub marker + error string -> the golang probe is reached) with
+    // two sections whose raw data may sit far past the head window.
+    // sizeOpt=0 puts the section table right after the COFF header.
+    const uint8_t kGoIdMagic[16] = {
+        0xff, ' ', 'G', 'o', ' ', 'b', 'u', 'i', 'l', 'd', ' ', 'I',
+        'D', ':', ' ', '"'};
+    const uint8_t kGoIdTrail[4] = {'"', '\n', ' ', 0xff};
+    const uint8_t kGoInfMagic[14] = {
+        0xff, ' ', 'G', 'o', ' ', 'b', 'u', 'i', 'l', 'd', 'i', 'n',
+        'f', ':'};
+    auto makePe = [&](uint32_t textOff, bool goId, uint32_t dataOff,
+                      bool dataMagic) {
+        const uint64_t need =
+            std::max<uint64_t>({uint64_t(0x400),
+                                uint64_t(textOff) + (goId ? 103 : 0),
+                                uint64_t(dataOff) + (dataMagic ? 512 : 0)});
+        std::vector<uint8_t> f(size_t(need), 0);
+        f[0] = 'M'; f[1] = 'Z';
+        put32(f, 0x3c, 0x80);                 // e_lfanew
+        static const uint8_t asmMark[14] = {
+            0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd,
+            0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21};
+        std::copy(asmMark, asmMark + 14, f.begin() + 0x40);
+        // Error string inside the 0x40..0x140 stub-scan window but
+        // clear of the PE header (0x80) and the 2-entry section table
+        // (0x98..0xe8).
+        const char* err = "This program cannot be run in DOS mode.\r\r\n$";
+        std::copy(err, err + std::strlen(err), f.begin() + 0xf0);
+        f[0x80] = 'P'; f[0x81] = 'E';          // PE\0\0
+        put16(f, 0x84, 0x14c);                // machine I386
+        put16(f, 0x86, 2);                    // NumberOfSections
+        // PointerToSymbolTable @0x8c and SizeOfOptionalHeader @0x94
+        // stay 0 -> section table at pe+24 = 0x98.
+        auto sect = [&](size_t i, const char* name, uint32_t rawOff,
+                        uint32_t rawSz) {
+            const size_t s = 0x98 + i * 40;
+            for (size_t j = 0; j < 8 && name[j]; ++j)
+                f[s + j] = uint8_t(name[j]);
+            put32(f, s + 8, rawSz);            // VirtualSize
+            put32(f, s + 12, 0x1000u + i * 0x1000u);  // VirtualAddress
+            put32(f, s + 16, rawSz);           // SizeOfRawData
+            put32(f, s + 20, rawOff);          // PointerToRawData
+        };
+        sect(0, ".text", textOff, goId ? 0x1000 : 0x200);
+        sect(1, ".data", dataOff, dataMagic ? 0x1000 : 0x200);
+        if (goId) {
+            std::copy(kGoIdMagic, kGoIdMagic + 16,
+                      f.begin() + textOff);
+            // 83-byte id body stays zero; trailing magic at +99.
+            std::copy(kGoIdTrail, kGoIdTrail + 4,
+                      f.begin() + textOff + 99);
+        }
+        if (dataMagic)
+            std::copy(kGoInfMagic, kGoInfMagic + 14,
+                      f.begin() + dataOff);
+        return f;
+    };
+    // Fetch callback backed by a whole-file vector; counts invocations
+    // and records the first requested offset.
+    auto makeFetch = [](const std::vector<uint8_t>& f, int* calls,
+                        uint64_t* firstOff) {
+        return [&f, calls, firstOff](uint64_t off, uint64_t size,
+                                     std::vector<uint8_t>& out) {
+            if (calls) ++*calls;
+            if (firstOff && *calls == 1) *firstOff = off;
+            if (off >= f.size()) return false;
+            const uint64_t avail = f.size() - off;
+            const uint64_t take = size < avail ? size : avail;
+            out.assign(f.begin() + off, f.begin() + off + take);
+            return !out.empty();
+        };
+    };
+    const uint32_t kFar = 0x110000;   // .text raw data past 1 MiB
+
+    // ---- Go build-id in .text beyond the head: fetch resolves
+    // "golang"; without the callback the same head yields "".
+    {
+        const auto f = makePe(kFar, true, 0x3000, false);
+        const std::vector<uint8_t> head(f.begin(), f.begin() + 0x400);
+        int calls = 0;
+        uint64_t firstOff = 0;
+        auto k = dc::sleigh::sleighLoaderKeysFromImageFetch(
+            std::span<const uint8_t>(head.data(), head.size()),
+            makeFetch(f, &calls, &firstOff));
+        CHECK(k.ok);
+        CHECK(k.primary == "332");
+        CHECK(k.secondary == "golang");
+        CHECK(calls > 0);
+        CHECK(firstOff == kFar);   // only the needed range was fetched
+        // Head-only view: the documented pre-fix degradation — the
+        // out-of-head .text data is invisible, so the Go probes see
+        // nothing and the family resolves WITHOUT "golang".
+        CHECK(dc::sleigh::sleighLoaderKeysFromImage(
+                  std::span<const uint8_t>(head.data(), head.size()))
+                  .secondary != "golang");
+    }
+    // ---- Tiny head (0x100): even the DOS stub and COM-descriptor
+    // directory sit out-of-head; the fetch supplies them all and the
+    // family still resolves "golang".
+    {
+        const auto f = makePe(kFar, true, 0x3000, false);
+        const std::vector<uint8_t> head(f.begin(), f.begin() + 0x100);
+        int calls = 0;
+        auto k = dc::sleigh::sleighLoaderKeysFromImageFetch(
+            std::span<const uint8_t>(head.data(), head.size()),
+            makeFetch(f, &calls, nullptr));
+        CHECK(k.ok);
+        CHECK(k.secondary == "golang");
+        CHECK(calls > 0);
+    }
+    // ---- Go buildinf magic in .data beyond the head (no .text id):
+    // the second Go probe also resolves through fetch.
+    {
+        const auto f = makePe(0x3000, false, kFar, true);
+        const std::vector<uint8_t> head(f.begin(), f.begin() + 0x400);
+        int calls = 0;
+        auto k = dc::sleigh::sleighLoaderKeysFromImageFetch(
+            std::span<const uint8_t>(head.data(), head.size()),
+            makeFetch(f, &calls, nullptr));
+        CHECK(k.ok);
+        CHECK(k.secondary == "golang");
+        CHECK(calls > 0);
+    }
+    // ---- In-head Go build-id: no fetch at all (fast path). The
+    // .data probe is never reached once .text resolves "golang".
+    {
+        const auto f = makePe(0x300, true, 0x380, false);
+        const std::vector<uint8_t> head(f.begin(), f.begin() + 0x400);
+        int calls = 0;
+        auto k = dc::sleigh::sleighLoaderKeysFromImageFetch(
+            std::span<const uint8_t>(head.data(), head.size()),
+            makeFetch(f, &calls, nullptr));
+        CHECK(k.ok);
+        CHECK(k.secondary == "golang");
+        CHECK(calls == 0);
+    }
+    // ---- Genuinely absent Go markers: the family heuristic resolves
+    // normally to a non-"golang" family (never guessed); when the
+    // needed bytes can't be fetched at all the result stays "".
+    {
+        const auto f = makePe(kFar, false, kFar + 0x2000, false);
+        const std::vector<uint8_t> head(f.begin(), f.begin() + 0x400);
+        int calls = 0;
+        auto k = dc::sleigh::sleighLoaderKeysFromImageFetch(
+            std::span<const uint8_t>(head.data(), head.size()),
+            makeFetch(f, &calls, nullptr));
+        CHECK(k.ok);
+        CHECK(k.secondary != "golang");
+        // A fetch that always fails leaves the probes exactly where
+        // the head-only view put them.
+        auto deadFetch = [](uint64_t, uint64_t,
+                            std::vector<uint8_t>&) { return false; };
+        const auto k2 = dc::sleigh::sleighLoaderKeysFromImageFetch(
+            std::span<const uint8_t>(head.data(), head.size()),
+            deadFetch);
+        CHECK(k2.secondary == k.secondary);
+        CHECK(k2.secondary != "golang");
+        // Truly undeterminable: a head too small for the DOS stub
+        // plus a dead fetch -> "" (the never-guess policy).
+        const std::vector<uint8_t> tiny(f.begin(), f.begin() + 0x100);
+        CHECK(dc::sleigh::sleighLoaderKeysFromImageFetch(
+                  std::span<const uint8_t>(tiny.data(), tiny.size()),
+                  deadFetch)
+                  .secondary.empty());
+    }
+    // ---- ELF keys never invoke the fetch callback.
+    {
+        std::vector<uint8_t> h(64, 0);
+        h[0] = 0x7f; h[1] = 'E'; h[2] = 'L'; h[3] = 'F';
+        h[4] = 2; h[5] = 1;
+        h[18] = 62; h[19] = 0;                  // e_machine x86-64
+        int calls = 0;
+        auto k = dc::sleigh::sleighLoaderKeysFromImageFetch(
+            std::span<const uint8_t>(h.data(), h.size()),
+            makeFetch(h, &calls, nullptr));
+        CHECK(k.ok);
+        CHECK(k.primary == "62");
+        CHECK(calls == 0);
+    }
+}
+
 // matchSleighOpinionForLdefs: *.opinion files beside the .ldefs drive
 // language + compiler selection; absent/mismatched opinions are a
 // no-op.
@@ -5861,6 +6055,7 @@ int main() {
     testOpinionMatch();
     testOpinionCompilerLink();
     testOpinionLoaderKeys();
+    testOpinionLoaderKeysFetch();
     testOpinionForLdefs();
     testSlaPspecApplied();
     testPspecAddressParse();
