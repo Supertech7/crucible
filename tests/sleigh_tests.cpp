@@ -3370,9 +3370,9 @@ std::string makeSlaPackedDecode() {
     }
     w.close(kSubtableSym);
 
-    // subtable "instruction": eleven ctors + terminal decision on word0.
+    // subtable "instruction": fifteen ctors + terminal decision on word0.
     w.open(kSubtableSym); w.attrU(kAId, kSymInstruction);
-    w.attrU(kANumCt, 11);
+    w.attrU(kANumCt, 15);
     // Shared operand triple: dst(0), src(1), imm(2).
     auto ctorHead = [&](const char* name) {
         w.open(kConstructor); w.attrU(kAParent, kSymInstruction);
@@ -3607,6 +3607,53 @@ std::string makeSlaPackedDecode() {
         w.close(kConstructTpl);
         w.close(kConstructor);
     }
+    {   // ctor 11 "fround": rD = FLOAT_ROUND(rS) — no IR rounding op;
+        // honest lift diagnostic. insn 0x00000014.
+        ctorHead2("fround");
+        w.open(kConstructTpl);
+        opTpl(w, 59 /*FLOAT_ROUND*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // out = rD (double)
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);   // in = rS
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // ctor 12 "cpool": rD = CPOOLREF(...) — needs the absent
+        // class-file constant-pool DB; honest lift diagnostic.
+        // insn 0x00000015.
+        ctorHead2("cpool");
+        w.open(kConstructTpl);
+        opTpl(w, 68 /*CPOOLREF*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // out = rD
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);   // in = rS
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // ctor 13 "newop": rD = NEW(rS) — allocation marker, no IR
+        // allocation op; honest lift diagnostic. insn 0x00000016.
+        ctorHead2("newop");
+        w.open(kConstructTpl);
+        opTpl(w, 69 /*NEW*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // out = rD
+            vnTpl(w, kRegsSpace, 1, 0, 8, true);   // in = rS
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
+    {   // ctor 14 "castw": rD(8B) = CAST(rS as 4B) — narrow->wide
+        // reinterpret zero-extends (a plain copy would leak stale
+        // high bits through the size-agnostic register id).
+        // insn 0x00000017.
+        ctorHead2("castw");
+        w.open(kConstructTpl);
+        opTpl(w, 64 /*CAST*/, true, [&] {
+            vnTpl(w, kRegsSpace, 0, 0, 8, true);   // out = rD, size 8
+            vnTpl(w, kRegsSpace, 1, 0, 4, true);   // in = rS, size 4
+        });
+        w.close(kConstructTpl);
+        w.close(kConstructor);
+    }
     {   // instruction decision: terminal, eleven pattern pairs
         w.open(kDecision);
         w.open(kPair); w.attrU(kAId, 0);
@@ -3631,6 +3678,14 @@ std::string makeSlaPackedDecode() {
         instructPatWord(w, 0x00000012u); w.close(kPair);
         w.open(kPair); w.attrU(kAId, 10);
         instructPatWord(w, 0x00000013u); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 11);
+        instructPatWord(w, 0x00000014u); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 12);
+        instructPatWord(w, 0x00000015u); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 13);
+        instructPatWord(w, 0x00000016u); w.close(kPair);
+        w.open(kPair); w.attrU(kAId, 14);
+        instructPatWord(w, 0x00000017u); w.close(kPair);
         w.close(kDecision);
     }
     w.close(kSubtableSym);
@@ -3774,7 +3829,7 @@ void testSlaDecodeSpec() {
     const dc::sleigh::SlaDecodedSpec& s = spec.value;
     CHECK(s.rootSubtable != nullptr);
     CHECK(s.rootSubtable && s.rootSubtable->name == "instruction");
-    CHECK(s.rootSubtable && s.rootSubtable->ctors.size() == 11);
+    CHECK(s.rootSubtable && s.rootSubtable->ctors.size() == 15);
     CHECK(s.rootSubtable && s.rootSubtable->hasDecision);
     // Spaces: const(0), other(1), ram(1->overwritten? see note), regs(2),
     // unique(0x2000). The ram/other unique-1 collision is a fixture
@@ -4287,6 +4342,116 @@ void testSlaDecodeSpec() {
             CHECK(named);
         } else {
             std::fprintf(stderr, "decode insn11 (seg) failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 12: 0x00000014 -> "fround" (FLOAT_ROUND=59) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x14};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0xD000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.mnemonic.find("fround") != std::string::npos);
+            CHECK(di.ops.size() == 1);
+            if (!di.ops.empty()) CHECK(di.ops[0].opcode == 59);
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0xD000, di.length);
+            CHECK(!lr.ok);   // no IR rounding op — honest failure
+            bool named = false;
+            for (const auto& m : lr.diagnostics)
+                if (m.find("FLOAT_ROUND") != std::string::npos)
+                    named = true;
+            CHECK(named);
+        } else {
+            std::fprintf(stderr, "decode insn12 (fround) failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 13: 0x00000015 -> "cpool" (CPOOLREF=68) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x15};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0xE000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.ops.size() == 1);
+            if (!di.ops.empty()) CHECK(di.ops[0].opcode == 68);
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0xE000, di.length);
+            CHECK(!lr.ok);
+            bool named = false;
+            for (const auto& m : lr.diagnostics)
+                if (m.find("CPOOLREF") != std::string::npos &&
+                    m.find("constant-pool") != std::string::npos)
+                    named = true;
+            CHECK(named);
+        } else {
+            std::fprintf(stderr, "decode insn13 (cpool) failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 14: 0x00000016 -> "newop" (NEW=69) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x16};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0xF000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.ops.size() == 1);
+            if (!di.ops.empty()) CHECK(di.ops[0].opcode == 69);
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0xF000, di.length);
+            CHECK(!lr.ok);
+            bool named = false;
+            for (const auto& m : lr.diagnostics)
+                if (m.find("NEW") != std::string::npos &&
+                    m.find("allocation") != std::string::npos)
+                    named = true;
+            CHECK(named);
+        } else {
+            std::fprintf(stderr, "decode insn14 (newop) failed: %s\n",
+                         d.error.c_str());
+        }
+    }
+
+    // ---- instruction 15: 0x00000017 -> "castw" (CAST=64, widen) ----
+    {
+        uint8_t bytes[4] = {0x00, 0x00, 0x00, 0x17};
+        dc::sleigh::SlaInsnInput in;
+        in.bytes = std::span<const uint8_t>(bytes, 4);
+        in.pc = 0x10000;
+        auto d = dc::sleigh::decodeSlaInstruction(s, in);
+        CHECK(d.ok);
+        if (d.ok) {
+            const auto& di = d.value;
+            CHECK(di.mnemonic.find("castw") != std::string::npos);
+            CHECK(di.ops.size() == 1);
+            if (!di.ops.empty()) CHECK(di.ops[0].opcode == 64);
+            auto lr = dc::sleigh::liftSlaPcode(s, di, 0x10000,
+                                               di.length);
+            CHECK(lr.ok);
+            // rD(8B) = ZeroExt(rS-as-4B, 64): narrow->wide CAST.
+            CHECK(lr.insn.stmts.size() == 1);
+            const dc::Expr* e =
+                lr.insn.stmts.empty() ? nullptr
+                                      : lr.insn.stmts[0].value.get();
+            CHECK(e && e->kind == dc::Expr::Kind::ZeroExt);
+            if (e && e->kind == dc::Expr::Kind::ZeroExt) {
+                CHECK(e->bits == 64);
+                CHECK(e->lhs && e->lhs->kind == dc::Expr::Kind::Reg);
+            }
+        } else {
+            std::fprintf(stderr, "decode insn15 (castw) failed: %s\n",
                          d.error.c_str());
         }
     }

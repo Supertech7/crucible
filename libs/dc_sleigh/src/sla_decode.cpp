@@ -3193,10 +3193,16 @@ ExprPtr liftExpr(LiftCtx& cx, int opcode,
         case 64: {   // CAST: type-only cast (PcodeOp "Cast from one
                      // type to another"). The IR is typeless, so the
                      // bit-level meaning is "the input varnode's value
-                     // reinterpreted at the output varnode's width":
-                     // truncate when the input is wider, plain copy
-                     // otherwise. (CAST is not emitted by .slaspec
-                     // syntax; it appears only via internal templates.)
+                     // reinterpreted at the output varnode's width".
+                     // Wide->narrow truncates (Extract low bits);
+                     // narrow->wide zero-extends — a plain copy would
+                     // leak stale high bits through the size-agnostic
+                     // register ids (a reg written at 8 bytes keeps
+                     // those bits when later read through a 4-byte
+                     // varnode of the same space+offset). Equal widths
+                     // are a plain copy. (CAST is not emitted by
+                     // .slaspec syntax; it appears only via internal
+                     // templates.)
             if (!need(1)) return nullptr;
             ExprPtr v = cx.varExpr(in[0], dstSize);
             uint32_t inBits = in[0].size > 0
@@ -3205,17 +3211,62 @@ ExprPtr liftExpr(LiftCtx& cx, int opcode,
             if (outBits != 0 && inBits > outBits)
                 return Expr::makeExtract(std::move(v), 0,
                                          (int)outBits);
+            if (outBits != 0 && inBits != 0 && inBits < outBits)
+                return Expr::makeZeroExt(std::move(v), (int)outBits);
             return v;
         }
         case 67: {   // SEGMENTOP(spaceid, segment, offset-ptr): Ghidra's
                      // PrintC::opSegmentOp renders the op as just input
                      // 2 — the offset pointer; the segment selector has
-                     // no meaning in the flat IR address space.
+                     // no meaning in the flat IR address space. Lift as
+                     // the offset pointer (non-fatal diagnostic naming
+                     // the space/segment when they are constant).
             if (!need(3)) return nullptr;
-            cx.diag("SEGMENTOP segment qualifier has no IR "
-                    "representation — lifted as the offset pointer");
+            std::string m = "SEGMENTOP segment qualifier has no IR "
+                            "representation — lifted as the offset "
+                            "pointer";
+            if (in[0].spaceUnique == 0) {
+                uint64_t mask = ~0ull;
+                if (in[0].size > 0 && in[0].size < 8)
+                    mask = (1ull << (in[0].size * 8)) - 1;
+                int64_t sid = (int64_t)(in[0].offset & mask);
+                const SlaDecodedSpaceInfo* si = cx.spec.space(sid);
+                m += " (space ";
+                m += si ? "'" + si->name + "'" : std::to_string(sid);
+                if (in[1].spaceUnique == 0)
+                    m += ", segment " + std::to_string(in[1].offset);
+                m += ")";
+            }
+            cx.diag(std::move(m));
             return cx.varExpr(in[2], dstSize);
         }
+        case 68:   // CPOOLREF: constant-pool reference emitted only by
+                   // class-file (JVM-style) specs; resolution needs the
+                   // CPoolRecord database the .sla container does not
+                   // carry. Honest failure — never fabricate a pool
+                   // entry.
+            cx.diag("CPOOLREF needs the class-file constant-pool "
+                    "database (CPoolRecord) — not present in a .sla "
+                    "spec");
+            cx.failed = true;
+            return nullptr;
+        case 69:   // NEW: allocation marker (PcodeOp bookkeeping for
+                   // 'new'-style allocation tracking); the IR has no
+                   // allocation op.
+            cx.diag("NEW is an allocation marker with no IR "
+                    "representation");
+            cx.failed = true;
+            return nullptr;
+        case 60: case 61: case 65: case 66:
+            // MULTIEQUAL / INDIRECT / PTRADD / PTRSUB are emission-time
+            // directives consumed by Emit::build; reaching the lifter
+            // means one leaked through — report it precisely instead of
+            // a generic "unsupported op".
+            cx.diag(std::string("p-code emission directive ") +
+                    cx.spec.pcodeOpName(opcode) +
+                    " reached the IR lifter (consumed at emit time)");
+            cx.failed = true;
+            return nullptr;
         case 70: {   // INSERT(container, value, bitPos, bitSize):
                      // out = (container & ~mask) | ((value & lsbMask)
                      //                            << bitPos), verified
