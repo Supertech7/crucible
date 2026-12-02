@@ -13,6 +13,7 @@
 
 #include "miniz.h"  // mz_compress2 — builds the synthetic .sla fixture
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -5165,6 +5166,97 @@ void testOpinionLoaderKeys() {
         CHECK(k.ok);
         CHECK(k.loader == "Mac OS X Mach-O");
         CHECK(k.primary == "16777228");       // arm64 slice won
+    }
+    // ---- Mach-O 64 thin ARM: cputype 12 + cpusubtype -> the Ghidra
+    // getMagicString "12.<subtype>" primary (ARM.opinion "12.x" keys).
+    {
+        std::vector<uint8_t> h(32, 0);
+        h[0] = 0xcf; h[1] = 0xfa; h[2] = 0xed; h[3] = 0xfe;
+        put32(h, 4, 12, false);               // CPU_TYPE_ARM
+        put32(h, 8, 9, false);                // CPU_SUBTYPE_ARM_V7
+        auto k = sleighLoaderKeysFromImage(h);
+        CHECK(k.ok);
+        CHECK(k.primary == "12.9");
+        CHECK(k.secondary.empty());
+        // cpusubtype 0 -> "12.0" (ARM all).
+        put32(h, 8, 0, false);
+        CHECK(sleighLoaderKeysFromImage(h).primary == "12.0");
+    }
+    // ---- Mach-O 64 thin with an LC_SEGMENT_64 whose section table
+    // names "go_buildinfo" -> secondary "golang" (Ghidra
+    // detectCompilerName). A plain "__text" section stays empty.
+    auto machoGo = [&](const char* sectName) {
+        std::vector<uint8_t> h(32 + 72 + 80, 0);
+        h[0] = 0xcf; h[1] = 0xfa; h[2] = 0xed; h[3] = 0xfe;
+        put32(h, 4, 16777228, false);         // CPU_TYPE_ARM64
+        put32(h, 16, 1, false);               // ncmds
+        put32(h, 20, 72 + 80, false);         // sizeofcmds
+        const size_t cmd = 32;
+        put32(h, cmd, 0x19, false);           // LC_SEGMENT_64
+        put32(h, cmd + 4, 72 + 80, false);    // cmdsize
+        put32(h, cmd + 64, 1, false);         // nsects
+        const size_t sec = cmd + 72;
+        for (size_t i = 0; i < 16 && sectName[i]; ++i)
+            h[sec + i] = uint8_t(sectName[i]);
+        return h;
+    };
+    {
+        auto k = sleighLoaderKeysFromImage(machoGo("go_buildinfo"));
+        CHECK(k.ok);
+        CHECK(k.primary == "16777228");
+        CHECK(k.secondary == "golang");
+    }
+    {
+        auto k = sleighLoaderKeysFromImage(machoGo("__text"));
+        CHECK(k.ok);
+        CHECK(k.secondary.empty());
+    }
+    // ---- PE secondary: e_lfanew=0x78 marks offsetChoice=Clang; the
+    // ambiguous stub asm + clang error string resolve "clang".
+    {
+        std::vector<uint8_t> h(0x200, 0);
+        h[0] = 'M'; h[1] = 'Z';
+        put32(h, 0x3c, 0x78, false);          // e_lfanew
+        h[0x78] = 'P'; h[0x79] = 'E';
+        put16(h, 0x7c, 0x14c, false);         // machine I386
+        static const uint8_t asmMark[14] = {
+            0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd,
+            0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21};
+        std::copy(asmMark, asmMark + 14, h.begin() + 0x40);
+        const char* err = "This program cannot be run in DOS mode.$";
+        std::copy(err, err + std::strlen(err), h.begin() + 0x90);
+        auto k = sleighLoaderKeysFromImage(h);
+        CHECK(k.ok);
+        CHECK(k.primary == "332");
+        CHECK(k.secondary == "clang");
+    }
+    // ---- PE secondary: Rich-header "DanS" XOR pair at 0x80 ->
+    // "visualstudio" regardless of e_lfanew.
+    {
+        std::vector<uint8_t> h(0x200, 0);
+        h[0] = 'M'; h[1] = 'Z';
+        put32(h, 0x3c, 0x100, false);         // e_lfanew (Borland Pascal)
+        h[0x100] = 'P'; h[0x101] = 'E';
+        put16(h, 0x104, 0x14c, false);
+        const uint32_t v1 = 0x11111111u;
+        const uint32_t v2 = v1 ^ 0x536e6144u;  // "DanS"
+        put32(h, 0x80, v1, false);
+        put32(h, 0x84, v2, false);
+        auto k = sleighLoaderKeysFromImage(h);
+        CHECK(k.ok);
+        CHECK(k.secondary == "visualstudio");
+    }
+    // ---- PE secondary: e_lfanew > 0x300 -> Ghidra's early
+    // "unknown" family.
+    {
+        std::vector<uint8_t> h(0x500, 0);
+        h[0] = 'M'; h[1] = 'Z';
+        put32(h, 0x3c, 0x400, false);
+        h[0x400] = 'P'; h[0x401] = 'E';
+        put16(h, 0x404, 0x14c, false);
+        auto k = sleighLoaderKeysFromImage(h);
+        CHECK(k.ok);
+        CHECK(k.secondary == "unknown");
     }
     // ---- Non-containers / truncated -> ok=false.
     CHECK(!sleighLoaderKeysFromImage(bytes({1, 2, 3, 4})).ok);

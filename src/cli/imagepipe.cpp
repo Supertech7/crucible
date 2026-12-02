@@ -956,7 +956,8 @@ int runImagePipeline(const CliOptions& opt,
                 //
                 // .opinion auto-discovery: with no explicit variant,
                 // sniff the input container's loader keys (ELF e_machine/
-                // e_flags, PE machine, Mach-O cputype) and scan the
+                // e_flags, PE machine + compiler-family secondary,
+                // Mach-O cputype/subtype + Go-section secondary) and scan the
                 // .ldefs directory for *.opinion files. A match refines
                 // BOTH the language (full processor:endian:size:variant
                 // tuple) and — via compilerSpecID below — the compiler

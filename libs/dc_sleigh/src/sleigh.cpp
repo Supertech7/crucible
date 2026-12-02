@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -4772,6 +4773,317 @@ int machoSliceRank(uint32_t cputype) {
     }
 }
 
+// Ghidra MachoLoader's primary key: CpuTypes.getMagicString — for
+// CPU_TYPE_ARM (12) it is "<cputype>.<cpusubtype>" (the ARM.opinion
+// "12.x" keys: 12.0 ARM all, 12.9 v7, 12.12 v7k, ...); every other
+// cputype is the plain decimal cputype.
+std::string machoPrimaryKey(uint32_t cputype, uint32_t cpusubtype) {
+    if (cputype == 12)  // CPU_TYPE_ARM
+        return std::to_string(cputype) + "." +
+               std::to_string(cpusubtype);
+    return std::to_string(cputype);
+}
+
+// ---- Mach-O load-command scan for Go runtime sections ----
+//
+// Ghidra's MachoLoader secondary key is detectCompilerName(): "golang"
+// iff any Mach-O section name contains "gopclntab", "go_buildinfo"
+// (GoBuildInfo.MACHO_SECTION_NAME) or ".go.buildinfo"
+// (GoBuildInfo.SECTION_NAME), else none. Section names live in the
+// LC_SEGMENT/LC_SEGMENT_64 load commands right after the mach header,
+// so they are derivable from `head` alone.
+
+constexpr uint32_t kMachOLcSegment = 0x1;
+constexpr uint32_t kMachOLcSegment64 = 0x19;
+
+// sectname of one section entry: 16 bytes, NUL-padded (may lack a NUL).
+std::string_view machoSectName(std::span<const uint8_t> b, size_t off) {
+    size_t n = 0;
+    while (n < 16 && off + n < b.size() && b[off + n] != 0) ++n;
+    return std::string_view(reinterpret_cast<const char*>(b.data() + off), n);
+}
+
+bool machoHasGoSection(std::span<const uint8_t> head, size_t off, bool be,
+                       bool is64) {
+    const size_t hdrSize = is64 ? 32 : 28;
+    if (!keysHave(head, off, hdrSize)) return false;
+    const uint32_t ncmds = keysRu32(head, off + 16, be);
+    const uint32_t sizeofcmds = keysRu32(head, off + 20, be);
+    // Bound the walk by BOTH sizeofcmds and the bytes we actually have;
+    // a truncated tail just means later commands can't be inspected.
+    size_t pos = off + hdrSize;
+    size_t end = off + hdrSize + sizeofcmds;
+    if (end > head.size()) end = head.size();
+    for (uint32_t i = 0; i < ncmds && pos + 8 <= end; ++i) {
+        const uint32_t cmd = keysRu32(head, pos, be);
+        const uint32_t cmdsize = keysRu32(head, pos + 4, be);
+        if (cmdsize < 8 || pos + cmdsize > end) break;
+        if (cmd == kMachOLcSegment || cmd == kMachOLcSegment64) {
+            const bool seg64 = cmd == kMachOLcSegment64;
+            const size_t nsectsOff = seg64 ? 64 : 48;
+            const size_t sectsOff = seg64 ? 72 : 56;
+            const size_t sectSz = seg64 ? 80 : 68;
+            if (pos + sectsOff <= pos + cmdsize &&
+                keysHave(head, pos, sectsOff)) {
+                const uint32_t nsects = keysRu32(head, pos + nsectsOff, be);
+                size_t s = pos + sectsOff;
+                const size_t sEnd = pos + cmdsize;
+                for (uint32_t j = 0; j < nsects; ++j) {
+                    if (s + sectSz > sEnd || s + 16 > head.size()) break;
+                    const std::string_view nm = machoSectName(head, s);
+                    if (nm.find("gopclntab") != std::string_view::npos ||
+                        nm.find("go_buildinfo") !=
+                            std::string_view::npos ||
+                        nm.find(".go.buildinfo") != std::string_view::npos)
+                        return true;
+                    s += sectSz;
+                }
+            }
+        }
+        pos += cmdsize;
+    }
+    return false;
+}
+
+// ---- PE compiler-opinion port (bounded to `head`) ----
+//
+// Mirrors PeLoader.CompilerOpinion.getOpinion() — the heuristic that
+// produces the secondary key Ghidra queries .opinion files with. Only
+// the `family` string is reproduced; all reads are bounds-checked
+// against `head` (the first MiB callers supply). Anything that cannot
+// be proven from those bytes yields "" (absent), never a guess.
+
+struct PeSection {
+    uint32_t va = 0, vsz = 0, rawOff = 0, rawSz = 0;
+    std::string name;   // up to 8 bytes, NUL-trimmed
+};
+
+// PE section table: pe+24 is the optional header; the table follows it
+// at pe+24+SizeOfOptionalHeader, 40 bytes per IMAGE_SECTION_HEADER.
+std::vector<PeSection> peSections(std::span<const uint8_t> head,
+                                  uint32_t pe) {
+    std::vector<PeSection> out;
+    if (!keysHave(head, pe, 24)) return out;
+    const uint16_t nsects = keysRu16(head, pe + 6, false);
+    const uint16_t sizeOpt = keysRu16(head, pe + 20, false);
+    const size_t table = size_t(pe) + 24 + sizeOpt;
+    const size_t cap = std::min<size_t>(nsects, 256);  // sanity bound
+    for (size_t i = 0; i < cap; ++i) {
+        const size_t s = table + i * 40;
+        if (!keysHave(head, s, 40)) break;
+        PeSection sec;
+        size_t nl = 0;
+        while (nl < 8 && head[s + nl] != 0) ++nl;
+        sec.name.assign(reinterpret_cast<const char*>(head.data() + s), nl);
+        sec.vsz = keysRu32(head, s + 8, false);
+        sec.va = keysRu32(head, s + 12, false);
+        sec.rawSz = keysRu32(head, s + 16, false);
+        sec.rawOff = keysRu32(head, s + 20, false);
+        out.push_back(std::move(sec));
+    }
+    return out;
+}
+
+const PeSection* peFindSection(const std::vector<PeSection>& secs,
+                               std::string_view name) {
+    for (const auto& s : secs)
+        if (s.name == name) return &s;
+    return nullptr;
+}
+
+// RVA -> file offset via the section table (Ghidra's
+// Section.getOffset equivalent); SIZE_MAX when unmappable.
+size_t peRvaToOff(const std::vector<PeSection>& secs, uint32_t rva) {
+    for (const auto& s : secs) {
+        const uint32_t span = s.vsz ? s.vsz : s.rawSz;
+        if (rva >= s.va && rva - s.va < span && rva - s.va < s.rawSz)
+            return size_t(s.rawOff) + (rva - s.va);
+    }
+    return SIZE_MAX;
+}
+
+// Optional-header magic at pe+24: 0x20b -> PE32+, anything else is
+// treated as 32-bit (Ghidra's "assuming 32-bit" fallback).
+bool peIs64(std::span<const uint8_t> head, uint32_t pe) {
+    if (!keysHave(head, pe, 26)) return false;
+    return keysRu16(head, pe + 24, false) == 0x20b;
+}
+
+// IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR = 14; the directory table sits
+// 96 bytes into a PE32 optional header, 112 into PE32+.
+size_t peComDescriptorDir(uint32_t pe, bool is64) {
+    return size_t(pe) + 24 + (is64 ? 112 : 96) + 14 * 8;
+}
+
+// PeLoader.CompilerOpinion.isCLI: COM descriptor's COR20 header must
+// have IMAGE_COR_FLAGS_ILONLY set and a null ManagedNativeHeader.
+// COR20 field offsets: Flags @16, ManagedNativeHeader dir VA @64.
+bool peIsCli(std::span<const uint8_t> head, uint32_t pe,
+             const std::vector<PeSection>& secs) {
+    const bool is64 = peIs64(head, pe);
+    const size_t dd = peComDescriptorDir(pe, is64);
+    if (!keysHave(head, dd, 8)) return false;
+    const uint32_t rva = keysRu32(head, dd, false);
+    const uint32_t sz = keysRu32(head, dd + 4, false);
+    if (rva == 0 || sz == 0) return false;
+    const size_t foff = peRvaToOff(secs, rva);
+    if (foff == SIZE_MAX || !keysHave(head, foff, 72)) return false;
+    const uint32_t flags = keysRu32(head, foff + 16, false);
+    const uint32_t mnhVa = keysRu32(head, foff + 64, false);
+    return (flags & 1) != 0 && mnhVa == 0;  // ILONLY && no native hdr
+}
+
+// Go build-id note at the start of .text: 16-byte magic, 83-byte id,
+// 4-byte trailing magic (GoBuildId.read).
+constexpr uint8_t kGoBuildIdMagic[16] = {
+    0xff, ' ', 'G', 'o', ' ', 'b', 'u', 'i', 'l', 'd', ' ', 'I', 'D',
+    ':', ' ', '"'};
+constexpr uint8_t kGoBuildIdTrail[4] = {'"', '\n', ' ', 0xff};
+// GoBuildInfo magic scanned in the first 512 bytes of .data.
+constexpr uint8_t kGoBuildInfMagic[14] = {
+    0xff, ' ', 'G', 'o', ' ', 'b', 'u', 'i', 'l', 'd', 'i', 'n', 'f',
+    ':'};
+
+bool peBytesEq(std::span<const uint8_t> head, size_t off,
+               const uint8_t* pat, size_t n) {
+    return keysHave(head, off, n) &&
+           std::equal(pat, pat + n, head.begin() + ptrdiff_t(off));
+}
+
+bool peIsGolang(std::span<const uint8_t> head,
+                const std::vector<PeSection>& secs) {
+    if (const PeSection* text = peFindSection(secs, ".text")) {
+        const size_t off = text->rawOff;
+        if (peBytesEq(head, off, kGoBuildIdMagic, sizeof(kGoBuildIdMagic)) &&
+            peBytesEq(head, off + 16 + 83, kGoBuildIdTrail,
+                      sizeof(kGoBuildIdTrail)))
+            return true;
+    }
+    if (const PeSection* data = peFindSection(secs, ".data")) {
+        const size_t begin = data->rawOff;
+        const size_t avail = std::min<size_t>(
+            data->rawSz, head.size() > begin ? head.size() - begin : 0);
+        const size_t limit = std::min<size_t>(avail, 512);
+        for (size_t pos = 0; pos + sizeof(kGoBuildInfMagic) <= limit;
+             ++pos) {
+            if (head[begin + pos] == kGoBuildInfMagic[0] &&
+                peBytesEq(head, begin + pos, kGoBuildInfMagic,
+                          sizeof(kGoBuildInfMagic)))
+                return true;
+        }
+    }
+    return false;
+}
+
+// The secondary family string PeLoader.CompilerOpinion.getOpinion
+// would produce; "" when the bytes needed for a determination are not
+// inside `head` (truncated input — never guessed).
+std::string peCompilerFamily(std::span<const uint8_t> head, uint32_t pe) {
+    if (!keysHave(head, pe, 24)) return "";
+    const std::vector<PeSection> secs = peSections(head, pe);
+
+    enum class Off {
+        kUnknown, kGccVs, kClang,
+        kBorlandPascal, kBorlandCpp, kBorlandUnk
+    };
+    Off offsetChoice = Off::kUnknown;
+    Off asmChoice = Off::kUnknown;
+    Off errChoice = Off::kUnknown;
+
+    if (peIsCli(head, pe, secs)) return "cli";
+
+    // e_lfanew heuristics.
+    if (pe == 0x80) {
+        offsetChoice = Off::kGccVs;
+    } else if (pe == 0x78) {
+        offsetChoice = Off::kClang;
+    } else if (pe >= 0x80) {
+        if (!keysHave(head, 0x88, 8)) return "";
+        const uint32_t v1 = keysRu32(head, 0x80, false);
+        const uint32_t v2 = keysRu32(head, 0x84, false);
+        if (v1 != 0 && v2 != 0 && (v1 ^ v2) == 0x536e6144u)
+            return "visualstudio";   // Rich header "DanS" XOR pair
+        if (pe == 0x100) offsetChoice = Off::kBorlandPascal;
+        else if (pe == 0x200) offsetChoice = Off::kBorlandCpp;
+        else if (pe > 0x300) return "unknown";
+    }
+
+    // DOS stub asm at 0x40..0x140.
+    if (head.size() < 0x40 + 256) return "";
+    static const uint8_t kAsmBorland[16] = {
+        0xba, 0x10, 0x00, 0x0e, 0x1f, 0xb4, 0x09, 0xcd,
+        0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21, 0x90, 0x90};
+    static const uint8_t kAsmGccVsClang[14] = {
+        0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd,
+        0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21};
+    if (peBytesEq(head, 0x40, kAsmBorland, sizeof(kAsmBorland))) {
+        asmChoice = Off::kBorlandUnk;
+    } else if (peBytesEq(head, 0x40, kAsmGccVsClang,
+                        sizeof(kAsmGccVsClang))) {
+        asmChoice = Off::kGccVs;   // ambiguous GCC|VS|Clang marker
+    }
+
+    // Error string inside the stub window.
+    const uint8_t* asmB = head.data() + 0x40;
+    int errOff = -1;
+    for (int i = 0; i + 4 <= 256; ++i) {
+        if (asmB[i] == 'T' && asmB[i + 1] == 'h' && asmB[i + 2] == 'i' &&
+            asmB[i + 3] == 's') {
+            errOff = i;
+            break;
+        }
+    }
+    if (errOff >= 0) {
+        const size_t eo = 0x40 + size_t(errOff);
+        static const char kErrBorland[] =
+            "This program must be run under Win32\r\n$";
+        static const char kErrGccVs[] =
+            "This program cannot be run in DOS mode.\r\r\n$";
+        static const char kErrClang[] =
+            "This program cannot be run in DOS mode.$";
+        auto eqStr = [&](const char* pat) {
+            const size_t n = std::strlen(pat);
+            return keysHave(head, eo, n) &&
+                   std::equal(pat, pat + n, head.begin() + ptrdiff_t(eo));
+        };
+        // Borland err string + a Borland e_lfanew -> early return of
+        // the offset choice (Ghidra returns offsetChoice here).
+        if (eqStr(kErrBorland)) {
+            if (offsetChoice == Off::kBorlandCpp) return "borlandcpp";
+            if (offsetChoice == Off::kBorlandPascal)
+                return "borlanddelphi";
+            errChoice = Off::kBorlandUnk;
+        }
+        else if (eqStr(kErrGccVs)) errChoice = Off::kGccVs;
+        else if (eqStr(kErrClang)) errChoice = Off::kClang;
+    } else {
+        asmChoice = Off::kUnknown;   // no "This" -> Ghidra resets asmChoice
+    }
+
+    // Decision chain (same shape as Ghidra's if/else-if cascade; the
+    // first branch may fall through to the section checks).
+    if (errChoice == Off::kGccVs && asmChoice == Off::kGccVs &&
+        pe == 0x80) {
+        if (peIsGolang(head, secs)) return "golang";
+        if (!keysHave(head, pe + 12, 4)) return "";
+        if (keysRu32(head, pe + 12, false) != 0) return "gcc";
+        // PointerToSymbolTable == 0 -> fall through to section checks.
+    } else if ((offsetChoice == Off::kClang || errChoice == Off::kClang) &&
+               asmChoice == Off::kGccVs) {
+        return "clang";
+    } else if (errChoice == Off::kUnknown || asmChoice == Off::kUnknown) {
+        return "unknown";
+    }
+
+    if (errChoice == Off::kBorlandUnk || asmChoice == Off::kBorlandUnk)
+        return "borlandcpp";
+    if (peFindSection(secs, "CODE")) return "borlanddelphi";
+    if (peFindSection(secs, ".bss")) return "gcc";
+    if (!peFindSection(secs, ".idata")) return "visualstudio";
+    if (peFindSection(secs, ".tls")) return "borlandcpp";
+    return "unknown";
+}
+
 }  // namespace
 
 SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head) {
@@ -4807,6 +5119,12 @@ SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head) {
             k.ok = true;
             k.loader = "Portable Executable (PE)";
             k.primary = std::to_string(keysRu16(head, pe + 4, false));
+            // Secondary = the compiler-family heuristic Ghidra's
+            // PeLoader.CompilerOpinion produces ("clang", "golang",
+            // "visualstudio", "borlandcpp", "borlanddelphi", "gcc",
+            // "cli", "unknown"); "" when the needed bytes are outside
+            // `head`.
+            k.secondary = peCompilerFamily(head, pe);
         }
         return k;
     }
@@ -4819,10 +5137,17 @@ SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head) {
         const bool thinBE = !thinLE && isMachOMagic(wbe);
         if (thinLE || thinBE) {
             if (keysHave(head, 0, 12)) {
+                const bool be = thinBE;
+                const uint32_t cpu = keysRu32(head, 4, be);
+                const uint32_t sub = keysRu32(head, 8, be);
                 k.ok = true;
                 k.loader = "Mac OS X Mach-O";
-                k.primary =
-                    std::to_string(keysRu32(head, 4, thinBE));
+                k.primary = machoPrimaryKey(cpu, sub);
+                k.secondary = machoHasGoSection(head, 0, be,
+                                                wle == 0xfeedfacf ||
+                                                    wbe == 0xfeedfacf)
+                                  ? "golang"
+                                  : "";
             }
             return k;
         }
@@ -4870,10 +5195,19 @@ SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head) {
                 const bool sle = isMachOMagic(mle);
                 const bool sbe = !sle && isMachOMagic(mbe);
                 if (sle || sbe) {
+                    const uint32_t scpu =
+                        keysRu32(head, bestOff + 4, sbe);
+                    const uint32_t ssub =
+                        keysRu32(head, bestOff + 8, sbe);
                     k.ok = true;
                     k.loader = "Mac OS X Mach-O";
-                    k.primary = std::to_string(
-                        keysRu32(head, bestOff + 4, sbe));
+                    k.primary = machoPrimaryKey(scpu, ssub);
+                    const bool s64 = sle ? mle == 0xfeedfacf
+                                         : mbe == 0xfeedfacf;
+                    k.secondary =
+                        machoHasGoSection(head, size_t(bestOff), sbe, s64)
+                            ? "golang"
+                            : "";
                 }
             }
         }

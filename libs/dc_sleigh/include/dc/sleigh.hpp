@@ -1368,16 +1368,21 @@ struct SleighLoaderKeys {
 //     the form .opinion bit-pattern secondaries (ARM/MIPS e_flags)
 //     expect; it still parses as a plain integer for numeric rules.
 //   PE/PE+ (MZ -> PE\0\0): loader "Portable Executable (PE)", primary
-//     = COFF machine type in decimal (0x8664 -> "34404"). secondary is
-//     empty: Ghidra derives it from linker/compiler heuristics (rich
-//     header, section names) that are out of scope, so only
-//     secondary-unconstrained rules can match.
+//     = COFF machine type in decimal (0x8664 -> "34404"). secondary =
+//     the compiler-family heuristic Ghidra's PeLoader.CompilerOpinion
+//     derives from the DOS stub / e_lfanew / section table / COM
+//     descriptor within `head` ("clang", "golang", "visualstudio",
+//     "borlandcpp", "borlanddelphi", "gcc", "cli", "unknown"); "" when
+//     the bytes needed for a determination lie outside `head`.
 //   Mach-O (thin, either byte order; fat picks the best slice by the
 //     same preference order as BinaryImage::loadMachO — arm64 >
 //     x86_64 > arm64_32 > i386 > first): loader "Mac OS X Mach-O",
-//     primary = cputype in decimal, secondary empty. CPU_TYPE_ARM
-//     subtype versions (the "12.x" opinion keys) are not reproduced —
-//     ARM Mach-O inputs simply won't match an opinion rule.
+//     primary = Ghidra CpuTypes.getMagicString — decimal cputype for
+//     every CPU_TYPE except ARM (12), which is "12.<cpusubtype>"
+//     (the ARM.opinion "12.x" keys: 12.0 all, 12.9 v7, 12.12 v7k).
+//     secondary = "golang" when a load-command section name contains
+//     "gopclntab"/"go_buildinfo"/".go.buildinfo" (Ghidra's
+//     detectCompilerName), else "".
 //   Anything else -> ok=false.
 SleighLoaderKeys sleighLoaderKeysFromImage(std::span<const uint8_t> head);
 
