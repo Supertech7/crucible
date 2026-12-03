@@ -41,7 +41,14 @@ void dumpIR(const dc::Function& fn) {
                           << block.term.target << " else 0x" << block.term.fallthrough << std::dec;
                 break;
             case dc::TermKind::IndirectJump:
-                std::cout << ' ' << dc::formatExpr(block.term.targetExpr);
+                if (block.term.cond) {
+                    std::cout << " if (" << dc::formatExpr(block.term.cond)
+                              << ") *" << dc::formatExpr(block.term.targetExpr)
+                              << " else 0x" << std::hex << block.term.fallthrough
+                              << std::dec;
+                } else {
+                    std::cout << ' ' << dc::formatExpr(block.term.targetExpr);
+                }
                 break;
             default:
                 break;

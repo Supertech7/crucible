@@ -487,8 +487,13 @@ enum class TermKind {
 struct Terminator {
     TermKind kind = TermKind::Fall;
     Addr target = 0;       // Jump / CondJump / TailCall
-    Addr fallthrough = 0;  // CondJump
-    ExprPtr cond;              // CondJump
+    Addr fallthrough = 0;  // CondJump; conditional IndirectJump (cond != nullptr)
+    ExprPtr cond;              // CondJump; conditional IndirectJump: when set on
+                           // an IndirectJump terminator the branch is
+                           // conditional — cond true takes the computed
+                           // `*targetExpr` edge, cond false falls through to
+                           // `fallthrough`. Unconditional IndirectJump leaves
+                           // cond null. isSwitch is never combined with cond.
     ExprPtr targetExpr;        // IndirectJump
     ExprPtr retVal;            // Return: folded `a0 = expr; return` value
     int argCount = -1;         // TailCall / conditional tail call, filled by emitter

@@ -17,7 +17,8 @@ verifies disassembly/decompile output.  Covers:
   * b (pc-relative unconditional branch) -> direct Jump/tail-call edge;
     bl -> call statement + lr link write; bc CTR-loop (bdnz-style) ->
     do-while; ba (absolute branch) -> direct Jump edge; sc ->
-    decode-only ebreak marker.
+    decode-only ebreak marker; bcctr (BO!=20 conditional CTR branch) ->
+    conditional indirect `if (cond) goto *ctr` with a real fall-through.
   * ppc.ldefs language selection (default=BE, littleendian=LE).
 """
 
@@ -78,6 +79,13 @@ def bcform(bo, bi, bd, aa, lk):
 
 def liform(li, aa, lk):
     return (18 << 26) | ((li & 0xFFFFFF) << 2) | (aa << 1) | lk
+
+
+def x19form(bo, bi, xo, lk=0):
+    # x19 token: op[31:26] bo[25:21] bi[20:16] pad[15:11] xo[10:1] lk[0]
+    # (pad is fixed 0 in the spec).
+    return ((19 << 26) | (bo << 21) | (bi << 16)
+            | (xo << 1) | lk)
 
 
 # fn.bin: a prologue/epilogue-style function exercising the integer
@@ -168,6 +176,16 @@ FNL_WORDS = [
     0x4E800020,                   # blr
 ]
 
+# fnbc.bin: conditional bcctr (BO=4 BI=0 -> CR-bit condition, CTR
+# decrement by 0) -> conditional indirect branch `if (cond) goto *ctr`
+# with a real fall-through edge.
+#   @0x10000: bcctr ; li r3,7 ; blr
+FNBC_WORDS = [
+    x19form(4, 0, 528),           # bcctr: if (cond) goto *ctr
+    ityp(14, 3, 0, 7),            # li r3,7
+    0x4E800020,                   # blr
+]
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -191,6 +209,7 @@ def main() -> int:
         fnb = os.path.join(td, "fnb.bin")
         fnc = os.path.join(td, "fnc.bin")
         fnl = os.path.join(td, "fnl.bin")
+        fnbc = os.path.join(td, "fnbc.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -198,6 +217,7 @@ def main() -> int:
         open(fnb, "wb").write(be32(FNBR_WORDS))
         open(fnc, "wb").write(be32(FNC_WORDS))
         open(fnl, "wb").write(be32(FNL_WORDS))
+        open(fnbc, "wb").write(be32(FNBC_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -285,6 +305,24 @@ def main() -> int:
         out = d.stdout.decode()
         check("ctr -= 1" in out and "while (ctr)" in out,
               "fnl: bc CTR-loop did not produce a do-while:\n" + out)
+
+        # 6b. Conditional bcctr -> conditional indirect branch: a real
+        #     `if (cond) goto *ctr` plus a reachable fall-through block
+        #     (previously this decoded but lifted as an ebreak marker).
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnbc)
+        check(d.returncode == 0,
+              f"fnbc --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("goto *((void *)(intptr_t)(" in out,
+              "fnbc: bcctr did not produce a conditional indirect "
+              "branch:\n" + out)
+        check("ctr" in out,
+              "fnbc: bcctr target is not the ctr register:\n" + out)
+        check("ebreak" not in out,
+              "fnbc: bcctr still lifted as a decode-only marker:\n" + out)
+        check("return" in out,
+              "fnbc: fall-through block not emitted:\n" + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",

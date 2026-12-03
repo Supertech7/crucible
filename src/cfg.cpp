@@ -257,6 +257,10 @@ Result<Function> buildFunction(const ProgramView& elf, const ElfSymbol& symbol) 
                 break;
             case TermKind::IndirectJump:
                 fn.hasIndirectJump = true;
+                // Conditional indirect (`if (cond) goto *targetExpr`): the
+                // taken edge is dynamic, but the not-taken fallthrough is a
+                // real CFG edge — wire it like a CondJump fallthrough.
+                if (block.term.cond) addEdge(block.id, block.term.fallthrough);
                 break;
             case TermKind::Return:
             case TermKind::TailCall:
@@ -766,6 +770,11 @@ private:
                     if (internal(fall, start)) work.push_back(fall);
                     break;
                 case TermKind::IndirectJump: {
+                    // A conditional indirect still reaches its fallthrough
+                    // when the condition is false — keep it on the worklist
+                    // like a CondJump's not-taken edge.
+                    if (lifted.term.cond && internal(fall, start))
+                        work.push_back(fall);
                     // Jump-table case bodies and computed-goto arms belong to
                     // this function even though no static edge reaches them.
                     const ExprPtr target = resolveTarget(start, pc, lifted.term.targetExpr);

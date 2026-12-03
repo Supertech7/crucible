@@ -673,6 +673,10 @@ bool splitBadEdgeLoop(Function& fn, int u, int v,
                 retarget(ub.end);
                 break;
             case TermKind::IndirectJump:
+                // A conditional indirect's fall-through edge is a real CFG
+                // edge — retarget it like a CondJump fallthrough. (Uncondi-
+                // tional/switch IndirectJumps never carry fallthrough.)
+                retarget(ub.term.fallthrough);
                 for (auto& c : ub.term.switchCases) {
                     if (c.second == fn.blocks[v].start) c.second = vCopyStart;
                 }

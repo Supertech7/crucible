@@ -2157,6 +2157,34 @@ private:
                     if (joinBlock != -1) return advance(joinBlock, stop, term.insnAddr);
                     return -1;
                 }
+                if (term.cond) {
+                    // Conditional indirect (`if (cond) goto *targetExpr`):
+                    // the taken edge is dynamic; control continues on the
+                    // static fall-through edge.
+                    line("if (" + printer.print(tidyCond(term.cond), 0) +
+                         ") goto *((void *)(intptr_t)(" +
+                         printer.print(term.targetExpr, 0) +
+                         "));  /* conditional indirect */",
+                         term.insnAddr);
+                    auto fIt = blockAt_.find(term.fallthrough);
+                    if (fIt == blockAt_.end()) {
+                        // Fall-through leaves the function extent: same
+                        // convention as a CondJump edge — model it as a
+                        // tail call so the not-taken path still returns.
+                        line(retCallText(elf_, calleeTypes_, term.fallthrough,
+                                         term.argCount, term.fpArgCount, types_,
+                                         nullptr, structs_, scalarObjs_, names_,
+                                         slots_, fpReturn_, arch_),
+                             term.insnAddr);
+                        return -1;
+                    }
+                    const int F = fIt->second;
+                    if (!stop.count(F) && edgeIsBad(cur, F)) {
+                        gotoLabel(F, term.insnAddr);
+                        return -1;
+                    }
+                    return advance(F, stop, term.insnAddr);
+                }
                 line("goto *((void *)(intptr_t)(" + printer.print(term.targetExpr, 0) +
                      "));  /* indirect */", term.insnAddr);
                 return -1;
@@ -4533,7 +4561,11 @@ private:
                 case TermKind::Return:
                     break;
                 case TermKind::IndirectJump:
-                    if (block.term.isSwitch) {
+                    if (block.term.cond) {
+                        // Conditional indirect: the fall-through edge is a
+                        // real CFG edge and may need a label.
+                        mark(pos, block.term.fallthrough);
+                    } else if (block.term.isSwitch) {
                         for (const auto& c : block.term.switchCases) {
                             auto it = blockAt_.find(c.second);
                             if (it != blockAt_.end()) labels_.insert(it->second);
@@ -4601,6 +4633,31 @@ private:
                 if (returnsViaCall(block, elf_, &calleeTypes_)) return {};
                 return "  " + returnStmt(block.term, sig_.returnsValue, &types_, &elf_, &structs_, scalarObjs_, names_, slots_, sig_.fpReturn, arch_) + "\n";
             case TermKind::IndirectJump: {
+                if (block.term.cond) {
+                    // `if (cond) goto *expr;` then the static fall-through.
+                    auto fIt = blockAt_.find(block.term.fallthrough);
+                    std::string out =
+                        "  if (" + printer.print(block.term.cond, 0) +
+                        ") goto *((void *)(intptr_t)(" +
+                        printer.print(block.term.targetExpr, 0) +
+                        "));  /* conditional indirect */\n";
+                    if (fIt != blockAt_.end()) {
+                        out += gotoIfNotNext(fIt->second, pos);
+                    } else {
+                        // Fall-through leaves the function: tail-call
+                        // convention, same as the CondJump flat path.
+                        out += "  " +
+                               retCallText(elf_, &calleeTypes_,
+                                           block.term.fallthrough,
+                                           block.term.argCount,
+                                           block.term.fpArgCount, &types_,
+                                           nullptr, &structs_, scalarObjs_,
+                                           names_, slots_, sig_.fpReturn,
+                                           arch_) +
+                               "\n";
+                    }
+                    return out;
+                }
                 if (block.term.isSwitch) {
                     std::string out = "  switch (" + printer.print(block.term.switchIndex, 0) + ") {\n";
                     for (const auto& c : block.term.switchCases) {
@@ -5209,6 +5266,17 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                     if ((edge < lo || edge >= hi) && !selected.count(edge))
                         externals.insert(edge);
                 }
+            } else if (block.term.kind == TermKind::IndirectJump &&
+                       block.term.cond) {
+                // Conditional indirect: only the fall-through edge is
+                // static; when it leaves the function it is emitted as a
+                // tail call and needs an extern declaration like a
+                // CondJump edge.
+                const uint64_t lo = fn.address;
+                const uint64_t hi = static_cast<uint64_t>(fn.address) + fn.size;
+                const Addr edge = block.term.fallthrough;
+                if ((edge < lo || edge >= hi) && !selected.count(edge))
+                    externals.insert(edge);
             }
         }
     }

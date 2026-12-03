@@ -26,6 +26,12 @@ void collectCallTargets(const dc::Function& fn, std::vector<Addr>& targets) {
             // target in as a callee.
             if (!blockStarts.count(term.target)) targets.push_back(term.target);
             if (!blockStarts.count(term.fallthrough)) targets.push_back(term.fallthrough);
+        } else if (term.kind == dc::TermKind::IndirectJump && term.cond) {
+            // Conditional indirect: the taken edge is computed, but a
+            // fall-through leaving the function is the same kind of
+            // out-of-body edge a CondJump fallthrough is.
+            if (!blockStarts.count(term.fallthrough))
+                targets.push_back(term.fallthrough);
         }
     }
 }

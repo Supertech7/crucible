@@ -380,8 +380,10 @@ void recoverIrPathSwitches(Function& fn, const ProgramView& elf,
                            const ArchInfo& arch) {
     bool need = false;
     for (const auto& b : fn.blocks) {
+        // Conditional indirects (`if (cond) goto *target`) are not
+        // dispatches — their fallthrough edge must survive.
         if (b.term.kind == TermKind::IndirectJump && !b.term.isSwitch &&
-            b.term.targetExpr) {
+            !b.term.cond && b.term.targetExpr) {
             need = true;
             break;
         }
@@ -417,7 +419,7 @@ void recoverIrPathSwitches(Function& fn, const ProgramView& elf,
             &fn.blocks[static_cast<size_t>(site.block - fn.blocks.data())];
         Terminator& term = blk->term;
         if (term.kind != TermKind::IndirectJump || term.isSwitch ||
-            !term.targetExpr) {
+            term.cond || !term.targetExpr) {
             continue;
         }
 

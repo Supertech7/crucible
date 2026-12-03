@@ -16,7 +16,8 @@
 #   B/XL   : b bl ba bla  (b/bl pc-relative since v10 — real edges)
 #            bc bcl                    (BO/BI conditional branches)
 #            blr blrl bctr bctrl        (unconditional ind. branches)
-#            bclr bcctr isync           (decode-only — see below)
+#            bclr bcctr                (conditional ind. branches, LK=0)
+#            bclrl bcctrl isync        (decode-only — see below)
 #   Other  : sc cmpw cmplw cmpwi cmplwi (decode-only)
 #   Deliberately NOT covered: all FP (lfs/lfd/stfs/stfd/...), lmw/stmw,
 #   lwarx/stwcx, rlwimi/rlwnm, isel, extsw (ppc64), cmp/cmpl 64-bit
@@ -72,11 +73,19 @@
 #     write: the branch target is the OLD lr value, which a
 #     read-modify-write on `lr` would clobber before CALLIND reads
 #     it, so they stay indirect calls through the stale register.
-#   * Conditional bclr/bcctr (all BO/BI/LK combos other than the
-#     unconditional BO=20 BI=0 forms matched by blr/blrl/bctr/bctrl)
-#     remain DECODE-ONLY: the IR has no conditional-indirect
-#     terminator, so `if (cond) goto lr/ctr` cannot be expressed —
-#     a computed Select target would lose the fall-through CFG edge.
+#   * Conditional bclr/bcctr with LK=0 lift as conditional indirect
+#     branches (`if (cond) goto *lr/ctr`): the shared BO/BI condition
+#     decode below feeds a CBRANCH whose target is the lr/ctr register,
+#     which the backend lowers to a conditional IndirectJump terminator
+#     (taken edge dynamic, fall-through edge real).  The unconditional
+#     BO=20 BI=0 forms still match blr/blrl/bctr/bctrl above (more
+#     specific patterns win); BO=20 with BI!=0 is architecturally
+#     unconditional too and arrives here with a condition that folds
+#     to true — semantically identical.  Conditional bclrl/bcctrl
+#     (LK=1: `if (cond) { lr = pc+4; goto lr/ctr }`) remain DECODE-ONLY:
+#     the IR has no conditional-call form, so the link write cannot be
+#     expressed — a computed Select target would lose the fall-through
+#     CFG edge.
 #   * The record (".") forms — addic. oris. xoris. andi. andis.
 #     rlwinm. and the Rc=1 bit on X-form ops — set CR0 in hardware;
 #     the IR has no condition registers, so the update is DROPPED
@@ -990,9 +999,11 @@ define pattern mtspr {
 }
 
 # ---------------------------------------------------------------------------
-# x19 patterns — primary opcode 19 (bclr/bcctr family).  Only the
-# unconditional forms with BO=20, BI=0 lift; every conditional variant
-# (bdnzlr, bgelr, bsoctr, ...) decodes but fails lift loudly.
+# x19 patterns — primary opcode 19 (bclr/bcctr family).  The unconditional
+# forms with BO=20, BI=0 lift (blr/blrl/bctr/bctrl); conditional LK=0
+# forms (bdnzlr, bgelr, bsoctr, ...) lift as conditional indirect branches
+# through the shared BO/BI decode; conditional LK=1 forms (bclrl/bcctrl)
+# and isync stay decode-only (see the header notes).
 # ---------------------------------------------------------------------------
 
 define pattern blr {
@@ -1047,24 +1058,57 @@ define pattern bctrl {
 define constructor bctrl {
   CALLIND(ctr);
 }
-# Decode-only: conditional bclr/bcctr (all BO/BI/LK combos not matched
-# above — `if (cond) goto lr/ctr` needs a conditional-indirect
-# terminator the IR lacks) and isync (XO=150).  The unconditional
-# blr/blrl/bctr/bctrl forms above DO lift; blrl/bctrl keep the
-# stale-lr call semantics documented in the header notes.
+# Conditional bclr/bcctr, LK=0: same BO/BI condition decode as bc/bcl
+# (CTR decrement + CR-bit test — see the bc constructor comment), but the
+# branch target is the lr/ctr register instead of a pc-relative address.
+# CBRANCH with a non-Imm target lowers to a conditional IndirectJump:
+# `if (cond) goto *lr` / `if (cond) goto *ctr`, fall-through = pc+4.
+# `ctr` is read AFTER the decrement assign, matching the bc semantics
+# (the condition itself observes the decremented value).
 define pattern bclr {
   token = x19
   fix op = 19
   fix xo = 16
   fix pad = 0
+  fix lk = 0
   field bo
   field bi
+}
+define constructor bclr {
+  ctr = INT_SUB(ctr, INT_SUB(1, INT_RIGHT(INT_AND(bo, 4), 2)));
+  CBRANCH(INT_AND(INT_OR(INT_RIGHT(INT_AND(bo, 4), 2), INT_XOR(INT_NOTEQUAL(ctr, 0), INT_RIGHT(INT_AND(bo, 2), 1))), INT_OR(INT_RIGHT(INT_AND(bo, 16), 4), INT_EQUAL(INT_AND(INT_RIGHT(cr, INT_SUB(31, bi)), 1), INT_RIGHT(INT_AND(bo, 8), 3)))), lr);
 }
 define pattern bcctr {
   token = x19
   fix op = 19
   fix xo = 528
   fix pad = 0
+  fix lk = 0
+  field bo
+  field bi
+}
+define constructor bcctr {
+  ctr = INT_SUB(ctr, INT_SUB(1, INT_RIGHT(INT_AND(bo, 4), 2)));
+  CBRANCH(INT_AND(INT_OR(INT_RIGHT(INT_AND(bo, 4), 2), INT_XOR(INT_NOTEQUAL(ctr, 0), INT_RIGHT(INT_AND(bo, 2), 1))), INT_OR(INT_RIGHT(INT_AND(bo, 16), 4), INT_EQUAL(INT_AND(INT_RIGHT(cr, INT_SUB(31, bi)), 1), INT_RIGHT(INT_AND(bo, 8), 3)))), ctr);
+}
+# Decode-only: conditional bclrl/bcctrl (LK=1 — `if (cond) { lr = pc+4;
+# goto lr/ctr }` needs a conditional-call form the IR lacks), isync
+# (XO=150), and every other x19 encoding not matched above.
+define pattern bclrl {
+  token = x19
+  fix op = 19
+  fix xo = 16
+  fix pad = 0
+  fix lk = 1
+  field bo
+  field bi
+}
+define pattern bcctrl {
+  token = x19
+  fix op = 19
+  fix xo = 528
+  fix pad = 0
+  fix lk = 1
   field bo
   field bi
 }

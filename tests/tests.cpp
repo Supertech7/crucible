@@ -7179,6 +7179,38 @@ void testIndirectJumpCfg() {
     }
 }
 
+void testCondIndirectJump() {
+    // Conditional indirect terminator (`if (cond) goto *targetExpr`,
+    // else fall through) — the shape SLEIGH CBRANCH produces for PPC
+    // bclr/bcctr. The taken edge is dynamic; the not-taken edge is a
+    // real CFG edge that must keep its block reachable and emit after
+    // the guarded goto.
+    dc::Function fn;
+    fn.name = "ci";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    fn.hasIndirectJump = true;
+    dc::BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1004;
+    b0.term.kind = dc::TermKind::IndirectJump;
+    b0.term.cond = dc::Expr::makeBin(dc::BinOp::Ne,
+        dc::Expr::makeReg(dc::rv::A0), dc::Expr::makeImm(0));
+    b0.term.targetExpr = dc::Expr::makeReg(dc::rv::T0);
+    b0.term.fallthrough = 0x1004;
+    b0.succ = {1};
+    dc::BasicBlock b1;
+    b1.id = 1; b1.start = 0x1004; b1.end = 0x1008;
+    b1.term.kind = dc::TermKind::Return;
+    b1.succ = {};
+    fn.blocks = {b0, b1};
+
+    dc::ElfFile emptyElf;
+    const std::string out = dc::emitFunction(fn, emptyElf);
+    CHECK(out.find("goto *((void *)(intptr_t)") != std::string::npos);
+    CHECK(out.find("if (") != std::string::npos);
+    CHECK(out.find("return") != std::string::npos);
+}
+
 void testEmitPolish() {
     // Large immediates print as hex, small ones stay decimal.
     CHECK(dc::formatExpr(dc::Expr::makeImm(0x12345678)) == "0x12345678");
@@ -20084,6 +20116,7 @@ int main() {
     testBinaryImagePe();
     testBinaryImageMachO();
     testIndirectJumpCfg();
+    testCondIndirectJump();
     testEmitPolish();
     testFrameRecovery();
     testFrameRecoveryAbort();

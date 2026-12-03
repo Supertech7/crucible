@@ -282,7 +282,14 @@ std::vector<XrefEdge> collectXrefs(const Function& fn,
                 push(blockFrom, term.target, kXrefTailCall);
                 break;
             case TermKind::IndirectJump:
-                if (term.isSwitch) {
+                if (term.cond) {
+                    // Conditional indirect: only the fall-through edge is
+                    // static; the taken edge is computed.
+                    const uint8_t kF = inside(term.fallthrough)
+                                           ? kXrefCondJump
+                                           : kXrefTailCall;
+                    push(blockFrom, term.fallthrough, kF);
+                } else if (term.isSwitch) {
                     for (const auto& [value, target] : term.switchCases)
                         push(blockFrom, target, kXrefJump);
                     if (term.switchDefault != 0)

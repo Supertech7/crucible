@@ -517,6 +517,16 @@ int Arm64Emu::stepExec(uint64_t stepBudget) {
             break;
         }
         case TermKind::IndirectJump: {
+            if (lifted.term.cond) {
+                // Conditional indirect: `if (cond) goto *targetExpr`
+                // else fall through.
+                uint64_t c = 0;
+                if (!evalExpr(lifted.term.cond, c)) return -4;
+                if (c == 0) {
+                    pc_ = lifted.term.fallthrough;
+                    break;
+                }
+            }
             uint64_t t = 0;
             if (!evalExpr(lifted.term.targetExpr, t)) return -4;
             pc_ = t;

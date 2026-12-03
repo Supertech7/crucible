@@ -894,6 +894,17 @@ int X64Emu::stepExec(uint64_t stepBudget) {
             break;
         }
         case TermKind::IndirectJump: {
+            if (lifted.term.cond) {
+                // Conditional indirect: `if (cond) goto *targetExpr`
+                // else fall through.
+                Bits c;
+                if (!evalExpr(lifted.term.cond, c))
+                    return memFault_ ? -1 : -4;
+                if (bitsLow64(c) == 0) {
+                    pc_ = lifted.term.fallthrough;
+                    break;
+                }
+            }
             Bits t;
             // jmp/call [mem] / ret-imm16 snapshot: a load fault while
             // evaluating the target is a real fault (FAULT), not an

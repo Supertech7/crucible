@@ -446,7 +446,10 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
     bool recoveredAny = false;
     for (auto& block : fn.blocks) {
         Terminator& term = block.term;
-        if (term.kind != TermKind::IndirectJump || term.isSwitch) continue;
+        // A conditional indirect (`if (cond) goto *target`) is not a
+        // dispatch: its fallthrough edge must survive — skip it.
+        if (term.kind != TermKind::IndirectJump || term.isSwitch || term.cond)
+            continue;
 
         // Resolve the target through the block's assignments: propagation does
         // not cache Load results, so targetExpr is usually a bare register.

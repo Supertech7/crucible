@@ -3475,13 +3475,18 @@ SlaLiftResult liftSlaPcode(const SlaDecodedSpec& spec,
                     cx.failed = true;
                 } else {
                     ExprPtr tgt = cx.varExpr(t, 0);
-                    if (tgt->kind != Expr::Kind::Imm) {
-                        cx.diag("CBRANCH target must be constant");
-                        cx.failed = true;
-                    } else {
+                    if (tgt->kind == Expr::Kind::Imm) {
                         cx.out.term.kind = TermKind::CondJump;
                         cx.out.term.cond = std::move(cond);
                         cx.out.term.target = (Addr)tgt->imm;
+                        cx.out.term.fallthrough = pc + insnLen;
+                    } else {
+                        // Conditional indirect: `if (cond) goto *tgt`
+                        // else fall through — carried on IndirectJump
+                        // with cond/fallthrough set.
+                        cx.out.term.kind = TermKind::IndirectJump;
+                        cx.out.term.cond = std::move(cond);
+                        cx.out.term.targetExpr = std::move(tgt);
                         cx.out.term.fallthrough = pc + insnLen;
                     }
                 }

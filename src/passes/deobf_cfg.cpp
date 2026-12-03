@@ -670,7 +670,11 @@ DispEdges dispatchEdges(const BasicBlock& b, Addr d) {
             e.any = e.all = (b.end == d);
             break;
         case TermKind::IndirectJump:
-            if (t.isSwitch) {
+            if (t.cond) {
+                // Conditional indirect: the fall-through edge is a real
+                // CFG edge to d; the taken edge is computed.
+                e.any = e.all = (t.fallthrough == d);
+            } else if (t.isSwitch) {
                 bool anyCase = false, allCases = true, sawCase = false;
                 for (const auto& c : t.switchCases) {
                     sawCase = true;
@@ -711,7 +715,9 @@ void retargetDispatchEdges(BasicBlock& pb, Addr d, Addr t) {
             pt.fpArgCount = -1;
             break;
         case TermKind::IndirectJump:
-            if (pt.isSwitch) {
+            if (pt.cond) {
+                if (pt.fallthrough == d) pt.fallthrough = t;
+            } else if (pt.isSwitch) {
                 for (auto& c : pt.switchCases)
                     if (c.second == d) c.second = t;
                 if (pt.switchDefault == d) pt.switchDefault = t;

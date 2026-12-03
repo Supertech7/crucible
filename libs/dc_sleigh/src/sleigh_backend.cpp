@@ -856,24 +856,26 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
         }
         case PStmtKind::CBranch: {
             // CBRANCH(cond, target): cond -> st.expr (Copy-wrapped),
-            // target -> st.storeVal. CondJump needs a constant target —
-            // the IR has no conditional indirect terminator.
+            // target -> st.storeVal. A constant target is a CondJump; a
+            // non-constant target is a conditional indirect branch
+            // (`if (cond) goto *target else fallthrough`) carried on
+            // TermKind::IndirectJump with cond/fallthrough set.
             ExprPtr cond = translateExpr(cx, st.expr, st, 0, true);
             if (cx.failed() || !cond) return;
             ExprPtr tgt = translateArg(cx, st.storeVal, st, 0);
             if (cx.failed() || !tgt) return;
             cx.out.term.insnAddr = cx.pc;
-            if (tgt->kind != Expr::Kind::Imm) {
-                cx.fail(st, "CBRANCH target must be a constant address "
-                           "(the IR has no conditional indirect "
-                           "terminator)");
-                return;
-            }
-            cx.out.term.kind = TermKind::CondJump;
-            cx.out.term.cond = std::move(cond);
-            cx.out.term.target = branchTargetAddr(cx.spec, tgt->imm);
             cx.out.term.fallthrough =
                 cx.pc + static_cast<Addr>(cx.dec.insnBytes);
+            if (tgt->kind == Expr::Kind::Imm) {
+                cx.out.term.kind = TermKind::CondJump;
+                cx.out.term.cond = std::move(cond);
+                cx.out.term.target = branchTargetAddr(cx.spec, tgt->imm);
+            } else {
+                cx.out.term.kind = TermKind::IndirectJump;
+                cx.out.term.cond = std::move(cond);
+                cx.out.term.targetExpr = std::move(tgt);
+            }
             return;
         }
         case PStmtKind::Call: {

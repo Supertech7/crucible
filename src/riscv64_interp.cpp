@@ -615,8 +615,16 @@ int Rv64Emu::execInsn(const DecodedInsn& d) {
                 pc_ = regs_[1] & ~1ull;
                 break;
             case TermKind::IndirectJump:
-                // Evaluated before the stmts ran (see above).
-                pc_ = preTarget & ~1ull;
+                // Evaluated before the stmts ran (see above). A conditional
+                // indirect takes the computed target only when cond holds;
+                // otherwise it falls through.
+                if (t.cond) {
+                    uint64_t c;
+                    if (!evalExpr(t.cond, c)) return -1;
+                    pc_ = (c != 0 ? preTarget & ~1ull : t.fallthrough);
+                } else {
+                    pc_ = preTarget & ~1ull;
+                }
                 break;
             case TermKind::TailCall:
                 pc_ = t.target;
