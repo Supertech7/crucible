@@ -191,20 +191,112 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
             if (d.ok && d.fb != INT64_MIN) slotPtrRegs.emplace(r, d.fb);
     }
 
-    StructMap out;
-    for (auto& [reg, offs] : acc) {
-        const StructOverride* sov = nullptr;
-        if (ov) {
-            const auto oit = ov->find(reg);
-            if (oit != ov->end()) sov = &oit->second;
-        }
-        if (!sov) {
-            const auto lit = slotPtrRegs.find(reg);
-            if (lit != slotPtrRegs.end()) {
-                const auto sit = ov->find(dwarfPtrSlotKey(lit->second));
-                if (sit != ov->end()) sov = &sit->second;
+    // --- Copy-provenance clustering --------------------------------------
+    // `dst = src` as the function's ONLY definition of dst makes dst an
+    // alias of src's pointee: every access through dst hits the same
+    // object src points at, so access clusters split across alias
+    // registers merge into one candidate layout instead of several
+    // partial ones (or none). All gates required:
+    //  * dst has exactly one Assign def and it is a bare `Reg(src)` copy
+    //    (a second def — e.g. `dst = dst + k` — breaks the alias);
+    //  * the chain root is never assigned in the function (live-in
+    //    value: params and untouched temporaries — a written root could
+    //    point at a different object by the time dst is used);
+    //  * when the function contains Call/Syscall statements, every
+    //    register on the alias chain must be non-caller-saved — calls
+    //    clobber caller-saved registers implicitly, which would break
+    //    the alias between the copy and a later access;
+    //  * chains resolve transitively; cycles are rejected.
+    std::unordered_map<uint32_t, uint32_t> copyRoot;
+    {
+        struct CopyDef {
+            int defs = 0;
+            bool bare = false;
+            uint32_t src = 0;
+        };
+        std::unordered_map<uint32_t, CopyDef> cdefs;
+        bool hasCall = false;
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) {
+                if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall)
+                    hasCall = true;
+                if (s.kind != StmtKind::Assign) continue;
+                auto& c = cdefs[s.dst];
+                ++c.defs;
+                c.bare = s.value && s.value->kind == Expr::Kind::Reg &&
+                         s.value->reg != s.dst &&
+                         s.value->reg != arch.conv.zeroReg;
+                if (c.bare) c.src = s.value->reg;
             }
         }
+        std::unordered_map<uint32_t, uint32_t> raw;
+        for (const auto& [d, c] : cdefs)
+            if (c.defs == 1 && c.bare) raw.emplace(d, c.src);
+        for (const auto& [d, ignored] : raw) {
+            (void)ignored;
+            std::vector<uint32_t> chain;
+            uint32_t cur = d;
+            bool ok = true;
+            std::unordered_set<uint32_t> seen;
+            while (true) {
+                const auto it = raw.find(cur);
+                if (it == raw.end()) break;
+                if (!seen.insert(cur).second || chain.size() >= 64) {
+                    ok = false;
+                    break;
+                }
+                chain.push_back(cur);
+                cur = it->second;
+            }
+            if (!ok) continue;
+            // The root must never be written: it is either absent from
+            // cdefs entirely or present only via non-copy assigns — both
+            // mean "not a stable live-in", so reject.
+            const auto ri = cdefs.find(cur);
+            if (ri != cdefs.end() && ri->second.defs > 0) continue;
+            if (hasCall && isCallerSaved(cur, arch)) continue;
+            bool chainOk = true;
+            for (uint32_t n : chain) {
+                if (hasCall && isCallerSaved(n, arch)) {
+                    chainOk = false;
+                    break;
+                }
+            }
+            if (!chainOk) continue;
+            for (uint32_t n : chain) copyRoot.emplace(n, cur);
+        }
+    }
+
+    // Effective StructOverride for an access base: the register's own
+    // override (or its DWARF pointer-slot pointee layout) wins; alias
+    // registers then fall back to the provenance root's override so a
+    // DWARF/--type layout named on `a0` also covers `t0 = a0` accesses.
+    auto lookupSov = [&](uint32_t reg, uint32_t root)
+        -> const StructOverride* {
+        const auto probe = [&](uint32_t key) -> const StructOverride* {
+            if (ov) {
+                const auto it = ov->find(key);
+                if (it != ov->end()) return &it->second;
+            }
+            const auto lit = slotPtrRegs.find(key);
+            if (lit != slotPtrRegs.end() && ov) {
+                const auto sit = ov->find(dwarfPtrSlotKey(lit->second));
+                if (sit != ov->end()) return &sit->second;
+            }
+            return nullptr;
+        };
+        if (const StructOverride* s = probe(reg)) return s;
+        if (root != reg) return probe(root);
+        return nullptr;
+    };
+
+    // Field extraction + acceptance checks + StructDef construction,
+    // factored out so provenance clusters and the per-register fallback
+    // share identical rules. `nameReg` supplies the pointer-element type
+    // for the uniform-indexing rejection and the synthesized tag name.
+    auto buildDef = [&](uint32_t nameReg, const OffsetMap& offs,
+                        const StructOverride* sov)
+        -> std::optional<StructDef> {
         struct Cand {
             int64_t off;
             int width;
@@ -236,7 +328,7 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
             }
             if (ok) cands.push_back({off, width, ctype});
         }
-        if (cands.size() < 2) continue;
+        if (cands.size() < 2) return std::nullopt;
         std::sort(cands.begin(), cands.end(),
                   [](const Cand& a, const Cand& b) { return a.off < b.off; });
         // Reject overlapping field intervals (e.g. lw@4 beside lh@6).
@@ -246,21 +338,24 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
             if (c.off < cursor) { overlap = true; break; }
             cursor = c.off + c.width;
         }
-        if (overlap) continue;
+        if (overlap) return std::nullopt;
         // Uniform element-indexing pattern: `a1[i]`/`a1[0]` already expresses
         // it when every field matches the pointer's element size and stays
         // element-aligned. Scalar (non-pointer) bases never qualify. A DWARF
         // aggregate override overrides this: `p->x`/`p->y` beats `p[0]`/`p[1]`.
-        const int elem = ptrElemSize(typeName(types, reg, arch));
+        const int elem = ptrElemSize(typeName(types, nameReg, arch));
         bool uniform = elem > 0;
         for (const auto& c : cands) {
             if (c.width != elem || c.off % elem != 0) uniform = false;
         }
-        if (uniform && !sov) continue;
+        if (uniform && !sov) return std::nullopt;
 
         StructDef sd;
         sd.name = sov && !sov->name.empty() ? sanitizeName(sov->name)
-                                          : "S_" + regName(reg, arch);
+                                          : "S_" + regName(nameReg, arch);
+        // An override that names nothing still leaves a synthetic `S_*`
+        // tag — mark it inferred like the pure-guess case.
+        sd.heuristic = (sov == nullptr || sov->name.empty());
         for (const auto& c : cands) {
             StructField f;
             f.offset = c.off;
@@ -295,7 +390,67 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
                           return a.bitOffset < b.bitOffset;
                       });
         }
-        out.emplace(reg, std::move(sd));
+        return sd;
+    };
+
+    // Group access bases by provenance root; singleton clusters behave
+    // exactly like the historical per-register scan.
+    std::unordered_map<uint32_t, std::vector<uint32_t>> clusterMembers;
+    for (const auto& [reg, offs] : acc) {
+        (void)offs;
+        const auto it = copyRoot.find(reg);
+        clusterMembers[it == copyRoot.end() ? reg : it->second]
+            .push_back(reg);
+    }
+    for (auto& [root, mems] : clusterMembers)
+        std::sort(mems.begin(), mems.end());
+
+    StructMap out;
+    for (auto& [root, mems] : clusterMembers) {
+        // Merge every alias's offset accesses into one candidate layout.
+        OffsetMap merged;
+        for (uint32_t r : mems) {
+            const auto ait = acc.find(r);
+            if (ait == acc.end()) continue;
+            for (auto& [off, oa] : ait->second) {
+                auto& slot = merged[off];
+                slot.loadKinds.insert(oa.loadKinds.begin(),
+                                      oa.loadKinds.end());
+                slot.storeWidths.insert(oa.storeWidths.begin(),
+                                        oa.storeWidths.end());
+            }
+        }
+        const StructOverride* rootSov = lookupSov(root, root);
+        auto clusterDef = buildDef(root, merged, rootSov);
+        if (!clusterDef) {
+            // No merged layout: each alias keeps its own historical scan.
+            for (uint32_t r : mems) {
+                const auto ait = acc.find(r);
+                if (ait == acc.end()) continue;
+                auto sd = buildDef(r, ait->second, lookupSov(r, r));
+                if (sd) out.emplace(r, std::move(*sd));
+            }
+            continue;
+        }
+        for (uint32_t r : mems) {
+            const StructOverride* sov = lookupSov(r, root);
+            StructDef sd;
+            if (sov == rootSov) {
+                sd = *clusterDef;
+            } else {
+                auto alt = buildDef(root, merged, sov);
+                if (!alt) continue;
+                sd = std::move(*alt);
+            }
+            if (r != root && !sov) {
+                // Deterministic per-alias tag (`S_a0_t0` style); the
+                // layout-key dedup in emitProgram still shares one
+                // file-scope declaration across identical layouts.
+                sd.name = "S_" + regName(root, arch) + "_" +
+                          regName(r, arch);
+            }
+            out.emplace(r, std::move(sd));
+        }
     }
     // Two parameter registers may share one DWARF struct type; identical
     // block-scope redefinitions would not compile, so suffix collisions.
@@ -365,7 +520,17 @@ std::string structLayoutKey(const StructDef& sd) {
 void appendStructDefDecl(std::string& out, const StructDef& sd,
                          const DwarfTypes* dwarfTypes,
                          const std::string& indent) {
-    out += indent + "struct __attribute__((packed)) " + sd.name + " {\n";
+    out += indent + "struct __attribute__((packed)) " + sd.name + " {";
+    if (sd.heuristic || sd.isFrame) {
+        // Honest provenance: this tag is a guess synthesized from
+        // load/store offset patterns — no DWARF DIE or --type override
+        // named the layout (member names may still come from DWARF
+        // bitfield metadata, but the aggregate itself is inferred).
+        out += "  // inferred layout: " +
+               std::to_string(sd.fields.size() + sd.bitfields.size()) +
+               " access-derived member(s)";
+    }
+    out += "\n";
     const std::string mem = indent + "  ";
     size_t fi = 0, bi = 0;
     int64_t cursor = 0;

@@ -16074,6 +16074,138 @@ void testBitfieldRecovery() {
     }
 }
 
+void testStructRecovery() {
+    // Stripped-binary struct recovery (recoverStructs): consistent
+    // load/store offset clusters through one base register synthesize a
+    // packed `struct S_<reg>` guess marked as inferred; copy aliases
+    // (`t0 = a1`) merge into the provenance root's layout; conflicting
+    // widths at one offset, single accesses, and uniform element
+    // indexing patterns never produce a struct.
+    dc::ElfFile emptyElf;
+    const auto oneBlock = [](std::vector<dc::Stmt> stmts, dc::ExprPtr retVal) {
+        dc::Function fn;
+        fn.name = "sr";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        dc::BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1008;
+        b.stmts = std::move(stmts);
+        b.term.kind = dc::TermKind::Return;
+        b.term.retVal = std::move(retVal);
+        fn.blocks.push_back(b);
+        return fn;
+    };
+    const auto addr = [](uint32_t base, int64_t off) {
+        return off == 0
+                   ? dc::Expr::makeReg(base)
+                   : dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(base),
+                                        dc::Expr::makeImm(off));
+    };
+    const auto load4 = [](dc::ExprPtr a) {
+        return dc::Expr::makeLoad(std::move(a), 4, true);
+    };
+    using dc::BinOp;
+    using dc::Expr;
+    using dc::Stmt;
+    {   // Three consistent fields -> one honest heuristic struct guess.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(dc::rv::A0, load4(addr(dc::rv::A1, 0))),
+             Stmt::makeAssign(dc::rv::A2, load4(addr(dc::rv::A1, 4))),
+             Stmt::makeAssign(dc::rv::A3,
+                              Expr::makeLoad(addr(dc::rv::A1, 8), 1, true)),
+             // A narrower store keeps the layout non-uniform.
+             Stmt::makeStore(addr(dc::rv::A1, 12), Expr::makeReg(dc::rv::A2),
+                             2)},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("struct __attribute__((packed)) S_a1") !=
+              std::string::npos);
+        // The guess is marked as inferred — never passed off as a real
+        // recovered type.
+        CHECK(out.find("inferred layout") != std::string::npos);
+        CHECK(out.find("->f_0") != std::string::npos);
+        CHECK(out.find("->f_12") != std::string::npos);
+    }
+    {   // Conflicting widths at offset 0 veto only that field; the two
+        // consistent fields still form a struct.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(dc::rv::A0, load4(addr(dc::rv::A1, 0))),
+             Stmt::makeAssign(dc::rv::A2,
+                              Expr::makeLoad(addr(dc::rv::A1, 0), 2, true)),
+             Stmt::makeAssign(dc::rv::A3, load4(addr(dc::rv::A1, 4))),
+             // A narrow third field keeps the layout non-uniform so the
+             // struct guess is not vetoed as element indexing.
+             Stmt::makeAssign(dc::rv::A0,
+                              Expr::makeLoad(addr(dc::rv::A1, 8), 2, true))},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("struct __attribute__((packed)) S_a1") !=
+              std::string::npos);
+        CHECK(out.find("->f_0") == std::string::npos);
+        CHECK(out.find("->f_4") != std::string::npos);
+    }
+    {   // A lone access never justifies a struct.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(dc::rv::A0, load4(addr(dc::rv::A1, 0)))},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("S_a1") == std::string::npos);
+    }
+    {   // Copy provenance: `t0 = a1` splits the offset cluster across
+        // two registers; the merged layout covers all three fields and
+        // the alias gets its own deterministic tag.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(dc::rv::T0, Expr::makeReg(dc::rv::A1)),
+             Stmt::makeAssign(dc::rv::A0, load4(addr(dc::rv::A1, 0))),
+             Stmt::makeAssign(dc::rv::A2, load4(addr(dc::rv::T0, 4))),
+             Stmt::makeAssign(dc::rv::A3,
+                              Expr::makeLoad(addr(dc::rv::T0, 8), 1, true))},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("struct __attribute__((packed)) S_a1") !=
+              std::string::npos);
+        CHECK(out.find("->f_8") != std::string::npos);
+        // The alias register's accesses resolve through its own tag,
+        // named deterministically after the provenance root.
+        CHECK(out.find("S_a1_t0") != std::string::npos);
+    }
+    {   // A second definition of the alias (`t0 = t0 + 4`) breaks the
+        // copy provenance: t0 keeps only its own accesses.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(dc::rv::T0, Expr::makeReg(dc::rv::A1)),
+             Stmt::makeAssign(dc::rv::T0,
+                              Expr::makeBin(BinOp::Add,
+                                            Expr::makeReg(dc::rv::T0),
+                                            Expr::makeImm(4))),
+             Stmt::makeAssign(dc::rv::A0, load4(addr(dc::rv::A1, 0))),
+             Stmt::makeAssign(dc::rv::A2, load4(addr(dc::rv::T0, 0))),
+             Stmt::makeAssign(dc::rv::A3,
+                              Expr::makeLoad(addr(dc::rv::T0, 4), 1, true))},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        // a1 has a single field -> no struct; t0's two fields form its
+        // own S_t0 (never merged into S_a1).
+        CHECK(out.find("S_a1_t0") == std::string::npos);
+        CHECK(out.find("struct __attribute__((packed)) S_t0") !=
+              std::string::npos);
+    }
+    {   // Uniform element indexing stays array-shaped: three word
+        // fields at stride 4 through a pointer-typed base print as
+        // indexing, not a struct.
+        auto fn = oneBlock(
+            {Stmt::makeAssign(dc::rv::A0, load4(addr(dc::rv::A1, 0))),
+             Stmt::makeAssign(dc::rv::A2, load4(addr(dc::rv::A1, 4))),
+             Stmt::makeAssign(dc::rv::A3, load4(addr(dc::rv::A1, 8)))},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = dc::emitFunction(fn, emptyElf);
+        CHECK(out.find("S_a1") == std::string::npos);
+        // ...and the accesses keep their array indexing form.
+        CHECK(out.find("a1[") != std::string::npos);
+    }
+}
+
 void testDwarfBitfieldEmit() {
     // DWARF-declared bitfield members (DwarfMember.bitOffset/bitSize ->
     // StructMemberOverride): the packed decl prints `type name : N;` with
@@ -20027,6 +20159,7 @@ int main() {
     testFpAbi();
     testFpCallSignatures();
     testBitfieldRecovery();
+    testStructRecovery();
     testDwarfTypeNames();
     testBitfieldExtended();
     testFrameBitfieldRecovery();

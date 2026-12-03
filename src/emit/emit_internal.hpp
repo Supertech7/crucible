@@ -275,6 +275,11 @@ struct StructDef {
     // leave both at their defaults (isFrame=false, frameAnchor=0).
     bool isFrame = false;
     int64_t frameAnchor = 0;
+    // True when the layout is a pure access-pattern guess (no DWARF or
+    // --type/StructOverride evidence named it). The declaration printer
+    // marks these honestly so a synthesized `S_*` tag is never mistaken
+    // for a recovered source type.
+    bool heuristic = false;
 };
 
 using StructMap = std::unordered_map<uint32_t, StructDef>;
