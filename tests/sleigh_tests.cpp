@@ -1414,10 +1414,19 @@ void testLiftControlV4() {
     CHECK(in.term.target == 0x200);
     CHECK(in.term.fallthrough == 0x5004);
 
-    // CBRANCH with a register target -> diagnostic (no conditional
-    // indirect terminator in the IR).
-    CHECK(!liftOpWord(be, 23, 3, 5, in, err));
-    CHECK(err.find("CBRANCH") != std::string::npos);
+    // CBRANCH with a register target -> conditional indirect:
+    // IndirectJump{targetExpr=Reg(b)} + cond=Reg(a) + fallthrough.
+    if (!liftOpWord(be, 23, 3, 5, in, err)) {
+        std::fprintf(stderr, "cbranch_dyn lift: %s\n", err.c_str());
+        return;
+    }
+    err.clear();
+    CHECK(in.term.kind == dc::TermKind::IndirectJump);
+    CHECK(in.term.cond && in.term.cond->kind == dc::Expr::Kind::Reg);
+    CHECK(in.term.cond->reg == dc::sleigh::kSleighOperandRegBase + 0);
+    CHECK(in.term.targetExpr && in.term.targetExpr->reg ==
+          dc::sleigh::kSleighOperandRegBase + 1);
+    CHECK(in.term.fallthrough == 0x4004);
 
     // BRANCHIND(b) -> IndirectJump on operand b.
     NEED_LIFT(24);
