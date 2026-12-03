@@ -283,11 +283,13 @@ namespace {
 // `base + Imm(off)` / `Imm(off) + base` / bare base -> (base, off).
 // Splits a slot-load address into its vptr expression and constant byte
 // offset. Exactly one Imm operand is required — a both-Imm Add is left
-// for constant folding and rejected here rather than mis-split.
+// for constant folding and rejected here rather than mis-split. A bare
+// Reg or Imm address is its own base at offset 0 (Reg support is what
+// lets the this-param proof see `lw vptr, 0(this)`).
 bool splitBaseOffset(const ExprPtr& addr, ExprPtr& base, int64_t& off) {
     off = 0;
     if (!addr) return false;
-    if (addr->kind == Expr::Kind::Imm) {
+    if (addr->kind == Expr::Kind::Imm || addr->kind == Expr::Kind::Reg) {
         base = addr;
         return true;
     }
@@ -366,18 +368,16 @@ Addr proveVtablePtr(const ExprPtr& e, const ProgramView& elf,
     return it != apToVt.end() ? v : 0;
 }
 
-// Attempts the vtable-slot proof for one Call statement under the
-// reaching-def environment `defs` (same-block Assign values, clobbers
-// already applied — the PathEmu model). On success fills `out`.
-bool tryVcallProof(const Stmt& s,
-                   const std::unordered_map<uint32_t, ExprPtr>& defs,
+// Attempts the constant-object vtable-slot proof for one Call under the
+// register-resolved callee expression `resolved` (same-block reaching
+// defs and certified cross-block defs already substituted by the
+// caller). On success fills `out`.
+bool tryVcallProof(const ExprPtr& resolved,
                    const ProgramView& elf,
                    const std::unordered_map<Addr, size_t>& apToVt,
                    const std::vector<VtableInfo>& vtables,
                    const ArchInfo& arch, VcallTarget& out) {
-    if (!s.callee || s.callee->kind == Expr::Kind::Imm) return false;
     const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
-    const ExprPtr resolved = resolveRegExprs(s.callee, defs);
     if (!resolved || resolved->kind != Expr::Kind::Load ||
         resolved->width != wb || resolved->fpSize != 0)
         return false;
@@ -409,19 +409,413 @@ bool tryVcallProof(const Stmt& s,
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Cross-block certified reaching-defs + clobber reachability — a compact
+// port of PathEmu's certifyReg (src/ir_path_emu.cpp) restricted to what
+// annotateVtableCalls needs. A register the same-block scan cannot
+// resolve may still be substituted when exactly one assign reaches the
+// use, that assign's block dominates the use block, and no clobbering
+// statement sits between def and use. Only built on a clean CFG (no
+// unknown indirect edges, no decode gap) so dominance really is
+// dominance; anything else stays same-block-only.
+// ---------------------------------------------------------------------------
+struct VcallFlow {
+    static constexpr int kMaxBlocks = 1024;
+    static constexpr size_t kMaxRegion = 2048;
+
+    const Function& fn;
+    const ArchInfo& arch;
+    int n = 0;
+    bool tried = false;
+    bool usable = false;
+    std::vector<std::vector<int>> preds, succs;
+    std::vector<char> reachable;
+    int domWords = 0;
+    std::vector<std::vector<uint64_t>> dom;
+    bool domDone = false;
+    mutable std::unordered_map<int, std::vector<char>> reachCache;
+
+    VcallFlow(const Function& f, const ArchInfo& a) : fn(f), arch(a) {}
+
+    void build() {
+        if (tried) return;
+        tried = true;
+        n = static_cast<int>(fn.blocks.size());
+        if (n == 0 || n > kMaxBlocks) return;
+        // Same cleanliness bar as PathEmu::computeGuardsOk: a non-switch
+        // IndirectJump has unknown successors that could bypass any
+        // dominator, and a decode gap means blocks (and edges) are
+        // missing entirely.
+        if (fn.decodeHaltPc != 0) return;
+        for (const auto& b : fn.blocks) {
+            if (b.term.kind == TermKind::IndirectJump && !b.term.isSwitch)
+                return;
+        }
+        // succ entries are block ids; map them to positions. Hand-built
+        // IR keeps id == position, and the positional fallback covers
+        // the same convention when ids are unset.
+        std::unordered_map<int, int> posOfId;
+        for (int i = 0; i < n; ++i)
+            if (fn.blocks[i].id >= 0) posOfId[fn.blocks[i].id] = i;
+        auto posOf = [&](int sid) -> int {
+            const auto it = posOfId.find(sid);
+            if (it != posOfId.end()) return it->second;
+            return (sid >= 0 && sid < n) ? sid : -1;
+        };
+        preds.assign(n, {});
+        succs.assign(n, {});
+        for (int i = 0; i < n; ++i) {
+            for (int sid : fn.blocks[i].succ) {
+                const int s = posOf(sid);
+                if (s < 0) continue;
+                succs[i].push_back(s);
+                preds[s].push_back(i);
+            }
+        }
+        const int entry = (fn.entry >= 0 && fn.entry < n) ? fn.entry : 0;
+        reachable.assign(n, 0);
+        std::vector<int> wl{entry};
+        reachable[entry] = 1;
+        for (size_t h = 0; h < wl.size(); ++h) {
+            for (int s : succs[wl[h]])
+                if (!reachable[s]) {
+                    reachable[s] = 1;
+                    wl.push_back(s);
+                }
+        }
+        usable = true;
+    }
+
+    // Dominator bitsets over block positions (PathEmu::computeDom).
+    void ensureDom() {
+        if (domDone) return;
+        domDone = true;
+        domWords = (n + 63) / 64;
+        dom.assign(n, std::vector<uint64_t>(domWords, 0));
+        const int entry = (fn.entry >= 0 && fn.entry < n) ? fn.entry : 0;
+        std::vector<uint64_t> all(domWords, 0);
+        for (int i = 0; i < n; ++i)
+            if (reachable[i]) all[i >> 6] |= uint64_t{1} << (i & 63);
+        for (int i = 0; i < n; ++i) {
+            if (!reachable[i]) continue;
+            dom[i] = (i == entry) ? std::vector<uint64_t>(domWords, 0) : all;
+            dom[i][i >> 6] |= uint64_t{1} << (i & 63);
+        }
+        bool changed = true;
+        for (int iter = 0; iter < n && changed; ++iter) {
+            changed = false;
+            for (int b = 0; b < n; ++b) {
+                if (!reachable[b] || b == entry) continue;
+                std::vector<uint64_t> acc = all;
+                bool first = true;
+                for (int p : preds[b]) {
+                    if (!reachable[p]) continue;
+                    if (first) {
+                        acc = dom[p];
+                        first = false;
+                    } else {
+                        for (int w = 0; w < domWords; ++w)
+                            acc[w] &= dom[p][w];
+                    }
+                }
+                if (first) acc.assign(domWords, 0);
+                acc[b >> 6] |= uint64_t{1} << (b & 63);
+                if (acc != dom[b]) {
+                    dom[b] = std::move(acc);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Proper-dominator membership: d dominates b (d != b), both reachable.
+    bool dominates(int d, int b) {
+        if (d == b || d < 0 || b < 0 || d >= n || b >= n) return false;
+        if (!reachable[d] || !reachable[b]) return false;
+        ensureDom();
+        return (dom[b][d >> 6] >> (d & 63)) & 1;
+    }
+
+    // Blocks that can reach `b` (inclusive), over the position CFG.
+    const std::vector<char>& reachTo(int b) const {
+        const auto it = reachCache.find(b);
+        if (it != reachCache.end()) return it->second;
+        std::vector<char> r(n, 0);
+        std::vector<int> wl{b};
+        r[b] = 1;
+        for (size_t h = 0; h < wl.size(); ++h) {
+            for (int p : preds[wl[h]])
+                if (!r[p]) {
+                    r[p] = 1;
+                    wl.push_back(p);
+                }
+        }
+        return reachCache.emplace(b, std::move(r)).first->second;
+    }
+
+    // True when stmt clobbers/defines leaf reg r (PathEmu::stmtKillsReg).
+    bool stmtKillsReg(const Stmt& s, uint32_t r) const {
+        if (s.kind == StmtKind::Assign) return s.dst == r;
+        if (s.kind == StmtKind::Call) return isCallerSaved(r, arch);
+        if (s.kind == StmtKind::Syscall)
+            return arch.conv.isArgReg(r) || arch.conv.isScratchReg(r);
+        return false;
+    }
+
+    // Certifies that reg r has a single reaching definition dominating
+    // the use point — PathEmu::certifyReg verbatim semantics.
+    bool certifyReg(uint32_t r, int useBlock, int prefixEnd,
+                    ExprPtr& defOut) {
+        if (!usable || r == arch.conv.zeroReg || useBlock < 0 ||
+            useBlock >= n)
+            return false;
+        const std::vector<char>& reach = reachTo(useBlock);
+        // Locate the unique assign block inside the reach set.
+        int defBlock = -1;
+        size_t defIdx = 0;
+        ExprPtr defVal;
+        int assignBlocks = 0;
+        for (int b = 0; b < n; ++b) {
+            if (!reach[b]) continue;
+            bool has = false;
+            size_t last = 0;
+            ExprPtr val;
+            for (size_t i = 0; i < fn.blocks[b].stmts.size(); ++i) {
+                const Stmt& s = fn.blocks[b].stmts[i];
+                if (s.kind == StmtKind::Assign && s.dst == r) {
+                    has = true;
+                    last = i;
+                    val = s.value;
+                }
+            }
+            if (!has) continue;
+            ++assignBlocks;
+            if (assignBlocks > 1) return false;
+            defBlock = b;
+            defIdx = last;
+            defVal = val;
+        }
+        if (assignBlocks != 1 || defBlock < 0) return false;
+        if (!dominates(defBlock, useBlock)) return false;
+        // Within the def block, nothing after the assign may clobber r.
+        const auto& dstmts = fn.blocks[defBlock].stmts;
+        for (size_t i = defIdx + 1; i < dstmts.size(); ++i)
+            if (stmtKillsReg(dstmts[i], r)) return false;
+        // Within the use block prefix, nothing may clobber/define r.
+        const auto& ustmts = fn.blocks[useBlock].stmts;
+        const int pe = std::min<int>(prefixEnd,
+                                     static_cast<int>(ustmts.size()));
+        for (int i = 0; i < pe; ++i)
+            if (stmtKillsReg(ustmts[i], r)) return false;
+        // Between def and use: every block reachable from the def that can
+        // still reach the use must not clobber r.
+        std::unordered_set<int> between;
+        {
+            std::vector<int> wl;
+            for (int s : succs[defBlock])
+                if (s != defBlock && reach[s]) {
+                    between.insert(s);
+                    wl.push_back(s);
+                }
+            for (size_t h = 0; h < wl.size() &&
+                 between.size() <= kMaxRegion;
+                 ++h) {
+                for (int s : succs[wl[h]])
+                    if (!between.count(s) && s != defBlock && reach[s]) {
+                        between.insert(s);
+                        wl.push_back(s);
+                    }
+            }
+            if (between.size() > kMaxRegion) return false;
+        }
+        for (int b : between) {
+            if (b == useBlock) continue;  // prefix already checked
+            for (const auto& s : fn.blocks[b].stmts)
+                if (stmtKillsReg(s, r)) return false;
+        }
+        defOut = defVal;
+        return true;
+    }
+
+    // Substitutes certified single-def registers inside `e` — the
+    // PathEmu::substituteCertified analogue. Returns `e` unchanged when
+    // nothing certifies (or the flow is unusable).
+    ExprPtr substituteCertified(const ExprPtr& e, int useBlock,
+                                int prefixEnd) {
+        if (!e || !usable) return e;
+        std::unordered_set<uint32_t> reads;
+        collectReads(e, reads);
+        std::unordered_map<uint32_t, ExprPtr> cdefs;
+        for (uint32_t r : reads) {
+            ExprPtr d;
+            if (certifyReg(r, useBlock, prefixEnd, d)) cdefs[r] = d;
+        }
+        if (cdefs.empty()) return e;
+        return resolveRegExprs(e, cdefs);
+    }
+
+    // Blocks reachable via >=1 CFG edge from any block flagged in
+    // `hasClobber` (block granularity — callers add the same-block
+    // prefix check for statement precision). A clobber block that is
+    // itself on a cycle lands in the result through its own successors,
+    // so a loop re-entering it counts as poisoned.
+    std::vector<char> reachFromClobbers(
+        const std::vector<char>& hasClobber) const {
+        std::vector<char> out(n, 0);
+        std::vector<int> wl;
+        for (int c = 0; c < n; ++c) {
+            if (!hasClobber[c]) continue;
+            for (int s : succs[c])
+                if (!out[s]) {
+                    out[s] = 1;
+                    wl.push_back(s);
+                }
+        }
+        for (size_t h = 0; h < wl.size(); ++h) {
+            for (int s : succs[wl[h]])
+                if (!out[s]) {
+                    out[s] = 1;
+                    wl.push_back(s);
+                }
+        }
+        return out;
+    }
+};
+
+// True when `e` is exactly `thisReg` or `thisReg + 0` (either operand
+// order) — the address of the vptr slot for an Itanium-style `this`.
+// Mirrors attributeThisType's isThisVptrAddr (src/rtti.cpp).
+bool isThisVptrAddr(const ExprPtr& e, uint32_t thisReg) {
+    if (!e) return false;
+    if (e->kind == Expr::Kind::Reg) return e->reg == thisReg;
+    if (e->kind != Expr::Kind::Bin || e->binOp != BinOp::Add) return false;
+    const auto isReg = [&](const ExprPtr& x) {
+        return x && x->kind == Expr::Kind::Reg && x->reg == thisReg;
+    };
+    const auto isZero = [&](const ExprPtr& x) {
+        return x && x->kind == Expr::Kind::Imm && x->imm == 0;
+    };
+    return (isReg(e->lhs) && isZero(e->rhs)) ||
+           (isReg(e->rhs) && isZero(e->lhs));
+}
+
+// Attempts the this-param vtable-slot proof for one Call under the
+// register-resolved callee expression `resolved`. Matches the dominant
+// C++ shape
+//     call * ( *this + slotOff )
+// — the callee is a word load at a constant byte offset from a word
+// load at offset 0 of the entry this-pointer register. `fnVts` lists
+// the vtable indices whose decoded method slots target this very
+// function: the class(es) `this` provably belongs to. Every matching
+// slot yields a CANDIDATE VcallTarget (proven=false, appended to `out`):
+// the object's dynamic type may be a subclass overriding the slot (or a
+// secondary-vtable layout), so the stored target word is never a
+// must-fact. The caller is responsible for the this-register safety
+// proof (unredefined entry param, no clobbering call/syscall on any
+// path to the use).
+void tryThisVcallProof(const ExprPtr& resolved, uint32_t thisReg,
+                       const std::vector<int>& fnVts,
+                       const std::vector<VtableInfo>& vtables,
+                       const ProgramView& elf, const ArchInfo& arch,
+                       std::vector<VcallTarget>& out) {
+    const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
+    if (!resolved || resolved->kind != Expr::Kind::Load ||
+        resolved->width != wb || resolved->fpSize != 0 || fnVts.empty())
+        return;
+    ExprPtr slotBase;
+    int64_t slotOff = 0;
+    if (!splitBaseOffset(resolved->lhs, slotBase, slotOff) || slotOff < 0 ||
+        !slotBase)
+        return;
+    // The vptr producer must itself be a word load through `this`+0.
+    if (slotBase->kind != Expr::Kind::Load ||
+        slotBase->width != wb || slotBase->fpSize != 0 ||
+        !isThisVptrAddr(slotBase->lhs, thisReg))
+        return;
+    for (int vi : fnVts) {
+        const VtableInfo& vt = vtables[static_cast<size_t>(vi)];
+        for (const VtableInfo::Method& m : vt.methods) {
+            const int64_t delta =
+                static_cast<int64_t>(m.slotAddr) -
+                static_cast<int64_t>(vt.addressPoint);
+            if (delta != slotOff || m.target == 0 ||
+                !elf.isExecutableAddress(m.target))
+                continue;
+            VcallTarget hit;
+            hit.target = m.target;
+            hit.name = vtableSlotDisplayName(vt, m);
+            hit.proven = false;
+            bool dup = false;
+            for (const VcallTarget& h : out)
+                if (h.target == hit.target && h.name == hit.name &&
+                    h.proven == hit.proven) {
+                    dup = true;
+                    break;
+                }
+            if (!dup) out.push_back(std::move(hit));
+        }
+    }
+}
+
+// Per-thread memo of the vtable method-target -> vtable-index map used
+// for this-param attribution. emitProgram invokes annotateVtableCalls
+// once per function against the same VtableInfo vector; rebuilding the
+// index per call would be O(functions x slots). Keyed on the vector's
+// address and size — callers treat `vtables` as read-only inventory
+// output (dc::collectVtables), so identity is stable across a program
+// emission.
+struct VtTargetIndex {
+    const std::vector<VtableInfo>* vts = nullptr;
+    size_t size = 0;
+    std::unordered_map<Addr, std::vector<int>> targetToVts;
+};
+
+const std::unordered_map<Addr, std::vector<int>>& vtableTargetIndex(
+    const std::vector<VtableInfo>& vtables) {
+    thread_local VtTargetIndex cache;
+    if (cache.vts != &vtables || cache.size != vtables.size()) {
+        cache.vts = &vtables;
+        cache.size = vtables.size();
+        cache.targetToVts.clear();
+        for (size_t i = 0; i < vtables.size(); ++i)
+            for (const VtableInfo::Method& m : vtables[i].methods)
+                if (m.target != 0)
+                    cache.targetToVts[m.target].push_back(
+                        static_cast<int>(i));
+    }
+    return cache.targetToVts;
+}
+
 }  // namespace
 
-// Vtable devirtualization annotation (see emit_internal.hpp). Runs the
-// same per-block reaching-def scan as PathEmu but proves a different
-// fact: the callee register is a word load at a constant offset from a
-// pointer whose loaded word equals a discovered vtable address point.
-// Two evidence tiers (Stmt::vcallTargets::proven): must-facts — Imm
-// vptr constants and vptr words read from isReadOnlyData image bytes —
-// and clearly-marked candidates — vptr words read from writable image
-// memory, where a constructor/store may have changed the value before
-// the call. Anything ambiguous (unmapped/NOBITS object words,
-// cross-block defs, non-vtable loads, non-constant object addresses)
-// stays unannotated.
+// Vtable devirtualization annotation (see emit_internal.hpp). Two
+// proofs run per indirect Call, in order:
+//
+//   1. Constant-object vtable slot (tryVcallProof): the callee register
+//      resolves to a word load at a constant offset from a pointer
+//      whose loaded word equals a discovered vtable address point —
+//      Imm vptr constant or image-read vptr word (read-only bytes =
+//      proven, writable bytes = candidate). Two evidence tiers
+//      (Stmt::vcallTargets::proven): must-facts and clearly-marked
+//      candidates.
+//
+//   2. This-param vtable slot (tryThisVcallProof): the callee resolves
+//      to `*(*this + slotOff)` — a word load at a constant offset from
+//      a word load at offset 0 of the entry this-pointer register —
+//      and this function is itself a decoded method target of one or
+//      more vtables, so `this` provably belongs to those classes. Every
+//      match is a CANDIDATE (proven=false): the dynamic type may be a
+//      subclass overriding the slot. Enabled only on a clean CFG with
+//      the this register never redefined and no clobbering
+//      call/syscall able to reach the use — see the safety argument at
+//      the thisOk computation below.
+//
+// Register resolution combines the same-block reaching-def scan
+// (PathEmu's transfer model) with certified cross-block single
+// definitions (VcallFlow::certifyReg, tried only when the in-block
+// proofs fail). Anything still ambiguous — unmapped/NOBITS object
+// words, multiply-defined or clobbered registers, non-vtable loads,
+// non-constant object addresses — stays unannotated.
 void annotateVtableCalls(Function& fn, const ProgramView& elf,
                          const std::vector<VtableInfo>& vtables,
                          const ArchInfo& arch) {
@@ -431,27 +825,140 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
     for (auto& b : fn.blocks)
         for (auto& s : b.stmts)
             if (s.kind == StmtKind::Call) s.vcallTargets.clear();
-    if (vtables.empty()) return;
+    if (vtables.empty() || fn.blocks.empty()) return;
     // addressPoint -> vtable index; first record wins on duplicates,
     // matching vtableFunctionNames' first-attribution-wins rule.
     std::unordered_map<Addr, size_t> apToVt;
     for (size_t i = 0; i < vtables.size(); ++i)
         if (vtables[i].addressPoint != 0)
             apToVt.emplace(vtables[i].addressPoint, i);
-    if (apToVt.empty()) return;
 
-    for (auto& b : fn.blocks) {
+    VcallFlow flow(fn, arch);
+    flow.build();
+
+    // ---- this-param attribution setup ---------------------------------
+    // The entry this-pointer is intArgRegAt(0) (a0 on the RISC-V psABI).
+    // It may be used for the `*(*this + off)` proof only when:
+    //   * it is never the destination of an Assign anywhere in fn —
+    //     a redefined a0 is no longer provably the entry argument;
+    //   * the CFG is clean enough for clobber reachability (flow.usable);
+    //   * this function is a decoded vtable method target, giving the
+    //     class attribution fnVts.
+    uint32_t thisReg = 0;
+    if (!arch.conv.intArgRegs.empty()) thisReg = arch.conv.intArgRegAt(0);
+    std::vector<int> fnVts;
+    bool thisParamEnabled = false;
+    if (thisReg != 0 && thisReg != arch.conv.zeroReg && flow.usable) {
+        bool redefined = false;
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) {
+                if (s.kind == StmtKind::Assign && s.dst == thisReg) {
+                    redefined = true;
+                    break;
+                }
+            }
+            if (redefined) break;
+        }
+        if (!redefined) {
+            // vtable method target -> vtable indices claiming fn.address.
+            const auto& targetToVts = vtableTargetIndex(vtables);
+            const auto it = targetToVts.find(fn.address);
+            if (it != targetToVts.end()) fnVts = it->second;
+            std::sort(fnVts.begin(), fnVts.end());
+            fnVts.erase(std::unique(fnVts.begin(), fnVts.end()),
+                        fnVts.end());
+            thisParamEnabled = !fnVts.empty();
+        }
+    }
+    // Clobber predicate for the this register: Call kills it when it is
+    // caller-saved; Syscall kills the argument+scratch set (the IR's
+    // syscall clobber model, mirroring syscallClobbers).
+    const auto clobbersThis = [&](const Stmt& s) -> bool {
+        if (s.kind == StmtKind::Call) return isCallerSaved(thisReg, arch);
+        if (s.kind == StmtKind::Syscall)
+            return arch.conv.isArgReg(thisReg) ||
+                   arch.conv.isScratchReg(thisReg);
+        return false;
+    };
+    // postClobber[b]: some clobbering statement can execute before
+    // block b's statements on a path (a clobber block reaching b via
+    // >=1 edge, incl. cycles). Combined with the same-block prefix
+    // check during the scan this yields the thisOk test below.
+    std::vector<char> postClobber;
+    if (thisParamEnabled) {
+        std::vector<char> hasClobber(flow.n, 0);
+        for (int i = 0; i < flow.n; ++i)
+            for (const Stmt& s : fn.blocks[i].stmts)
+                if (clobbersThis(s)) {
+                    hasClobber[i] = 1;
+                    break;
+                }
+        postClobber = flow.reachFromClobbers(hasClobber);
+    }
+
+    const int nb = static_cast<int>(fn.blocks.size());
+    for (int bi = 0; bi < nb; ++bi) {
+        auto& b = fn.blocks[bi];
         // Same-block reaching defs, mirroring PathEmu's transfer: an
         // Assign records its value, Call/Syscall drop clobbered
-        // registers. Defs never cross a block boundary — a vptr loaded
-        // in a predecessor block is deliberately unproven (v1 scope).
+        // registers.
         std::unordered_map<uint32_t, ExprPtr> defs;
+        // True while no this-clobbering statement has been seen earlier
+        // in THIS block. Cross-block clobbers are covered by postClobber.
+        bool thisLivePrefix = true;
+        int si = 0;
         for (auto& s : b.stmts) {
             if (s.kind == StmtKind::Call && s.callee &&
                 s.callee->kind != Expr::Kind::Imm) {
+                const ExprPtr resolved = resolveRegExprs(s.callee, defs);
+                std::vector<VcallTarget> hits;
                 VcallTarget hit;
-                if (tryVcallProof(s, defs, elf, apToVt, vtables, arch, hit))
-                    s.vcallTargets.push_back(std::move(hit));
+                if (tryVcallProof(resolved, elf, apToVt, vtables, arch,
+                                  hit))
+                    hits.push_back(std::move(hit));
+                // thisOk: the entry this-pointer must still hold `this`
+                // at every point the `*this` vptr load could execute.
+                // The load's def either precedes the call in this block
+                // (thisLivePrefix covers it) or dominates the call block
+                // (certified defs only), so "no clobber reaches the call
+                // site" covers both: a clobber reaching the call site
+                // also reaches the dominating def site, and any clobber
+                // before the def site would reach the call site through
+                // it. Sound because thisReg is never redefined — its
+                // value is the entry argument unless a call/syscall
+                // clobbered it.
+                const bool thisOk =
+                    thisParamEnabled && thisLivePrefix &&
+                    (postClobber.empty() || !postClobber[bi]);
+                if (thisOk)
+                    tryThisVcallProof(resolved, thisReg, fnVts, vtables,
+                                      elf, arch, hits);
+                // Cross-block certified defs: only when the same-block
+                // proofs found nothing (keeps the common case cheap).
+                if (hits.empty() && flow.usable) {
+                    const ExprPtr cx =
+                        flow.substituteCertified(resolved, bi, si);
+                    if (cx.get() != resolved.get()) {
+                        VcallTarget hit2;
+                        if (tryVcallProof(cx, elf, apToVt, vtables, arch,
+                                          hit2))
+                            hits.push_back(std::move(hit2));
+                        if (thisOk)
+                            tryThisVcallProof(cx, thisReg, fnVts,
+                                              vtables, elf, arch, hits);
+                    }
+                }
+                for (VcallTarget& h : hits) {
+                    bool dup = false;
+                    for (const VcallTarget& e : s.vcallTargets)
+                        if (e.target == h.target && e.name == h.name &&
+                            e.proven == h.proven) {
+                            dup = true;
+                            break;
+                        }
+                    if (!dup && s.vcallTargets.size() < 8)
+                        s.vcallTargets.push_back(std::move(h));
+                }
             }
             switch (s.kind) {
                 case StmtKind::Assign:
@@ -468,6 +975,9 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
                 case StmtKind::Store:
                     break;
             }
+            if (thisParamEnabled && thisLivePrefix && clobbersThis(s))
+                thisLivePrefix = false;
+            ++si;
         }
     }
 }

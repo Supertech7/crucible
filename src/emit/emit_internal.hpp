@@ -2130,19 +2130,22 @@ void annotateIndirectCallTargets(Function& fn, const ProgramView& elf,
                                  const ArchInfo& arch = rv32Arch());
 
 // Vtable devirtualization annotation: for every Call whose callee
-// register resolves (through same-block reaching defs) to a word load
-// at a constant offset from a pointer whose loaded word equals a
-// discovered vtable address point — Imm vptr constant or image-read
-// vptr word (read-only bytes = proven, writable bytes = candidate) —
-// records the decoded slot's target, "<Class>::vfunc<slot>"/
-// demangled-method spelling, and the proven flag on
+// register resolves to a word load at a constant offset from a
+// vtable-slot pointer, records the decoded slot's target, "<Class>::
+// vfunc<slot>"/demangled-method spelling, and the proven flag on
 // Stmt::vcallTargets for stmtText's `/* vcall: ... */` /
-// `/* vcall?: ... */` display. Must
-// run after every IR transform, next to annotateIndirectCallTargets.
-// `vtables` is dc::collectVtables output over the image's scanRtti
-// inventory; empty means the pass is a no-op. Defined in
-// src/emit/emit_recover.cpp, called by emitFunction/emitProgram. Not
-// part of the public API.
+// `/* vcall?: ... */` display. Two proofs: (a) constant-object vptr —
+// Imm vptr constant or image-read vptr word (read-only bytes = proven,
+// writable bytes = candidate); (b) this-param vptr — `*(*this + off)`
+// where this function is itself a decoded vtable method target, always
+// candidate tier (dynamic type may override the slot). Register
+// resolution is same-block reaching defs plus certified cross-block
+// single definitions on a clean CFG (PathEmu::certifyReg analogue).
+// Must run after every IR transform, next to
+// annotateIndirectCallTargets. `vtables` is dc::collectVtables output
+// over the image's scanRtti inventory; empty means the pass is a no-op.
+// Defined in src/emit/emit_recover.cpp, called by
+// emitFunction/emitProgram. Not part of the public API.
 struct VtableInfo;
 void annotateVtableCalls(Function& fn, const ProgramView& elf,
                          const std::vector<VtableInfo>& vtables,

@@ -370,8 +370,11 @@ enum class StmtKind { Assign, Store, Call, Syscall };
 //     or the vptr word was read from isReadOnlyData image bytes (the
 //     loaded vptr cannot differ at run time);
 //   * proven == false — CANDIDATE: the vptr word was read from writable
-//     image memory (.data/.bss file bytes). A constructor or store may
-//     have replaced it before the call, so the class attribution is a
+//     image memory (.data/.bss file bytes), or the vptr was loaded
+//     through the entry this-pointer of a function that is itself a
+//     decoded vtable method target. A constructor/store may have
+//     replaced the vptr before the call, and `this` may point at a
+//     subclass overriding the slot, so the class attribution is a
 //     heuristic — the emitter renders it under `vcall?:` to keep it
 //     visually distinct from proven facts.
 // `name` is the unsanitized "<Class>::vfunc<slot>" or demangled-method

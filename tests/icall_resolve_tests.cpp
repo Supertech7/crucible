@@ -637,8 +637,9 @@ void testVtableCallParamThisUnproven() {
     ImageProgramView view(img);
     const std::vector<VtableInfo> vts = makeVtables();
 
-    // vptr loaded through the entry this-pointer (a0): no constant
-    // object address, no proof — must stay unannotated.
+    // vptr loaded through the entry this-pointer (a0): the function is
+    // NOT a decoded vtable method target, so there is no class
+    // attribution for `this` — must stay unannotated at both tiers.
     Function fn;
     fn.name = "vcallparam";
     fn.address = 0x1000;
@@ -654,6 +655,324 @@ void testVtableCallParamThisUnproven() {
         retTerm(), {}));
     const std::string out = emitWithVtables(fn, view, vts);
     CHECK(out.find("vcall:") == std::string::npos);
+    CHECK(out.find("vcall?:") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// This-param attribution (annotateVtableCalls v2): when the function
+// itself is a decoded vtable method target (fn.address == a method
+// target in the supplied VtableInfo list), `this` provably belongs to
+// that class, so `call *(*this + slotOff)` annotates as a CANDIDATE —
+// the dynamic type may be a subclass overriding the slot.
+// ---------------------------------------------------------------------------
+
+Terminator jumpTerm(uint32_t target) {
+    Terminator t;
+    t.kind = TermKind::Jump;
+    t.target = target;
+    return t;
+}
+
+// `t0 = *(this); t1 = *(t0 + 4); call t1` in a single block.
+Function thisVcallFunction(Addr fnAddr) {
+    Function fn;
+    fn.name = "thisvcall";
+    fn.address = fnAddr;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    return fn;
+}
+
+void testThisParamVcallCandidate() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // fn.address == vtable slot-0 target: this function IS A::vfunc0, so
+    // its `this` is an A (or subclass). The slot-1 load must annotate as
+    // a candidate — never proven (subclass override is possible).
+    Function fn = thisVcallFunction(0x1030);
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall?:") != std::string::npos);
+    CHECK(out.find("A__vfunc1?") != std::string::npos);
+    CHECK(out.find("vcall:") == std::string::npos);
+    if (out.find("vcall?:") == std::string::npos) {
+        std::fprintf(stderr, "--- emitted ---\n%s\n--------------\n",
+                     out.c_str());
+    }
+}
+
+void testThisParamWrongSlotUnproven() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // Same shape but the slot offset (8) matches no decoded method
+    // slot — the vtable has only slots 0 and 1 (offsets 0 and 4).
+    Function fn;
+    fn.name = "thisvcallbad";
+    fn.address = 0x1030;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(8))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall:") == std::string::npos);
+    CHECK(out.find("vcall?:") == std::string::npos);
+}
+
+void testThisParamClobberedByEarlierCall() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // block0 makes a direct call (clobbers caller-saved a0), then
+    // block1 loads the vptr through a0 and dispatches. a0 can no longer
+    // be proven to hold `this` — must stay unannotated even though the
+    // function is a vtable method.
+    Function fn;
+    fn.name = "thisvcallclob";
+    fn.address = 0x1030;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A0)})},
+        jumpTerm(0x1010), {1}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall:") == std::string::npos);
+    CHECK(out.find("vcall?:") == std::string::npos);
+    if (out.find("vcall:") != std::string::npos ||
+        out.find("vcall?:") != std::string::npos) {
+        std::fprintf(stderr, "--- emitted ---\n%s\n--------------\n",
+                     out.c_str());
+    }
+}
+
+void testThisParamThisRedefined() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // a0 is reassigned inside the function — it is no longer provably
+    // the entry `this`, so the this-param proof must not fire.
+    Function fn;
+    fn.name = "thisvcallredef";
+    fn.address = 0x1030;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeAssign(rv::A0, Expr::makeReg(rv::A1)),
+         loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall:") == std::string::npos);
+    CHECK(out.find("vcall?:") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// Cross-block certified defs: a vptr (or object pointer) loaded in a
+// dominating block resolves through VcallFlow::certifyReg when exactly
+// one reaching assign exists and nothing clobbers it between.
+// ---------------------------------------------------------------------------
+
+void testCrossBlockConstantVcallProven() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // block0 loads the vptr word from the read-only object at 0x8000;
+    // block1 loads the slot and calls. The def crosses a block boundary
+    // — certified single-reaching-def must recover the PROVEN tier.
+    Function fn;
+    fn.name = "xcbconst";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {loadTo(rv::T0, Expr::makeImm(0x8000))},
+        jumpTerm(0x1010), {1}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall:") != std::string::npos);
+    CHECK(out.find("A__vfunc1") != std::string::npos);
+    CHECK(out.find("vcall?:") == std::string::npos);
+    if (out.find("vcall:") == std::string::npos) {
+        std::fprintf(stderr, "--- emitted ---\n%s\n--------------\n",
+                     out.c_str());
+    }
+}
+
+void testCrossBlockThisParamVcall() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // block0 loads the vptr through `this`; block1 dispatches through
+    // the certified cross-block def — the this-param candidate tier.
+    Function fn;
+    fn.name = "xcbthis";
+    fn.address = 0x1030;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {loadTo(rv::T0, Expr::makeReg(rv::A0))},
+        jumpTerm(0x1010), {1}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall?:") != std::string::npos);
+    CHECK(out.find("A__vfunc1?") != std::string::npos);
+    if (out.find("vcall?:") == std::string::npos) {
+        std::fprintf(stderr, "--- emitted ---\n%s\n--------------\n",
+                     out.c_str());
+    }
+}
+
+void testCrossBlockClobberedDefUnproven() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // block0 defines t0 (the vptr), block1 makes a call that clobbers
+    // caller-saved t0, block2 uses it — the reaching def is killed
+    // between def and use, so no annotation may appear.
+    Function fn;
+    fn.name = "xcbclob";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {loadTo(rv::T0, Expr::makeImm(0x8000))},
+        jumpTerm(0x1010), {1}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A0)})},
+        jumpTerm(0x1020), {2}));
+    fn.blocks.push_back(mkBlock(
+        2, 0x1020,
+        {loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall:") == std::string::npos);
+    CHECK(out.find("vcall?:") == std::string::npos);
+}
+
+void testCrossBlockAmbiguousDefUnproven() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // Two reaching assigns to t0 on different paths — no unique
+    // reaching def, so the cross-block proof must refuse.
+    Function fn;
+    fn.name = "xcamb";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000, {},
+        condTermExpr(Expr::makeBin(BinOp::Eq, Expr::makeReg(rv::A0),
+                                   Expr::makeImm(0)),
+                     0x1010, 0x1020),
+        {1, 2}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {loadTo(rv::T0, Expr::makeImm(0x8000))},
+        jumpTerm(0x1030), {3}));
+    fn.blocks.push_back(mkBlock(
+        2, 0x1020,
+        {loadTo(rv::T0, Expr::makeImm(0x9000))},
+        jumpTerm(0x1030), {3}));
+    fn.blocks.push_back(mkBlock(
+        3, 0x1030,
+        {loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall:") == std::string::npos);
+    CHECK(out.find("vcall?:") == std::string::npos);
+}
+
+void testThisParamHoistedVptrConservative() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // The vptr is loaded into callee-saved s0 BEFORE an intervening
+    // call, so the load itself did see `this` — but a clobbering call
+    // sits between the def and the use. The current thisOk test is
+    // call-site granular (sound, deliberately conservative), so this
+    // stays unannotated: documented v2 boundary.
+    Function fn;
+    fn.name = "thisvcallhoist";
+    fn.address = 0x1030;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {loadTo(rv::S0, Expr::makeReg(rv::A0))},
+        jumpTerm(0x1010), {1}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A0)})},
+        jumpTerm(0x1020), {2}));
+    fn.blocks.push_back(mkBlock(
+        2, 0x1020,
+        {loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::S0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall:") == std::string::npos);
+    CHECK(out.find("vcall?:") == std::string::npos);
 }
 
 }  // namespace
@@ -672,6 +991,15 @@ int main() {
     testVtableCallAnnotation();
     testVtableCallWritableObjectCandidate();
     testVtableCallParamThisUnproven();
+    testThisParamVcallCandidate();
+    testThisParamWrongSlotUnproven();
+    testThisParamClobberedByEarlierCall();
+    testThisParamThisRedefined();
+    testCrossBlockConstantVcallProven();
+    testCrossBlockThisParamVcall();
+    testCrossBlockClobberedDefUnproven();
+    testCrossBlockAmbiguousDefUnproven();
+    testThisParamHoistedVptrConservative();
     if (failures == 0) {
         std::printf("icall_resolve_tests: all checks passed\n");
         return 0;
