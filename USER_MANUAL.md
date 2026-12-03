@@ -79,7 +79,7 @@ multi-function binary prints the function list.
 | Flag | Description |
 |---|---|
 | `<elf>` | Positional path to an input binary. Without `--image` this must be an ELF32 little-endian RISC-V binary (the only required argument). With `--image`, any supported container/raw format loads (see the format matrix below). |
-| `--image` | Treat the input as a generic binary image via the format-agnostic loader instead of the ELF32-only path: ELF64 (RV64/x86-64/AArch64), PE32/PE32+, Mach-O (thin and fat), Intel HEX, S-Record. Combines with `--raw ADDR`. `--image` also accepts ELF32 input (a reduced-feature path through `ImageProgramView`). A number of ELF32-only features are rejected with `--image`: `--load`/`--save`, `--trace`/`--replay`/`--rewind`, `--search`/`--search-in`, `--xrefs`/`--refs`, `--list-callees`/`--list-callers`/`--path`/`--dot`/`--transitive`, `--db-decompile`. |
+| `--image` | Treat the input as a generic binary image via the format-agnostic loader instead of the ELF32-only path: ELF64 (RV64/x86-64/AArch64), PE32/PE32+, Mach-O (thin and fat), Intel HEX, S-Record. Combines with `--raw ADDR`. `--image` also accepts ELF32 input (a reduced-feature path through `ImageProgramView`). A number of ELF32-only features are rejected with `--image`: `--load`/`--save`, `--search`/`--search-in`, `--xrefs`/`--refs`, `--list-callees`/`--list-callers`/`--path`/`--dot`/`--transitive`, `--db-decompile`. `--trace`/`--replay`/`--rewind` work with `--image --emulate` on AArch64, x86-64 and RV64 images, but are rejected on RV32 `--image` inputs (use the non-`--image` ELF32 `--emulate` path for those). |
 | `--arch NAME` | With `--image --raw`: declare the architecture of a flat binary — `rv32` (default), `rv64`, `x86`, `x64`/`x86-64`, `arm`, `arm64`/`aarch64`, `sleigh`. Container formats carry their own arch; this hint only applies to headerless raw input. `sleigh` additionally requires `--sleigh SPEC`. |
 | `--sleigh FILE` | With `--image` only: decode/lift the input through a SLEIGH spec (`.slaspec`/`.sinc` source; `.include` resolves relative to the spec file; `define space`/`register`/`context`/`bitrange`, `attach`, constexpr macros, `@`-preprocessor directives, and `define constructor` p-code are supported — see `libs/dc_sleigh/include/dc/sleigh.hpp` for the exact grammar coverage). The spec supplies endianness (`define endian`) and address size (`define addrsize`); the image's arch is forced to `sleigh`. There is no symbol table, so function discovery uses image symbols or the stripped-binary path (`sub_<hex>` names seeded from the entry point) — use `--all`/`--func`. A sibling `<stem>.cspec` (Ghidra XML `compiler_spec`) is auto-loaded for calling conventions; `--sleigh-cspec` overrides the pairing. Typical use: `riscv-decomp --image --raw 0x8000 --sleigh cpu.sl blob.bin`. Parse errors are reported as `file:line:` diagnostics on stderr. |
 | `--sleigh-cspec FILE` | With `--sleigh`: explicit `.cspec` calling-convention file for `.ldefs`-style pairings whose basename differs from the spec. Default: auto-discover `<stem>.cspec` next to the spec. |
@@ -174,8 +174,8 @@ candidate; unresolvable sites appear as `?indirect?` nodes.
 | Flag | Description |
 |---|---|
 | `--emulate FUNC [ARG ...]` | Execute `FUNC` (name, `0x`-hex, or decimal — a bare entry-point address works) in the target architecture's built-in interpreter and print the ABI return register (`a0` on RV32, `x0` on AArch64, `rax` on x86-64). Up to 8 numeric args map to the ABI argument registers (`a0..a7` / `x0..x7` / SysV `rdi,rsi,rdx,rcx,r8,r9`); `ra`/`x30`/return address halts at a sentinel; `sp` gets a private stack. Step budget: 10M instructions. Faults print `error: emulation faulted at pc=0x...`. |
-| `--trace FILE` | With `--emulate` (ELF32 path only): record the run's execution trace and write it as a `.retrace` file (full trace mode, 4096-record ring). |
-| `--replay FILE` | With `--emulate` (ELF32 path only): load a `.retrace`, re-run the target to its end state, install the trace ring, and print a summary (records/capacity/baseSteps/entryPc). |
+| `--trace FILE` | With `--emulate`: record the run's execution trace and write it as a `.retrace` file (full trace mode, 4096-record ring). Works on the ELF32 path and on `--image` inputs for AArch64/x86-64/RV64 (the RV32 `--image` path rejects it — use the ELF32 path). |
+| `--replay FILE` | With `--emulate`: load a `.retrace`, re-run the target to its end state, install the trace ring, and print a summary (records/capacity/baseSteps/entryPc). Same arch coverage as `--trace`. |
 | `--rewind N` / `--rewind-to ADDR` | With `--replay`: step back `N` records (printing pc/steps) or rewind to the most recent record at `ADDR`. |
 | `--unpack ADDR` | Bounded-emulation unpacker (`dc_unpack`): run the stub/entry at `ADDR` in the target's emulator and report how it stopped (`returned`/`fault`/`budget`/…) plus step count. Composes with `--unpack-dump ADDR:SIZE` to dump a memory region afterward and `--unpack-out FILE` to write it. |
 | `--unpack-dump ADDR:SIZE` | With `--unpack`: dump `SIZE` bytes at `ADDR` from the emulated address space after the run (hex to stdout, or `--unpack-out FILE` for binary). Repeatable. |
@@ -605,17 +605,21 @@ What is still opaque or partial today:
   ARM64EC / reloc application, Mach-O `LC_UNIXTHREAD`/encryption/
   non-PTR_64 chained fixups: rejected or deferred.
 - **`--image` reduced feature set**: `--load`/`--save`, `--search`,
-  `--xrefs`/`--refs`, call-graph query flags, `--db-decompile`, and
-  trace/replay are ELF32-path only (see the `--image` flag row).
+  `--xrefs`/`--refs`, call-graph query flags, `--db-decompile` are
+  ELF32-path only (see the `--image` flag row). `--trace`/`--replay`/
+  `--rewind` work on `--image --emulate` for AArch64/x86-64/RV64 but
+  are rejected on RV32 `--image` inputs.
 - **PE/Mach-O metadata depth**: TLS callbacks, bound imports, and
   forwarded exports are recovered, but there is no reloc application
   and no PDB/CodeView *type* recovery beyond publics/procedures names
   and signatures (real-world PDB module streams are parsed for the
   function inventory).
 - **GDB stub**: single client, no multi-thread awareness, no
-  watchpoints beyond the implemented packet subset, no reverse
-  execution (use `--replay`/`--rewind` for RV32 traces, or the
-  emu-session `emuRewind`/`emuRewindTo` RPC methods — all four
+  watchpoints beyond the implemented packet subset. Reverse
+  execution (`bs`/`bc`/`qSupported` reverse packet) works over the
+  emulator's undo trace (`Emulator::startTrace`/`rewind`); depth is
+  bounded by the 4096-record ring. For native debug sessions use
+  the emu-session `emuRewind`/`emuRewindTo` RPC methods (all four
   engines).
 - Output remains pseudocode — see §4 for the recompilation caveats.
 
