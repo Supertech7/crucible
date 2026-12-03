@@ -20,9 +20,11 @@
 #include "dc/sleigh.hpp"
 
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace dc::sleigh {
@@ -910,12 +912,58 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
 // IArchBackend implementation
 // ---------------------------------------------------------------------------
 
+// Translate one decoded insn's constructor p-code into a LiftedInsn.
+// Shared by liftDecodedResult (the insn itself) and mergeDelaySlot (the
+// captured delay-slot insn). Failure diagnostics match the v2 contract.
+Result<LiftedInsn> translateMatch(const SleighSpec& spec,
+                                  const SleighDecode& m, Addr pc) {
+    if (!m.pattern) {
+        return Result<LiftedInsn>::failure(
+            "sleigh: decode has no pattern");
+    }
+    const ConstructorDef* ctor = spec.constructorByName(m.pattern->name);
+    if (!ctor || !ctor->pattern) {
+        return Result<LiftedInsn>::failure(
+            "sleigh: pattern '" + m.pattern->name +
+            "' has no 'define constructor' — p-code semantics unavailable");
+    }
+    TranslateCtx cx{spec, m, *ctor, pc, {}, "", "", 0};
+    for (const auto& st : ctor->stmts) {
+        if (cx.failed()) break;
+        translateStmt(cx, st);
+    }
+    if (cx.failed()) {
+        return Result<LiftedInsn>::failure(cx.loc() + cx.error);
+    }
+    // Default terminator is Fall (Terminator::kind default); constructors
+    // that emitted BRANCH/CALL/RETURN/IndirectJump overwrote it.
+    return Result<LiftedInsn>::success(std::move(cx.out));
+}
+
 Result<DecodedInsn> SleighBackend::decode(std::span<const uint8_t> bytes,
                                           Addr pc) const {
     SleighDecode m;
     if (!spec_->decode(bytes, m)) {
         return Result<DecodedInsn>::failure(
             "no sleigh pattern matches at pc=0x" + std::to_string(pc));
+    }
+    // Delay-slot capture (v11): when the spec declares delay slots and
+    // the fetch window reached past this insn, decode the FOLLOWING
+    // insn too so liftDecodedResult can merge delay-slot semantics.
+    // Failure to decode the delay insn is not an error — it simply
+    // means no merge happens for this insn (the delay insn will still
+    // be decoded/lifted on its own when the stream reaches it).
+    SleighDecode delayDec;
+    bool hasDelay = false;
+    if (spec_->delaySlotBytes != 0 && bytes.size() > m.insnBytes) {
+        std::span<const uint8_t> rest = bytes.subspan(m.insnBytes);
+        if (spec_->decode(rest, delayDec) &&
+            delayDec.insnBytes != 0 &&
+            delayDec.insnBytes <= spec_->delaySlotBytes) {
+            hasDelay = true;
+        } else {
+            hasDelay = false;
+        }
     }
     DecodedInsn out;
     out.insn.pc = pc;
@@ -937,7 +985,7 @@ Result<DecodedInsn> SleighBackend::decode(std::span<const uint8_t> bytes,
     }
     out.bytes.assign(bytes.begin(),
                      bytes.begin() + static_cast<std::ptrdiff_t>(m.insnBytes));
-    remember(pc, out);
+    remember(pc, out, hasDelay ? &delayDec : nullptr);
     return Result<DecodedInsn>::success(std::move(out));
 }
 
@@ -976,29 +1024,218 @@ LiftedInsn SleighBackend::lift(const Insn& insn) const {
 
 Result<LiftedInsn> SleighBackend::liftDecodedResult(
     const DecodedInsn& decoded) const {
+    // Delay-slot suppression (v11): this insn's effects were already
+    // folded into its predecessor branch's lift by mergeDelaySlot —
+    // emit nothing so they are not applied twice.
+    {
+        std::lock_guard<std::mutex> lock(cacheMu_);
+        if (absorbedDelay_.count(decoded.insn.pc)) {
+            return Result<LiftedInsn>::success(LiftedInsn{});
+        }
+    }
     SleighDecode m;
     if (!rematch(*spec_, decoded, m) || !m.pattern) {
         return Result<LiftedInsn>::failure(
             "sleigh: decoded bytes no longer match a pattern");
     }
-    const ConstructorDef* ctor =
-        spec_->constructorByName(m.pattern->name);
-    if (!ctor || !ctor->pattern) {
-        return Result<LiftedInsn>::failure(
-            "sleigh: pattern '" + m.pattern->name +
-            "' has no 'define constructor' — p-code semantics unavailable");
+    auto r = translateMatch(*spec_, m, decoded.insn.pc);
+    if (!r.ok) return r;
+    LiftedInsn out = std::move(r.value);
+    mergeDelaySlot(decoded, m, out);
+    return Result<LiftedInsn>::success(std::move(out));
+}
+
+// ---------------------------------------------------------------------------
+// Delay-slot merge (v11)
+// ---------------------------------------------------------------------------
+//
+// Specs with `define delay_slot = <bytes>` model architectures (MIPS32)
+// where the instruction AFTER a control-flow insn executes before the
+// transfer. The per-insn lift model cannot express that directly, so
+// decode() captures the following insn's decode in the cache entry and
+// this pass folds it into the branch's LiftedInsn:
+//
+//   * "always" delay slots (default for control-flow patterns): the
+//     delay insn's statements are emitted between the branch's own
+//     statements and its control transfer, and conditional terminators
+//     skip the delay insn on the not-taken edge (fallthrough =
+//     pc + branchLen + delayLen). The delay insn's own lift then emits
+//     nothing (absorbedDelay_). Register reads in the branch's control
+//     operands (cond / indirect target) architecturally happen at issue
+//     time — BEFORE the delay slot — so a delay slot that writes a
+//     register the branch reads is a hazard: the merge is skipped and
+//     the pre-v11 approximation (delay insn as ordinary fallthrough
+//     code) is kept. Call-stmt reads are exempt: the call itself
+//     happens after the delay slot.
+//
+//   * "likely" delay slots (`delay likely` pattern item — MIPS
+//     branch-likely): the delay insn executes ONLY when the branch is
+//     taken. Each delay-slot Assign becomes a Select on the branch
+//     condition (not-taken keeps the old value = annulment); stores,
+//     calls and the unsupported marker cannot be annulled, so they
+//     force the fallback below. When the merge cannot run at all, the
+//     not-taken annulment is STILL expressed by skipping the delay
+//     insn on the fallthrough edge — the taken path then lacks the
+//     delay effects (documented gap, strictly better than executing a
+//     nullified insn).
+//
+// Delay insns that are themselves control-flow override the branch's
+// transfer on `always` slots (see the override path below); anything
+// that cannot be merged cleanly falls back to pre-v11 behavior.
+void SleighBackend::mergeDelaySlot(const DecodedInsn& decoded,
+                                   const SleighDecode& m,
+                                   LiftedInsn& out) const {
+    if (spec_->delaySlotBytes == 0 || !m.pattern) return;
+    SleighDelayMode mode = m.pattern->delaySlot;
+    if (mode == SleighDelayMode::Unspecified)
+        mode = SleighDelayMode::Always;
+    if (mode == SleighDelayMode::None) return;
+
+    // Control-flow detection: a terminator transfer OR a Call stmt
+    // (sleigh CALL/CALLIND lower to Stmt::makeCall with a Fall term).
+    bool hasCall = false;
+    for (const Stmt& s : out.stmts) {
+        if (s.kind == StmtKind::Call) { hasCall = true; break; }
     }
-    TranslateCtx cx{*spec_, m, *ctor, decoded.insn.pc, {}, "", "", 0};
-    for (const auto& st : ctor->stmts) {
-        if (cx.failed()) break;
-        translateStmt(cx, st);
+    const bool isControl =
+        out.term.kind == TermKind::Jump ||
+        out.term.kind == TermKind::CondJump ||
+        out.term.kind == TermKind::Return ||
+        out.term.kind == TermKind::IndirectJump || hasCall;
+    if (!isControl) return;
+
+    // Fetch the captured delay-insn decode (locked copy — a concurrent
+    // decode() may replace the cache entry).
+    SleighDecode dd;
+    bool haveDelay = false;
+    {
+        std::lock_guard<std::mutex> lock(cacheMu_);
+        const auto it = cache_.find(decoded.insn.pc);
+        if (it != cache_.end() && it->second.hasDelay &&
+            it->second.bytes == decoded.bytes) {
+            dd = it->second.delayDec;
+            haveDelay = true;
+        }
     }
-    if (cx.failed()) {
-        return Result<LiftedInsn>::failure(cx.loc() + cx.error);
+    if (!haveDelay || !dd.pattern || dd.insnBytes == 0 ||
+        dd.insnBytes > spec_->delaySlotBytes) {
+        return;
     }
-    // Default terminator is Fall (Terminator::kind default); constructors
-    // that emitted BRANCH/CALL/RETURN/IndirectJump overwrote it.
-    return Result<LiftedInsn>::success(std::move(cx.out));
+    const Addr delayPc = decoded.insn.pc + decoded.insn.length;
+    const Addr afterDelay = delayPc + dd.insnBytes;
+
+    // Likely-annulment fallback: express the not-taken nullification by
+    // skipping the delay insn on the fallthrough edge even when the
+    // delay body cannot be merged.
+    auto likelyFallback = [&]() {
+        if (mode == SleighDelayMode::Likely && out.term.cond) {
+            out.term.fallthrough = afterDelay;
+        }
+    };
+
+    // Translate the delay insn. A failed translation maps to the same
+    // opaque Syscall marker liftDecoded() emits — an honest visible
+    // side effect in program order.
+    LiftedInsn dly;
+    {
+        auto dr = translateMatch(*spec_, dd, delayPc);
+        if (dr.ok) {
+            dly = std::move(dr.value);
+        } else {
+            dly.stmts.push_back(
+                Stmt::makeSyscall(kSleighUnsupportedSyscall));
+            dly.term.kind = TermKind::Fall;
+        }
+    }
+
+    // The delay insn must be "simple": Fall terminator and no Call of
+    // its own (a jal inside a delay slot stays unmodeled).
+    bool dlyCall = false;
+    for (const Stmt& s : dly.stmts) {
+        if (s.kind == StmtKind::Call) { dlyCall = true; break; }
+    }
+    if (dly.term.kind != TermKind::Fall || dlyCall) {
+        // Control transfer inside a delay slot: on MIPS the delay-slot
+        // branch/jump/return OVERRIDES the original branch's transfer
+        // (the first branch is annulled). For `always` slots with a
+        // terminator-based branch (no pending Call stmt) adopt the
+        // delay insn's terminator and drop the branch's own control.
+        // The delay insn's OWN delay slot is not recursively modeled.
+        // Likely slots cannot express this (annulment would need both
+        // outcomes) -> fallback; same when the branch carries a Call.
+        const bool override_ok =
+            mode == SleighDelayMode::Always && !dlyCall && !hasCall &&
+            (dly.term.kind == TermKind::Jump ||
+             dly.term.kind == TermKind::CondJump ||
+             dly.term.kind == TermKind::Return ||
+             dly.term.kind == TermKind::IndirectJump);
+        if (!override_ok) {
+            likelyFallback();
+            return;
+        }
+        out.stmts.insert(out.stmts.end(),
+                         std::make_move_iterator(dly.stmts.begin()),
+                         std::make_move_iterator(dly.stmts.end()));
+        out.term = dly.term;
+        {
+            std::lock_guard<std::mutex> lock(cacheMu_);
+            absorbedDelay_.insert(delayPc);
+        }
+        return;
+    }
+
+    if (mode == SleighDelayMode::Likely) {
+        // Annulment needs a conditional terminator and an all-Assign
+        // delay body (stores/calls/markers cannot be nullified).
+        if (!out.term.cond) { likelyFallback(); return; }
+        for (const Stmt& s : dly.stmts) {
+            if (s.kind != StmtKind::Assign) { likelyFallback(); return; }
+        }
+    }
+
+    // Read/write hazard: registers the delay slot DEFINES must not be
+    // read by the branch's control operands (cond / indirect target) —
+    // those reads happen at branch issue, before the delay slot runs.
+    {
+        std::unordered_set<uint32_t> ddefs, treads;
+        for (const Stmt& s : dly.stmts) {
+            if (s.kind == StmtKind::Assign) ddefs.insert(s.dst);
+        }
+        collectReads(out.term.cond, treads);
+        collectReads(out.term.targetExpr, treads);
+        for (uint32_t r : ddefs) {
+            if (treads.count(r) != 0) { likelyFallback(); return; }
+        }
+    }
+
+    // Merge the delay stmts: before the first Call stmt (the call IS
+    // the control transfer for jal/jalr — the delay slot executes
+    // before it) or appended at the end (terminator-based control).
+    std::vector<Stmt> dstmts = std::move(dly.stmts);
+    if (mode == SleighDelayMode::Likely) {
+        for (Stmt& s : dstmts) {
+            s.value = Expr::makeSelect(out.term.cond, s.value,
+                                       Expr::makeReg(s.dst));
+        }
+    }
+    size_t pos = out.stmts.size();
+    for (size_t i = 0; i < out.stmts.size(); ++i) {
+        if (out.stmts[i].kind == StmtKind::Call) { pos = i; break; }
+    }
+    out.stmts.insert(out.stmts.begin() + static_cast<std::ptrdiff_t>(pos),
+                     std::make_move_iterator(dstmts.begin()),
+                     std::make_move_iterator(dstmts.end()));
+
+    // The not-taken path continues AFTER the delay insn.
+    if (out.term.kind == TermKind::CondJump ||
+        (out.term.kind == TermKind::IndirectJump && out.term.cond)) {
+        out.term.fallthrough = afterDelay;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(cacheMu_);
+        absorbedDelay_.insert(delayPc);
+    }
 }
 
 LiftedInsn SleighBackend::liftDecoded(const DecodedInsn& decoded) const {
@@ -1017,10 +1254,32 @@ LiftedInsn SleighBackend::liftDecoded(const DecodedInsn& decoded) const {
 // decode cache (Insn-only path)
 // ---------------------------------------------------------------------------
 
-void SleighBackend::remember(Addr pc, const DecodedInsn& d) const {
+void SleighBackend::remember(Addr pc, const DecodedInsn& d,
+                             const SleighDecode* delay) const {
     std::lock_guard<std::mutex> lock(cacheMu_);
-    if (cache_.size() >= (size_t{1} << 16)) cache_.clear();
-    cache_[pc] = CacheEntry{d.bytes};
+    if (cache_.size() >= (size_t{1} << 16)) {
+        cache_.clear();
+        absorbedDelay_.clear();
+    }
+    CacheEntry e;
+    e.bytes = d.bytes;
+    if (delay) {
+        e.delayDec = *delay;
+        e.hasDelay = true;
+    } else {
+        // A wider-window decode (e.g. function discovery's section-bounded
+        // fetch) may already have captured this insn's delay slot; a
+        // narrower re-decode (function-extent-bounded) must not lose it —
+        // the delay bytes are image-static. Only preserved when the insn
+        // bytes themselves match (same decode site).
+        const auto it = cache_.find(pc);
+        if (it != cache_.end() && it->second.hasDelay &&
+            it->second.bytes == d.bytes) {
+            e.delayDec = it->second.delayDec;
+            e.hasDelay = true;
+        }
+    }
+    cache_[pc] = std::move(e);
 }
 
 const SleighBackend::CacheEntry* SleighBackend::find(const Insn& insn) const {

@@ -439,6 +439,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace dc::sleigh {
@@ -468,6 +469,17 @@ struct TokenDef {
     uint64_t extract(uint64_t raw, const FieldDef& f) const;
 };
 
+// Delay-slot mode for one pattern — a dc-sleigh SUBSET EXTENSION (real
+// SLEIGH has no such pattern item; delay slots there are a .sla-level
+// constructor concern). Meaningful only when SleighSpec::delaySlotBytes
+// != 0. Declared with the pattern item `delay always|likely|none`.
+enum class SleighDelayMode : uint8_t {
+    Unspecified,  // -> Always when the spec enables delay slots
+    Always,       // delay slot always executes (beq, j, jal, jr ra, ...)
+    Likely,       // branch-likely: delay slot nullified when not taken
+    None,         // explicit opt-out: no delay slot for this pattern
+};
+
 // `define pattern` — one constructor: a mnemonic, the token it matches,
 // fixed field constraints, and the operand fields extracted in order.
 struct InsnPattern {
@@ -475,6 +487,7 @@ struct InsnPattern {
     std::string tokenName;
     size_t line = 0;  // source line of 'define pattern' (diagnostics)
     std::string file; // source file label ("" for in-memory text)
+    SleighDelayMode delaySlot = SleighDelayMode::Unspecified;
     // (field name, required value) constraints checked against the
     // token's extracted field values.
     std::vector<std::pair<std::string, uint64_t>> fixes;
@@ -839,6 +852,14 @@ struct SleighSpec {
     bool bigEndian = false;
     uint32_t alignment = 1;
     uint32_t addrBits = 32;
+    // `define delay_slot = <bytes>` (v11): the architecture executes the
+    // instruction AFTER a control-flow insn before transferring control
+    // (MIPS32 delay slots). 0 = disabled (default; every pre-v11 spec).
+    // When nonzero it must be >= the largest token size so one delay
+    // insn always fits; it also extends maxInsnBytes()'s fetch window
+    // so decode() can capture the delay insn's bytes. Per-pattern
+    // annulment (branch-likely) is declared by the `delay` pattern item.
+    uint32_t delaySlotBytes = 0;
     std::vector<TokenDef> tokens;
     std::vector<InsnPattern> patterns;
     std::vector<ConstructorDef> constructors;
@@ -1482,11 +1503,14 @@ public:
 
     // Instruction length = token size; v1 specs declare size<=8 tokens,
     // but the pipeline contract uses these bounds for fetch windows.
+    // Delay-slot specs (spec.delaySlotBytes != 0) need the window to
+    // cover the branch insn PLUS its delay insn so decode() can capture
+    // the delay bytes for the lift-time merge (v11).
     size_t maxInsnBytes() const override {
         size_t m = minInsnBytes();
         for (const auto& t : spec_->tokens)
             if (t.sizeBytes > m) m = t.sizeBytes;
-        return m;
+        return m + spec_->delaySlotBytes;
     }
     size_t minInsnBytes() const override {
         size_t m = SIZE_MAX;
@@ -1522,9 +1546,25 @@ private:
     // pattern as dc_x86's X64Backend.
     struct CacheEntry {
         std::vector<uint8_t> bytes;
+        // Delay-slot capture (v11): when spec.delaySlotBytes != 0 and
+        // the decode() fetch window reached past this insn, `delayDec`
+        // is the decode of the FOLLOWING instruction (its delay slot).
+        // hasDelay=false => no usable delay insn was captured.
+        SleighDecode delayDec;
+        bool hasDelay = false;
     };
-    void remember(Addr pc, const DecodedInsn& d) const;
+    void remember(Addr pc, const DecodedInsn& d,
+                  const SleighDecode* delay) const;
     const CacheEntry* find(const Insn& insn) const;
+
+    // Delay-slot merge (v11; see mergeDelaySlot in sleigh_backend.cpp):
+    // when a control-flow insn's lift captured a delay insn, the delay
+    // insn's effects are folded into the branch's LiftedInsn and its
+    // own lift must emit nothing. absorbedDelay_ records the pcs of
+    // delay insns already absorbed (guarded by cacheMu_).
+    void mergeDelaySlot(const DecodedInsn& decoded, const SleighDecode& m,
+                        LiftedInsn& out) const;
+    mutable std::unordered_set<Addr> absorbedDelay_;
 
     mutable std::mutex cacheMu_;
     mutable std::unordered_map<Addr, CacheEntry> cache_;

@@ -15,6 +15,12 @@ verifies disassembly/decompile output.  Covers:
     bne produces a do-while loop.
   * uncovered encoding (add.s / COP1 space) -> decode halts loudly.
   * mips.ldefs language selection (default=BE, littleendian=LE).
+  * delay slots (v11): `define delay_slot = 4` — the insn after every
+    control-flow insn is merged into the branch's lift: `delay always`
+    executes on both paths, `delay likely` (beql family) is annulled on
+    the not-taken path via a Select, a delay slot that writes a branch
+    condition operand bails to the old approximation, and a control
+    transfer inside a delay slot (jr ra) overrides the branch.
 """
 
 import argparse
@@ -59,7 +65,8 @@ FN_WORDS = [
 
 # fn2.bin: beq (must fail loudly) + div/mult/mflo/mfhi block.
 #   beq a0,a1,+8 ; nop ; nop ; addiu v0,zero,42 ; jr ra
-#   @0x10014: div t0,t1 ; mflo v0 ; mfhi v1 ; mult t0,t1 ; mflo v0
+#   @0x10014: div t0,t1   <- jr ra's delay slot (v11: merged, dead lo/hi)
+#   @0x10018: mflo v0 ; mfhi v1 ; mult t0,t1 ; mflo v0
 #             ; jr ra ; nop
 FN2_WORDS = [
     0x10850002, 0x00000000, 0x00000000, 0x2402002A, 0x03E00008,
@@ -88,10 +95,44 @@ FNBR_WORDS = [
 # fnl.bin: backward bne -> real loop edge (loop header is NOT the
 # entry block, so the structurer emits a do-while).
 #   addiu v0,0 ; nop ; addiu v0,v0,1 ; bne v0,a0,-2 -> 0x10008
-#   jr ra ; nop
+#   nop (delay slot) ; jr ra ; nop
+# (v11: a jr ra in the delay slot would override the branch and return
+# immediately — verified separately; here the delay slot is a nop so the
+# loop edge survives.)
 FNL_WORDS = [
     0x24020000, 0x00000000, 0x24420001, 0x1444FFFE,
-    0x03E00008, 0x00000000,
+    0x00000000, 0x03E00008, 0x00000000,
+]
+
+# fdd.bin: beq with a MEANINGFUL delay slot (v11 `delay always`).
+#   beq a0,a1,+4 -> 0x10014 ; addiu t0,zero,7 (delay: runs on BOTH paths)
+#   addu v0,t0,zero ; jr ra ; nop ; addiu v0,zero,9 ; jr ra ; nop
+FDD_WORDS = [
+    0x10850004, 0x24080007, 0x01001021, 0x03E00008, 0x00000000,
+    0x24020009, 0x03E00008, 0x00000000,
+]
+
+# fll.bin: same shape with beql (`delay likely`): the delay slot is
+# annulled when the branch is NOT taken.
+FLL_WORDS = [
+    0x50850004, 0x24080007, 0x01001021, 0x03E00008, 0x00000000,
+    0x24020009, 0x03E00008, 0x00000000,
+]
+
+# fhh.bin: hazard — the delay slot writes a0, which the beq condition
+# reads at issue time (BEFORE the delay slot runs). The merge must bail
+# so the branch sees the OLD a0 while the fallthrough path sees a0+1.
+#   beq a0,a1,+4 -> 0x10014 ; addiu a0,a0,1 (delay)
+#   addu v0,a0,zero ; jr ra ; nop ; addiu v0,zero,9 ; jr ra ; nop
+FHH_WORDS = [
+    0x10850004, 0x24840001, 0x00801021, 0x03E00008, 0x00000000,
+    0x24020009, 0x03E00008, 0x00000000,
+]
+
+# fjj.bin: jr ra whose delay slot computes the return value.
+#   addiu v0,zero,1 (dead) ; jr ra ; addiu v0,zero,9 (delay) -> ret 9
+FJJ_WORDS = [
+    0x24020001, 0x03E00008, 0x24020009,
 ]
 
 
@@ -116,12 +157,20 @@ def main() -> int:
         fnj = os.path.join(td, "fnj.bin")
         fnb = os.path.join(td, "fnb.bin")
         fnl = os.path.join(td, "fnl.bin")
+        fdd = os.path.join(td, "fdd.bin")
+        fll = os.path.join(td, "fll.bin")
+        fhh = os.path.join(td, "fhh.bin")
+        fjj = os.path.join(td, "fjj.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
         open(fnj, "wb").write(be32(FNJ_WORDS))
         open(fnb, "wb").write(be32(FNBR_WORDS))
         open(fnl, "wb").write(be32(FNL_WORDS))
+        open(fdd, "wb").write(be32(FDD_WORDS))
+        open(fll, "wb").write(be32(FLL_WORDS))
+        open(fhh, "wb").write(be32(FHH_WORDS))
+        open(fjj, "wb").write(be32(FJJ_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -170,7 +219,9 @@ def main() -> int:
               "fn2: beq did not produce a conditional edge:\n" + out)
         check("ebreak" not in out and "unsupported" not in out.lower(),
               "fn2: unexpected unsupported marker:\n" + out)
-        check("sub_10014" in out, "fn2: div/mult function missing:\n" + out)
+        check("sub_10018" in out,
+              "fn2: div/mult function missing (div is now jr ra's "
+              "delay slot -> absorbed):\n" + out)
         check("t0 * t1" in out,
               "fn2: mult->mflo->return not folded:\n" + out)
 
@@ -193,8 +244,12 @@ def main() -> int:
         check(d.returncode == 0,
               f"fnb --all failed: {d.stderr.decode()}")
         out = d.stdout.decode()
-        check("a0 == a1 ? zero + 2 : zero + 1" in out,
-              "fnb: forward beq did not fold to a ternary:\n" + out)
+        # v11: the delay slot (addiu v0,1) now executes on BOTH paths
+        # (beq delay = always), so it is hoisted before the branch and
+        # the ternary reads v0 instead of a folded constant.
+        check("a0 == a1 ? zero + 2 : v0" in out and
+              "v0 = zero + 1" in out,
+              "fnb: forward beq + delay slot not modeled:\n" + out)
         d = run(args.decomp, "--image", "--raw", "0x10000",
                 "--sleigh", be, "--all", fnl)
         check(d.returncode == 0,
@@ -202,6 +257,47 @@ def main() -> int:
         out = d.stdout.decode()
         check("while (v0 != a0)" in out,
               "fnl: backward bne did not produce a loop:\n" + out)
+
+        # 6b. Delay slots (v11): the spec declares `define delay_slot = 4`
+        #     so the insn after every control-flow insn is merged into the
+        #     branch's lift instead of being lifted as ordinary fallthrough
+        #     code.
+        #   beq + always delay: t0 = 7 executes on BOTH paths.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fdd)
+        check(d.returncode == 0,
+              f"fdd --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("t0 = zero + 7" in out and
+              "a0 == a1 ? zero + 9 : t0 + zero" in out,
+              "fdd: beq delay slot not executed on both paths:\n" + out)
+        #   beql + likely delay: annulled when not taken -> t0 stays old.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fll)
+        check(d.returncode == 0,
+              f"fll --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("tmp_0 ? 7 : tmp3_352" in out and
+              "t0 = zero + 7" not in out,
+              "fll: beql annulment select missing:\n" + out)
+        #   Hazard: delay slot writes a cond operand -> merge must bail;
+        #   branch sees OLD a0, fallthrough sees a0+1.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fhh)
+        check(d.returncode == 0,
+              f"fhh --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("a0 == a1 ? zero + 9 : a0 + 1" in out,
+              "fhh: delay-slot hazard not handled (cond must read old "
+              "a0, fallthrough must see a0+1):\n" + out)
+        #   jr ra + meaningful delay slot -> return value from delay insn.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fjj)
+        check(d.returncode == 0,
+              f"fjj --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("return zero + 9" in out,
+              "fjj: jr ra delay slot not merged:\n" + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",

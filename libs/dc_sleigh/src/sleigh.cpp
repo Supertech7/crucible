@@ -623,7 +623,7 @@ bool isDefineKeyword(const std::string& key) {
         "endian",   "alignment", "addrsize", "token",   "pattern",
         "constructor", "space",  "register", "variables", "context",
         "asm",      "sinc",     "include",  "define",  "bitrange",
-        "pcodeop",
+        "pcodeop",  "delay_slot",
     };
     return kKeywords.count(key) != 0;
 }
@@ -755,6 +755,22 @@ public:
                             return fail(ln, "addrsize must be 32 or 64");
                         spec.addrBits = static_cast<uint32_t>(v);
                     }
+                } else if (key == "delay_slot") {
+                    // define delay_slot = <bytes>  — v11: the ISA executes
+                    // the insn after a control-flow insn before the
+                    // transfer (MIPS32 delay slots). Value = delay region
+                    // size in bytes; validated >= largest token post-parse.
+                    std::string numTok;
+                    if (toks.size() == 4 && toks[2] == "=") numTok = toks[3];
+                    else if (toks.size() == 3 && toks[2] != "=") numTok = toks[2];
+                    else
+                        return fail(ln,
+                                    "expected 'define delay_slot = <bytes>'");
+                    uint64_t v;
+                    if (!parseUint(numTok, v) || v == 0 || v > 4096)
+                        return fail(ln,
+                                    "delay_slot must be a positive integer");
+                    spec.delaySlotBytes = static_cast<uint32_t>(v);
                 } else if (key == "token") {
                     auto r = parseToken(i);
                     if (!r.ok)
@@ -840,7 +856,7 @@ public:
                     return fail(ln,
                                 "unsupported define key '" + key +
                                     "' (v2 supports: endian, alignment, "
-                                    "addrsize, token, pattern, "
+                                    "addrsize, delay_slot, token, pattern, "
                                     "constructor, <NAME> = <constexpr>)");
                 }
             } else if (kw == "attach") {
@@ -909,6 +925,22 @@ public:
                             "' as reg but does not extract it as an "
                             "operand field"));
                 }
+            }
+        }
+
+        // 'define delay_slot' sanity: the delay region must be able to
+        // hold one full instruction or the lift-time merge could never
+        // fire (maxInsnBytes() sizes the fetch window from it).
+        if (spec.delaySlotBytes != 0) {
+            uint32_t maxTok = 0;
+            for (const auto& t : spec.tokens)
+                if (t.sizeBytes > maxTok) maxTok = t.sizeBytes;
+            if (spec.delaySlotBytes < maxTok) {
+                return Result<SleighSpec>::failure(
+                    "delay_slot (" +
+                    std::to_string(spec.delaySlotBytes) +
+                    " bytes) is smaller than the largest token (" +
+                    std::to_string(maxTok) + " bytes)");
             }
         }
 
@@ -1225,10 +1257,28 @@ private:
                 if (!validName(ft[1]))
                     return failT(bl, "invalid field name '" + ft[1] + "'");
                 pat.regFields.push_back(ft[1]);
+            } else if (ft[0] == "delay") {
+                // delay always|likely|none — delay-slot mode marker (v11
+                // subset extension; only meaningful when the spec sets
+                // 'define delay_slot'). 'likely' = branch-likely annulment.
+                if (ft.size() != 2)
+                    return failT(bl,
+                                 "expected 'delay always|likely|none'");
+                if (pat.delaySlot != SleighDelayMode::Unspecified)
+                    return failT(bl, "duplicate delay item");
+                if (ft[1] == "always")
+                    pat.delaySlot = SleighDelayMode::Always;
+                else if (ft[1] == "likely")
+                    pat.delaySlot = SleighDelayMode::Likely;
+                else if (ft[1] == "none")
+                    pat.delaySlot = SleighDelayMode::None;
+                else
+                    return failT(bl,
+                                 "delay mode must be always|likely|none");
             } else {
                 return failT(bl,
                              "unsupported pattern item '" + ft[0] +
-                                 "' (v2: token=, fix, field, reg)");
+                                 "' (v2: token=, fix, field, reg, delay)");
             }
         }
         if (!haveToken)

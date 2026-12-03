@@ -10,11 +10,13 @@
 #   I-type : addi addiu slti sltiu andi ori xori lui
 #            lb lbu lh lhu lw sb sh sw
 #            beq bne blez bgtz bltz bgez   (pc-relative CondJump)
+#            beql bnel blezl bgtzl bltzl bgezl  (branch-likely)
 #   J-type : j jal
 #   Deliberately NOT covered: MIPS16/micromips, all FP/COP1/COP2/CP0
 #   encodings, unaligned load/store (lwl/lwr/swl/swr), ll/sc,
-#   madd/msub-family, movn/movz, seb/seh, wsbh/rotr, branch-likely,
-#   bltzal/bgezal, SPECIAL2/SPECIAL3 (mul/mulh/clz/...), and every
+#   madd/msub-family, movn/movz, seb/seh, wsbh/rotr, branch-likely
+#   link variants (bltzal/bgezal/bltzall/bgezall — taken-only ra write),
+#   SPECIAL2/SPECIAL3 (mul/mulh/clz/...), and every
 #   op>0x03 / op=0 funct not listed.  Uncovered encodings FAIL TO
 #   DECODE ("no sleigh pattern matches") — never a silent mis-decode.
 #
@@ -30,8 +32,18 @@
 # the 32-entry GPR value table (field value == register index).
 #
 # Deliberate approximations (documented, not silent):
-#   * No delay slots: the instruction after a branch/jump/return is
-#     treated as ordinary fall-through code.
+# Delay slots (v11): `define delay_slot` enables the backend's
+# delay-slot merge — the insn after a control-flow insn executes before
+# the transfer, so its effects are folded into the branch's lift and
+# conditional terminators skip it on the not-taken edge. Branch-likely
+# forms carry `delay likely`: their delay slot is nullified when the
+# branch is not taken (annulment via Select on the branch condition).
+# Remaining documented gaps: a delay slot that writes a register the
+# branch's own condition/target reads keeps the old fallthrough
+# approximation; a delay slot that is itself a branch/call is not
+# merged; and a jump INTO a delay-slot address sees it as an ordinary
+# (already-absorbed) instruction.
+#
 #   * mult/multu write only LO (HI needs a 64-bit product-high the IR
 #     lacks); div/divu write both LO (quotient) and HI (remainder).
 #   * j/jal cannot express the {PC+4}[31:28] region merge, so their
@@ -41,8 +53,8 @@
 #     CondJump edges since v10: the `pc` pseudo-varnode supplies
 #     Imm(insnAddr), so (PC+4) + sext16(imm)<<2 folds to a constant
 #     target.  Link writes (jal ra=pc+8, jalr rd=pc+8) are also
-#     modeled now; the remaining gaps are the region merge above and
-#     the missing delay-slot semantics.
+#     modeled now; the remaining gap is the region merge above (delay
+#     slots themselves ARE modeled — see the v11 note at the top).
 #   * Reserved/unused encoding fields are constrained with `fix`
 #     wherever the architecture requires zero (e.g. rs in sll-class
 #     ops, sa in logic ops, rd/sa in mult/div, rt in blez/bgtz,
@@ -53,6 +65,8 @@
 
 define alignment = 4
 define addrsize = 32
+# One 32-bit delay slot follows every control-flow instruction.
+define delay_slot = 4
 
 define space ram type=ram_space size=4 default;
 define space register type=register_space size=4;
@@ -587,6 +601,96 @@ define pattern bgez {
 define constructor bgez {
   CBRANCH(INT_SLESSEQUAL(0, rs), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
 }
+
+# ---- branch-likely (op 20..23) + REGIMM likely variants.
+# `delay likely` on the pattern marks annulment: not-taken => the delay
+# slot is nullified (merged lift wraps each delay write in a Select on
+# the branch condition). beql..bgtzl have op=20..23; the REGIMM forms
+# select on rt: bltzl=2 bgezl=3 (rt=0/1 are the always-execute bltz/
+# bgez above; rt=16..19 are the link variants — NOT covered, see note).
+define pattern beql {
+  token = itype
+  fix op = 20
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+  delay likely
+}
+define constructor beql {
+  CBRANCH(INT_EQUAL(rs, rt), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
+}
+define pattern bnel {
+  token = itype
+  fix op = 21
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+  delay likely
+}
+define constructor bnel {
+  CBRANCH(INT_NOTEQUAL(rs, rt), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
+}
+# blezl/bgtzl: rt is the unused zero field -> constrained (same as
+# blez/bgtz above).
+define pattern blezl {
+  token = itype
+  fix op = 22
+  fix rt = 0
+  field rs
+  field imm
+  reg rs
+  delay likely
+}
+define constructor blezl {
+  CBRANCH(INT_SLESSEQUAL(rs, 0), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
+}
+define pattern bgtzl {
+  token = itype
+  fix op = 23
+  fix rt = 0
+  field rs
+  field imm
+  reg rs
+  delay likely
+}
+define constructor bgtzl {
+  CBRANCH(INT_SLESS(0, rs), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
+}
+# REGIMM likely variants: bltzl/bgezl are the annulled (likely) forms of
+# bltz/bgez — no link write, so `delay likely` is the only special
+# marking needed.
+define pattern bltzl {
+  token = itype
+  fix op = 1
+  fix rt = 2
+  field rs
+  field imm
+  reg rs
+  delay likely
+}
+define constructor bltzl {
+  CBRANCH(INT_SLESS(rs, 0), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
+}
+define pattern bgezl {
+  token = itype
+  fix op = 1
+  fix rt = 3
+  field rs
+  field imm
+  reg rs
+  delay likely
+}
+define constructor bgezl {
+  CBRANCH(INT_SLESSEQUAL(0, rs), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
+}
+# NOTE: the REGIMM link variants bltzal/bgezal/bltzall/bgezall are NOT
+# covered — their ra=pc+8 link write happens ONLY on the taken path,
+# which the per-insn lift cannot express (an unconditional write would
+# corrupt ra on the fallthrough edge). Decode fails loudly for them.
 
 # ---- ALU-immediate.  `simm` sign-extends the raw 16-bit field via a
 # shift pair: the IR SignExt node cannot recover a 16-bit source width

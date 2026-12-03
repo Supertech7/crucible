@@ -35,6 +35,7 @@ riscv-decomp --image --raw 0x10000 --sleigh mips32be.slaspec --dump-disasm fw.bi
 `jr`(generic) `jalr` `addi` `addiu` `slti` `sltiu` `andi` `ori`
 `xori` `lui` `lb` `lbu` `lh` `lhu` `lw` `sb` `sh` `sw` `j` `jal`
 `beq` `bne` `blez` `bgtz` `bltz` `bgez`
+`beql` `bnel` `blezl` `bgtzl` `bltzl` `bgezl` (branch-likely)
 
 **Decode-only, no constructor (same loud marker at lift):**
 `sync` `syscall` `break`
@@ -44,15 +45,34 @@ MIPS16/micromips, all FP/COP1/COP2/CP0 (`add.s`, `mfc0`, ...),
 `lwl`/`lwr`/`swl`/`swr`, `ll`/`sc`, `madd`/`maddu`/`msub`/`msubu`,
 `movn`/`movz`, `seb`/`seh`, `wsbh`/`rotr`/`rotrv`, `sllv`/`srlv`/`srav`
 (variable shifts — easy follow-up), `mult`/`div`-family `SPECIAL2`
-(`mul`, `mulh`, `clz`, ...), branch-likely (`beql`...), `bltzal`/
-`bgezal`, and every other encoding. Nonzero values in architecturally
+(`mul`, `mulh`, `clz`, ...), the REGIMM link variants
+(`bltzal` `bgezal` `bltzall` `bgezall` — their `ra` write happens only
+on the taken path, inexpressible per-insn), and every other encoding. Nonzero values in architecturally
 reserved fields (e.g. `rs` in `sll`, `sa` in `add`, `rt` in `blez`)
 also fail to decode rather than mis-decode.
 
 ## Documented approximations
 
-* **No delay slots** — the instruction after a branch/jump/return is
-  treated as ordinary fall-through.
+* **Delay slots — modeled (v11).** `define delay_slot = 4` enables the
+  backend merge: the instruction after a control-flow insn executes
+  before the transfer, so its effects are folded into the branch's
+  `LiftedInsn` and conditional terminators skip it on the not-taken
+  edge. Branch-likely forms (`delay likely` pattern item) annul the
+  delay slot when not taken — each delay write becomes a `Select` on
+  the branch condition. Remaining honest gaps:
+  * a delay slot that **writes a register the branch's own
+    condition/target reads** keeps the old fallthrough approximation
+    (the merge is skipped — issue-time reads cannot be re-ordered);
+  * a delay slot that is **itself a control transfer** (branch/jump/
+    return) overrides the branch's transfer on `always` slots — its
+    terminator replaces the branch's (the delay insn's own delay slot
+    is not recursively modeled); on `likely` slots or with a pending
+    call it is not merged;
+  * a **jump into a delay-slot address** sees it as ordinary code
+    (its effects were absorbed into the predecessor's lift);
+  * branch-likely delay slots containing **stores/calls/unsupported
+    insns** cannot be annulled — the not-taken edge still skips the
+    delay insn, but the taken path lacks its effects.
 * **Conditional branches** (`beq` `bne` `blez` `bgtz` `bltz` `bgez`)
   lift to real `CondJump` edges: the `pc` pseudo-varnode supplies
   `Imm(insnAddr)`, so `(PC+4) + sext16(imm)<<2` folds to a constant

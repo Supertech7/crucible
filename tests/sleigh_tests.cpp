@@ -6016,7 +6016,206 @@ void testSlaPspecMnemonicAnnotate() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v11: delay slots — `define delay_slot` + `delay always|likely|none`
+// ---------------------------------------------------------------------------
+
+// Minimal delay-slot spec: 4-byte token, one always-branch (op=1), one
+// likely-branch (op=2) and one plain assign (op=3) usable as a delay insn.
+std::string makeDelaySpec() {
+    return R"(
+define endian = little
+define addrsize = 32
+define delay_slot = 4
+
+define token t offset=0 size=4 {
+  op : 8
+  a  : 8
+  b  : 8
+  c  : 8
+}
+
+define pattern br {
+  token = t
+  fix op = 1
+  field a
+  reg a
+  delay always
+}
+define constructor br {
+  CBRANCH(a, 0x200);
+}
+define pattern brl {
+  token = t
+  fix op = 2
+  field a
+  reg a
+  delay likely
+}
+define constructor brl {
+  CBRANCH(a, 0x200);
+}
+define pattern set {
+  token = t
+  fix op = 3
+  field a
+  field b
+  reg a
+  reg b
+}
+define constructor set {
+  b = INT_ADD(a, 1);
+}
+)";
+}
+
+void testDelaySlotParse() {
+    auto r = dc::sleigh::parseSleighSpec(makeDelaySpec());
+    CHECK(r.ok);
+    if (!r.ok) { std::fprintf(stderr, "delay spec: %s\n", r.error.c_str()); return; }
+    CHECK(r.value.delaySlotBytes == 4);
+    // Pattern delay modes.
+    int modes = 0;
+    for (const auto& p : r.value.patterns) {
+        if (p.name == "br")  { CHECK(p.delaySlot == dc::sleigh::SleighDelayMode::Always); ++modes; }
+        if (p.name == "brl") { CHECK(p.delaySlot == dc::sleigh::SleighDelayMode::Likely); ++modes; }
+        if (p.name == "set") { CHECK(p.delaySlot == dc::sleigh::SleighDelayMode::Unspecified); ++modes; }
+    }
+    CHECK(modes == 3);
+
+    // delay_slot smaller than the token -> parse failure.
+    {
+        std::string bad = makeDelaySpec();
+        const std::string needle = "define delay_slot = 4";
+        bad.replace(bad.find(needle), needle.size(),
+                    "define delay_slot = 2");
+        auto rb = dc::sleigh::parseSleighSpec(bad);
+        CHECK(!rb.ok);
+    }
+    // delay_slot = 0 -> failure (positive integer required).
+    {
+        std::string bad = makeDelaySpec();
+        const std::string needle = "define delay_slot = 4";
+        bad.replace(bad.find(needle), needle.size(),
+                    "define delay_slot = 0");
+        auto rb = dc::sleigh::parseSleighSpec(bad);
+        CHECK(!rb.ok);
+    }
+    // Bad delay item value -> failure.
+    {
+        std::string bad = makeDelaySpec();
+        const std::string needle = "delay always";
+        bad.replace(bad.find(needle), needle.size(), "delay sometimes");
+        auto rb = dc::sleigh::parseSleighSpec(bad);
+        CHECK(!rb.ok);
+    }
+    // Duplicate delay item -> failure.
+    {
+        std::string bad = makeDelaySpec();
+        const std::string needle = "delay always";
+        bad.replace(bad.find(needle), needle.size(),
+                    "delay always\n  delay none");
+        auto rb = dc::sleigh::parseSleighSpec(bad);
+        CHECK(!rb.ok);
+    }
+}
+
+void testDelaySlotMerge() {
+    auto r = dc::sleigh::parseSleighSpec(makeDelaySpec());
+    CHECK(r.ok);
+    if (!r.ok) return;
+    dc::sleigh::SleighBackend be(r.value);
+
+    // Fetch window must cover insn + delay slot.
+    CHECK(be.maxInsnBytes() == 8);
+
+    const uint32_t brW = (1u << 24) | (3u << 16);   // op=1 a=3
+    const uint32_t setW = (3u << 24) | (5u << 16) | (7u << 8);  // op=3
+
+    // --- always: delay stmts merge unconditionally; fallthrough skips
+    // the delay insn; the delay insn's own lift is suppressed.
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, brW);
+        emitLe(bytes, setW);
+        auto dec = be.decode(bytes, 0x1000);
+        CHECK(dec.ok);
+        if (!dec.ok) return;
+        CHECK(dec->insn.length == 4);
+        auto lr = be.liftDecodedResult(*dec);
+        CHECK(lr.ok);
+        if (!lr.ok) { std::fprintf(stderr, "br lift: %s\n", lr.error.c_str()); return; }
+        const auto& out = *lr;
+        CHECK(out.term.kind == dc::TermKind::CondJump);
+        CHECK(out.term.target == 0x200);
+        CHECK(out.term.fallthrough == 0x1008);  // pc + insn + delay
+        // The delay insn's assign was merged before the terminator.
+        CHECK(!out.stmts.empty());
+        CHECK(out.stmts.back().kind == dc::StmtKind::Assign);
+
+        // The delay insn itself now lifts to nothing.
+        std::vector<uint8_t> dbytes;
+        emitLe(dbytes, setW);
+        auto ddec = be.decode(dbytes, 0x1004);
+        CHECK(ddec.ok);
+        if (ddec.ok) {
+            auto dl = be.liftDecodedResult(*ddec);
+            CHECK(dl.ok);
+            if (dl.ok) {
+                CHECK(dl->stmts.empty());
+                CHECK(dl->term.kind == dc::TermKind::Fall);
+            }
+        }
+    }
+
+    // --- likely: delay writes are wrapped in Select(cond, new, old).
+    {
+        const uint32_t brlW = (2u << 24) | (3u << 16);  // op=2 a=3
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, brlW);
+        emitLe(bytes, setW);
+        auto dec = be.decode(bytes, 0x2000);
+        CHECK(dec.ok);
+        if (!dec.ok) return;
+        auto lr = be.liftDecodedResult(*dec);
+        CHECK(lr.ok);
+        if (!lr.ok) { std::fprintf(stderr, "brl lift: %s\n", lr.error.c_str()); return; }
+        const auto& out = *lr;
+        CHECK(out.term.kind == dc::TermKind::CondJump);
+        CHECK(out.term.fallthrough == 0x2008);
+        CHECK(out.stmts.size() == 1);
+        if (!out.stmts.empty()) {
+            const auto& s = out.stmts[0];
+            CHECK(s.kind == dc::StmtKind::Assign);
+            CHECK(s.value && s.value->kind == dc::Expr::Kind::Select);
+            if (s.value && s.value->kind == dc::Expr::Kind::Select) {
+                // lhs = condition (same node as term.cond), selElse = old.
+                CHECK(s.value->lhs == out.term.cond);
+                CHECK(s.value->selElse &&
+                      s.value->selElse->kind == dc::Expr::Kind::Reg);
+            }
+        }
+    }
+
+    // --- no delay insn captured (window ends at insn) -> no merge.
+    {
+        std::vector<uint8_t> bytes;
+        emitLe(bytes, brW);   // only 4 bytes: nothing follows
+        auto dec = be.decode(bytes, 0x3000);
+        CHECK(dec.ok);
+        if (!dec.ok) return;
+        auto lr = be.liftDecodedResult(*dec);
+        CHECK(lr.ok);
+        if (lr.ok) {
+            CHECK(lr->stmts.empty());
+            CHECK(lr->term.fallthrough == 0x3004);  // unchanged
+        }
+    }
+}
+
 int main() {
+    testDelaySlotParse();
+    testDelaySlotMerge();
     testParseBasics();
     testParseBigEndian();
     testParseRejections();
