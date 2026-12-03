@@ -1509,6 +1509,18 @@ int runImagePipeline(const CliOptions& opt,
             applyDwarfFunctionNames(*d, functions, discovered, nullptr);
     }
 
+    // RTTI vtables -> synthesized-fallback function names — same
+    // precedence as the ELF path; `img` is already the BinaryImage
+    // scanRtti consumes (elf == nullptr: renames land on `discovered`,
+    // same as the --sig/--meta-import passes below).
+    {
+        dc::RttiInventory rttiInv = dc::scanRtti(img);
+        const auto vtSeeds = dc::vtableFunctionNames(rttiInv);
+        if (!vtSeeds.empty())
+            applyVtableFunctionNames(vtSeeds, functions, discovered,
+                                     nullptr);
+    }
+
     // ---- --sig FILE: signature-corpus matching + fallback-name upgrade.
     // Runs after --rename (phase B) and applyPdbFunctionNames so every
     // explicit naming channel keeps precedence; applySigFunctionNames

@@ -5,6 +5,7 @@
 #include "dc/resig.hpp"
 #include "dc/rtti.hpp"
 #include "dc/sigdb.hpp"
+#include "dc/vtable.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1228,6 +1229,30 @@ size_t applyDwarfFunctionNames(const dc::DwarfInfo& dwarf,
     for (const auto& [addr, cands] : dwarf.funcNames) {
         const std::string name = pickDwarfFuncName(cands);
         if (!name.empty()) wanted.emplace(addr, name);
+    }
+    return renameFallbackFunctions(wanted, functions, discovered, elf);
+}
+
+// RTTI vtable -> synthesized-fallback function names (dc/vtable.cpp).
+// `seeds` comes from dc::vtableFunctionNames over a scanRtti inventory:
+// each entry maps a vtable slot target to "<Class>::vfunc<N>" or a
+// demangled _Z method name. Same fallback-only rule as every other
+// seed channel — symbols, DWARF/--load/--rename names, and earlier
+// fallback seeds always win. First seed per address applies.
+size_t applyVtableFunctionNames(
+    const std::vector<dc::VtableNameSeed>& seeds,
+    const std::vector<const dc::ElfSymbol*>& functions,
+    std::vector<dc::ElfSymbol>& discovered, dc::ElfFile* elf) {
+    std::unordered_map<Addr, std::string> wanted;
+    for (const dc::VtableNameSeed& s : seeds) {
+        if (s.addr == 0 || s.name.empty()) continue;
+        // Same rule --sig/--rename enforce: a seed in the generated
+        // namespace (sub_*/str_*/tmp_*/...) is never adopted.
+        if (isGeneratedSymbolName(s.name) ||
+            isGeneratedSymbolName(sanitizeName(s.name))) {
+            continue;
+        }
+        wanted.emplace(s.addr, s.name);
     }
     return renameFallbackFunctions(wanted, functions, discovered, elf);
 }

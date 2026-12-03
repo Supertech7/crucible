@@ -66,6 +66,7 @@ add_library(dc
     src/gopcln.cpp
     src/rust.cpp
     src/rtti.cpp
+    src/vtable.cpp
     src/retypes.cpp
     src/sig.cpp
     src/entropy.cpp
@@ -430,6 +431,36 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME rtti_report COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_rtti.py --decomp $<TARGET_FILE:riscv-decomp> --raw "${DC_RTTI_RAW}" --elf "${DC_RTTI_ELF}")
     set_tests_properties(rtti_report PROPERTIES
         FIXTURES_REQUIRED rtti_fixture)
+
+    # RTTI vtable -> Class::vfuncN fallback naming e2e: the stripped
+    # variant of the rtti fixture (symtab nulled) discovers sub_<hex>
+    # functions; the vtable slot targets must be renamed to the
+    # positional class names by dc/vtable.cpp + applyVtableFunctionNames.
+    set(DC_VTABLE_ELF "${CMAKE_CURRENT_BINARY_DIR}/vtable.elf32")
+    add_test(NAME make_vtable_fixture
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_vtable_elf.py
+                "${DC_VTABLE_ELF}")
+    set_tests_properties(make_vtable_fixture PROPERTIES
+        FIXTURES_SETUP vtable_fixture)
+    add_test(NAME vtable_names COMMAND ${Python3_EXECUTABLE} -c [=[
+import subprocess, sys
+decomp, elf = sys.argv[1:3]
+r = subprocess.run([decomp, '--list', elf], capture_output=True, text=True)
+assert r.returncode == 0, r.stderr
+rows = {l.split()[2]: l.split()[0] for l in r.stdout.splitlines()}
+assert rows.get('A::vfunc0') == '0x00001000', r.stdout
+assert rows.get('A::vfunc1') == '0x00001008', r.stdout
+assert 'sub_1000' not in rows and 'sub_1008' not in rows, r.stdout
+# --func resolves the recovered name and emits it sanitized.
+body = subprocess.run([decomp, '--func', 'A::vfunc0', elf],
+                      capture_output=True, text=True)
+assert body.returncode == 0, body.stderr
+assert 'A__vfunc0' in body.stdout, body.stdout
+print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
+]=] "$<TARGET_FILE:riscv-decomp>" "${DC_VTABLE_ELF}")
+    set_tests_properties(vtable_names PROPERTIES
+        FIXTURES_REQUIRED vtable_fixture)
 
     # --unpack runs bounded emulation at a fixture function entry and
     # reports stop reason/steps/writes on stderr (0x1018 = sum_to).

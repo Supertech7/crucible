@@ -29,6 +29,7 @@
 #include "dc/rust.hpp"
 #include "dc/script.hpp"
 #include "dc/sig.hpp"
+#include "dc/vtable.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1251,6 +1252,17 @@ size_t applyDwarfFunctionNames(const dc::DwarfInfo& dwarf,
                                const std::vector<const dc::ElfSymbol*>& functions,
                                std::vector<dc::ElfSymbol>& discovered,
                                dc::ElfFile* elf);
+
+// RTTI vtable -> synthesized-fallback function names (heuristics.cpp).
+// `seeds` is dc::vtableFunctionNames output over a scanRtti inventory —
+// "<Class>::vfunc<N>" positional names or demangled _Z method names for
+// vtable slot targets. Only "entry"/"sub_<hex>"/"sub_<dec>" fallbacks
+// are upgraded; every explicit naming channel wins. Returns the number
+// of renames applied.
+size_t applyVtableFunctionNames(
+    const std::vector<dc::VtableNameSeed>& seeds,
+    const std::vector<const dc::ElfSymbol*>& functions,
+    std::vector<dc::ElfSymbol>& discovered, dc::ElfFile* elf);
 
 // ProgramView decorator exposing a CLI-local discovered-symbol list
 // through discoveredSymbols() — ImageProgramView's is always empty, so

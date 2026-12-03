@@ -574,6 +574,106 @@ void testApplySigFunctionNames() {
     CHECK(d3[1].name == "sub_6000");
 }
 
+// ------------------------------------------------------------------
+// RTTI vtable -> Class::vfuncN fallback naming (dc/vtable.cpp +
+// clidetail::applyVtableFunctionNames).
+// ------------------------------------------------------------------
+
+// Hand-built RttiInventory: class A ("1A") with a two-slot vtable whose
+// slot 0 carries a mangled _Z symbol and slot 1 is anonymous; class
+// a::b::B shares slot-0's target (first attribution must win) plus one
+// unique target; one vtable has no resolvable class name and must be
+// skipped entirely.
+dc::RttiInventory makeVtableInventory() {
+    dc::RttiInventory inv;
+    dc::RttiName a;
+    a.encoded = "1A";
+    a.demangled = "A";
+    dc::RttiName b;
+    b.encoded = "N1a1b1BE";
+    b.demangled = "a::b::B";
+    inv.names = {a, b};
+    dc::RttiVtableRef vtA;
+    vtA.addressPoint = 0x4000;
+    vtA.typeInfoIndex = 0;  // names[0] = "A"
+    dc::RttiMethodSlot m0;
+    m0.slotAddr = 0x4000;
+    m0.index = 0;
+    m0.target = 0x1000;
+    m0.function = "_ZN1A3fooEi";  // demangles to A::foo(int)
+    dc::RttiMethodSlot m1;
+    m1.slotAddr = 0x4004;
+    m1.index = 1;
+    m1.target = 0x1008;
+    m1.function = "sub_1008";     // stripped-discovery spelling: not promoted
+    m1.heuristic = false;
+    vtA.methods = {m0, m1};
+    dc::RttiVtableRef vtB;
+    vtB.addressPoint = 0x4100;
+    vtB.typeInfoIndex = 1;  // names[1] = "a::b::B"
+    dc::RttiMethodSlot bm0;
+    bm0.slotAddr = 0x4100;
+    bm0.index = 0;
+    bm0.target = 0x1000;    // shared with A's slot 0: first wins
+    dc::RttiMethodSlot bm1;
+    bm1.slotAddr = 0x4104;
+    bm1.index = 1;
+    bm1.target = 0x1010;
+    vtB.methods = {bm0, bm1};
+    dc::RttiVtableRef vtAnon;
+    vtAnon.addressPoint = 0x4200;
+    vtAnon.typeInfoIndex = ~size_t{0};
+    dc::RttiMethodSlot am;
+    am.slotAddr = 0x4200;
+    am.index = 0;
+    am.target = 0x1020;
+    vtAnon.methods = {am};
+    inv.vtables = {vtA, vtB, vtAnon};
+    return inv;
+}
+
+void testVtableFunctionNames() {
+    const auto seeds = dc::vtableFunctionNames(makeVtableInventory());
+    // A::foo via the demangled _Z symbol; A::vfunc1 positional (the
+    // sub_1008 "symbol" is a fallback spelling, not a method name);
+    // a::b::B::vfunc1 for B's unique slot; the shared 0x1000 keeps A's
+    // earlier attribution; the nameless vtable contributes nothing.
+    CHECK(seeds.size() == 3);
+    if (seeds.size() != 3) return;
+    CHECK(seeds[0].addr == 0x1000);
+    CHECK(seeds[0].name == "A::foo");
+    CHECK(seeds[1].addr == 0x1008);
+    CHECK(seeds[1].name == "A::vfunc1");
+    CHECK(seeds[2].addr == 0x1010);
+    CHECK(seeds[2].name == "a::b::B::vfunc1");
+}
+
+void testApplyVtableFunctionNames() {
+    using namespace dc::clidetail;
+    std::vector<dc::VtableNameSeed> seeds;
+    seeds.push_back({0x1000, "A::vfunc0"});
+    seeds.push_back({0x1008, "A::vfunc1"});
+    seeds.push_back({0x1010, "sub_dead"});   // generated namespace: skipped
+    seeds.push_back({0x1010, "B::vfunc0"});  // dup addr: first wins anyway
+
+    std::vector<dc::ElfSymbol> discovered(3);
+    discovered[0].name = "sub_1000";
+    discovered[0].value = 0x1000;
+    discovered[1].name = "sub_1008";
+    discovered[1].value = 0x1008;
+    discovered[2].name = "real_name";
+    discovered[2].value = 0x2000;
+    std::vector<const dc::ElfSymbol*> functions;
+    for (auto& d : discovered) functions.push_back(&d);
+
+    const size_t renamed =
+        applyVtableFunctionNames(seeds, functions, discovered, nullptr);
+    CHECK(renamed == 2);
+    CHECK(discovered[0].name == "A::vfunc0");
+    CHECK(discovered[1].name == "A::vfunc1");
+    CHECK(discovered[2].name == "real_name");
+}
+
 }  // namespace
 
 int main() {
@@ -587,6 +687,8 @@ int main() {
     testSigReportFormatting();
     testSigFallbackNames();
     testApplySigFunctionNames();
+    testVtableFunctionNames();
+    testApplyVtableFunctionNames();
 
     if (failures == 0) {
         std::printf("lang tests: all checks passed\n");

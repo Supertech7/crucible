@@ -258,6 +258,20 @@ int buildContext(const CliOptions& opt, PipelineContext& ctx) {
                                 &*elf);
     }
 
+    // RTTI vtables -> synthesized-fallback function names (dc/vtable.cpp
+    // over dc::scanRtti): a decoded vtable slot proves the target
+    // implements the class's virtual at that index, so "<Class>::vfunc<N>"
+    // (or a demangled _Z method name) is recovered evidence — it joins
+    // the DWARF-name tier ahead of corpus/heuristic guesses. Only
+    // sub_*/entry fallbacks are renamed; explicit names always win.
+    {
+        dc::BinaryImage bimg = dc::BinaryImage::fromElf(*elf);
+        dc::RttiInventory rttiInv = dc::scanRtti(bimg);
+        const auto vtSeeds = dc::vtableFunctionNames(rttiInv);
+        if (!vtSeeds.empty())
+            applyVtableFunctionNames(vtSeeds, functions, discovered, &*elf);
+    }
+
     // --sig FILE: signature-corpus matching (dc/sig.hpp). Runs after
     // symbols/--load/--rename but BEFORE the heuristic naming passes so
     // corpus names beat sys_*/main guesses while every explicit naming
