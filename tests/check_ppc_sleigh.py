@@ -18,6 +18,9 @@ verifies disassembly/decompile output.  Covers:
     forms write CR0, so bc conditions on produced fields are real
     data-dependent expressions (signed vs unsigned compares,
     sign-extended immediates, per-field crfd, opaque `xer` SO bit).
+  * mcrf (CR field copy) and mcrxr (XER[0:3] -> CR field + clear,
+    positional SO->LT/OV->GT/CA->EQ) lift for real; addic produces
+    XER[OV] so mcrxr observes a real overflow_add flag.
   * b (pc-relative unconditional branch) -> direct Jump/tail-call edge;
     bl -> call statement + lr link write; bc CTR-loop (bdnz-style) ->
     do-while; ba (absolute branch) -> direct Jump edge; sc ->
@@ -119,6 +122,18 @@ def mtcrf(rs, fxm):
     # mttype token (op 31 XO 144): rs[25:21] z1[20]=0 fxm[19:12]
     # z2[11]=0 xo[10:1]=144 rc[0]=0.  fxm bit (7-i) gates CR field i.
     return ((31 << 26) | (rs << 21) | (fxm << 12) | (144 << 1))
+
+
+def mcrf(crfd, crfs):
+    # mcrftype token (op 19, XO=0): crfd[25:23] rsv[22:21]=0
+    # crfs[20:18] pad[17:0]=0.  CR field crfD <- CR field crfS.
+    return (19 << 26) | (crfd << 23) | (crfs << 18)
+
+
+def mcrxr(crfd):
+    # mcrxrtype token (op 31 XO 512): crfd[25:23] pad[22:11]=0
+    # xo[10:1]=512 lk[0]=0.  CR field crfD <- XER[0:3]; XER[0:3] <- 0.
+    return (31 << 26) | (crfd << 23) | (512 << 1)
 
 
 def rlm(rs, ra, sh, mb, me, rc=0):
@@ -429,6 +444,65 @@ FNRLMR_WORDS = [
     0x4E800020,                   # blr
 ]
 
+# fnmcrf.bin: mcrf cr2,cr1 copies the whole 4-bit CR field — clobbering
+# cr0 afterwards does not affect cr2, so bc on cr2.EQ still sees
+# (a0 == 0).
+#   @0x10000: cmpwi cr1,r3,0 ; cmpwi cr0,r4,0 ; mcrf cr2,cr1
+#   @0x1000c: bc BO=12 BI=10 -> 0x10018 (cr2.EQ) ; li/b/li/blr
+FNMCF_WORDS = [
+    cwtype(11, 1, 3, 0),          # cmpwi cr1,r3,0
+    cwtype(11, 0, 4, 0),          # cmpwi cr0,r4,0
+    mcrf(2, 1),                   # mcrf cr2,cr1
+    bcform(12, 10, 3, 0, 0),      # bc -> 0x10018 when cr2.EQ == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fnmxr.bin: mcrxr cr3 copies XER[0:3] into CR3 positionally —
+# GT <- XER[1]=OV <- xer bit1 — then clears XER[0:3].  mtxer r5 makes
+# xer = a2, so the bc-on-cr3.GT condition is the OV bit = a2 bit 1.
+#   @0x10000: mtxer r5 ; mcrxr cr3 ; bc BO=12 BI=13 -> 0x10014 ; ...
+FNMXR_WORDS = [
+    spr(31, 5, 1, 467),           # mtxer r5  (xer = a2)
+    mcrxr(3),                     # mcrxr cr3
+    bcform(12, 13, 3, 0, 0),      # bc -> 0x10010 when cr3.GT == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fnmxrc.bin: mcrxr clears XER[0:3] — after mtxer+mcrxr the SO bit is
+# constant 0, so cmpwi+bc-on-SO folds the branch away entirely.
+#   @0x10000: mtxer r5 ; mcrxr cr0 ; cmpwi cr0,r3,0
+#   @0x1000c: bc BO=12 BI=3 -> 0x10018 (never) ; li/b/li/blr
+FNMXRC_WORDS = [
+    spr(31, 5, 1, 467),           # mtxer r5  (xer = a2)
+    mcrxr(0),                     # mcrxr cr0 (clears xer[0:3])
+    cwtype(11, 0, 3, 0),          # cmpwi cr0,r3,0  (SO = xer bit0 = 0)
+    bcform(12, 3, 3, 0, 0),       # bc -> 0x10018 when cr0.SO == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fnaddov.bin: addic r3,r3,1 produces XER[OV] (xer bit1) =
+# overflow_add(a0,1); mcrxr cr1 lands OV in cr1.GT, so the bc
+# condition carries the real overflow flag.
+#   @0x10000: addic r3,r3,1 ; mcrxr cr1 ; bc BO=12 BI=5 -> 0x10010 ; ...
+FNADDOV_WORDS = [
+    ityp(12, 3, 3, 1),            # addic r3,r3,1
+    mcrxr(1),                     # mcrxr cr1 (GT <- XER[OV])
+    bcform(12, 5, 3, 0, 0),       # bc -> 0x10010 when cr1.GT == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -468,6 +542,10 @@ def main() -> int:
         fnaddic = os.path.join(td, "fnaddic.bin")
         fnrlm = os.path.join(td, "fnrlm.bin")
         fnrlmr = os.path.join(td, "fnrlmr.bin")
+        fnmcrf = os.path.join(td, "fnmcrf.bin")
+        fnmxr = os.path.join(td, "fnmxr.bin")
+        fnmxrc = os.path.join(td, "fnmxrc.bin")
+        fnaddov = os.path.join(td, "fnaddov.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -491,6 +569,10 @@ def main() -> int:
         open(fnaddic, "wb").write(be32(FNADDIC_WORDS))
         open(fnrlm, "wb").write(be32(FNRLM_WORDS))
         open(fnrlmr, "wb").write(be32(FNRLMR_WORDS))
+        open(fnmcrf, "wb").write(be32(FNMCF_WORDS))
+        open(fnmxr, "wb").write(be32(FNMXR_WORDS))
+        open(fnmxrc, "wb").write(be32(FNMXRC_WORDS))
+        open(fnaddov, "wb").write(be32(FNADDOV_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -764,6 +846,54 @@ def main() -> int:
               "fnrlmr: rlwinm. wrap-around mask wrong/missing:\n" + out)
         check("ebreak" not in out and "unsupported" not in out.lower(),
               "fnrlmr: unexpected unsupported marker:\n" + out)
+
+        # 6m. mcrf: 4-bit CR field move — cmpwi cr1 result survives a
+        #     cr0 clobber and lands in cr2 for the bc condition.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnmcrf)
+        check(d.returncode == 0,
+              f"fnmcrf --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("(a0 == 0)" in out,
+              "fnmcrf: mcrf did not copy the cr1 field to cr2:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnmcrf: unexpected unsupported marker:\n" + out)
+
+        # 6n. mcrxr: XER[0:3] -> CR field, positional (GT <- XER[OV] <-
+        #     xer bit1); mtxer supplies xer = a2 so the bc-on-GT
+        #     condition is a2's bit 1.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnmxr)
+        check(d.returncode == 0,
+              f"fnmxr --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("(a2 >> 1) & 1" in out,
+              "fnmxr: mcrxr did not map XER[OV] (xer bit1) into the "
+              "cr3.GT condition:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnmxr: unexpected unsupported marker:\n" + out)
+
+        # 6o. mcrxr clears XER[0:3]: after mtxer+mcrxr the SO bit is
+        #     constant 0, so cmpwi+bc-on-SO folds — a2/xer die and the
+        #     function returns the constant-not-taken path.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnmxrc)
+        check(d.returncode == 0,
+              f"fnmxrc --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("sub_10000(void)" in out and "xer" not in out,
+              "fnmxrc: mcrxr clear did not fold the SO-tested branch:\n"
+              + out)
+
+        # 6p. addic XER[OV] producer: mcrxr moves OV into cr1.GT so the
+        #     bc condition carries the real overflow_add flag.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnaddov)
+        check(d.returncode == 0,
+              f"fnaddov --all failed: {d.stderr.decode()}")
+        check("__dc_flag_overflow_add" in d.stdout.decode(),
+              "fnaddov: addic OV did not reach the bc condition:\n"
+              + d.stdout.decode())
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",

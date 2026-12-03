@@ -39,7 +39,8 @@ riscv-decomp --image --raw 0x10000 --sleigh ppc32be.slaspec --dump-disasm fw.bin
 `mfctr` `mtlr` `mtctr` `ba` `bla` `b` `bl` `bc` `bcl` `blr` `blrl`
 `bctr` `bctrl` `nop` `cmpw` `cmplw` `cmpwi` `cmplwi`
 `crand` `crandc` `creqv` `crnand` `crnor` `cror` `crorc` `crxor`
-(single-bit CR ops) `mfcr` `mtcrf` `mfxer` `mtxer` `rlwinm` `rlwinm.`
+(single-bit CR ops) `mfcr` `mtcrf` `mfxer` `mtxer` `mcrf` `mcrxr`
+`rlwinm` `rlwinm.`
 (the `.`-suffixed record forms also write CR0 — see approximations)
 
 **Decode-only, no constructor (same loud marker at lift):**
@@ -49,14 +50,14 @@ cannot be expressed (a computed Select target would lose the
 fall-through CFG edge); `mfspr`/`mtspr` to SPRs other than
 lr/ctr/xer, `mulhw`/`mulhwu` (64-bit product-high), `tw`,
 `sync`/`lwsync`/`eieio` (memory barriers), `cntlzw`, `sc` (syscall),
-`mcrf` and other opcode-19 XL-form encodings not listed above.
+and other opcode-19/31 XL-form encodings not listed above.
 
 **Not covered — fail to decode entirely:**
 all FP (`lfs`/`lfd`/`stfs`/`stfd`/`fcmpu`/...), `lmw`/`stm`,
 `lwarx`/`stwcx.`/`lwarx`, `rlwimi`/`rlwnm`, `isel`, `extsw` and other
 ppc64-only forms, 64-bit `cmp`/`cmpl` (L=1), `dcbf`/`dcbst`/`dcbt`/
 `icbi`/`tlbie` and every other cache/TLB op, `mftb`/`mttb`, `mfsrin`/
-`mtsrin`, `mfsr`/`mtsr`, `mtmsr`/`mfmsr`, `mcrf`/`mcrxr`,
+`mtsrin`, `mfsr`/`mtsr`, `mtmsr`/`mfmsr`, `mcrfs`, `mcrxrx`,
 paired-single/VMX/VSX AltiVec encodings, SPE, and every other
 encoding. Nonzero values in architecturally reserved fields also fail
 to decode rather than mis-decode.
@@ -98,10 +99,22 @@ to decode rather than mis-decode.
   field mask is an immediate so the selected-field inserts fold to
   constants. Only the 32 modeled `cr` bits exist — the architecture
   has no other CR state, so this is exact.
-* **`mfxer`/`mtxer`** move the modeled `xer` (bit 0 = XER[SO]) to/from
-  a GPR; XER[OV]/[CA] and upper bits are not modeled.
+* **`mfxer`/`mtxer`** move the modeled `xer` to/from a GPR;
+  `xer` bit i models XER[i]: bit 0 = SO, bit 1 = OV, bit 2 = CA.
+  XER[CA] has no producer among covered instructions (the `addc`/
+  `subfc`/`adde`/`subfe`/`negc` family is not covered) and stays an
+  opaque input; the rest of XER (byte count, reserved) is not
+  modeled.
+* **`mcrf crfD,crfS`** (op 19, XO=0) copies CR field crfS to crfD —
+  exact 4-bit field move; both selectors are immediates so it folds
+  to a constant mask/insert on `cr`.
+* **`mcrxr crfD`** (op 31, XO=512) copies XER[0:3] ({SO,OV,CA,res})
+  into CR field crfD — positionally LT<-SO, GT<-OV, EQ<-CA,
+  SO<-reserved — then clears XER[0:3].  `xer` bits 0-2 supply the
+  source; bit 3 is the architecturally-reserved XER[3].
 * **`addic`/`addic.`** set XER[SO] sticky (`SO |= signed overflow`)
-  via the IR `overflow_add` flag node; XER[CA] is not modeled.
+  and XER[OV] (`OV = signed overflow`, overwrite) via the IR
+  `overflow_add` flag node; XER[CA] is not modeled.
 * **Record (".") forms** (`addic.` `oris.` `xoris.` `andi.` `andis.`
   `rlwinm.` and the `Rc=1` bit on X-form ops) set CR0 in hardware.
   The LT/GT/EQ bits are modeled exactly (signed compare of the result
@@ -123,10 +136,10 @@ to decode rather than mis-decode.
 
 `r0 sp rtoc a0..a7 r11 r12 sda r14..r31` ($0..$31 by index; r1=sp,
 r2=rtoc, r3-r10=args/returns, r13=sda, r14-r31 callee-saved) plus `lr`,
-`ctr`, `cr` (32-bit condition register), and `xer` (only bit 0 is
-meaningful: it stands in for XER[SO], which hardware copies into CR
-SO bits; `addic`/`addic.` set it on signed overflow and `mtxer`
-writes it). `rs`/`rt`/`ra`/`rb` operand fields are
+`ctr`, `cr` (32-bit condition register), and `xer` (bits 0-2 stand in
+for XER[SO]/[OV]/[CA]; `addic`/`addic.` set SO sticky and OV on
+signed overflow, `mtxer` writes all bits from a GPR, and `mcrxr`
+copies XER[0:3] into a CR field then clears them). `rs`/`rt`/`ra`/`rb` operand fields are
 bound to the GPR
 table via `attach variables`. The `.cspec` declares the SysV-ish ppc32
 ABI: args `a0..a7`, returns `a0`/`a1`, stack pointer `sp`, link `lr`,

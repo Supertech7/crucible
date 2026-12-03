@@ -19,7 +19,7 @@
 #            bclr bcctr                (conditional ind. branches, LK=0)
 #            bclrl bcctrl isync         (decode-only — see below)
 #   CR/XER : cmpw cmplw cmpwi cmplwi bc-conds crand crandc creqv crnand
-#            crnor cror crorc crxor mfcr mtcrf mfxer mtxer
+#            crnor cror crorc crxor mfcr mtcrf mfxer mtxer mcrf mcrxr
 #            (see CR notes below)
 #   Deliberately NOT covered: all FP (lfs/lfd/stfs/stfd/...), lmw/stmw,
 #   lwarx/stwcx, rlwimi/rlwnm, isel, extsw (ppc64), cmp/cmpl 64-bit
@@ -51,10 +51,11 @@
 # (r0, sp=r1, rtoc=r2, a0..a7=r3..r10, r11, r12, sda=r13, r14..r31)
 # plus the special registers lr, ctr, cr (the 32-bit condition
 # register: CR bit BI is bit (31-BI) — BI=0 is the MSB = CR0.LT),
-# and xer (models ONLY the XER[SO] summary-overflow bit at bit 0;
-# mfxer/mtxer move the whole modeled `xer` value and addic/addic.
-# set bit 0 on signed overflow — XER[OV]/[CA] and the rest of XER
-# are not modeled).
+# and xer (bit i models XER[i]: bit0=XER[SO], bit1=XER[OV],
+# bit2=XER[CA]; mfxer/mtxer move the whole modeled `xer` value,
+# addic/addic. produce SO (sticky) and OV on signed overflow, and
+# mcrxr copies XER[0:3] into a CR field then clears them — XER[CA]
+# has no covered producer and the rest of XER is not modeled).
 # 'attach variables' binds the
 # rs/rt/ra/rb operand fields to the 32-entry GPR value table (field
 # value == register index).
@@ -112,7 +113,12 @@
 #     copies all of `cr` to a GPR; mtcrf writes the FXM-selected CR
 #     fields from a GPR (FXM is an immediate so the per-field masks
 #     fold to constants); mfxer/mtxer move `xer` to/from a GPR —
-#     only bit 0 (SO) is architecturally meaningful in this model.
+#     bits 0-2 model XER[SO]/[OV]/[CA] (see the `xer` register note).
+#     mcrf copies one 4-bit CR field to another (both selectors are
+#     immediates -> constant mask/insert); mcrxr copies XER[0:3]
+#     ({SO,OV,CA,res}) into CR field crfD (LT<-SO, GT<-OV, EQ<-CA,
+#     SO<-res) and clears XER[0:3] — the only XER[OV] producer among
+#     covered ops is addic/addic.; XER[CA] has none and stays opaque.
 #   * rlwinm/rlwinm. lift for real: the rotate uses the
 #     (x<<n)|(x>>((32-n)&31)) form which is exact for n=0, and the
 #     MB..ME mask is built as rotl32((1<<len)-1, 31-ME) with
@@ -267,6 +273,28 @@ define token mttype offset=0 size=4 {
   z2  : 1
   xo  : 10
   rc  : 1
+}
+
+# mcrf (opcode 19, XO=0 — Move CR Field): crfD@[25:23] destination,
+# crfS@[20:18] source (3-bit field selectors), bits [22:21] and
+# [17:0] reserved 0.  Verified against the PowerISA/PEM encoding
+# (op=19, crfD at insn bits 6-8, crfS at 11-13, all other bits 0).
+define token mcrftype offset=0 size=4 {
+  op   : 6
+  crfd : 3
+  rsv1 : 2
+  crfs : 3
+  pad  : 18
+}
+
+# mcrxr (opcode 31 XO 512 — Move XER[0:3] to CR field): crfD@[25:23],
+# bits [22:11] reserved 0, xo[10:1]=512, lk[0]=0.
+define token mcrxrtype offset=0 size=4 {
+  op   : 6
+  crfd : 3
+  pad  : 12
+  xo   : 10
+  lk   : 1
 }
 
 # ---------------------------------------------------------------------------
@@ -431,15 +459,21 @@ define pattern addic {
   reg rt
   reg ra
 }
-# addic also sets XER[SO] (sticky): SO |= signed-overflow of ra+simm.
-# INT_SCARRY maps to the IR Flag(OverflowAdd) node — a real 1-bit
-# overflow result, printed as overflow_add(a,b) downstream.  XER[CA]
-# is also affected by addic in hardware but is not modeled.
+# addic also sets XER[SO] (sticky) and XER[OV] (overwrite): both come
+# from the signed overflow of ra+simm.  INT_SCARRY maps to the IR
+# Flag(OverflowAdd) node — a real 1-bit overflow result, printed as
+# overflow_add(a,b) downstream.  xer bit1 models XER[OV] so mcrxr can
+# observe it; XER[CA] is not produced by addic and stays unmodeled.
 define constructor addic {
   local sx : 4
+  local ov : 1
   sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   # SCARRY must read ra BEFORE rt is written (rt may alias ra).
-  xer = INT_OR(xer, INT_SCARRY(ra, sx));
+  ov = INT_SCARRY(ra, sx);
+  # XER[OV] (xer bit1) <- ov; bit0 keeps the OLD SO for the next step.
+  xer = INT_OR(INT_AND(xer, INT_NOT(2)), INT_LEFT(ov, 1));
+  # XER[SO] (xer bit0) <- old SO | ov (sticky).
+  xer = INT_OR(xer, ov);
   rt = INT_ADD(ra, sx);
 }
 # addic. is the record form (opcode 13): same data result plus CR0 =
@@ -456,11 +490,15 @@ define pattern addic. {
 }
 define constructor addic. {
   local sx : 4
+  local ov : 1
   sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   t = INT_ADD(ra, sx);
-  # XER[SO] update happens BEFORE the CR0 SO copy (hardware order) and
+  # XER update happens BEFORE the CR0 SO copy (hardware order) and
   # before rt is written so SCARRY reads the OLD ra (rt may alias ra).
-  xer = INT_OR(xer, INT_SCARRY(ra, sx));
+  # XER[OV] (xer bit1) <- ov (overwrite); XER[SO] (bit0) <- old|ov.
+  ov = INT_SCARRY(ra, sx);
+  xer = INT_OR(INT_AND(xer, INT_NOT(2)), INT_LEFT(ov, 1));
+  xer = INT_OR(xer, ov);
   rt = t;
   fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
   fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
@@ -753,7 +791,7 @@ define constructor sthu {
 # ---------------------------------------------------------------------------
 
 # Record (Rc=1) variants — CR0 write tail is identical for all:
-#   fv = LT<<3 | GT<<2 | EQ<<1 | SO   (SO = xer bit 0, XER unmodeled)
+#   fv = LT<<3 | GT<<2 | EQ<<1 | SO   (SO = xer bit 0 = XER[SO])
 #   cr = (cr & ~0xF0000000) | (fv << 28)
 define pattern add. {
   token = xtype
@@ -1371,9 +1409,10 @@ define constructor mfcr {
   rt = cr;
 }
 # mfxer/mtxer are the SPR=1 (XER) special cases of mfspr/mtspr.  The
-# modeled `xer` register carries only bit 0 (XER[SO]); mtxer writes
-# the full GPR value so bit 0 becomes rs[0] (the architectural SO
-# source), upper bits are stored but never read by any constructor.
+# modeled `xer` register carries bits 0-2 = XER[SO]/[OV]/[CA]; mtxer
+# writes the full GPR value so bit i becomes rs[i] (the architectural
+# XER[i] source), upper bits are stored but never read by any
+# constructor.
 define pattern mfxer {
   token = sprtype
   fix op = 31
@@ -1458,6 +1497,59 @@ define constructor mtcrf {
   m7 = INT_AND(INT_RIGHT(fxm, 0), 1);
   b7 = INT_AND(INT_RIGHT(rs, 0), 15);
   cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(INT_MULT(m7, 15), 0))), INT_LEFT(INT_MULT(b7, m7), 0));
+}
+
+# ---------------------------------------------------------------------------
+# mcrftype/mcrxrtype — CR/XER field moves.
+#
+# mcrf crfD,crfS (opcode 19, XO=0): CR field crfD <- CR field crfS.
+# Both selectors are immediate fields, so the 4-bit field positions
+# (field n sits at cr bits [28-4n .. 31-4n], SO at the LSB) fold to
+# constants and the move is a plain mask/insert — same packing as
+# the cmp*/mtcrf constructors.
+#
+# mcrxr crfD (opcode 31, XO=512): CR field crfD <- XER[0:3], then
+# XER[0:3] <- 0.  PEM bit numbering has XER[0]=SO, [1]=OV, [2]=CA,
+# [3]=reserved; CR field bits are LT,GT,EQ,SO MSB-first, so the
+# positional copy lands SO->LT, OV->GT, CA->EQ, res->SO.  The model's
+# `xer` register uses bit i for XER[i] (bit0=SO, bit1=OV, bit2=CA —
+# produced by addic/addic. for OV; CA has no covered producer and
+# stays an opaque input, same as before).
+# ---------------------------------------------------------------------------
+
+define pattern mcrf {
+  token = mcrftype
+  fix op = 19
+  fix rsv1 = 0
+  fix pad = 0
+  field crfd
+  field crfs
+}
+define constructor mcrf {
+  sd = INT_SUB(28, INT_MULT(crfs, 4));
+  dd = INT_SUB(28, INT_MULT(crfd, 4));
+  val = INT_AND(INT_RIGHT(cr, sd), 15);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, dd))), INT_LEFT(val, dd));
+}
+define pattern mcrxr {
+  token = mcrxrtype
+  fix op = 31
+  fix pad = 0
+  fix xo = 512
+  fix lk = 0
+  field crfd
+}
+define constructor mcrxr {
+  pos = INT_SUB(28, INT_MULT(crfd, 4));
+  # fv nibble (SO|EQ<<1|GT<<2|LT<<3 at the field LSB):
+  #   LT <- XER[0]=xer bit0 (SO), GT <- XER[1]=xer bit1 (OV),
+  #   EQ <- XER[2]=xer bit2 (CA), SO <- XER[3]=xer bit3 (reserved).
+  fv = INT_OR(INT_LEFT(INT_AND(xer, 1), 3), INT_LEFT(INT_AND(INT_RIGHT(xer, 1), 1), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_AND(INT_RIGHT(xer, 2), 1), 1));
+  fv = INT_OR(fv, INT_AND(INT_RIGHT(xer, 3), 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, pos))), INT_LEFT(fv, pos));
+  # XER[0:3] <- 0: clear xer bits 0..3 (SO/OV/CA/reserved).
+  xer = INT_AND(xer, INT_NOT(15));
 }
 
 # ---------------------------------------------------------------------------
