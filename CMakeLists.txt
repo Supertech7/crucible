@@ -1291,6 +1291,23 @@ if(MINGW)
 endif()
 add_test(NAME dc_ir_path_switch_tests COMMAND dc_ir_path_switch_tests)
 
+# IR expression-folder and pass unit tests: evalBin/evalFpBin edge cases
+# (RV32M div/rem semantics, shift ranges, high multiplies, clmul, FP NaN
+# canonicalization), makeBin fold identities with isPure negative
+# controls, Expr::intern hash-consing, and simplifyFunction checks on
+# hand-built Functions. Self-contained block appended at the end of the
+# test section to minimize merge friction.
+add_executable(dc_ir_fold_tests tests/ir_fold_tests.cpp)
+target_link_libraries(dc_ir_fold_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_ir_fold_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_ir_fold_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_ir_fold_tests>")
+endif()
+add_test(NAME dc_ir_fold_tests COMMAND dc_ir_fold_tests)
+
 # Indirect-call target annotation tests (annotateIndirectCallTargets in
 # src/emit/emit_recover.cpp): Call-site resolveIndirectTargets results
 # carried on Stmt::callTargets and rendered as /* targets: ... */.
