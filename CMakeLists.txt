@@ -2727,6 +2727,17 @@ if(Python3_EXECUTABLE)
             --specdir ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_sleigh/specs/mips32)
 endif()
 
+# PowerPC32 .slaspec/.sinc end-to-end: same harness shape as mips32 —
+# hand-assembled binaries through `riscv-decomp --image --raw --sleigh`
+# (BE + LE + .ldefs variants, disasm/decompile, loud-failure paths).
+if(Python3_EXECUTABLE)
+    add_test(NAME ppc32_sleigh
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_ppc_sleigh.py
+            --decomp $<TARGET_FILE:riscv-decomp>
+            --specdir ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_sleigh/specs/ppc)
+endif()
+
 # ===========================================================================
 # Phase 7 plugin SDK v1: versioned C-ABI plugin interface
 # ===========================================================================

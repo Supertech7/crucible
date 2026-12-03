@@ -1,0 +1,1198 @@
+#
+# ppc32_core.sinc — PowerPC 32-bit (ppc32 subset) instruction set for
+# the dc_sleigh text-spec subset.  Included by ppc32be.slaspec /
+# ppc32le.slaspec (which only differ in `define endian`).
+#
+# COVERAGE (see README.md in this directory for the full contract):
+#   I-form : addi addis addic addic. subfic mulli
+#            lwz lwzu lbz lbzu lhz lhzu lha lhau
+#            stw stwu stb stbu sth sthu
+#            ori oris. xori xoris. andi. andis.   (nop via ori r0,r0,0)
+#   X-form : add subf and or xor nand slw srw sraw
+#            extsb extsh divw divwu mullw
+#            mflr mfctr mtlr mtctr  (mfspr/mtspr decode-only)
+#            sync lwsync eieio tw cntlzw mulhw mulhwu  (decode-only)
+#   M-form : rlwinm rlwinm.             (decode-only)
+#   B/XL   : b bl ba bla  (pc-relative b/bl decode-only)
+#            bc bcl                    (decode-only — see below)
+#            blr blrl bctr bctrl        (unconditional ind. branches)
+#            bclr bcctr isync           (decode-only)
+#   Other  : sc cmpw cmplw cmpwi cmplwi (decode-only)
+#   Deliberately NOT covered: all FP (lfs/lfd/stfs/stfd/...), lmw/stmw,
+#   lwarx/stwcx, rlwimi/rlwnm, isel, extsw (ppc64), cmp/cmpl 64-bit
+#   forms, mulli-less immediate forms not listed, and every encoding
+#   whose primary opcode is not listed.  Uncovered encodings FAIL TO
+#   DECODE ("no sleigh pattern matches") — never a silent mis-decode.
+#
+# Field conventions (all tokens are 32-bit, offset=0; fields MSB-first):
+#   itype  : op[31:26] rt[25:21] ra[20:16] sx[15:0]
+#            (rt = first GPR operand: dest for ALU, data for loads,
+#             source for stores; ra = second GPR: src/base)
+#   iform  : op[31:26] rs[25:21] ra[20:16] ui[15:0]
+#            (rs = source GPR, ra = dest GPR — NOTE the swap vs itype)
+#   xtype  : op[31:26] rt[25:21] ra[20:16] rb[15:11] xo[10:1] rc[0]
+#            (add-family: rt=dest ra/rb=srcs; logic/shift family:
+#             ra=dest rt/rb=srcs; extsb/extsh: ra=dest rt=src)
+#   sprtype: op[31:26] rt[25:21] sprlo[20:16] sprhi[15:11] xo[10:1] rc[0]
+#            (SPR number = sprhi:sprlo, i.e. (sprhi<<5)|sprlo;
+#             sprlo holds spr[4:0], sprhi holds spr[9:5])
+#   x19    : op[31:26] bo[25:21] bi[20:16] pad[15:11] xo[10:1] lk[0]
+#   liform : op[31:26] li[25:2] aa[1] lk[0]          (opcode 18: b/bl)
+#   bcform : op[31:26] bo[25:21] bi[20:16] bd[15:2] aa[1] lk[0] (op 16)
+#   rmtype : op[31:26] rs[25:21] ra[20:16] sh[15:11] mb[10:6] me[5:1] rc[0]
+#   scform : op[31:26] code[25:0]
+#   cptype : op[31:26] crfd[25:23] l[22] z[21] ra[20:16] rb[15:11] xo[10:1] rc[0]
+#   cwtype : op[31:26] crfd[25:23] l[22] z[21] ra[20:16] sx[15:0]
+#
+# Register model: r0..r31 use conventional ppc32 ELF names
+# (r0, sp=r1, rtoc=r2, a0..a7=r3..r10, r11, r12, sda=r13, r14..r31)
+# plus the special registers lr and ctr.  'attach variables' binds the
+# rs/rt/ra/rb operand fields to the 32-entry GPR value table (field
+# value == register index).
+#
+# Deliberate approximations (documented, not silent):
+#   * No delay slots exist on PPC — nothing to model.
+#   * b/bl with AA=0 and ALL bc/bcl are PC-RELATIVE: the IR has no
+#     `pc`/`inst_start` varnode and CBRANCH requires a constant
+#     target, so they are DECODE-ONLY (no constructor) and lift to
+#     the loud unsupported marker — never a wrong edge.
+#   * ba/bla (AA=1) ARE expressible as absolute targets via li<<2;
+#     exact only while the image's absolute targets keep bit25 of the
+#     26-bit sign-extended LI<<2 value clear (below 32 MiB — larger
+#     or negative targets would need the sign extension we cannot
+#     name, so they are approximated as unsigned index<<2).
+#   * blr/bctr return/jump through lr/ctr registers that our
+#     constructors never WRITE (blrl/bctrl do not model the
+#     lr=pc+4 link update — pc is inexpressible), so they stay
+#     unknown-valued; blrl/bctrl emit indirect CALL markers.
+#   * The record (".") forms — addic. oris. xoris. andi. andis.
+#     rlwinm. and the Rc=1 bit on X-form ops — set CR0 in hardware;
+#     the IR has no condition registers, so the update is DROPPED
+#     (the data result is still correct).  cmpw/cmplw/cmpwi/cmplwi
+#     are decode-only because they only write CR fields.
+#   * rlwinm/rlwinm. are decode-only: the MB..ME mask is an
+#     arbitrary rotate-mask whose bit pattern depends on two
+#     immediate fields and cannot be built safely for wrap-around
+#     (MB>ME) cases in this IR subset.
+#   * mulhw/mulhwu are decode-only: they produce the HIGH 32 bits of
+#     a 64-bit product, which the 32-bit IR cannot express.
+#   * Load/store with RA field = 0 uses r0 as a normal register;
+#     the architecture's "RA=0 means literal 0 (absolute EA)" rule
+#     is not modeled (rare in compiled code).
+#   * Byte/halfword register rotates (slw/srw/sraw) mask the count
+#     with &31 per the architecture.
+#
+# ---------------------------------------------------------------------------
+
+define alignment = 4
+define addrsize = 32
+
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+define register offset=0 size=4 [
+    r0 sp rtoc a0 a1 a2 a3 a4 a5 a6 a7
+    r11 r12 sda r14 r15 r16 r17 r18 r19 r20
+    r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
+    lr ctr
+];
+
+# rs/rt/ra/rb operand fields index the shared 32-GPR table.
+attach variables [ rs rt ra rb ] [
+    r0 sp rtoc a0 a1 a2 a3 a4 a5 a6 a7
+    r11 r12 sda r14 r15 r16 r17 r18 r19 r20
+    r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
+];
+
+# ---------------------------------------------------------------------------
+# Tokens
+# ---------------------------------------------------------------------------
+
+define token itype offset=0 size=4 {
+  op   : 6
+  rt   : 5
+  ra   : 5
+  simm : 16
+}
+
+define token iform offset=0 size=4 {
+  op : 6
+  rs : 5
+  ra : 5
+  ui : 16
+}
+
+define token xtype offset=0 size=4 {
+  op : 6
+  rt : 5
+  ra : 5
+  rb : 5
+  xo : 10
+  rc : 1
+}
+
+define token sprtype offset=0 size=4 {
+  op    : 6
+  rt    : 5
+  sprlo : 5
+  sprhi : 5
+  xo    : 10
+  rc    : 1
+}
+
+define token x19 offset=0 size=4 {
+  op  : 6
+  bo  : 5
+  bi  : 5
+  pad : 5
+  xo  : 10
+  lk  : 1
+}
+
+define token liform offset=0 size=4 {
+  op : 6
+  li : 24
+  aa : 1
+  lk : 1
+}
+
+define token bcform offset=0 size=4 {
+  op : 6
+  bo : 5
+  bi : 5
+  bd : 14
+  aa : 1
+  lk : 1
+}
+
+define token rmtype offset=0 size=4 {
+  op : 6
+  rs : 5
+  ra : 5
+  sh : 5
+  mb : 5
+  me : 5
+  rc : 1
+}
+
+define token scform offset=0 size=4 {
+  op   : 6
+  code : 26
+}
+
+define token cptype offset=0 size=4 {
+  op   : 6
+  crfd : 3
+  l    : 1
+  z    : 1
+  ra   : 5
+  rb   : 5
+  xo   : 10
+  rc   : 1
+}
+
+define token cwtype offset=0 size=4 {
+  op   : 6
+  crfd : 3
+  l    : 1
+  z    : 1
+  ra   : 5
+  simm : 16
+}
+
+# ---------------------------------------------------------------------------
+# iform patterns — logical-immediate group (primary opcodes 24-29).
+# 'nop' (ori r0,r0,0) must precede 'ori'.  op25/27/28/29 are the record
+# (".") encodings — the only forms at those opcodes; CR0 update dropped.
+# ---------------------------------------------------------------------------
+
+define pattern nop {
+  token = iform
+  fix op = 24
+  fix rs = 0
+  fix ra = 0
+  fix ui = 0
+  field ui
+}
+define constructor nop {
+}
+
+define pattern ori {
+  token = iform
+  fix op = 24
+  field rs
+  field ra
+  field ui
+  reg rs
+  reg ra
+}
+define constructor ori {
+  ra = INT_OR(rs, ui);
+}
+define pattern oris. {
+  token = iform
+  fix op = 25
+  field rs
+  field ra
+  field ui
+  reg rs
+  reg ra
+}
+define constructor oris. {
+  ra = INT_OR(rs, INT_LEFT(ui, 16));
+}
+define pattern xori {
+  token = iform
+  fix op = 26
+  field rs
+  field ra
+  field ui
+  reg rs
+  reg ra
+}
+define constructor xori {
+  ra = INT_XOR(rs, ui);
+}
+define pattern xoris. {
+  token = iform
+  fix op = 27
+  field rs
+  field ra
+  field ui
+  reg rs
+  reg ra
+}
+define constructor xoris. {
+  ra = INT_XOR(rs, INT_LEFT(ui, 16));
+}
+define pattern andi. {
+  token = iform
+  fix op = 28
+  field rs
+  field ra
+  field ui
+  reg rs
+  reg ra
+}
+define constructor andi. {
+  ra = INT_AND(rs, ui);
+}
+define pattern andis. {
+  token = iform
+  fix op = 29
+  field rs
+  field ra
+  field ui
+  reg rs
+  reg ra
+}
+define constructor andis. {
+  ra = INT_AND(rs, INT_LEFT(ui, 16));
+}
+
+# ---------------------------------------------------------------------------
+# itype patterns — I-form ALU-immediate and loads/stores.
+# `sx` sign-extends via the shift pair (same trick as the MIPS spec:
+# the IR SignExt node cannot recover a 16-bit source width from an Imm).
+# ---------------------------------------------------------------------------
+
+# ---- ALU-immediate -------------------------------------------------------
+
+define pattern subfic {
+  token = itype
+  fix op = 8
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor subfic {
+  local sx : 4
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  rt = INT_SUB(sx, ra);
+}
+define pattern mulli {
+  token = itype
+  fix op = 7
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor mulli {
+  local sx : 4
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  rt = INT_MULT(ra, sx);
+}
+define pattern addic {
+  token = itype
+  fix op = 12
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor addic {
+  local sx : 4
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  rt = INT_ADD(ra, sx);
+}
+# addic. is the record form (opcode 13): same data result, CR0 update
+# dropped (no CR registers in this IR subset).
+define pattern addic. {
+  token = itype
+  fix op = 13
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor addic. {
+  local sx : 4
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  rt = INT_ADD(ra, sx);
+}
+define pattern addi {
+  token = itype
+  fix op = 14
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor addi {
+  local sx : 4
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  rt = INT_ADD(ra, sx);
+}
+define pattern addis {
+  token = itype
+  fix op = 15
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor addis {
+  rt = INT_ADD(ra, INT_LEFT(simm, 16));
+}
+
+# ---- loads (non-update) ---------------------------------------------------
+
+define pattern lwz {
+  token = itype
+  fix op = 32
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor lwz {
+  local sx : 4
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  rt = LOAD(INT_ADD(ra, sx));
+}
+define pattern lbz {
+  token = itype
+  fix op = 34
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor lbz {
+  local sx : 4
+  local t : 1
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  t = LOAD(INT_ADD(ra, sx));
+  rt = INT_ZEXT(t);
+}
+define pattern lhz {
+  token = itype
+  fix op = 40
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor lhz {
+  local sx : 4
+  local t : 2
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  t = LOAD(INT_ADD(ra, sx));
+  rt = INT_ZEXT(t);
+}
+define pattern lha {
+  token = itype
+  fix op = 42
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor lha {
+  local sx : 4
+  local t : 2
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  t = LOAD(INT_ADD(ra, sx));
+  rt = INT_SEXT(t);
+}
+
+# ---- stores (non-update) --------------------------------------------------
+
+define pattern stw {
+  token = itype
+  fix op = 36
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor stw {
+  local sx : 4
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  STORE(INT_ADD(ra, sx), rt);
+}
+define pattern stb {
+  token = itype
+  fix op = 38
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor stb {
+  local sx : 4
+  local t : 1
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  t = INT_AND(rt, 255);
+  STORE(INT_ADD(ra, sx), t);
+}
+define pattern sth {
+  token = itype
+  fix op = 44
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor sth {
+  local sx : 4
+  local t : 2
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  t = INT_AND(rt, 65535);
+  STORE(INT_ADD(ra, sx), t);
+}
+
+# ---- update forms: EA = RA + SIMM; the base register is written back ----
+
+define pattern lwzu {
+  token = itype
+  fix op = 33
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor lwzu {
+  local sx : 4
+  local ea : 4
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  ea = INT_ADD(ra, sx);
+  rt = LOAD(ea);
+  ra = ea;
+}
+define pattern lbzu {
+  token = itype
+  fix op = 35
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor lbzu {
+  local sx : 4
+  local ea : 4
+  local t : 1
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  ea = INT_ADD(ra, sx);
+  t = LOAD(ea);
+  rt = INT_ZEXT(t);
+  ra = ea;
+}
+define pattern lhzu {
+  token = itype
+  fix op = 41
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor lhzu {
+  local sx : 4
+  local ea : 4
+  local t : 2
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  ea = INT_ADD(ra, sx);
+  t = LOAD(ea);
+  rt = INT_ZEXT(t);
+  ra = ea;
+}
+define pattern lhau {
+  token = itype
+  fix op = 43
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor lhau {
+  local sx : 4
+  local ea : 4
+  local t : 2
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  ea = INT_ADD(ra, sx);
+  t = LOAD(ea);
+  rt = INT_SEXT(t);
+  ra = ea;
+}
+define pattern stwu {
+  token = itype
+  fix op = 37
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor stwu {
+  local sx : 4
+  local ea : 4
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  ea = INT_ADD(ra, sx);
+  STORE(ea, rt);
+  ra = ea;
+}
+define pattern stbu {
+  token = itype
+  fix op = 39
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor stbu {
+  local sx : 4
+  local ea : 4
+  local t : 1
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  ea = INT_ADD(ra, sx);
+  t = INT_AND(rt, 255);
+  STORE(ea, t);
+  ra = ea;
+}
+define pattern sthu {
+  token = itype
+  fix op = 45
+  field rt
+  field ra
+  field simm
+  reg rt
+  reg ra
+}
+define constructor sthu {
+  local sx : 4
+  local ea : 4
+  local t : 2
+  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  ea = INT_ADD(ra, sx);
+  t = INT_AND(rt, 65535);
+  STORE(ea, t);
+  ra = ea;
+}
+
+# ---------------------------------------------------------------------------
+# xtype patterns — primary opcode 31 X-form.  Two operand conventions:
+#   * rt-dest : add subf divw divwu mullw   (rT = f(rA, rB))
+#   * ra-dest : and or xor nand slw srw sraw extsb extsh
+#               (rA = f(rT, rB) — the "logical" X-form layout)
+# The Rc bit (rc field) is unconstrained: record (".") variants share the
+# encoding and their CR0 update is dropped (documented).
+# ---------------------------------------------------------------------------
+
+define pattern add {
+  token = xtype
+  fix op = 31
+  fix xo = 266
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor add {
+  rt = INT_ADD(ra, rb);
+}
+define pattern subf {
+  token = xtype
+  fix op = 31
+  fix xo = 40
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor subf {
+  rt = INT_SUB(rb, ra);
+}
+define pattern and {
+  token = xtype
+  fix op = 31
+  fix xo = 28
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor and {
+  ra = INT_AND(rt, rb);
+}
+define pattern or {
+  token = xtype
+  fix op = 31
+  fix xo = 444
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor or {
+  ra = INT_OR(rt, rb);
+}
+define pattern xor {
+  token = xtype
+  fix op = 31
+  fix xo = 316
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor xor {
+  ra = INT_XOR(rt, rb);
+}
+define pattern nand {
+  token = xtype
+  fix op = 31
+  fix xo = 476
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor nand {
+  ra = INT_NOT(INT_AND(rt, rb));
+}
+define pattern slw {
+  token = xtype
+  fix op = 31
+  fix xo = 24
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor slw {
+  ra = INT_LEFT(rt, INT_AND(rb, 31));
+}
+define pattern srw {
+  token = xtype
+  fix op = 31
+  fix xo = 536
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor srw {
+  ra = INT_RIGHT(rt, INT_AND(rb, 31));
+}
+define pattern sraw {
+  token = xtype
+  fix op = 31
+  fix xo = 792
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor sraw {
+  ra = INT_SRIGHT(rt, INT_AND(rb, 31));
+}
+define pattern extsb {
+  token = xtype
+  fix op = 31
+  fix xo = 954
+  fix rb = 0
+  field rt
+  field ra
+  reg rt
+  reg ra
+}
+define constructor extsb {
+  ra = INT_SRIGHT(INT_LEFT(rt, 24), 24);
+}
+define pattern extsh {
+  token = xtype
+  fix op = 31
+  fix xo = 922
+  fix rb = 0
+  field rt
+  field ra
+  reg rt
+  reg ra
+}
+define constructor extsh {
+  ra = INT_SRIGHT(INT_LEFT(rt, 16), 16);
+}
+define pattern divw {
+  token = xtype
+  fix op = 31
+  fix xo = 491
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor divw {
+  rt = INT_SDIV(ra, rb);
+}
+define pattern divwu {
+  token = xtype
+  fix op = 31
+  fix xo = 459
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor divwu {
+  rt = INT_DIV(ra, rb);
+}
+define pattern mullw {
+  token = xtype
+  fix op = 31
+  fix xo = 235
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor mullw {
+  rt = INT_MULT(ra, rb);
+}
+
+# Decode-only X-form instructions (no constructor -> loud unsupported
+# marker at lift): mulhw/mulhwu need a 64-bit product-high; tw is a trap;
+# cntlwu-style cntlzw is a count-leading-zeros the IR cannot express;
+# sync/lwsync/eieio are memory barriers.
+define pattern mulhw {
+  token = xtype
+  fix op = 31
+  fix xo = 75
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define pattern mulhwu {
+  token = xtype
+  fix op = 31
+  fix xo = 11
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define pattern tw {
+  token = xtype
+  fix op = 31
+  fix xo = 4
+  field rt
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define pattern cntlzw {
+  token = xtype
+  fix op = 31
+  fix xo = 26
+  field rt
+  field ra
+  reg rt
+  reg ra
+}
+define pattern sync {
+  token = xtype
+  fix op = 31
+  fix xo = 598
+  fix rt = 0
+  fix ra = 0
+  fix rb = 0
+  field xo
+}
+define pattern lwsync {
+  token = xtype
+  fix op = 31
+  fix xo = 598
+  fix rt = 1
+  fix ra = 0
+  fix rb = 0
+  field xo
+}
+define pattern eieio {
+  token = xtype
+  fix op = 31
+  fix xo = 854
+  fix rt = 0
+  fix ra = 0
+  fix rb = 0
+  field xo
+}
+
+# ---------------------------------------------------------------------------
+# sprtype patterns — mfspr/mtspr (opcode 31, XO 339/467).  SPR number is
+# split sprhi:sprlo across the RA/RB bit positions.  Only the common
+# spr=8 (lr) and spr=9 (ctr) get constructors; every other SPR decodes
+# but fails lift loudly.
+# ---------------------------------------------------------------------------
+
+define pattern mflr {
+  token = sprtype
+  fix op = 31
+  fix xo = 339
+  fix sprlo = 8
+  fix sprhi = 0
+  field rt
+  reg rt
+}
+define constructor mflr {
+  rt = lr;
+}
+define pattern mfctr {
+  token = sprtype
+  fix op = 31
+  fix xo = 339
+  fix sprlo = 9
+  fix sprhi = 0
+  field rt
+  reg rt
+}
+define constructor mfctr {
+  rt = ctr;
+}
+define pattern mtlr {
+  token = sprtype
+  fix op = 31
+  fix xo = 467
+  fix sprlo = 8
+  fix sprhi = 0
+  field rt
+  reg rt
+}
+define constructor mtlr {
+  lr = rt;
+}
+define pattern mtctr {
+  token = sprtype
+  fix op = 31
+  fix xo = 467
+  fix sprlo = 9
+  fix sprhi = 0
+  field rt
+  reg rt
+}
+define constructor mtctr {
+  ctr = rt;
+}
+define pattern mfspr {
+  token = sprtype
+  fix op = 31
+  fix xo = 339
+  field rt
+  field sprlo
+  field sprhi
+}
+define pattern mtspr {
+  token = sprtype
+  fix op = 31
+  fix xo = 467
+  field rt
+  field sprlo
+  field sprhi
+}
+
+# ---------------------------------------------------------------------------
+# x19 patterns — primary opcode 19 (bclr/bcctr family).  Only the
+# unconditional forms with BO=20, BI=0 lift; every conditional variant
+# (bdnzlr, bgelr, bsoctr, ...) decodes but fails lift loudly.
+# ---------------------------------------------------------------------------
+
+define pattern blr {
+  token = x19
+  fix op = 19
+  fix bo = 20
+  fix bi = 0
+  fix pad = 0
+  fix xo = 16
+  fix lk = 0
+  field bi
+}
+define constructor blr {
+  RETURN(a0);
+}
+define pattern blrl {
+  token = x19
+  fix op = 19
+  fix bo = 20
+  fix bi = 0
+  fix pad = 0
+  fix xo = 16
+  fix lk = 1
+  field bi
+}
+define constructor blrl {
+  CALLIND(lr);
+}
+define pattern bctr {
+  token = x19
+  fix op = 19
+  fix bo = 20
+  fix bi = 0
+  fix pad = 0
+  fix xo = 528
+  fix lk = 0
+  field bi
+}
+define constructor bctr {
+  BRANCH(ctr);
+}
+define pattern bctrl {
+  token = x19
+  fix op = 19
+  fix bo = 20
+  fix bi = 0
+  fix pad = 0
+  fix xo = 528
+  fix lk = 1
+  field bi
+}
+define constructor bctrl {
+  CALLIND(ctr);
+}
+# Decode-only: conditional bclr/bcctr (all BO/BI/LK combos not matched
+# above) and isync (XO=150).
+define pattern bclr {
+  token = x19
+  fix op = 19
+  fix xo = 16
+  fix pad = 0
+  field bo
+  field bi
+}
+define pattern bcctr {
+  token = x19
+  fix op = 19
+  fix xo = 528
+  fix pad = 0
+  field bo
+  field bi
+}
+define pattern isync {
+  token = x19
+  fix op = 19
+  fix xo = 150
+  field bo
+  field bi
+}
+
+# ---------------------------------------------------------------------------
+# liform patterns — opcode 18 b/bl.  AA=1 (ba/bla) gives an absolute
+# target expressible as li<<2; AA=0 (b/bl) is pc-relative and therefore
+# decode-only (loud unsupported marker — see header notes).
+# ---------------------------------------------------------------------------
+
+define pattern ba {
+  token = liform
+  fix op = 18
+  fix aa = 1
+  fix lk = 0
+  field li
+}
+define constructor ba {
+  BRANCH(INT_LEFT(li, 2));
+}
+define pattern bla {
+  token = liform
+  fix op = 18
+  fix aa = 1
+  fix lk = 1
+  field li
+}
+define constructor bla {
+  CALL(INT_LEFT(li, 2));
+}
+define pattern b {
+  token = liform
+  fix op = 18
+  fix aa = 0
+  fix lk = 0
+  field li
+}
+define pattern bl {
+  token = liform
+  fix op = 18
+  fix aa = 0
+  fix lk = 1
+  field li
+}
+
+# ---------------------------------------------------------------------------
+# bcform patterns — opcode 16 bc/bcl.  ALL are pc-relative conditional
+# branches: the condition lives in BO/BI (CR or CTR tests) and the
+# target is PC+EXTRS(BD||00); neither is expressible, so decode-only.
+# ---------------------------------------------------------------------------
+
+define pattern bc {
+  token = bcform
+  fix op = 16
+  fix lk = 0
+  field bo
+  field bi
+  field bd
+}
+define pattern bcl {
+  token = bcform
+  fix op = 16
+  fix lk = 1
+  field bo
+  field bi
+  field bd
+}
+
+# ---------------------------------------------------------------------------
+# rmtype — rlwinm/rlwinm. (primary opcode 21).  Decode-only: the
+# MB..ME rotate-mask cannot be constructed safely for wrap-around
+# (MB>ME) cases in this IR subset.
+# ---------------------------------------------------------------------------
+
+define pattern rlwinm {
+  token = rmtype
+  fix op = 21
+  field rs
+  field ra
+  field sh
+  field mb
+  field me
+}
+
+# ---------------------------------------------------------------------------
+# scform — sc (primary opcode 17).  Decode-only -> syscall marker.
+# ---------------------------------------------------------------------------
+
+define pattern sc {
+  token = scform
+  fix op = 17
+  field code
+}
+
+# ---------------------------------------------------------------------------
+# cptype/cwtype — cmpw/cmplw (opcode 31 XO 0/32) and cmpwi/cmplwi
+# (opcodes 11/10).  Decode-only: they only write condition-register
+# fields, which this IR subset does not model.  The l/z bits are fixed
+# to 0 (the 64-bit cmp/cmpl forms do not exist on ppc32).
+# ---------------------------------------------------------------------------
+
+define pattern cmpw {
+  token = cptype
+  fix op = 31
+  fix l = 0
+  fix z = 0
+  fix xo = 0
+  field crfd
+  field ra
+  field rb
+}
+define pattern cmplw {
+  token = cptype
+  fix op = 31
+  fix l = 0
+  fix z = 0
+  fix xo = 32
+  field crfd
+  field ra
+  field rb
+}
+define pattern cmpwi {
+  token = cwtype
+  fix op = 11
+  fix l = 0
+  fix z = 0
+  field crfd
+  field ra
+  field simm
+}
+define pattern cmplwi {
+  token = cwtype
+  fix op = 10
+  fix l = 0
+  fix z = 0
+  field crfd
+  field ra
+  field simm
+}

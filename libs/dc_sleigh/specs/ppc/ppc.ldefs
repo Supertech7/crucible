@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- PowerPC 32 language definitions for the dc_sleigh spec subset.
+     Two variants share ppc32_core.sinc; the .slaspec sibling of each
+     slafile is preferred over the (absent) compiled .sla. -->
+<language_definitions>
+  <language processor="PowerPC"
+            endian="big"
+            size="32"
+            variant="default"
+            version="1.0"
+            slafile="ppc32be.sla"
+            id="PowerPC:BE:32:default">
+    <description>PowerPC 32-bit big-endian (SysV-ish subset)</description>
+    <compiler name="sysv4" spec="ppc32be.cspec" id="sysv4"/>
+  </language>
+  <language processor="PowerPC"
+            endian="little"
+            size="32"
+            variant="littleendian"
+            version="1.0"
+            slafile="ppc32le.sla"
+            id="PowerPC:LE:32:littleendian">
+    <description>PowerPC 32-bit little-endian (SysV-ish subset)</description>
+    <compiler name="sysv4" spec="ppc32le.cspec" id="sysv4"/>
+  </language>
+</language_definitions>

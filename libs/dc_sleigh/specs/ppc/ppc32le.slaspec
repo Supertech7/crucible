@@ -1,0 +1,4 @@
+# PowerPC 32-bit little-endian — used by some embedded/toolchain
+# targets.  Same ISA as ppc32be.slaspec; only `define endian` differs.
+define endian = little
+.include "ppc32_core.sinc"

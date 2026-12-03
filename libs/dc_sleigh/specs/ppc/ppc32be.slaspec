@@ -1,0 +1,5 @@
+# PowerPC 32-bit big-endian — the traditional PPC byte order.
+# The whole ISA lives in ppc32_core.sinc; this file only fixes the
+# endianness.
+define endian = big
+.include "ppc32_core.sinc"
