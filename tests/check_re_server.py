@@ -222,13 +222,28 @@ def main() -> int:
             stop_server(proc2)
 
         # -- 6. Non-loopback bind warns about plaintext TCP. The warning
-        #       is printed to stderr before the socket binds.
-        warn_proc = subprocess.Popen(
-            [srv, srv_db, "--host", "0.0.0.0", "--port", "0"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(0.5)  # let it print the banner
-        stop_server(warn_proc)
-        err = warn_proc.stderr.read()
+        #       is printed to stderr before the socket binds. Poll the
+        #       stderr file for the warning instead of a fixed sleep —
+        #       process startup under -j8 load can exceed 0.5s.
+        warn_err_path = os.path.join(td, "warn.err")
+        with open(warn_err_path, "w") as warn_err_f:
+            warn_proc = subprocess.Popen(
+                [srv, srv_db, "--host", "0.0.0.0", "--port", "0"],
+                stdout=subprocess.DEVNULL, stderr=warn_err_f)
+            err = ""
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                try:
+                    with open(warn_err_path, "r") as ef:
+                        err = ef.read()
+                except OSError:
+                    pass
+                if "PLAINTEXT" in err or "plaintext" in err.lower():
+                    break
+                if warn_proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            stop_server(warn_proc)
         check("PLAINTEXT" in err or "plaintext" in err.lower(),
               f"non-loopback bind printed no TLS warning:\n{err}")
 
