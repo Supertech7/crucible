@@ -134,7 +134,8 @@ void printList(const std::vector<const dc::ElfSymbol*>& functions) {
 }
 
 void printStats(const std::vector<dc::Function>& built, int failures,
-                double elapsedMs, const std::string& languageTag) {
+                double elapsedMs, const std::string& languageTag,
+                const dc::AliasStats* alias) {
     size_t blocks = 0;
     size_t statements = 0;
     size_t calls = 0;
@@ -178,8 +179,14 @@ void printStats(const std::vector<dc::Function>& built, int failures,
               << " bytes=" << bytes
               << " failures=" << failures
               << " language=" << (languageTag.empty() ? "unknown" : languageTag)
-              << " elapsed_ms=" << std::fixed << std::setprecision(1) << elapsedMs
-              << "\n";
+              << " elapsed_ms=" << std::fixed << std::setprecision(1) << elapsedMs;
+    if (alias) {
+        std::cerr << " alias_facts=" << alias->provenFacts
+                  << " alias_addrs=" << alias->resolvedAddrs
+                  << " alias_escaped=" << alias->escaped
+                  << " alias_nonconverged=" << alias->nonConverged;
+    }
+    std::cerr << "\n";
 }
 
 }  // namespace clidetail

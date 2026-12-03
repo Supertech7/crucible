@@ -2057,6 +2057,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             static_cast<uint32_t>(viewArch.addrBits / 8));
     }
 
+    dc::AliasStats aliasStats;
     const dc::EmitDocument outputDoc = dc::emitProgram(
         built, stringView, structure, typeOverrides.empty() ? nullptr : &typeOverrides,
         structOverrides.empty() ? nullptr : &structOverrides,
@@ -2070,12 +2071,12 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         ctx.langInfo.kind == LanguageInfo::Kind::Rust ? &ctx.langInfo.rust
                                                     : nullptr,
         ctx.haveEmitTypes ? &ctx.emitTypes : nullptr,
-        ehInfo.ok ? &ehInfo : nullptr);
+        ehInfo.ok ? &ehInfo : nullptr, jobs, &aliasStats);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
-        printStats(built, failures, elapsedMs, ctx.langInfo.tag);
+        printStats(built, failures, elapsedMs, ctx.langInfo.tag, &aliasStats);
     }
     if (outputPath.empty()) {
         std::cout << output;

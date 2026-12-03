@@ -4785,7 +4785,9 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         const FnInlineMarks* inlineMarks,
                         const RustFingerprint* rustFp,
                         const DwarfTypes* dwarfTypes,
-                        const EhFrameInfo* ehInfo) {
+                        const EhFrameInfo* ehInfo,
+                        unsigned jobs,
+                        AliasStats* aliasStats) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     std::string out;
     // Statement-source marks merged across functions: each emitFunction
@@ -5089,6 +5091,22 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     // itself stays — it may have side effects). Runs after argument
     // seeding so return facts already reflect propagated constants.
     propagateReturnConstants(functions, arch, &elf);
+
+    // Bounded alias-lite must-analysis + resolved-alias load dedup. Runs
+    // after whole-program constant propagation (the IR is final for these
+    // functions) and before arity finalization/CSE/type inference so every
+    // downstream consumer sees the deduplicated form. Per-function and
+    // semantics-preserving; non-converged functions keep their IR.
+    if (aliasStats) *aliasStats = AliasStats{};
+    for (auto& fn : functions) {
+        AliasStats s = aliasLite(fn, arch);
+        if (aliasStats) {
+            aliasStats->provenFacts += s.provenFacts;
+            aliasStats->resolvedAddrs += s.resolvedAddrs;
+            aliasStats->escaped += s.escaped;
+            aliasStats->nonConverged += s.nonConverged;
+        }
+    }
 
     // Finalize call arities everywhere first, so prototypes and the bodies
     // emitted below are derived from identical argument counts. CSE runs

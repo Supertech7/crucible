@@ -2516,6 +2516,7 @@ int runImagePipeline(const CliOptions& opt,
             static_cast<uint32_t>(arch.addrBits / 8));
     }
 
+    dc::AliasStats aliasStats;
     const dc::EmitDocument outputDoc = dc::emitProgram(
         built, stringView, structure,
         typeOverrides.empty() ? nullptr : &typeOverrides,
@@ -2528,12 +2529,12 @@ int runImagePipeline(const CliOptions& opt,
         inlineMarks.empty() ? nullptr : &inlineMarks,
         lang.kind == LanguageInfo::Kind::Rust ? &lang.rust : nullptr,
         haveEmitTypes ? &emitTypes : nullptr,
-        ehInfo.ok ? &ehInfo : nullptr);
+        ehInfo.ok ? &ehInfo : nullptr, jobs, &aliasStats);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
-        printStats(built, failures, elapsedMs, lang.tag);
+        printStats(built, failures, elapsedMs, lang.tag, &aliasStats);
     }
     if (outputPath.empty()) {
         std::cout << output;

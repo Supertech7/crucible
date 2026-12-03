@@ -175,7 +175,8 @@ std::string dotEscape(const std::string& s);
 
 void printList(const std::vector<const dc::ElfSymbol*>& functions);
 void printStats(const std::vector<dc::Function>& built, int failures,
-                double elapsedMs, const std::string& languageTag = "");
+                double elapsedMs, const std::string& languageTag = "",
+                const dc::AliasStats* alias = nullptr);
 // --entropy report: sliding-window Shannon entropy over the view's
 // allocated file-backed sections; prints packed-region candidates
 // (heuristics.cpp).

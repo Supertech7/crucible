@@ -22,6 +22,9 @@ struct DwarfTypes;
 // tables. Forward-declared: emit only queries call-site coverage per
 // function to annotate throwing call statements.
 struct EhFrameInfo;
+// dc/passes.hpp — aliasLite() result counters. Forward-declared: only a
+// pointer is passed through emitProgram's optional stats out-param.
+struct AliasStats;
 
 // User-supplied signature override (--type FUNC=SIG), keyed by function
 // address. Fields left unset keep the inferred signature.
@@ -299,7 +302,18 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         // Same DWARF type-lattice passthrough as emitFunction.
                         const DwarfTypes* dwarfTypes = nullptr,
                         // Same .eh_frame landing-pad passthrough as emitFunction.
-                        const EhFrameInfo* ehInfo = nullptr);
+                        const EhFrameInfo* ehInfo = nullptr,
+                        // Worker count for the per-function emitter
+                        // construction/emit loops (emitProgram's whole-program
+                        // passes stay sequential). 1 = serial; results are
+                        // collected per index and concatenated in function
+                        // order, so output is byte-identical for any jobs.
+                        unsigned jobs = 1,
+                        // Optional out-param: accumulates the aliasLite()
+                        // pass counters (proven must-facts, resolved-alias
+                        // load dedups, escapes, non-convergence). nullptr
+                        // skips nothing — the pass always runs.
+                        AliasStats* aliasStats = nullptr);
 
 // Finalizes call-site argument counts (heuristic pass + known callee signatures)
 // and trims the lifted argument lists to match. Run before simplifyFunction so

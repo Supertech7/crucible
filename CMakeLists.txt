@@ -43,6 +43,7 @@ add_library(dc
     src/passes/deobf_cfg.cpp
     src/passes/callconsts.cpp
     src/passes/retconsts.cpp
+    src/passes/alias.cpp
     src/emit.cpp
     src/emit/emit_types.cpp
     src/emit/emit_recover.cpp
@@ -2888,3 +2889,19 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(metadb_dwarf_cli PROPERTIES
         FIXTURES_REQUIRED "dwarf_types_elf;stripped_elf" TIMEOUT 120)
 endif()
+
+# Alias-lite points-to must-analysis unit tests (src/passes/alias.cpp):
+# hand-built Functions exercising sp-frame slot tracking, arg-pointer
+# propagation, meet intersection at joins, escape on call, and the
+# non-convergence bail. Self-contained block appended at the end of the
+# test section to minimize merge friction.
+add_executable(dc_alias_tests tests/alias_tests.cpp)
+target_link_libraries(dc_alias_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_alias_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_alias_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_alias_tests>")
+endif()
+add_test(NAME dc_alias_tests COMMAND dc_alias_tests)

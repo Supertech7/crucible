@@ -263,6 +263,55 @@ void recoverArithIdioms(Function& fn, const ArchInfo& arch = rv32Arch());
 void eliminateCommonSubexprs(Function& fn, const ArchInfo& arch = rv32Arch());
 void eliminateCrossBlockCse(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// Bounded alias-lite points-to must-analysis (src/passes/alias.cpp).
+// NOT Andersen-style points-to: a per-function forward must-analysis over
+// the register IR that proves, at each program point, that a register
+// holds one specific abstract location:
+//   Stack(off)  — the value equals the CURRENT sp register plus `off`
+//                 bytes (mod the address width). `sp` itself is always
+//                 Stack(0); an `sp = sp + k` redefinition rebases every
+//                 Stack fact by -k, and any other sp definition drops all
+//                 Stack facts (the frame anchor is gone).
+//   Arg(idx,off)— the value equals the function-entry value of integer
+//                 argument register idx plus `off` bytes. Seeded for every
+//                 intArgReg at entry; exact for any incoming value, not
+//                 just pointers.
+//   Global(addr)— the value equals the absolute constant `addr` (any
+//                 Imm, masked to the address width; also the result of
+//                 constant Add/Sub chains).
+// Loads, calls, and non-affine arithmetic yield no fact (top = unknown);
+// a Select keeps a fact only when both arms agree. Meet is per-register
+// must-intersection across predecessors (same discipline as cse.cpp's
+// availability and detail_ssa.cpp's meetFacts); calls/syscalls clobber
+// caller-saved facts, stores/calls/syscalls escape tracked pointer
+// operands into a may-set `escaped` (union-joined, currently consumed
+// only by stats — no must-fact depends on it).
+//
+// Consumer (the "different consumer" the store-to-load forwarders do not
+// already cover): intra-block redundant-load elimination through resolved
+// aliases. Two Load exprs with different syntax (`*(t0 + 4)` vs
+// `*(sp + 12)`) dedup to the earlier destination when their addresses
+// resolve to the SAME abstract location with identical width/signExt/
+// fpSize and no intervening store/call/syscall or sp redefinition. Any
+// store clears the facts — Stack/Arg/Global inequality does NOT prove
+// disjointness (an Arg pointer may point into the stack frame), so the
+// kill stays maximally conservative, mirroring eliminateRedundantLoads.
+//
+// Soundness: every rewrite is justified by must-facts only; when the
+// fixpoint fails to converge within the iteration cap the pass bails
+// entirely (no rewrites), matching the #94/#117 non-convergence rule.
+// Intended future consumers (not yet wired): feeding Stack/Arg/Global
+// evidence into inferRegTypes pointer candidacy, canonicalizing
+// sp-relative address exprs for CSE, and may-alias queries for
+// store-DCE/store-fact preservation.
+struct AliasStats {
+    uint64_t provenFacts = 0;    // register->location must-facts at block entries
+    uint64_t resolvedAddrs = 0;  // Load exprs rewritten to an earlier dst
+    uint64_t escaped = 0;        // escape observations during the rewrite replay
+    uint64_t nonConverged = 0;   // 1 when the fixpoint hit the iteration cap
+};
+AliasStats aliasLite(Function& fn, const ArchInfo& arch = rv32Arch());
+
 // Emission aid: fissions fused body+latch blocks so `for` recovery sees the
 // init/header/body/latch shape. Pure CFG fission; semantics unchanged.
 void splitLoopSteps(Function& fn, const ArchInfo& arch = rv32Arch());
