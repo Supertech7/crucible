@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MIPS32 language definitions for the dc_sleigh spec subset.
+     Two variants share mips32_core.sinc; the .slaspec sibling of each
+     slafile is preferred over the (absent) compiled .sla. -->
+<language_definitions>
+  <language processor="MIPS32"
+            endian="big"
+            size="32"
+            variant="default"
+            version="1.0"
+            slafile="mips32be.sla"
+            id="MIPS32:BE:32:default">
+    <description>MIPS32 big-endian (o32-ish subset)</description>
+    <compiler name="o32" spec="mips32be.cspec" id="o32"/>
+  </language>
+  <language processor="MIPS32"
+            endian="little"
+            size="32"
+            variant="littleendian"
+            version="1.0"
+            slafile="mips32le.sla"
+            id="MIPS32:LE:32:littleendian">
+    <description>MIPS32 little-endian (o32-ish subset)</description>
+    <compiler name="o32" spec="mips32le.cspec" id="o32"/>
+  </language>
+</language_definitions>

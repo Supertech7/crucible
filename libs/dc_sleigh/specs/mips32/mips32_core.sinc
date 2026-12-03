@@ -1,0 +1,851 @@
+#
+# mips32_core.sinc — MIPS32 (mips32r2 subset) instruction set for the
+# dc_sleigh text-spec subset. Included by mips32be.slaspec /
+# mips32le.slaspec (which only differ in `define endian`).
+#
+# COVERAGE (see README.md in this directory for the full contract):
+#   R-type : nop sll srl sra add addu sub subu and or xor slt sltu
+#            mfhi mthi mflo mtlo mult multu div divu jr jalr
+#            sync syscall break (decode-only -> unsupported marker)
+#   I-type : addi addiu slti sltiu andi ori xori lui
+#            lb lbu lh lhu lw sb sh sw
+#            beq bne blez bgtz bltz bgez   (decode + operands; the
+#            constructor deliberately fails lift — see below)
+#   J-type : j jal
+#   Deliberately NOT covered: MIPS16/micromips, all FP/COP1/COP2/CP0
+#   encodings, unaligned load/store (lwl/lwr/swl/swr), ll/sc,
+#   madd/msub-family, movn/movz, seb/seh, wsbh/rotr, branch-likely,
+#   bltzal/bgezal, SPECIAL2/SPECIAL3 (mul/mulh/clz/...), and every
+#   op>0x03 / op=0 funct not listed.  Uncovered encodings FAIL TO
+#   DECODE ("no sleigh pattern matches") — never a silent mis-decode.
+#
+# Field conventions (all tokens are 32-bit, offset=0):
+#   rtype : op[31:26] rs[25:21] rt[20:16] rd[15:11] sa[10:6] funct[5:0]
+#   itype : op[31:26] rs[25:21] rt[20:16] imm[15:0]
+#   jtype : op[31:26] index[25:0]
+# Fields are declared MSB-first per the .slaspec convention.
+#
+# Register model: r0..r31 use the ABI names (zero,at,v0,v1,a0..a3,
+# t0..t9,s0..s7,k0,k1,gp,sp,fp,ra); hi/lo model the HI/LO result
+# registers.  'attach variables' binds the rs/rt/rd operand fields to
+# the 32-entry GPR value table (field value == register index).
+#
+# Deliberate approximations (documented, not silent):
+#   * No delay slots: the instruction after a branch/jump/return is
+#     treated as ordinary fall-through code.
+#   * mult/multu write only LO (HI needs a 64-bit product-high the IR
+#     lacks); div/divu write both LO (quotient) and HI (remainder).
+#   * jalr does not model the link-register write (the return address
+#     pc+8 is not expressible); it emits an indirect CALL and falls
+#     through.  jal likewise cannot write ra.
+#   * j/jal cannot express the {PC+4}[31:28] region merge, so their
+#     targets are emitted as index<<2 expressions — exact only when
+#     the image sits below 256 MiB.
+#   * Conditional branches cannot name an absolute target in this IR
+#     subset, so their constructors deliberately build a CBRANCH whose
+#     target is NOT constant: lift fails loudly and the instruction
+#     becomes the opaque unsupported marker (never a wrong edge).
+#   * Reserved/unused encoding fields are constrained with `fix`
+#     wherever the architecture requires zero (e.g. rs in sll-class
+#     ops, sa in logic ops, rd/sa in mult/div, rt in blez/bgtz,
+#     rt=sub-op in bltz/bgez, rs in lui); nonzero reserved encodings
+#     fail to decode rather than mis-decode.
+#
+# ---------------------------------------------------------------------------
+
+define alignment = 4
+define addrsize = 32
+
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+define register offset=0 size=4 [
+    zero at v0 v1 a0 a1 a2 a3
+    t0 t1 t2 t3 t4 t5 t6 t7
+    s0 s1 s2 s3 s4 s5 s6 s7
+    t8 t9 k0 k1 gp sp fp ra
+    hi lo
+];
+
+# rs/rt/rd operand fields index the shared 32-GPR table.
+attach variables [ rs rt rd ] [
+    zero at v0 v1 a0 a1 a2 a3
+    t0 t1 t2 t3 t4 t5 t6 t7
+    s0 s1 s2 s3 s4 s5 s6 s7
+    t8 t9 k0 k1 gp sp fp ra
+];
+
+# ---------------------------------------------------------------------------
+# Tokens
+# ---------------------------------------------------------------------------
+
+define token rtype offset=0 size=4 {
+  op    : 6
+  rs    : 5
+  rt    : 5
+  rd    : 5
+  sa    : 5
+  funct : 6
+}
+
+define token itype offset=0 size=4 {
+  op  : 6
+  rs  : 5
+  rt  : 5
+  imm : 16
+}
+
+define token jtype offset=0 size=4 {
+  op    : 6
+  index : 26
+}
+
+# ---------------------------------------------------------------------------
+# R-type patterns.  Order matters only for the overlapping encodings:
+# 'nop' (all fields zero) must precede 'sll', and 'jr_ra' (rs=31) must
+# precede 'jr'.  Everything else is disjoint on funct.
+# ---------------------------------------------------------------------------
+
+# sll $0,$0,0 — the canonical NOP.  Empty constructor -> zero IR +
+# Fall, which function discovery treats as nop-equivalent padding.
+define pattern nop {
+  token = rtype
+  fix op = 0
+  fix rs = 0
+  fix rt = 0
+  fix rd = 0
+  fix sa = 0
+  fix funct = 0
+  field funct
+}
+define constructor nop {
+}
+
+# jr ra  ->  return (the MIPS return-value register is v0 = $2).
+define pattern jr_ra {
+  token = rtype
+  fix op = 0
+  fix rs = 31
+  fix rt = 0
+  fix rd = 0
+  fix sa = 0
+  fix funct = 8
+  field rs
+  reg rs
+}
+define constructor jr_ra {
+  RETURN(v0);
+}
+
+# jr rs  ->  indirect jump through a register.
+define pattern jr {
+  token = rtype
+  fix op = 0
+  fix rt = 0
+  fix rd = 0
+  fix sa = 0
+  fix funct = 8
+  field rs
+  reg rs
+}
+define constructor jr {
+  BRANCH(rs);
+}
+
+# jalr rd, rs — the standard MIPS call idiom uses rd=31 (ra).  The
+# link write rd=pc+8 cannot be expressed; emit the indirect call and
+# fall through.  (jalr with rd=31 is NOT a return — it is the common
+# call form; only `jr` returns.)
+define pattern jalr {
+  token = rtype
+  fix op = 0
+  fix rt = 0
+  fix sa = 0
+  fix funct = 9
+  field rd
+  field rs
+  reg rd
+  reg rs
+}
+define constructor jalr {
+  CALLIND(rs);
+}
+
+# HI/LO move instructions (rs/rt/sa are the unused zero fields).
+define pattern mfhi {
+  token = rtype
+  fix op = 0
+  fix rs = 0
+  fix rt = 0
+  fix sa = 0
+  fix funct = 16
+  field rd
+  reg rd
+}
+define constructor mfhi {
+  rd = hi;
+}
+define pattern mthi {
+  token = rtype
+  fix op = 0
+  fix rt = 0
+  fix rd = 0
+  fix sa = 0
+  fix funct = 17
+  field rs
+  reg rs
+}
+define constructor mthi {
+  hi = rs;
+}
+define pattern mflo {
+  token = rtype
+  fix op = 0
+  fix rs = 0
+  fix rt = 0
+  fix sa = 0
+  fix funct = 18
+  field rd
+  reg rd
+}
+define constructor mflo {
+  rd = lo;
+}
+define pattern mtlo {
+  token = rtype
+  fix op = 0
+  fix rt = 0
+  fix rd = 0
+  fix sa = 0
+  fix funct = 19
+  field rs
+  reg rs
+}
+define constructor mtlo {
+  lo = rs;
+}
+
+# Multiply/divide family (rd/sa are the unused zero fields).
+# div/divu write BOTH lo (quotient) and hi (remainder); mult/multu can
+# only write lo — the product-high half needs a 64-bit multiply the IR
+# does not have (documented gap).
+define pattern mult {
+  token = rtype
+  fix op = 0
+  fix rd = 0
+  fix sa = 0
+  fix funct = 24
+  field rs
+  field rt
+  reg rs
+  reg rt
+}
+define constructor mult {
+  lo = INT_MULT(rs, rt);
+}
+define pattern multu {
+  token = rtype
+  fix op = 0
+  fix rd = 0
+  fix sa = 0
+  fix funct = 25
+  field rs
+  field rt
+  reg rs
+  reg rt
+}
+define constructor multu {
+  lo = INT_MULT(rs, rt);
+}
+define pattern div {
+  token = rtype
+  fix op = 0
+  fix rd = 0
+  fix sa = 0
+  fix funct = 26
+  field rs
+  field rt
+  reg rs
+  reg rt
+}
+define constructor div {
+  lo = INT_SDIV(rs, rt);
+  hi = INT_SREM(rs, rt);
+}
+define pattern divu {
+  token = rtype
+  fix op = 0
+  fix rd = 0
+  fix sa = 0
+  fix funct = 27
+  field rs
+  field rt
+  reg rs
+  reg rt
+}
+define constructor divu {
+  lo = INT_DIV(rs, rt);
+  hi = INT_REM(rs, rt);
+}
+
+# Shifts: rt is the SOURCE, rd the destination, sa the 5-bit count,
+# rs the unused zero field.
+define pattern sll {
+  token = rtype
+  fix op = 0
+  fix rs = 0
+  fix funct = 0
+  field rd
+  field rt
+  field sa
+  reg rd
+  reg rt
+}
+define constructor sll {
+  rd = INT_LEFT(rt, sa);
+}
+define pattern srl {
+  token = rtype
+  fix op = 0
+  fix rs = 0
+  fix funct = 2
+  field rd
+  field rt
+  field sa
+  reg rd
+  reg rt
+}
+define constructor srl {
+  rd = INT_RIGHT(rt, sa);
+}
+define pattern sra {
+  token = rtype
+  fix op = 0
+  fix rs = 0
+  fix funct = 3
+  field rd
+  field rt
+  field sa
+  reg rd
+  reg rt
+}
+define constructor sra {
+  rd = INT_SRIGHT(rt, sa);
+}
+
+# NOTE: sllv/srlv/srav (funct 4/6/7) are intentionally absent — easy
+# follow-up (IR has the ops); kept out of this slice to bound review.
+
+# Arithmetic / logic (sa is the unused zero field).
+define pattern add {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 32
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor add {
+  rd = INT_ADD(rs, rt);
+}
+define pattern addu {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 33
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor addu {
+  rd = INT_ADD(rs, rt);
+}
+define pattern sub {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 34
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor sub {
+  rd = INT_SUB(rs, rt);
+}
+define pattern subu {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 35
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor subu {
+  rd = INT_SUB(rs, rt);
+}
+define pattern and {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 36
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor and {
+  rd = INT_AND(rs, rt);
+}
+define pattern or {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 37
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor or {
+  rd = INT_OR(rs, rt);
+}
+define pattern xor {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 38
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor xor {
+  rd = INT_XOR(rs, rt);
+}
+define pattern slt {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 42
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor slt {
+  rd = INT_SLESS(rs, rt);
+}
+define pattern sltu {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 43
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor sltu {
+  rd = INT_LESS(rs, rt);
+}
+
+# Decode-only SPECIAL instructions: they match and disassemble but
+# have no constructor, so lift produces the loud unsupported marker.
+# sync is a memory barrier the IR cannot express; syscall/break are
+# trap instructions (their 20-bit code lives in rs|rt|rd|sa, left
+# unconstrained).  funct: SYSCALL=12, BREAK=13, SYNC=15.
+define pattern syscall {
+  token = rtype
+  fix op = 0
+  fix funct = 12
+  field rs
+}
+define pattern break {
+  token = rtype
+  fix op = 0
+  fix funct = 13
+  field rs
+}
+define pattern sync {
+  token = rtype
+  fix op = 0
+  fix rs = 0
+  fix rt = 0
+  fix rd = 0
+  fix sa = 0
+  fix funct = 15
+  field funct
+}
+
+# ---------------------------------------------------------------------------
+# I-type patterns (op != 0).  The itype token covers branches, ALU-
+# immediate forms, and loads/stores; `fix op` distinguishes them.
+# ---------------------------------------------------------------------------
+
+# ---- branches: decode + operands, but the constructor deliberately
+# builds a CBRANCH whose target can NEVER be an Imm (the offset<<2
+# term is folded with a register operand on purpose): the IR has no
+# conditional-indirect terminator and no way to name a pc-relative
+# target, so lift ALWAYS fails loudly -> opaque unsupported marker.
+# (Note: a bare INT_LEFT(imm,2) would constant-fold to Imm and produce
+# a WRONG absolute CondJump � the +rs term exists to prevent that.)
+define pattern beq {
+  token = itype
+  fix op = 4
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor beq {
+  CBRANCH(INT_EQUAL(rs, rt), INT_ADD(INT_LEFT(imm, 2), rs));
+}
+define pattern bne {
+  token = itype
+  fix op = 5
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor bne {
+  CBRANCH(INT_NOTEQUAL(rs, rt), INT_ADD(INT_LEFT(imm, 2), rs));
+}
+# blez/bgtz: the rt field is the unused zero field -> constrained.
+define pattern blez {
+  token = itype
+  fix op = 6
+  fix rt = 0
+  field rs
+  field imm
+  reg rs
+}
+define constructor blez {
+  CBRANCH(INT_SLESSEQUAL(rs, 0), INT_ADD(INT_LEFT(imm, 2), rs));
+}
+define pattern bgtz {
+  token = itype
+  fix op = 7
+  fix rt = 0
+  field rs
+  field imm
+  reg rs
+}
+define constructor bgtz {
+  CBRANCH(INT_SLESS(0, rs), INT_ADD(INT_LEFT(imm, 2), rs));
+}
+# REGIMM group (op=1): the rt field is the branch sub-opcode, not a
+# GPR -> fixed, not a register operand.  bltz rt=0, bgez rt=1.
+# (bltzal/bgezal link variants are intentionally not covered.)
+define pattern bltz {
+  token = itype
+  fix op = 1
+  fix rt = 0
+  field rs
+  field imm
+  reg rs
+}
+define constructor bltz {
+  CBRANCH(INT_SLESS(rs, 0), INT_ADD(INT_LEFT(imm, 2), rs));
+}
+define pattern bgez {
+  token = itype
+  fix op = 1
+  fix rt = 1
+  field rs
+  field imm
+  reg rs
+}
+define constructor bgez {
+  CBRANCH(INT_SLESSEQUAL(0, rs), INT_ADD(INT_LEFT(imm, 2), rs));
+}
+
+# ---- ALU-immediate.  `simm` sign-extends the raw 16-bit field via a
+# shift pair: the IR SignExt node cannot recover a 16-bit source width
+# from an Imm operand, so INT_SEXT would silently keep it unsigned.
+define pattern addiu {
+  token = itype
+  fix op = 9
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor addiu {
+  local simm : 4
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  rt = INT_ADD(rs, simm);
+}
+# addi is addiu without the no-overflow-trap guarantee; the IR models
+# neither trap, so they share semantics (documented).
+define pattern addi {
+  token = itype
+  fix op = 8
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor addi {
+  local simm : 4
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  rt = INT_ADD(rs, simm);
+}
+define pattern slti {
+  token = itype
+  fix op = 10
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor slti {
+  local simm : 4
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  rt = INT_SLESS(rs, simm);
+}
+define pattern sltiu {
+  token = itype
+  fix op = 11
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor sltiu {
+  rt = INT_LESS(rs, imm);
+}
+define pattern andi {
+  token = itype
+  fix op = 12
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor andi {
+  rt = INT_AND(rs, imm);
+}
+define pattern ori {
+  token = itype
+  fix op = 13
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor ori {
+  rt = INT_OR(rs, imm);
+}
+define pattern xori {
+  token = itype
+  fix op = 14
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor xori {
+  rt = INT_XOR(rs, imm);
+}
+# lui rt, imm  ->  rt = imm << 16  (rs field is unused, fixed to 0).
+define pattern lui {
+  token = itype
+  fix op = 15
+  fix rs = 0
+  field rt
+  field imm
+  reg rt
+}
+define constructor lui {
+  rt = INT_LEFT(imm, 16);
+}
+
+# ---- loads.  lb/lbu/lh/lhu load through a narrow local so LOAD picks
+# up the right access width, then ZEXT/SEXT into the 32-bit GPR.
+define pattern lb {
+  token = itype
+  fix op = 32
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor lb {
+  local simm : 4
+  local t : 1
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  t = LOAD(INT_ADD(rs, simm));
+  rt = INT_SEXT(t);
+}
+define pattern lbu {
+  token = itype
+  fix op = 36
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor lbu {
+  local simm : 4
+  local t : 1
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  t = LOAD(INT_ADD(rs, simm));
+  rt = INT_ZEXT(t);
+}
+define pattern lh {
+  token = itype
+  fix op = 33
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor lh {
+  local simm : 4
+  local t : 2
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  t = LOAD(INT_ADD(rs, simm));
+  rt = INT_SEXT(t);
+}
+define pattern lhu {
+  token = itype
+  fix op = 37
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor lhu {
+  local simm : 4
+  local t : 2
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  t = LOAD(INT_ADD(rs, simm));
+  rt = INT_ZEXT(t);
+}
+define pattern lw {
+  token = itype
+  fix op = 35
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor lw {
+  local simm : 4
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  rt = LOAD(INT_ADD(rs, simm));
+}
+
+# ---- stores.  sb/sh store the LOW byte/half of rt through a narrow
+# local so STORE picks the right width (rt itself is 4 bytes).
+define pattern sb {
+  token = itype
+  fix op = 40
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor sb {
+  local simm : 4
+  local t : 1
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  t = INT_AND(rt, 255);
+  STORE(INT_ADD(rs, simm), t);
+}
+define pattern sh {
+  token = itype
+  fix op = 41
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor sh {
+  local simm : 4
+  local t : 2
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  t = INT_AND(rt, 65535);
+  STORE(INT_ADD(rs, simm), t);
+}
+define pattern sw {
+  token = itype
+  fix op = 43
+  field rs
+  field rt
+  field imm
+  reg rs
+  reg rt
+}
+define constructor sw {
+  local simm : 4
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  STORE(INT_ADD(rs, simm), rt);
+}
+
+# ---------------------------------------------------------------------------
+# J-type patterns.
+# ---------------------------------------------------------------------------
+
+# j target  ->  IndirectJump on (index << 2).  The architectural target
+# is {PC+4}[31:28] : index : 2'b00; the region merge is inexpressible,
+# so the emitted expression is exact only for images below 256 MiB.
+define pattern j {
+  token = jtype
+  fix op = 2
+  field index
+}
+define constructor j {
+  BRANCH(INT_LEFT(index, 2));
+}
+
+# jal target  ->  indirect CALL on (index << 2) + fall-through.  The
+# link write ra=pc+8 cannot be expressed (documented gap).
+define pattern jal {
+  token = jtype
+  fix op = 3
+  field index
+}
+define constructor jal {
+  CALL(INT_LEFT(index, 2));
+}

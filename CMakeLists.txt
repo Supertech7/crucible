@@ -2714,6 +2714,18 @@ if(MINGW)
 endif()
 add_test(NAME dc_sleigh_tests COMMAND dc_sleigh_tests)
 
+# MIPS32 .slaspec/.sinc end-to-end: hand-assembled binaries through
+# `riscv-decomp --image --raw --sleigh` (BE + LE + .ldefs variants,
+# disasm/decompile, loud-failure paths). Self-contained fixture
+# generation inside the script (no make_* target needed).
+if(Python3_EXECUTABLE)
+    add_test(NAME mips32_sleigh
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_mips_sleigh.py
+            --decomp $<TARGET_FILE:riscv-decomp>
+            --specdir ${CMAKE_CURRENT_SOURCE_DIR}/libs/dc_sleigh/specs/mips32)
+endif()
+
 # ===========================================================================
 # Phase 7 plugin SDK v1: versioned C-ABI plugin interface
 # ===========================================================================

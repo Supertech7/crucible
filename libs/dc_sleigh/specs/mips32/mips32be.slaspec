@@ -1,0 +1,4 @@
+# MIPS32 big-endian — traditional firmware byte order.  The whole ISA
+# lives in mips32_core.sinc; this file only fixes the endianness.
+define endian = big
+.include "mips32_core.sinc"

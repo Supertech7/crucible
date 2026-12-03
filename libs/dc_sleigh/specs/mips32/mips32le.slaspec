@@ -1,0 +1,4 @@
+# MIPS32 little-endian — common in routers/embedded Linux.  Same ISA
+# as mips32be.slaspec; only `define endian` differs.
+define endian = little
+.include "mips32_core.sinc"
