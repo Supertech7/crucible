@@ -51,6 +51,7 @@
 
 #include "dc/arch_backend.hpp"
 #include "dc/arm64_interp.hpp"
+#include "dc/ehframe.hpp"
 #include "dc/image.hpp"
 #include "dc/riscv64_interp.hpp"
 #include "dc/rtti.hpp"  // formatRttiMethodReport (--rtti vtable->fn section)
@@ -2493,6 +2494,28 @@ int runImagePipeline(const CliOptions& opt,
         }
     }
 
+    // .eh_frame/.gcc_except_table -> LSDA call-site tables: C++ throws
+    // route through landing pads recorded here; both sections are ALLOC
+    // so sectionBytes reaches them through the retained image. Parsed
+    // independently of DWARF (-g is not required for .eh_frame).
+    dc::EhFrameInfo ehInfo;
+    {
+        std::span<const uint8_t> ehSec, etSec;
+        Addr ehAddr = 0, etAddr = 0;
+        for (const auto& s : img.sections) {
+            if (s.name == ".eh_frame") {
+                ehAddr = s.addr;
+                if (auto b = img.sectionBytes(".eh_frame")) ehSec = *b;
+            } else if (s.name == ".gcc_except_table") {
+                etAddr = s.addr;
+                if (auto b = img.sectionBytes(".gcc_except_table")) etSec = *b;
+            }
+        }
+        ehInfo = dc::parseEhFrameSections(
+            ehSec, ehAddr, etSec, etAddr,
+            static_cast<uint32_t>(arch.addrBits / 8));
+    }
+
     const dc::EmitDocument outputDoc = dc::emitProgram(
         built, stringView, structure,
         typeOverrides.empty() ? nullptr : &typeOverrides,
@@ -2504,7 +2527,8 @@ int runImagePipeline(const CliOptions& opt,
         preFoldAccesses.empty() ? nullptr : &preFoldAccesses, arch, nullptr,
         inlineMarks.empty() ? nullptr : &inlineMarks,
         lang.kind == LanguageInfo::Kind::Rust ? &lang.rust : nullptr,
-        haveEmitTypes ? &emitTypes : nullptr);
+        haveEmitTypes ? &emitTypes : nullptr,
+        ehInfo.ok ? &ehInfo : nullptr);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

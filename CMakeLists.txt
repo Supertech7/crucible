@@ -52,6 +52,7 @@ add_library(dc
     src/emit/emit_emit.cpp
     src/emit/emit_doc.cpp
     src/dwarf.cpp
+    src/ehframe.cpp
     src/pdb.cpp
     src/ssa.cpp
     src/ir_path_emu.cpp
@@ -266,6 +267,21 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_dwarf_tests>")
 endif()
 add_test(NAME dc_dwarf_tests COMMAND dc_dwarf_tests)
+
+# .eh_frame/.gcc_except_table landing-pad parser tests (synthetic CIE/FDE
+# + LSDA call-site fixtures, malformed-input hardening, emit annotation).
+# Separate executable like dc_dwarf_tests — the shared harness is owned
+# elsewhere.
+add_executable(dc_ehframe_tests tests/ehframe_tests.cpp)
+target_link_libraries(dc_ehframe_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_ehframe_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_ehframe_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_ehframe_tests>")
+endif()
+add_test(NAME dc_ehframe_tests COMMAND dc_ehframe_tests)
 
 # IArchBackend tests (Phase 2 WS1): RV32 adapter decode/format/lift/
 # assemble round-trips and the backendFor() registry. Separate executable

@@ -1,9 +1,22 @@
 #include "emit_internal.hpp"
 
+#include "dc/ehframe.hpp"
+
 namespace dc {
 using namespace detail;
 
 namespace {
+
+// `.eh_frame` landing-pad note for one statement: when the function's
+// LSDA call-site table covers the statement's machine address with a
+// nonzero landing pad, returns ` /* may throw -> 0x<pad> */`; else "".
+// Only meaningful for StmtKind::Call — callers gate on that.
+std::string ehCallSiteSuffix(const EhFde* fde, Addr insnAddr) {
+    if (!fde || insnAddr == 0) return {};
+    const EhCallSite* cs = EhFrameInfo::callSiteCovering(*fde, insnAddr);
+    if (!cs || cs->landingPad == 0) return {};
+    return " /* may throw -> 0x" + hexDigits(cs->landingPad) + " */";
+}
 
 
 // Effective ArchInfo for emission: an explicit non-default arch argument
@@ -349,11 +362,12 @@ public:
                bool fpReturn = false,
                const ConstInitPlan* constInit = nullptr,
                const ArchInfo& arch = rv32Arch(),
-               const std::vector<InlineMark>* inlineMarks = nullptr)
+               const std::vector<InlineMark>* inlineMarks = nullptr,
+               const EhFde* ehFde = nullptr)
         : fn_(fn), elf_(elf), returnsValue_(returnsValue), types_(types),
           calleeTypes_(calleeTypes), structs_(structs), scalarObjs_(scalarObjs),
           names_(names), slots_(slots), lineMarks_(lineMarks),
-          inlineMarks_(inlineMarks),
+          inlineMarks_(inlineMarks), ehFde_(ehFde),
           fpReturn_(fpReturn), cip_(constInit), arch_(arch) {
         const int n = static_cast<int>(fn_.blocks.size());
         virtualExit_ = n;
@@ -759,6 +773,7 @@ private:
     const FrameSlots* slots_ = nullptr;
     const std::vector<LineMark>* lineMarks_ = nullptr;
     const std::vector<InlineMark>* inlineMarks_ = nullptr;
+    const EhFde* ehFde_ = nullptr;
     // Per-statement source marks (byte offsets into out_, pre-insert
     // coordinates until emit() retrofits labels). See stmtMarks().
     std::vector<SourceSpan> stmtMarks_;
@@ -1323,9 +1338,13 @@ private:
                         line(t, block.stmts[i].insnAddr);
                 if (cip_->skips(blockId, i)) continue;
             }
-            line(stmtText(block.stmts[i], elf_, types_, calleeTypes_, structs_,
-                          scalarObjs_, names_, slots_, arch_),
-                 block.stmts[i].insnAddr);
+            const Stmt& st = block.stmts[i];
+            std::string stText = stmtText(st, elf_, types_, calleeTypes_,
+                                          structs_, scalarObjs_, names_,
+                                          slots_, arch_);
+            if (st.kind == StmtKind::Call)
+                stText += ehCallSiteSuffix(ehFde_, st.insnAddr);
+            line(stText, st.insnAddr);
         }
     }
 
@@ -3560,7 +3579,8 @@ public:
             const FnComments* comments = nullptr,
             const FnInlineMarks* inlineMarks = nullptr,
             const RustFingerprint* rustFp = nullptr,
-            const DwarfTypes* dwarfTypes = nullptr)
+            const DwarfTypes* dwarfTypes = nullptr,
+            const EhFrameInfo* ehInfo = nullptr)
         : fn_(fn), elf_(elf), structure_(structure), scalarObjs_(scalarObjs),
           arch_(arch), rustFp_(rustFp), dwarfTypes_(dwarfTypes) {
         if (comments) {
@@ -3587,6 +3607,7 @@ public:
             const auto iit = inlineMarks->find(fn_.address);
             if (iit != inlineMarks->end()) inlineMarks_ = &iit->second;
         }
+        if (ehInfo) ehFde_ = ehInfo->fdeFor(fn_.address);
         prepareCalls(fn_, elf_, arch_);
         for (const auto& block : fn_.blocks) blockAt_[block.start] = block.id;
         // Call-site argument casts must honor the same --type/DWARF
@@ -4072,7 +4093,7 @@ public:
                                                       &structs_, scalarObjs_, names_, slots_,
                                                       lineMarks_, sig_.fpReturn,
                                                       &constPlan_, arch_,
-                                                      inlineMarks_);
+                                                      inlineMarks_, ehFde_);
             forInitRegs = structurer->planForInits(declInitExprs_, sig_.locals,
                                                    &zeroDropRegs);
         }
@@ -4283,8 +4304,10 @@ public:
                             noteSource(off, block.stmts[si].insnAddr);
                         }
                     if (constPlan_.skips(id, si)) continue;
-                    if (const std::string st = stmtText(block.stmts[si], elf_, &types_, &calleeTypes_, &structs_, scalarObjs_, names_, slots_, arch_);
-                        !st.empty()) {
+                    std::string st = stmtText(block.stmts[si], elf_, &types_, &calleeTypes_, &structs_, scalarObjs_, names_, slots_, arch_);
+                    if (block.stmts[si].kind == StmtKind::Call)
+                        st += ehCallSiteSuffix(ehFde_, block.stmts[si].insnAddr);
+                    if (!st.empty()) {
                         const size_t off = out.size() + 2;
                         out += "  " + st + "\n";
                         noteSource(off, block.stmts[si].insnAddr);
@@ -4374,6 +4397,9 @@ private:
     const SourceLoc* srcLoc_ = nullptr;
     const std::vector<LineMark>* lineMarks_ = nullptr;
     const std::vector<InlineMark>* inlineMarks_ = nullptr;
+    // FDE covering this function from the caller-supplied EhFrameInfo
+    // (nullptr = no .eh_frame data or no covering FDE).
+    const EhFde* ehFde_ = nullptr;
     // Rust fingerprint forwarded to inferRegTypes (nullptr = no Rust
     // evidence; keeps the integer/pointer lattice unchanged).
     const RustFingerprint* rustFp_ = nullptr;
@@ -4686,7 +4712,8 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
                          const FnComments* comments,
                          const FnInlineMarks* inlineMarks,
                          const RustFingerprint* rustFp,
-                         const DwarfTypes* dwarfTypes) {
+                         const DwarfTypes* dwarfTypes,
+                         const EhFrameInfo* ehInfo) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     foldTailCallArgs(fn, arch);
     splitLoopSteps(fn, arch);
@@ -4738,7 +4765,7 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
                     sourceLocs, lineMarks, arch, comments, inlineMarks, rustFp,
-                    dwarfTypes);
+                    dwarfTypes, ehInfo);
     const std::string text = emitter.emit();
     std::unordered_set<Addr> addrs;
     collectEmitAddrs(fn, elf, addrs);
@@ -4757,7 +4784,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         const FnComments* comments,
                         const FnInlineMarks* inlineMarks,
                         const RustFingerprint* rustFp,
-                        const DwarfTypes* dwarfTypes) {
+                        const DwarfTypes* dwarfTypes,
+                        const EhFrameInfo* ehInfo) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     std::string out;
     // Statement-source marks merged across functions: each emitFunction
@@ -5380,7 +5408,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
             fn, elf, structure, &fnCallReturns[fn.address],
             &fnCallParams[fn.address], typeOverrides, &scalarObjs,
             structOverrides, regNames, frameSlots, sourceLocs, lineMarks,
-            arch, comments, inlineMarks, rustFp, dwarfTypes);
+            arch, comments, inlineMarks, rustFp, dwarfTypes, ehInfo);
     }
 
     struct StructInst {

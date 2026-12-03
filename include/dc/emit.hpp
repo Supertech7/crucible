@@ -18,6 +18,10 @@ struct RustFingerprint;
 // Forward-declared for the same reason: the emitter only resolves type
 // spellings against it (dwarfTypeSpelling), never walks DIEs.
 struct DwarfTypes;
+// dc/ehframe.hpp — parsed .eh_frame/.gcc_except_table landing-pad
+// tables. Forward-declared: emit only queries call-site coverage per
+// function to annotate throwing call statements.
+struct EhFrameInfo;
 
 // User-supplied signature override (--type FUNC=SIG), keyed by function
 // address. Fields left unset keep the inferred signature.
@@ -271,7 +275,13 @@ EmitDocument emitFunction(
     // name a known tag (`Point *`, `struct Point`, `union U **`) print
     // in canonical `struct Point *` form. nullptr keeps spellings
     // verbatim — output is byte-identical to runs without DWARF types.
-    const DwarfTypes* dwarfTypes = nullptr);
+    const DwarfTypes* dwarfTypes = nullptr,
+    // Parsed .eh_frame/.gcc_except_table tables (EhFrameInfo): call
+    // statements whose instruction address falls inside an LSDA
+    // call-site range get a `/* may throw -> 0x<pad> */` comment naming
+    // the landing pad. nullptr (or no covering FDE/call site) prints
+    // nothing extra — output is byte-identical.
+    const EhFrameInfo* ehInfo = nullptr);
 EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& elf, bool structure = true,
                         const TypeOverrides* typeOverrides = nullptr,
                         const StructOverrides* structOverrides = nullptr,
@@ -287,7 +297,9 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         // Same Rust-fingerprint passthrough as emitFunction.
                         const RustFingerprint* rustFp = nullptr,
                         // Same DWARF type-lattice passthrough as emitFunction.
-                        const DwarfTypes* dwarfTypes = nullptr);
+                        const DwarfTypes* dwarfTypes = nullptr,
+                        // Same .eh_frame landing-pad passthrough as emitFunction.
+                        const EhFrameInfo* ehInfo = nullptr);
 
 // Finalizes call-site argument counts (heuristic pass + known callee signatures)
 // and trims the lifted argument lists to match. Run before simplifyFunction so
