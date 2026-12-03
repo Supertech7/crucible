@@ -8,8 +8,10 @@
 
 #include "dc/elf.hpp"
 #include "dc/emit.hpp"
+#include "dc/image.hpp"
 #include "dc/ir.hpp"
 #include "dc/ir_path_emu.hpp"
+#include "dc/vtable.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -501,6 +503,159 @@ void testDirectCallNoComment() {
     CHECK(out.find("targets:") == std::string::npos);
 }
 
+// ---------------------------------------------------------------------------
+// Vtable devirtualization annotation (annotateVtableCalls): a Call whose
+// callee register resolves to `*(vptr + slotOff)` where the vptr word is
+// read from READ-ONLY image data holding a discovered vtable address
+// point must print `/* vcall: A__vfunc1? */`. Hand-built IR + a
+// BinaryImage/ImageProgramView with RX .text, R .rodata (vtable + object)
+// and RW .data (decoy object with the same vptr bytes).
+// ---------------------------------------------------------------------------
+
+void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
+    for (int i = 0; i < 4; ++i)
+        v[off + i] = static_cast<uint8_t>(x >> (8 * i));
+}
+
+// RX .text @ 0x1000, R .rodata @ 0x8000, RW .data @ 0x9000.
+BinaryImage makeVcallImage() {
+    BinaryImage img;
+    img.setArch(ArchId::RV32);
+    img.setImageBase(0x1000);
+    img.entryPoints.push_back(0x1000);
+    const auto addSeg = [&](Addr va, Perm perms, const std::vector<uint8_t>& bytes,
+                            const char* name) {
+        ImageSegment seg;
+        seg.vaddr = va;
+        seg.memsz = bytes.size();
+        seg.filesz = bytes.size();
+        seg.perms = perms;
+        seg.space = AddrSpace::Ram;
+        img.addSegment(seg, std::span<const uint8_t>(bytes.data(), bytes.size()));
+        ImageSection sec;
+        sec.name = name;
+        sec.addr = va;
+        sec.size = bytes.size();
+        sec.perms = perms;
+        sec.fileBacked = true;
+        img.sections.push_back(sec);
+    };
+    std::vector<uint8_t> text(0x100, 0);   // exec range covering 0x1030/0x1040
+    std::vector<uint8_t> ro(0x100, 0);
+    std::vector<uint8_t> data(0x100, 0);
+    put32(ro, 0x000, 0x8040);              // rodata "object" @ 0x8000: vptr
+    put32(ro, 0x040, 0x1030);              // vtable slot 0 @ 0x8040
+    put32(ro, 0x044, 0x1040);              // vtable slot 1 @ 0x8044
+    put32(data, 0x000, 0x8040);            // .data decoy @ 0x9000: same vptr
+    addSeg(0x1000, Perm::Read | Perm::Exec, text, ".text");
+    addSeg(0x8000, Perm::Read, ro, ".rodata");
+    addSeg(0x9000, Perm::Read | Perm::Write, data, ".data");
+    return img;
+}
+
+std::vector<VtableInfo> makeVtables() {
+    VtableInfo vt;
+    vt.addressPoint = 0x8040;
+    vt.className = "A";
+    VtableInfo::Method m0;
+    m0.slotAddr = 0x8040;
+    m0.slot = 0;
+    m0.target = 0x1030;
+    m0.heuristic = true;
+    VtableInfo::Method m1;
+    m1.slotAddr = 0x8044;
+    m1.slot = 1;
+    m1.target = 0x1040;
+    m1.heuristic = true;
+    vt.methods = {m0, m1};
+    return {vt};
+}
+
+// `t0 = *(obj); t1 = *(t0 + 4); call t1` — the classic vtable-slot call
+// shape. `objAddr` selects which image word supplies the vptr.
+Function vcallFunction(Addr objAddr) {
+    Function fn;
+    fn.name = "vcallfn";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {loadTo(rv::T0, Expr::makeImm(static_cast<int64_t>(objAddr))),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    return fn;
+}
+
+std::string emitWithVtables(Function& fn, const ProgramView& view,
+                            const std::vector<VtableInfo>& vts) {
+    return emitFunction(fn, view, true, nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr,
+                        rv32Arch(), nullptr, nullptr, nullptr, nullptr,
+                        nullptr, &vts)
+        .text;
+}
+
+void testVtableCallAnnotation() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    Function fn = vcallFunction(0x8000);  // vptr word in read-only .rodata
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall:") != std::string::npos);
+    CHECK(out.find("A__vfunc1") != std::string::npos);
+    // Proven tier: no candidate marker.
+    CHECK(out.find("vcall?:") == std::string::npos);
+    if (out.find("vcall:") == std::string::npos) {
+        std::fprintf(stderr, "--- emitted ---\n%s\n--------------\n",
+                     out.c_str());
+    }
+}
+
+void testVtableCallWritableObjectCandidate() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // Same vptr bytes, but the object word lives in writable .data: a
+    // constructor or store could have changed it before the call, so the
+    // recovery is only a CANDIDATE — it must print under `vcall?:` and
+    // never under the proven `vcall:` tag.
+    Function fn = vcallFunction(0x9000);
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall?:") != std::string::npos);
+    CHECK(out.find("vcall:") == std::string::npos);
+    CHECK(out.find("A__vfunc1?") != std::string::npos);
+}
+
+void testVtableCallParamThisUnproven() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // vptr loaded through the entry this-pointer (a0): no constant
+    // object address, no proof — must stay unannotated.
+    Function fn;
+    fn.name = "vcallparam";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall:") == std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -514,6 +669,9 @@ int main() {
     testGuardOversizedRangeRejects();
     testUnprovenIndexNoComment();
     testDirectCallNoComment();
+    testVtableCallAnnotation();
+    testVtableCallWritableObjectCandidate();
+    testVtableCallParamThisUnproven();
     if (failures == 0) {
         std::printf("icall_resolve_tests: all checks passed\n");
         return 0;

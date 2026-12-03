@@ -97,4 +97,15 @@ std::vector<VtableNameSeed> vtableFunctionNames(const RttiInventory& inv) {
     return seeds;
 }
 
+std::string vtableSlotDisplayName(const VtableInfo& vt,
+                                  const VtableInfo::Method& m) {
+    // Same precedence as vtableFunctionNames: a cleanly demangling _Z
+    // slot symbol is the method's real name; otherwise the positional
+    // "<Class>::vfunc<slot>" spelling (which needs a class name).
+    std::string name = symbolMethodName(m.symbol);
+    if (name.empty() && !vt.className.empty())
+        name = positionalName(vt.className, m.slot);
+    return name;
+}
+
 } // namespace dc

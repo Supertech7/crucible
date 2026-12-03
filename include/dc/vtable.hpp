@@ -97,4 +97,13 @@ struct VtableNameSeed {
 // Returns empty when no vtable yields both a class name and methods.
 std::vector<VtableNameSeed> vtableFunctionNames(const RttiInventory& inv);
 
+// Display spelling for one decoded vtable slot, using the same name
+// choice as vtableFunctionNames (demangled Itanium _Z method name when
+// the slot symbol carries one, else "<Class>::vfunc<slot>"). Returns ""
+// when neither source yields a name (no class spelling and no usable
+// symbol). Used by the emit layer's indirect-call annotation, which
+// knows the exact (vtable, slot) a proven call dispatches through.
+std::string vtableSlotDisplayName(const VtableInfo& vt,
+                                  const VtableInfo::Method& m);
+
 } // namespace dc

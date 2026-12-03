@@ -775,6 +775,35 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 }
                 out += " */";
             }
+            // Virtual-dispatch candidate (annotateVtableCalls): the
+            // callee register is a vtable-slot load whose vptr resolved
+            // to a discovered vtable address point. Proven hits print
+            // under `vcall:`; writable-memory candidates print under
+            // `vcall?:` — both stay visually distinct from the `targets:`
+            // table proofs and from real symbols.
+            if (!stmt.vcallTargets.empty()) {
+                out += " /* ";
+                bool anyProven = false;
+                for (const VcallTarget& vt : stmt.vcallTargets)
+                    anyProven = anyProven || vt.proven;
+                out += anyProven ? "vcall: " : "vcall?: ";
+                constexpr size_t kMaxVcallShown = 4;
+                const size_t shown =
+                    std::min(stmt.vcallTargets.size(), kMaxVcallShown);
+                for (size_t i = 0; i < shown; ++i) {
+                    if (i != 0) out += ", ";
+                    const VcallTarget& vt = stmt.vcallTargets[i];
+                    out += vt.name.empty() ? functionNameAt(elf, vt.target)
+                                           : sanitizeName(vt.name);
+                    if (!vt.proven) out += "?";
+                }
+                if (stmt.vcallTargets.size() > shown) {
+                    out += ", +" +
+                           std::to_string(stmt.vcallTargets.size() - shown) +
+                           " more";
+                }
+                out += " */";
+            }
             return out;
         }
         case StmtKind::Syscall: {

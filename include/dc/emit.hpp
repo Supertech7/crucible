@@ -22,6 +22,10 @@ struct DwarfTypes;
 // tables. Forward-declared: emit only queries call-site coverage per
 // function to annotate throwing call statements.
 struct EhFrameInfo;
+// dc/vtable.hpp — collectVtables() output over a scanRtti inventory.
+// Forward-declared: emit only reads addressPoint/method slots to
+// annotate proven virtual-call sites (`/* vcall: ... */` comments).
+struct VtableInfo;
 // dc/passes.hpp — aliasLite() result counters. Forward-declared: only a
 // pointer is passed through emitProgram's optional stats out-param.
 struct AliasStats;
@@ -284,7 +288,14 @@ EmitDocument emitFunction(
     // call-site range get a `/* may throw -> 0x<pad> */` comment naming
     // the landing pad. nullptr (or no covering FDE/call site) prints
     // nothing extra — output is byte-identical.
-    const EhFrameInfo* ehInfo = nullptr);
+    const EhFrameInfo* ehInfo = nullptr,
+    // Discovered vtables (dc::collectVtables over a scanRtti inventory):
+    // indirect calls proven to load a slot of a known vtable address
+    // point get a `/* vcall: Class::vfuncN */` comment; calls whose
+    // vptr word comes from writable image memory get the candidate form
+    // `/* vcall?: Class::vfuncN? */`. nullptr skips the annotation
+    // entirely — output is byte-identical.
+    const std::vector<VtableInfo>* vtables = nullptr);
 EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& elf, bool structure = true,
                         const TypeOverrides* typeOverrides = nullptr,
                         const StructOverrides* structOverrides = nullptr,
@@ -313,7 +324,12 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         // pass counters (proven must-facts, resolved-alias
                         // load dedups, escapes, non-convergence). nullptr
                         // skips nothing — the pass always runs.
-                        AliasStats* aliasStats = nullptr);
+                        AliasStats* aliasStats = nullptr,
+                        // Same vtable-annotation passthrough as
+                        // emitFunction: virtual-call sites get a
+                        // `/* vcall: ... */` / `/* vcall?: ... */`
+                        // comment. nullptr = no-op.
+                        const std::vector<VtableInfo>* vtables = nullptr);
 
 // Finalizes call-site argument counts (heuristic pass + known callee signatures)
 // and trims the lifted argument lists to match. Run before simplifyFunction so

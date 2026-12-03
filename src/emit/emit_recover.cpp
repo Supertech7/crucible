@@ -1,6 +1,7 @@
 #include "emit_internal.hpp"
 
 #include "dc/ir_path_emu.hpp"
+#include "dc/vtable.hpp"
 
 namespace dc {
 namespace detail {
@@ -273,6 +274,200 @@ void annotateIndirectCallTargets(Function& fn, const ProgramView& elf,
         for (auto& s : b.stmts) {
             const auto it = proven.find(&s);
             if (it != proven.end()) s.callTargets = *it->second;
+        }
+    }
+}
+
+namespace {
+
+// `base + Imm(off)` / `Imm(off) + base` / bare base -> (base, off).
+// Splits a slot-load address into its vptr expression and constant byte
+// offset. Exactly one Imm operand is required — a both-Imm Add is left
+// for constant folding and rejected here rather than mis-split.
+bool splitBaseOffset(const ExprPtr& addr, ExprPtr& base, int64_t& off) {
+    off = 0;
+    if (!addr) return false;
+    if (addr->kind == Expr::Kind::Imm) {
+        base = addr;
+        return true;
+    }
+    if (addr->kind != Expr::Kind::Bin || addr->binOp != BinOp::Add)
+        return false;
+    const bool lhsImm = addr->lhs && addr->lhs->kind == Expr::Kind::Imm;
+    const bool rhsImm = addr->rhs && addr->rhs->kind == Expr::Kind::Imm;
+    if (lhsImm == rhsImm) return false;
+    const ExprPtr& immE = lhsImm ? addr->lhs : addr->rhs;
+    const ExprPtr& baseE = lhsImm ? addr->rhs : addr->lhs;
+    if (!baseE) return false;
+    base = baseE;
+    off = immE->imm;
+    return true;
+}
+
+// Reads `width` little-endian bytes at `addr` through the view.
+bool readAddrWord(const ProgramView& elf, Addr addr, unsigned width,
+                  uint64_t& out) {
+    const auto bytes = elf.view(addr, width);
+    if (!bytes || bytes->size() < width) return false;
+    uint64_t w = 0;
+    for (unsigned i = 0; i < width; ++i)
+        w |= static_cast<uint64_t>((*bytes)[i]) << (8 * i);
+    out = w;
+    return true;
+}
+
+// Proves that the (register-resolved) expression `e` holds the address
+// point of a discovered vtable, at one of two evidence tiers:
+//   * Imm constant equal to a vtable address point — proven;
+//   * a word-width Load whose address is a constant object address
+//     storing a vtable address point:
+//       - isReadOnlyData => the byte value is a constant, so the loaded
+//         vptr is a must-fact — proven;
+//       - any other mapped, file-backed word => CANDIDATE only
+//         (proven=false): writable object memory (.data/.bss) could
+//         have been overwritten by a constructor or store before the
+//         call, so the class attribution is heuristic. NOBITS/zero-fill
+//         and unmapped addresses yield no candidate at all.
+// Returns the vtable address point, or 0 when no tier applies;
+// `proven` reports which tier matched.
+Addr proveVtablePtr(const ExprPtr& e, const ProgramView& elf,
+                    const std::unordered_map<Addr, size_t>& apToVt,
+                    const ArchInfo& arch, bool& proven) {
+    proven = false;
+    if (!e) return 0;
+    const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
+    Addr v = 0;
+    if (e->kind == Expr::Kind::Imm) {
+        v = maskAddr(static_cast<Addr>(e->imm), arch);
+        proven = true;
+    } else if (e->kind == Expr::Kind::Load && e->width == wb &&
+               e->fpSize == 0) {
+        ExprPtr base;
+        int64_t off = 0;
+        if (!splitBaseOffset(e->lhs, base, off) || !base ||
+            base->kind != Expr::Kind::Imm)
+            return 0;
+        const int64_t objS = base->imm + off;
+        if (objS < 0 ||
+            (arch.addrBits < 64 &&
+             (static_cast<uint64_t>(objS) >> arch.addrBits)))
+            return 0;
+        const Addr obj = maskAddr(static_cast<Addr>(objS), arch);
+        uint64_t w = 0;
+        if (!readAddrWord(elf, obj, wb, w)) return 0;
+        v = maskAddr(static_cast<Addr>(w), arch);
+        // Read-only backing upgrades the candidate to a must-fact; any
+        // other readable word stays a candidate (see header comment).
+        proven = elf.isReadOnlyData(obj, wb);
+    } else {
+        return 0;
+    }
+    const auto it = apToVt.find(v);
+    return it != apToVt.end() ? v : 0;
+}
+
+// Attempts the vtable-slot proof for one Call statement under the
+// reaching-def environment `defs` (same-block Assign values, clobbers
+// already applied — the PathEmu model). On success fills `out`.
+bool tryVcallProof(const Stmt& s,
+                   const std::unordered_map<uint32_t, ExprPtr>& defs,
+                   const ProgramView& elf,
+                   const std::unordered_map<Addr, size_t>& apToVt,
+                   const std::vector<VtableInfo>& vtables,
+                   const ArchInfo& arch, VcallTarget& out) {
+    if (!s.callee || s.callee->kind == Expr::Kind::Imm) return false;
+    const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
+    const ExprPtr resolved = resolveRegExprs(s.callee, defs);
+    if (!resolved || resolved->kind != Expr::Kind::Load ||
+        resolved->width != wb || resolved->fpSize != 0)
+        return false;
+    ExprPtr base;
+    int64_t off = 0;
+    if (!splitBaseOffset(resolved->lhs, base, off) || off < 0 || !base)
+        return false;
+    bool proven = false;
+    const Addr ap = proveVtablePtr(base, elf, apToVt, arch, proven);
+    if (ap == 0) return false;
+    const uint64_t slot = static_cast<uint64_t>(ap) +
+                          static_cast<uint64_t>(off);
+    if (arch.addrBits < 64 && (slot >> arch.addrBits)) return false;
+    const Addr slotAddr = maskAddr(static_cast<Addr>(slot), arch);
+    const VtableInfo& vt = vtables[apToVt.at(ap)];
+    for (const VtableInfo::Method& m : vt.methods) {
+        // slotAddr equality is the whole proof: the vptr is a proven vtable
+        // address point and the slot offset lands exactly on a decoded
+        // method slot, so the loaded word IS that slot's target (the
+        // inventory read the same image bytes).
+        if (m.slotAddr == slotAddr && m.target != 0 &&
+            elf.isExecutableAddress(m.target)) {
+            out.target = m.target;
+            out.name = vtableSlotDisplayName(vt, m);
+            out.proven = proven;
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+// Vtable devirtualization annotation (see emit_internal.hpp). Runs the
+// same per-block reaching-def scan as PathEmu but proves a different
+// fact: the callee register is a word load at a constant offset from a
+// pointer whose loaded word equals a discovered vtable address point.
+// Two evidence tiers (Stmt::vcallTargets::proven): must-facts — Imm
+// vptr constants and vptr words read from isReadOnlyData image bytes —
+// and clearly-marked candidates — vptr words read from writable image
+// memory, where a constructor/store may have changed the value before
+// the call. Anything ambiguous (unmapped/NOBITS object words,
+// cross-block defs, non-vtable loads, non-constant object addresses)
+// stays unannotated.
+void annotateVtableCalls(Function& fn, const ProgramView& elf,
+                         const std::vector<VtableInfo>& vtables,
+                         const ArchInfo& arch) {
+    // Cleared unconditionally first (same contract as
+    // annotateIndirectCallTargets): a re-emitted Function must never
+    // carry stale vcall sets even when this run has no vtable data.
+    for (auto& b : fn.blocks)
+        for (auto& s : b.stmts)
+            if (s.kind == StmtKind::Call) s.vcallTargets.clear();
+    if (vtables.empty()) return;
+    // addressPoint -> vtable index; first record wins on duplicates,
+    // matching vtableFunctionNames' first-attribution-wins rule.
+    std::unordered_map<Addr, size_t> apToVt;
+    for (size_t i = 0; i < vtables.size(); ++i)
+        if (vtables[i].addressPoint != 0)
+            apToVt.emplace(vtables[i].addressPoint, i);
+    if (apToVt.empty()) return;
+
+    for (auto& b : fn.blocks) {
+        // Same-block reaching defs, mirroring PathEmu's transfer: an
+        // Assign records its value, Call/Syscall drop clobbered
+        // registers. Defs never cross a block boundary — a vptr loaded
+        // in a predecessor block is deliberately unproven (v1 scope).
+        std::unordered_map<uint32_t, ExprPtr> defs;
+        for (auto& s : b.stmts) {
+            if (s.kind == StmtKind::Call && s.callee &&
+                s.callee->kind != Expr::Kind::Imm) {
+                VcallTarget hit;
+                if (tryVcallProof(s, defs, elf, apToVt, vtables, arch, hit))
+                    s.vcallTargets.push_back(std::move(hit));
+            }
+            switch (s.kind) {
+                case StmtKind::Assign:
+                    if (s.dst != arch.conv.zeroReg) defs[s.dst] = s.value;
+                    break;
+                case StmtKind::Call:
+                    for (uint32_t r : arch.regs.intIds())
+                        if (isCallerSaved(r, arch)) defs.erase(r);
+                    break;
+                case StmtKind::Syscall:
+                    for (uint32_t r : arch.conv.intArgRegs) defs.erase(r);
+                    for (uint32_t r : arch.conv.scratchRegs) defs.erase(r);
+                    break;
+                case StmtKind::Store:
+                    break;
+            }
         }
     }
 }

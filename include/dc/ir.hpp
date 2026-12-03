@@ -361,6 +361,30 @@ bool argRegIndex(uint32_t reg, int& index, const ArchInfo& arch = rv32Arch());
 
 enum class StmtKind { Assign, Store, Call, Syscall };
 
+// Call only: one virtual-dispatch candidate recovered by
+// annotateVtableCalls (src/emit/emit_recover.cpp). The callee register
+// resolved to a word load at a constant byte offset from a pointer
+// whose loaded word equals a discovered vtable address point.
+// `proven` distinguishes the two evidence tiers:
+//   * proven == true  — must-fact: the vptr value is an Imm constant,
+//     or the vptr word was read from isReadOnlyData image bytes (the
+//     loaded vptr cannot differ at run time);
+//   * proven == false — CANDIDATE: the vptr word was read from writable
+//     image memory (.data/.bss file bytes). A constructor or store may
+//     have replaced it before the call, so the class attribution is a
+//     heuristic — the emitter renders it under `vcall?:` to keep it
+//     visually distinct from proven facts.
+// `name` is the unsanitized "<Class>::vfunc<slot>" or demangled-method
+// spelling ("" when neither is known — the emitter then falls back to
+// the target's function name). Display-only like Stmt::callTargets:
+// rendered as a `/* vcall: ... */` comment (proven) or `/* vcall?: ... */`
+// (candidate); no semantics-bearing pass may read it.
+struct VcallTarget {
+    Addr target = 0;
+    std::string name;
+    bool proven = false;
+};
+
 // RV32A atomic operation selector, meaningful only on Store statements with
 // `atomic == true`. LR/SC form the reservation pair; the rest are AMOs that
 // return the pre-access memory word. Width is always 4 (.w) on RV32 — .d
@@ -440,6 +464,12 @@ struct Stmt {
     // transform; display-only — the emitter renders it as a
     // `/* targets: ... */` comment and no semantics-bearing pass reads it.
     std::vector<Addr> callTargets;
+
+    // Call only: virtual-dispatch candidates proven through a vtable-slot
+    // load (see VcallTarget above). Populated by annotateVtableCalls inside
+    // emitFunction/emitProgram after every IR transform; display-only —
+    // the emitter renders it as a `/* vcall: ... */` comment.
+    std::vector<VcallTarget> vcallTargets;
 
     // Address of the machine instruction(s) that produced this node; 0 when
     // not attributable (e.g. statements synthesized by passes). All stmts an

@@ -1,6 +1,7 @@
 #include "emit_internal.hpp"
 
 #include "dc/ehframe.hpp"
+#include "dc/vtable.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -4774,7 +4775,8 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
                          const FnInlineMarks* inlineMarks,
                          const RustFingerprint* rustFp,
                          const DwarfTypes* dwarfTypes,
-                         const EhFrameInfo* ehInfo) {
+                         const EhFrameInfo* ehInfo,
+                         const std::vector<VtableInfo>* vtables) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     foldTailCallArgs(fn, arch);
     splitLoopSteps(fn, arch);
@@ -4805,6 +4807,12 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     // `/* targets: ... */` display. Runs after every IR transform so the
     // sets describe exactly the IR being emitted.
     annotateIndirectCallTargets(fn, elf, arch);
+    // Vtable devirtualization annotation: same post-transform slot —
+    // records proven vtable-slot call targets on Stmt::vcallTargets for
+    // the `/* vcall: ... */` display. Runs unconditionally so stale
+    // vcall sets are cleared on re-emission.
+    static const std::vector<VtableInfo> kNoVtables;
+    annotateVtableCalls(fn, elf, vtables ? *vtables : kNoVtables, arch);
     // Irreducible-entry node splitting runs truly last: it analyzes the
     // final CFG (post compare-switch recovery) and only appends blocks /
     // retargets edges, which no later transform depends on.
@@ -4848,7 +4856,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         const DwarfTypes* dwarfTypes,
                         const EhFrameInfo* ehInfo,
                         unsigned jobs,
-                        AliasStats* aliasStats) {
+                        AliasStats* aliasStats,
+                        const std::vector<VtableInfo>* vtables) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
     std::string out;
     // Statement-source marks merged across functions: each emitFunction
@@ -5517,6 +5526,11 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         recoverIrPathSwitches(fn, elf, arch);
         recoverCompareSwitches(fn, arch);
         annotateIndirectCallTargets(fn, elf, arch);
+        // Same vtable devirtualization annotation emitFunction runs —
+        // kept in lockstep so bodies stay byte-identical. Runs
+        // unconditionally so stale vcall sets are cleared on re-emission.
+        static const std::vector<VtableInfo> kNoVtables;
+        annotateVtableCalls(fn, elf, vtables ? *vtables : kNoVtables, arch);
         if (structure) splitIrreducibleEntries(fn, arch);
         // Same final expression cleanup emitFunction runs — kept in
         // lockstep so bodies stay byte-identical.

@@ -1513,13 +1513,16 @@ int runImagePipeline(const CliOptions& opt,
     // RTTI vtables -> synthesized-fallback function names — same
     // precedence as the ELF path; `img` is already the BinaryImage
     // scanRtti consumes (elf == nullptr: renames land on `discovered`,
-    // same as the --sig/--meta-import passes below).
+    // same as the --sig/--meta-import passes below). vtInfos is kept for
+    // emitProgram's vtable devirtualization annotation.
+    std::vector<dc::VtableInfo> vtInfos;
     {
         dc::RttiInventory rttiInv = dc::scanRtti(img);
         const auto vtSeeds = dc::vtableFunctionNames(rttiInv);
         if (!vtSeeds.empty())
             applyVtableFunctionNames(vtSeeds, functions, discovered,
                                      nullptr);
+        if (!rttiInv.vtables.empty()) vtInfos = dc::collectVtables(rttiInv);
     }
 
     // ---- --sig FILE: signature-corpus matching + fallback-name upgrade.
@@ -2529,7 +2532,8 @@ int runImagePipeline(const CliOptions& opt,
         inlineMarks.empty() ? nullptr : &inlineMarks,
         lang.kind == LanguageInfo::Kind::Rust ? &lang.rust : nullptr,
         haveEmitTypes ? &emitTypes : nullptr,
-        ehInfo.ok ? &ehInfo : nullptr, jobs, &aliasStats);
+        ehInfo.ok ? &ehInfo : nullptr, jobs, &aliasStats,
+        vtInfos.empty() ? nullptr : &vtInfos);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

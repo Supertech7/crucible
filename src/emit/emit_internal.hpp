@@ -2129,4 +2129,23 @@ void recoverIrPathSwitches(Function& fn, const ProgramView& elf,
 void annotateIndirectCallTargets(Function& fn, const ProgramView& elf,
                                  const ArchInfo& arch = rv32Arch());
 
+// Vtable devirtualization annotation: for every Call whose callee
+// register resolves (through same-block reaching defs) to a word load
+// at a constant offset from a pointer whose loaded word equals a
+// discovered vtable address point — Imm vptr constant or image-read
+// vptr word (read-only bytes = proven, writable bytes = candidate) —
+// records the decoded slot's target, "<Class>::vfunc<slot>"/
+// demangled-method spelling, and the proven flag on
+// Stmt::vcallTargets for stmtText's `/* vcall: ... */` /
+// `/* vcall?: ... */` display. Must
+// run after every IR transform, next to annotateIndirectCallTargets.
+// `vtables` is dc::collectVtables output over the image's scanRtti
+// inventory; empty means the pass is a no-op. Defined in
+// src/emit/emit_recover.cpp, called by emitFunction/emitProgram. Not
+// part of the public API.
+struct VtableInfo;
+void annotateVtableCalls(Function& fn, const ProgramView& elf,
+                         const std::vector<VtableInfo>& vtables,
+                         const ArchInfo& arch = rv32Arch());
+
 }  // namespace dc
