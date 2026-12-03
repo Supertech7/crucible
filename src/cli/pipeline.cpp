@@ -1,6 +1,7 @@
 #include "cli_internal.hpp"
 
 #include "dc/db.hpp"  // ReprojDb (std::optional member needs the full type)
+#include "dc/ehframe.hpp"  // .eh_frame/.gcc_except_table LSDA landing pads
 #include "dc/image.hpp"  // BinaryImage::fromElf (--rtti on the ELF32 path)
 #include "dc/rtti.hpp"   // formatRttiMethodReport (--rtti vtable->fn section)
 
@@ -2035,6 +2036,27 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         }
     }
 
+    // .eh_frame/.gcc_except_table -> LSDA call-site tables: C++ throws
+    // route through landing pads recorded here; both sections are ALLOC
+    // so sectionBytes reaches them. Parsed independently of DWARF.
+    dc::EhFrameInfo ehInfo;
+    {
+        std::span<const uint8_t> ehSec, etSec;
+        Addr ehAddr = 0, etAddr = 0;
+        for (const auto& s : elf->sections()) {
+            if (s.name == ".eh_frame") {
+                ehAddr = s.addr;
+                if (auto b = elf->sectionBytes(".eh_frame")) ehSec = *b;
+            } else if (s.name == ".gcc_except_table") {
+                etAddr = s.addr;
+                if (auto b = elf->sectionBytes(".gcc_except_table")) etSec = *b;
+            }
+        }
+        ehInfo = dc::parseEhFrameSections(
+            ehSec, ehAddr, etSec, etAddr,
+            static_cast<uint32_t>(viewArch.addrBits / 8));
+    }
+
     const dc::EmitDocument outputDoc = dc::emitProgram(
         built, stringView, structure, typeOverrides.empty() ? nullptr : &typeOverrides,
         structOverrides.empty() ? nullptr : &structOverrides,
@@ -2047,7 +2069,8 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         ctx.inlineMarks.empty() ? nullptr : &ctx.inlineMarks,
         ctx.langInfo.kind == LanguageInfo::Kind::Rust ? &ctx.langInfo.rust
                                                     : nullptr,
-        ctx.haveEmitTypes ? &ctx.emitTypes : nullptr);
+        ctx.haveEmitTypes ? &ctx.emitTypes : nullptr,
+        ehInfo.ok ? &ehInfo : nullptr);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(
