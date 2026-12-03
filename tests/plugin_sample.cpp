@@ -1,4 +1,4 @@
-// Sample plugin (dc_test_plugin DLL) for dc_plugin_tests — SDK v1+v2.
+// Sample plugin (dc_test_plugin DLL) for dc_plugin_tests — SDK v1+v4.
 // Exercises every live capability: host queries at init, an IR observer
 // pass that counts statements, a hook subscriber on all four events,
 // set_stat reporting, host->alloc/free — plus, when the host negotiates
@@ -6,8 +6,8 @@
 // v2 structured-edit callbacks (add_comment / rename_function).
 //
 // API negotiation demo: dc_plugin_get_desc reads the env var
-// DC_TEST_PLUGIN_API_VERSION ("1".."3", default = host max) so the
-// SAME dll can be loaded as a v1/v2/v3 plugin — the host then serves
+// DC_TEST_PLUGIN_API_VERSION ("1".."4", default = host max) so the
+// SAME dll can be loaded as a v1/v2/v3/v4 plugin — the host then serves
 // dc_host_api.version = min(desc.api_version, host max) and the plugin
 // only touches newer callbacks when version permits. (Env lookup is a
 // test hook; real plugins would just declare their compiled-in max.)
@@ -15,6 +15,15 @@
 // API v3 demo: when the host negotiates version >= 3 the plugin also
 // registers a toy 4-byte-fixed-width arch backend (arch_id 7) through
 // register_arch_backend_v2 — decode/format/lift all run plugin-side.
+//
+// API v4 demo: when the host negotiates version >= 4 the observer pass
+// queries get_function_signature for every decompiled function, and the
+// mutation pass — after its v2 set_type — queries the signature again
+// (must see the override it just wrote), then applies a 3-entry
+// apply_mutations batch (comment + rename + set_type). The batch is
+// gated on env DC_TEST_PLUGIN_V4_BATCH=1 so the metadb CLI test, which
+// loads this same DLL without the env, sees only the v2 mutations it
+// expects.
 //
 // Toy ISA encoding (one 32-bit little-endian word per insn):
 //   bits [7:0]   opcode    bits [11:8]  rd     bits [15:12] rs1
@@ -55,6 +64,14 @@ uint64_t g_backendId = 0;            // arch_id claimed on success
 uint64_t g_decodeCalls = 0;
 uint64_t g_formatCalls = 0;
 uint64_t g_liftCalls = 0;
+// v4 signature query + batch mutation counters.
+uint64_t g_sigQueries = 0;
+int64_t  g_sigQueryRc = -999;        // last get_function_signature rc
+uint64_t g_sigQueryOk = 0;
+uint64_t g_sigQueryNotFound = 0;
+uint64_t g_batchCalls = 0;
+uint64_t g_batchOkCount = 0;
+uint64_t g_v4PostBatchSigOk = 0;
 char g_lastDetail[128] = {};
 
 void reportStats() {
@@ -77,6 +94,34 @@ void reportStats() {
     g_host->set_stat(g_host->user, "be_decode_calls", g_decodeCalls);
     g_host->set_stat(g_host->user, "be_format_calls", g_formatCalls);
     g_host->set_stat(g_host->user, "be_lift_calls", g_liftCalls);
+    g_host->set_stat(g_host->user, "v4_enabled",
+                     g_apiVersion >= 4 ? 1 : 0);
+    g_host->set_stat(g_host->user, "sig_query_calls", g_sigQueries);
+    g_host->set_stat(g_host->user, "sig_query_rc",
+                     static_cast<uint64_t>(g_sigQueryRc));
+    g_host->set_stat(g_host->user, "sig_query_ok", g_sigQueryOk);
+    g_host->set_stat(g_host->user, "sig_query_notfound",
+                     g_sigQueryNotFound);
+    g_host->set_stat(g_host->user, "batch_calls", g_batchCalls);
+    g_host->set_stat(g_host->user, "batch_ok_count", g_batchOkCount);
+    g_host->set_stat(g_host->user, "v4_post_batch_sig_ok",
+                     g_v4PostBatchSigOk);
+}
+
+// v4 signature query helper: returns the callback rc and leaves the
+// (possibly truncated) signature in `buf`/`len`. Counts every call.
+int32_t querySignature(dc_host_api* host, uint64_t addr, char* buf,
+                       uint32_t buflen, uint32_t* len) {
+    ++g_sigQueries;
+    const int32_t rc = host->get_function_signature(host->user, addr, buf,
+                                                 buflen, len);
+    g_sigQueryRc = rc;
+    if (rc == DC_PLUGIN_OK) {
+        ++g_sigQueryOk;
+    } else if (rc == DC_PLUGIN_ERR_NOT_FOUND) {
+        ++g_sigQueryNotFound;
+    }
+    return rc;
 }
 
 // IR observer pass (v1): accumulate stmt_count across decompiles and
@@ -93,6 +138,15 @@ void countStmts(dc_host_api* host, void* /*user*/,
                   static_cast<unsigned long long>(view->block_count),
                   static_cast<unsigned long long>(view->stmt_count));
     host->log(host->user, 0, msg);
+    // v4: read-only signature query on every decompiled function. For
+    // functions with no recorded override this must return
+    // DC_PLUGIN_ERR_NOT_FOUND (emitter will infer).
+    if (host->version >= 4 && host->get_function_signature) {
+        char sigbuf[128];
+        uint32_t siglen = 0;
+        querySignature(host, view->func_addr, sigbuf, sizeof sigbuf,
+                       &siglen);
+    }
     reportStats();
 }
 
@@ -152,6 +206,63 @@ void annotateComplex(dc_host_api* host, void* /*user*/,
             char msg[128];
             std::snprintf(msg, sizeof msg, "set_type rc=%d", trc);
             host->log(host->user, 2, msg);
+        }
+    }
+    // v4: signature query + batch mutations. The query must now see the
+    // override set_type just recorded; the batch (env-gated) applies a
+    // comment + rename + set_type in one call and the post-batch query
+    // must see the batch's signature.
+    if (host->version >= 4 && host->get_function_signature &&
+        host->apply_mutations) {
+        char sigbuf[192];
+        uint32_t siglen = 0;
+        const int32_t qrc =
+            querySignature(host, view->func_addr, sigbuf,
+                           sizeof sigbuf, &siglen);
+        const bool sawInt32 = qrc == DC_PLUGIN_OK &&
+                              std::strstr(sigbuf, "int32_t") != nullptr;
+        if (std::getenv("DC_TEST_PLUGIN_V4_BATCH")) {
+            char batchName[160];
+            std::snprintf(batchName, sizeof batchName, "%s_%s", nm,
+                          sawInt32 ? "sigok" : "sigbad");
+            dc_plugin_mutation ops[3] = {};
+            ops[0].version = DC_PLUGIN_MUTATION_VERSION;
+            ops[0].kind = DC_PL_MUT_COMMENT;
+            ops[0].addr = view->func_addr;
+            ops[0].aux = DC_COMMENT_EOL;
+            ops[0].text = "v4 batch note";
+            ops[1].version = DC_PLUGIN_MUTATION_VERSION;
+            ops[1].kind = DC_PL_MUT_RENAME;
+            ops[1].addr = view->func_addr;
+            ops[1].text = batchName;
+            ops[2].version = DC_PLUGIN_MUTATION_VERSION;
+            ops[2].kind = DC_PL_MUT_SET_TYPE;
+            ops[2].addr = view->func_addr;
+            ops[2].text = "uint32_t(uint32_t)";
+            int32_t results[3] = {DC_PLUGIN_ERR_GENERIC,
+                                  DC_PLUGIN_ERR_GENERIC,
+                                  DC_PLUGIN_ERR_GENERIC};
+            const int32_t brc = host->apply_mutations(host->user, ops, 3,
+                                                      results);
+            ++g_batchCalls;
+            if (brc == DC_PLUGIN_OK) {
+                for (int32_t r : results) {
+                    if (r == DC_PLUGIN_OK) ++g_batchOkCount;
+                }
+            } else {
+                char msg[96];
+                std::snprintf(msg, sizeof msg, "apply_mutations rc=%d",
+                              brc);
+                host->log(host->user, 2, msg);
+            }
+            // Post-batch query: must see the batch's set_type.
+            char sig2[192];
+            uint32_t len2 = 0;
+            if (querySignature(host, view->func_addr, sig2, sizeof sig2,
+                               &len2) == DC_PLUGIN_OK &&
+                std::strstr(sig2, "uint32_t") != nullptr) {
+                g_v4PostBatchSigOk = 1;
+            }
         }
     }
     reportStats();
@@ -386,7 +497,8 @@ DC_PLUGIN_EXPORT const dc_plugin_desc* dc_plugin_get_desc(void) {
         "dc-test-plugin",
         "1.1",
         DC_PLUGIN_CAP_HOST_QUERY | DC_PLUGIN_CAP_PASSES |
-            DC_PLUGIN_CAP_HOOKS | DC_PLUGIN_CAP_ARCH_BACKEND,
+            DC_PLUGIN_CAP_HOOKS | DC_PLUGIN_CAP_ARCH_BACKEND |
+            DC_PLUGIN_CAP_SIGNATURE_QUERY | DC_PLUGIN_CAP_BATCH_MUTATIONS,
     };
     desc.api_version = declaredApiVersion();
     return &desc;
@@ -497,6 +609,13 @@ DC_PLUGIN_EXPORT void dc_plugin_deinit(void) {
     g_apiVersion = 0;
     g_backendRc = UINT64_MAX;
     g_backendId = 0;
+    g_sigQueries = 0;
+    g_sigQueryRc = -999;
+    g_sigQueryOk = 0;
+    g_sigQueryNotFound = 0;
+    g_batchCalls = 0;
+    g_batchOkCount = 0;
+    g_v4PostBatchSigOk = 0;
 }
 
 }  // extern "C"

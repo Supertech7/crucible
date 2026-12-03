@@ -58,6 +58,21 @@ void setPluginApi(const char* v) {
 #endif
 }
 
+// The sample plugin gates its v4 apply_mutations batch on
+// DC_TEST_PLUGIN_V4_BATCH=1 (the metadb CLI test loads the same DLL
+// without it and must see only the v2 mutations).
+void setPluginV4Batch(bool on) {
+#if defined(_WIN32)
+    _putenv_s("DC_TEST_PLUGIN_V4_BATCH", on ? "1" : "");
+#else
+    if (on) {
+        setenv("DC_TEST_PLUGIN_V4_BATCH", "1", 1);
+    } else {
+        unsetenv("DC_TEST_PLUGIN_V4_BATCH");
+    }
+#endif
+}
+
 // Stat that must exist (plugin already reported it).
 uint64_t stat(ScriptContext& ctx, uint64_t plugin, const char* name) {
     uint64_t v = 0;
@@ -425,6 +440,67 @@ void testArchBackend(const char* elf, const char* dll) {
     }
 }
 
+// v4 path: api_version=4 -> the sample plugin queries
+// get_function_signature on every decompile (NOT_FOUND before any
+// override exists, OK once set_type lands) and — with the batch env
+// gate on — applies a 3-entry apply_mutations batch whose rename must
+// reach the session overrides like a single-shot rename_function.
+void testV4SignatureAndBatch(const char* elf, const char* dll) {
+    setPluginApi("4");
+    setPluginV4Batch(true);
+    auto ctx = ScriptContext::open(elf);
+    CHECK(ctx);
+    if (!ctx) return;
+    CHECK(ctx->attachDb(":memory:"));
+    CHECK(ctx->analyze(0));
+
+    auto loaded = ctx->loadPlugin(dll);
+    CHECK(loaded);
+    if (!loaded) {
+        setPluginV4Batch(false);
+        return;
+    }
+    const uint64_t pid = *loaded;
+    CHECK(stat(*ctx, pid, "api_version") == 4);
+    CHECK(stat(*ctx, pid, "v4_enabled") == 1);
+
+    auto sum = ctx->findFunction("sum_to");
+    auto add = ctx->findFunction("add");
+    CHECK(sum);
+    CHECK(add);
+    if (!sum || !add) {
+        setPluginV4Batch(false);
+        return;
+    }
+
+    // "add" has no signature override: the observer-pass query must
+    // return DC_PLUGIN_ERR_NOT_FOUND (emitter will infer).
+    const uint64_t nfBefore = statOrZero(*ctx, pid, "sig_query_notfound");
+    auto docAdd = ctx->decompile("add");
+    CHECK(docAdd);
+    CHECK(stat(*ctx, pid, "sig_query_notfound") > nfBefore);
+
+    // sum_to: the mutation pass sets a signature override, queries it
+    // back (must see "int32_t"), then the env-gated batch applies
+    // comment + rename + set_type and the post-batch query must see
+    // "uint32_t".
+    const uint64_t okBefore = statOrZero(*ctx, pid, "sig_query_ok");
+    const uint64_t batchBefore = statOrZero(*ctx, pid, "batch_calls");
+    auto doc = ctx->decompile("sum_to");
+    CHECK(doc);
+    CHECK(stat(*ctx, pid, "sig_query_ok") > okBefore);
+    CHECK(stat(*ctx, pid, "batch_calls") > batchBefore);
+    CHECK(stat(*ctx, pid, "batch_ok_count") >= 3);
+    CHECK(stat(*ctx, pid, "v4_post_batch_sig_ok") == 1);
+    // The batch rename produced a "_sigok" suffix — proof the pre-batch
+    // signature query returned the override containing "int32_t".
+    CHECK(hasName(ctx->functions(), "sum_to_sigok"));
+    CHECK(commentHasText(*ctx, sum->addr, "v4 batch note"));
+
+    CHECK(ctx->unloadPlugin(pid));
+    setPluginV4Batch(false);
+}
+
 void testUnloadAllOnDestroy(const char* elf, const char* dll) {
     setPluginApi("1");
     {
@@ -466,6 +542,7 @@ int main(int argc, char** argv) {
     testV2Mutations(argv[1], argv[2]);
     testV1NoMutation(argv[1], argv[2]);
     testArchBackend(argv[1], argv[2]);
+    testV4SignatureAndBatch(argv[1], argv[2]);
     testUnloadAllOnDestroy(argv[1], argv[2]);
     if (failures == 0) {
         std::cout << "dc_plugin_tests: all checks passed\n";

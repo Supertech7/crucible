@@ -1,6 +1,6 @@
 #pragma once
 
-// Versioned C-ABI plugin interface (BUILD_PLAN Phase 7, plugin SDK v1+v2).
+// Versioned C-ABI plugin interface (BUILD_PLAN Phase 7, plugin SDK v1+v4).
 //
 // Design rules:
 //   * Everything crossing the DLL boundary is plain C: fixed-width
@@ -30,7 +30,11 @@
 //     * a v3 plugin (api_version == 3) receives version == 3 and may
 //       additionally register an arch backend through the appended
 //       register_arch_backend_v2 callback — see "Arch backend bridge"
-//       below.
+//       below;
+//     * a v4 plugin (api_version == 4) receives version == 4 and may
+//       additionally query recorded function signatures
+//       (get_function_signature) and apply mutations in batches
+//       (apply_mutations) — see "v4 additions" below.
 //
 // Live capabilities:
 //   * DC_PLUGIN_CAP_HOST_QUERY  — image info + function list queries.
@@ -107,6 +111,23 @@
 //   (0/1 are hardcoded RV32/RV64; 3/5 are claimed by dc_x86/dc_arm).
 //   unregister_arch_backend does not exist yet; see plugin.cpp.
 //
+// v4 additions (API v4) — signature query + batch mutations:
+//   * get_function_signature (DC_PLUGIN_CAP_SIGNATURE_QUERY): read-only
+//     query for the RECORDED signature override the emitter will honor
+//     for a function — the raw set_type typestr for session overrides,
+//     or the db-persisted retype/functions.proto signature rendered in
+//     the same grammar. DC_PLUGIN_ERR_NOT_FOUND means no override is
+//     recorded and the emitter will infer the signature during
+//     emission. This is NOT the inferred signature (that requires the
+//     full emit pipeline; there is still no cheap C repr of it).
+//   * apply_mutations (DC_PLUGIN_CAP_BATCH_MUTATIONS): applies an array
+//     of dc_plugin_mutation records (comment / rename / set_type) in
+//     one call. Per-entry failures are reported in the results array
+//     and do not abort the batch; every applied entry fires the same
+//     ScriptEvents and persists through the same channels as the v2
+//     single-shot callbacks — batch is a transport optimization, not a
+//     semantic change.
+//
 // Thread-safety: like ScriptContext, PluginManager is NOT internally
 // synchronized. All load/unload/pass/hook traffic must be serialized by
 // the caller. Plugin deinit runs during unload BEFORE FreeLibrary; a
@@ -128,8 +149,8 @@ extern "C" {
 
 #define DC_PLUGIN_ABI_VERSION 1u   // struct-layout version (unchanged:
                                    // dc_host_api grew only by appending)
-#define DC_PLUGIN_API_VERSION 3u   // host-callback semantics version
-#define DC_HOST_API_VERSION  3u    // dc_host_api.version value (host max)
+#define DC_PLUGIN_API_VERSION 4u   // host-callback semantics version
+#define DC_HOST_API_VERSION  4u    // dc_host_api.version value (host max)
 #define DC_IR_VIEW_VERSION   1u    // dc_ir_view.version value
 #define DC_IMAGE_INFO_VERSION 1u   // dc_image_info.version value
 
@@ -165,6 +186,8 @@ typedef enum dc_plugin_status : int32_t {
 #define DC_PLUGIN_CAP_PASSES        0x02u
 #define DC_PLUGIN_CAP_HOOKS         0x04u
 #define DC_PLUGIN_CAP_ARCH_BACKEND  0x08u
+#define DC_PLUGIN_CAP_SIGNATURE_QUERY 0x10u   // v4: get_function_signature
+#define DC_PLUGIN_CAP_BATCH_MUTATIONS 0x20u   // v4: apply_mutations
 
 // Returned (as a pointer to static storage) by dc_plugin_get_desc.
 // `name`/`version` must point at string literals or otherwise static
@@ -396,6 +419,35 @@ typedef struct dc_arch_backend_v2 {
     uint64_t reserved[8];    // must be zero; ABI growth room
 } dc_arch_backend_v2;
 
+// ---- v4: signature query + batch mutations -------------------------------
+//
+// dc_plugin_mutation is one entry of the apply_mutations batch. `kind`
+// selects which v2 mutation channel the entry routes to; `addr` is the
+// target (comment/rename hit the function or address directly, set_type
+// resolves name-or-address like ScriptContext::setType — a numeric
+// spelling hits the address path). `aux` carries the comment-kind
+// selector (DC_COMMENT_*) for DC_PL_MUT_COMMENT and must be 0 for the
+// other kinds. `text` is the NUL-terminated payload: comment text /
+// new function name / signature typestr (the set_type grammar:
+// "void" | "TYPE" | "TYPE(p0,...)", "..." = variadic). Strings are
+// valid for the duration of the apply_mutations call only.
+typedef enum dc_plugin_mutation_kind : uint32_t {
+    DC_PL_MUT_COMMENT = 0,   // add_comment(addr, aux, text)
+    DC_PL_MUT_RENAME = 1,    // rename_function(addr, text)
+    DC_PL_MUT_SET_TYPE = 2,  // set_type(addr, text)
+} dc_plugin_mutation_kind;
+
+#define DC_PLUGIN_MUTATION_VERSION 1u
+
+typedef struct dc_plugin_mutation {
+    uint32_t version;        // DC_PLUGIN_MUTATION_VERSION
+    uint32_t kind;           // dc_plugin_mutation_kind
+    uint64_t addr;           // target address
+    uint32_t aux;            // DC_COMMENT_* kind (DC_PL_MUT_COMMENT only)
+    const char* text;        // payload, NUL-terminated, call-scoped
+    uint64_t reserved[4];    // must be zero; ABI growth room
+} dc_plugin_mutation;
+
 // ---- callback signatures ---------------------------------------------------
 
 struct dc_host_api;
@@ -520,6 +572,43 @@ typedef struct dc_host_api {
     // Returns DC_PLUGIN_OK or a dc_plugin_status error.
     int32_t (*register_arch_backend_v2)(void* user,
                                         const dc_arch_backend_v2* backend);
+
+    // ---- v4: signature query + batch mutations (api.version >= 4 only) --
+    //
+    // get_function_signature: read-only query for the RECORDED signature
+    // override the emitter will honor for the function at `addr`
+    // (session set_type typestr, or the db-persisted retype /
+    // functions.proto signature rendered in the set_type grammar). On
+    // success the NUL-terminated string is written into `buf` (truncated
+    // to buflen-1 chars when too small) and `out_len` receives the FULL
+    // length in bytes excluding the NUL — compare against buflen-1 to
+    // detect truncation and re-query with a bigger buffer. `buf` may be
+    // NULL when only the length is wanted (out_len still set). Returns
+    // DC_PLUGIN_ERR_NOT_FOUND when no override is recorded — the
+    // emitter will infer the signature during emission — and
+    // DC_PLUGIN_ERR_BAD_ARGUMENT for bad arguments. NOT_FOUND is not an
+    // error: absence of an override is normal.
+    //
+    // apply_mutations: applies `count` dc_plugin_mutation records in
+    // order. Each entry is validated and applied independently: a
+    // failing entry does NOT abort the batch — its slot in `results`
+    // (when non-NULL, caller-allocated, count entries) receives the
+    // dc_plugin_status code while the rest still apply. Returns
+    // DC_PLUGIN_OK when the call itself was well-formed (count may be
+    // 0), DC_PLUGIN_ERR_BAD_ARGUMENT for a NULL muts array with
+    // count > 0 or a missing context. Entries with a bad
+    // version/kind or NULL text where
+    // required report DC_PLUGIN_ERR_BAD_ARGUMENT in their results slot.
+    // Applied mutations fire the same ScriptEvents and persist through
+    // the same channels (session overrides, db retype/symbols when a
+    // database is attached) as the v2 single-shot callbacks — see the
+    // reentrancy rules above; safe from pass and hook callbacks.
+    int32_t (*get_function_signature)(void* user, uint64_t addr,
+                                      char* buf, uint32_t buflen,
+                                      uint32_t* out_len);
+    int32_t (*apply_mutations)(void* user,
+                               const dc_plugin_mutation* muts,
+                               uint64_t count, int32_t* results);
 } dc_host_api;
 
 // ---- plugin entry points ----------------------------------------------------

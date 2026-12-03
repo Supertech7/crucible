@@ -1,4 +1,4 @@
-// PluginManager implementation (Phase 7 plugin SDK v1+v2) — see
+// PluginManager implementation (Phase 7 plugin SDK v1+v4) — see
 // include/dc/plugin.hpp for the ABI contract, version negotiation, and
 // capability/mutation notes.
 //
@@ -671,6 +671,73 @@ int32_t hostSetType(void* user, uint64_t addr, const char* typestr) {
     return r ? DC_PLUGIN_OK : DC_PLUGIN_ERR_GENERIC;
 }
 
+// ---- v4 signature query + batch mutations -------------------------------
+
+int32_t hostGetFunctionSignature(void* user, uint64_t addr, char* buf,
+                                 uint32_t buflen, uint32_t* out_len) {
+    PluginHost* h = static_cast<PluginHost*>(user);
+    if (!h || !h->ctx || !out_len) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    // Decimal spelling resolves through the address path in
+    // Impl::resolve, which also maps interior addresses to the
+    // containing function — same convention as hostSetType.
+    auto sig = h->ctx->signatureOf(std::to_string(addr));
+    if (!sig) return DC_PLUGIN_ERR_GENERIC;
+    if (!sig->has_value()) {
+        // No recorded override: the emitter will infer the signature.
+        *out_len = 0;
+        if (buf && buflen) buf[0] = '\0';
+        return DC_PLUGIN_ERR_NOT_FOUND;
+    }
+    const std::string& s = **sig;
+    *out_len = static_cast<uint32_t>(s.size());
+    if (buf && buflen) {
+        const size_t n = s.size() < buflen ? s.size()
+                                           : static_cast<size_t>(buflen) - 1;
+        std::memcpy(buf, s.data(), n);
+        buf[n] = '\0';
+    }
+    return DC_PLUGIN_OK;
+}
+
+int32_t hostApplyMutations(void* user, const dc_plugin_mutation* muts,
+                           uint64_t count, int32_t* results) {
+    PluginHost* h = static_cast<PluginHost*>(user);
+    if (!h || !h->ctx) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    if (count != 0 && !muts) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    if (count > 4096) count = 4096;  // sanity cap on a single batch
+    for (uint64_t i = 0; i < count; ++i) {
+        const dc_plugin_mutation& m = muts[i];
+        int32_t rc = DC_PLUGIN_ERR_BAD_ARGUMENT;
+        const bool textOk = m.text != nullptr;
+        switch (m.kind) {
+            case DC_PL_MUT_COMMENT:
+                // aux carries the DC_COMMENT_* kind selector.
+                rc = textOk
+                         ? hostAddComment(user, m.addr, m.aux, m.text)
+                         : DC_PLUGIN_ERR_BAD_ARGUMENT;
+                break;
+            case DC_PL_MUT_RENAME:
+                rc = textOk
+                         ? hostRenameFunction(user, m.addr, m.text)
+                         : DC_PLUGIN_ERR_BAD_ARGUMENT;
+                break;
+            case DC_PL_MUT_SET_TYPE:
+                rc = textOk ? hostSetType(user, m.addr, m.text)
+                            : DC_PLUGIN_ERR_BAD_ARGUMENT;
+                break;
+            default:
+                rc = DC_PLUGIN_ERR_BAD_ARGUMENT;
+                break;
+        }
+        // A stale/foreign struct version is rejected up front: the
+        // fields we read may not mean what the plugin intended.
+        if (m.version != DC_PLUGIN_MUTATION_VERSION)
+            rc = DC_PLUGIN_ERR_BAD_ARGUMENT;
+        if (results) results[i] = rc;
+    }
+    return DC_PLUGIN_OK;
+}
+
 // `servedVersion` is the negotiated API version
 // (min(desc.api_version, DC_HOST_API_VERSION)): v1 plugins get 1 and a
 // table whose v2 tail they never touch; v2 plugins get 2.
@@ -694,6 +761,8 @@ void fillHostApi(dc_host_api& api, PluginHost& host,
     api.rename_function = hostRenameFunction;
     api.set_type = hostSetType;
     api.register_arch_backend_v2 = hostRegisterArchBackendV2;
+    api.get_function_signature = hostGetFunctionSignature;
+    api.apply_mutations = hostApplyMutations;
 }
 
 #if defined(_WIN32)

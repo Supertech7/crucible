@@ -105,6 +105,35 @@ bool parseSig(const std::string& spec, SigOverride& out, std::string& error) {
     return true;
 }
 
+// Canonical typestr rendering of a db-persisted SigOverride (the
+// functions.proto extras channel) — the inverse of parseSig's grammar:
+// "void" | "TYPE" | "TYPE(p0,p1,...)" with "..." = variadic. Used by
+// signatureOf() so plugin signature queries see the same spelling the
+// setType() grammar accepts.
+std::string renderSigOverride(const SigOverride& o) {
+    std::string s;
+    if (o.returnsValue) {
+        // A return-value override without an explicit type renders as
+        // "auto" — parseSig accepts any head token as the return type.
+        s = (o.hasRetType && !o.retType.empty()) ? o.retType : "auto";
+    } else {
+        s = "void";
+    }
+    if (o.hasParams) {
+        s += '(';
+        for (size_t i = 0; i < o.params.size(); ++i) {
+            if (i != 0) s += ", ";
+            s += o.params[i];
+        }
+        if (o.variadic) {
+            if (!o.params.empty()) s += ", ";
+            s += "...";
+        }
+        s += ')';
+    }
+    return s;
+}
+
 std::string hexBytes(std::span<const uint8_t> bytes, size_t maxChars = 48) {
     static const char* kHex = "0123456789abcdef";
     std::string out;
@@ -135,6 +164,10 @@ struct ScriptContext::Impl {
     // Session-level analyst state that survives without a database.
     std::unordered_map<Addr, std::string> renames;   // addr -> name
     TypeOverrides typeOverrides;                      // addr -> SigOverride
+    // Raw setType() typestrs keyed like typeOverrides — signatureOf()
+    // returns these verbatim (the SigOverride alone cannot reproduce
+    // the analyst's original spelling).
+    std::unordered_map<Addr, std::string> typeOverrideText;
 
     // Stripped-image discovery cache (lazy; view.discoveredSymbols() is
     // always empty on ImageProgramView).
@@ -745,8 +778,60 @@ Result<void> ScriptContext::setType(const std::string& func,
         addr = *r;  // db-side resolution is authoritative
     }
     impl_->typeOverrides[addr] = std::move(ov);
+    impl_->typeOverrideText[addr] = sig;
     fire(ScriptEvent::TypeChanged, addr, sig);
     return Result<void>::success();
+}
+
+Result<std::optional<std::string>> ScriptContext::signatureOf(
+    const std::string& func) {
+    auto sym = impl_->resolve(func);
+    if (!sym) {
+        return Result<std::optional<std::string>>::failure(sym.error);
+    }
+    const Addr addr = sym.value.value;
+    // 1. Session override: the exact typestr setType() recorded.
+    if (const auto it = impl_->typeOverrideText.find(addr);
+        it != impl_->typeOverrideText.end()) {
+        return Result<std::optional<std::string>>::success(it->second);
+    }
+    if (impl_->db) {
+        // 2. retype() channel: meta "fn_type_0x<hex>" -> types.id -> the
+        // raw signature blob (db.cpp stores the spec bytes verbatim).
+        char key[40];
+        std::snprintf(key, sizeof key, "fn_type_0x%llx",
+                      static_cast<unsigned long long>(addr));
+        if (auto tid = impl_->db->getMeta(key)) {
+            // tid: Result<optional<string>> — *tid engages the optional,
+            // **tid reaches the string.
+            if (tid && *tid && !(*tid)->empty()) {
+                try {
+                    const uint64_t id = std::stoull(**tid);
+                    if (auto blob = impl_->db->getType(id)) {
+                        // blob: Result<optional<vector<uint8_t>>>
+                        if (blob && *blob && !(*blob)->empty()) {
+                            return Result<std::optional<std::string>>::success(
+                                std::string((*blob)->begin(),
+                                            (*blob)->end()));
+                        }
+                    }
+                } catch (...) {
+                    // Malformed meta value: fall through to extras.
+                }
+            }
+        }
+        // 3. functions.proto extras channel (meta-import / DWARF seeding):
+        // render the persisted SigOverride back into setType grammar.
+        if (auto ex = impl_->db->functionExtras(addr)) {
+            // ex: Result<optional<FunctionExtras>>
+            if (ex && *ex && (*ex)->sig) {
+                return Result<std::optional<std::string>>::success(
+                    renderSigOverride(*((*ex)->sig)));
+            }
+        }
+    }
+    // No recorded override: the emitter infers the signature.
+    return Result<std::optional<std::string>>::success(std::nullopt);
 }
 
 Result<void> ScriptContext::comment(Addr addr, const std::string& text) {

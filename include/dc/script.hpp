@@ -200,6 +200,18 @@ public:
     //   void | TYPE | TYPE(p0,p1,...) | void(...)   ('...' = variadic)
     // Fires TypeChanged.
     Result<void> setType(const std::string& func, const std::string& sig);
+    // signatureOf(func): read-only query for the RECORDED signature
+    // override the emitter will honor — the raw setType() typestr for
+    // session overrides, else the db-persisted retype blob or the
+    // functions.proto extras signature rendered back into the setType
+    // grammar ("void" | "TYPE" | "TYPE(p0,...)", "..." = variadic).
+    // Returns a disengaged optional when no override exists (the
+    // emitter infers the signature during emission). This is the
+    // override channel only — NOT the inferred signature, which
+    // requires the full emit pipeline. Safe to call from plugin
+    // callbacks (plugin.hpp API v4 get_function_signature).
+    Result<std::optional<std::string>> signatureOf(
+        const std::string& func);
     Result<void> comment(Addr addr, const std::string& text);
     // Kind-aware form: `kind` is a dc::kComment* slot selector
     // (kCommentEol default in the two-arg overload). Exposed to plugins
@@ -249,7 +261,9 @@ public:
     // callbacks (log, image/function queries, IR-pass and hook
     // registration, host-CRT alloc, and — for api_version >= 2 —
     // structured mutations: add_comment/rename_function/set_type, the
-    // same db ops exposed below). Plugin IR passes run at the end of
+    // same db ops exposed below; api_version >= 4 adds the read-only
+    // signatureOf() query behind get_function_signature and the
+    // apply_mutations batch channel). Plugin IR passes run at the end of
     // decompile()'s pass chain and may call those mutators reentrantly;
     // hook subscribers fire on the same ScriptEvent channel as
     // registerHook. Returns the plugin id.
