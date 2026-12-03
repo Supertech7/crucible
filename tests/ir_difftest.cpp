@@ -5,15 +5,20 @@
 //      lift — no decompiler passes run, so what is checked is exactly what
 //      the lifter emits),
 //   2. checks the IR stays inside a supported fragment (Assign stmts with
-//      integer Imm/Reg/Bin/Un/Select/Load expressions; non-atomic,
-//      unmasked integer Store stmts of width 1/2/4; Jump/CondJump/Return/
-//      Fall terminators — no calls, syscalls, FP, atomics, CSR, or
-//      indirect jumps),
+//      integer Imm/Reg/Bin/Un/Select/Load expressions plus the RV32F/D
+//      subset — FP binops/unops/fma, FImm, fpSize-marked Load/Store;
+//      non-atomic, unmasked Store stmts of width 1/2/4 (int) or fpSize
+//      4/8 (FP); Jump/CondJump/Return/Fall terminators — no calls,
+//      syscalls, atomics, CSR, masked stores, or indirect jumps),
 //   3. interprets that IR directly on random/edge inputs with a tiny CFG
-//      walker. Expressions are evaluated by dc::detail::evalConst (the
-//      same canonical 32-bit constant evaluator the IR folds use); Load
-//      leaves are resolved through a flat byte memory model first, and
-//      Store stmts write through the same model,
+//      walker. Integer expressions are evaluated by dc::detail::evalConst
+//      (the same canonical 32-bit constant evaluator the IR folds use);
+//      Load leaves are resolved through a flat byte memory model first,
+//      and Store stmts write through the same model. FP expressions are
+//      evaluated by a parallel typed evaluator whose arithmetic goes
+//      through the same dc::fp::* helpers stepInsn uses, with values
+//      kept in Sim::fregs' NaN-boxed stored form so the post-run FP
+//      register file diffs bit-for-bit against the machine side,
 //   4. compares the result against the machine code on identical inputs —
 //      full x0..x31 register file, not just a0. For memory-touching
 //      functions the machine side runs through the same public
@@ -61,6 +66,7 @@
 #include "dc/program_view.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -127,7 +133,8 @@ bool binOpSupported(BinOp op) {
         case BinOp::LtU: case BinOp::LeU: case BinOp::GtU: case BinOp::GeU:
             return true;
         default:
-            return false;  // FP ops, Clmul*
+            // RV32F/D FP binops (arith, min/max, sign-inject, compares).
+            return dc::isFpBinOp(op);
     }
 }
 
@@ -136,19 +143,34 @@ bool unOpSupported(UnOp op) {
         case UnOp::Neg: case UnOp::LogNot: case UnOp::BitNot:
         case UnOp::Clz: case UnOp::Ctz: case UnOp::CPop: case UnOp::Rev8:
             return true;
+        // RV32F/D FP unops (FCvtSH/HS/SB/BS/TO are AArch64 half/bf16
+        // conversions — never emitted by the RV32 lifter, stay rejected).
+        case UnOp::FSqrtS: case UnOp::FSqrtD:
+        case UnOp::FClassS: case UnOp::FClassD:
+        case UnOp::FMvXW: case UnOp::FMvWX:
+        case UnOp::FCvtWS: case UnOp::FCvtWUS:
+        case UnOp::FCvtWD: case UnOp::FCvtWUD:
+        case UnOp::FCvtSW: case UnOp::FCvtSWU:
+        case UnOp::FCvtDW: case UnOp::FCvtDWU:
+        case UnOp::FCvtSD: case UnOp::FCvtDS:
+            return true;
         default:
-            return false;  // FP unops, FMv*, FCvt*, Csr*
+            return false;  // NEON half/bf16 cvt unops, Csr*
     }
 }
 
 bool exprSupported(const ExprPtr& e);
 
-// Integer loads only: width 1/2/4, no FP typing. The address operand is
-// checked recursively (it is itself a supported expr).
+// Integer loads: width 1/2/4, no FP typing. FP loads (flw/fld): fpSize
+// 4/8 with width == fpSize. The address operand is checked recursively
+// (it is itself a supported expr — and may contain FP->int producers
+// like fmv.x.w).
 bool loadExprSupported(const Expr& e) {
-    return e.fpSize == 0 &&
-           (e.width == 1 || e.width == 2 || e.width == 4) &&
-           exprSupported(e.lhs);
+    const bool intForm = e.fpSize == 0 &&
+        (e.width == 1 || e.width == 2 || e.width == 4);
+    const bool fpForm = (e.fpSize == 4 || e.fpSize == 8) &&
+                        e.width == e.fpSize;
+    return (intForm || fpForm) && exprSupported(e.lhs);
 }
 
 bool exprSupported(const ExprPtr& e) {
@@ -167,8 +189,15 @@ bool exprSupported(const ExprPtr& e) {
                    exprSupported(e->selElse);
         case Expr::Kind::Load:
             return loadExprSupported(*e);
+        case Expr::Kind::FImm:
+            // IEEE bit pattern; only single/double widths occur on RV32.
+            return e->width == 4 || e->width == 8;
+        case Expr::Kind::Fma:
+            return (e->width == 4 || e->width == 8) && e->fmaOp <= 3 &&
+                   exprSupported(e->lhs) && exprSupported(e->rhs) &&
+                   exprSupported(e->selElse);
         default:
-            return false;  // Ssa/Opaque/FImm/Fma/v2 kinds
+            return false;  // Ssa/Opaque/v2 kinds
     }
 }
 
@@ -179,6 +208,34 @@ bool exprHasLoad(const ExprPtr& e, int depth = 0) {
     if (e->kind == Expr::Kind::Load) return true;
     return exprHasLoad(e->lhs, depth + 1) || exprHasLoad(e->rhs, depth + 1) ||
            exprHasLoad(e->selElse, depth + 1);
+}
+
+// True when the expr tree contains any FP construct (fp reg read, FImm,
+// Fma, FP binop/unop, or fpSize-marked Load). Used to route evaluation
+// through the typed FP-aware path; pure-int subtrees keep the evalConst
+// fast path.
+bool exprHasFp(const ExprPtr& e, int depth = 0) {
+    if (!e || depth > 64) return false;
+    switch (e->kind) {
+        case Expr::Kind::FImm:
+        case Expr::Kind::Fma:
+            return true;
+        case Expr::Kind::Reg:
+            return dc::rv::isFpReg(e->reg);
+        case Expr::Kind::Load:
+            if (e->fpSize != 0) return true;
+            break;
+        case Expr::Kind::Bin:
+            if (dc::isFpBinOp(e->binOp)) return true;
+            break;
+        case Expr::Kind::Un:
+            if (dc::isFpUnOp(e->unOp)) return true;
+            break;
+        default:
+            break;
+    }
+    return exprHasFp(e->lhs, depth + 1) || exprHasFp(e->rhs, depth + 1) ||
+           exprHasFp(e->selElse, depth + 1);
 }
 
 // Why a function is outside the fragment (for reporting).
@@ -213,8 +270,9 @@ const char* scanSupported(const Function& fn, bool& usesMemory) {
     for (const auto& b : fn.blocks) {
         for (const auto& s : b.stmts) {
             if (s.kind == StmtKind::Store) {
-                // Integer non-atomic stores only: width 1/2/4, no FP
-                // payload, no per-lane mask, no lr/sc/amo RMW.
+                // Non-atomic, unmasked stores only. Integer form: width
+                // 1/2/4, fpSize == 0. FP form (fsw/fsd): fpSize 4/8 with
+                // width == fpSize; the value is an FP-typed expr.
                 if (s.atomic) {
                     why = "stmt Store(atomic)";
                     return why.c_str();
@@ -223,9 +281,11 @@ const char* scanSupported(const Function& fn, bool& usesMemory) {
                     why = "stmt Store(masked)";
                     return why.c_str();
                 }
-                if (s.fpSize != 0 ||
-                    (s.width != 1 && s.width != 2 && s.width != 4) ||
-                    !s.addr || !s.value) {
+                const bool intForm = s.fpSize == 0 &&
+                    (s.width == 1 || s.width == 2 || s.width == 4);
+                const bool fpForm = (s.fpSize == 4 || s.fpSize == 8) &&
+                                    s.width == s.fpSize;
+                if ((!intForm && !fpForm) || !s.addr || !s.value) {
                     why = "stmt Store with unsupported form";
                     return why.c_str();
                 }
@@ -508,10 +568,360 @@ EvalR evalMem(const ExprPtr& e, const Env& env, dc::MemAccess* mem,
     return EvalR::Ok;
 }
 
+// ---------------------------------------------------------------------------
+// FP evaluation (RV32F/D fragment).
+//
+// FP values are raw IEEE bit patterns kept in "stored" form — exactly what
+// Sim::fregs holds: single-precision results are NaN-boxed (upper 32 bits
+// all 1s, FLEN=64 boxing), doubles use all 64 bits. Every consumer decodes
+// through dc::fp::bitsToDouble, which masks by precision, matching
+// stepInsn passing the full fregs[] entry to the same helpers — so NaN
+// canonicalization and rounding agree by construction. The post-run FP
+// register file therefore diffs bit-for-bit against the machine side.
+// ---------------------------------------------------------------------------
+
+struct FpSlot {
+    uint64_t bits = 0;    // stored representation (NaN-boxed for width 4)
+    uint32_t width = 0;   // producing precision (4/8); 0 = raw passthrough
+};
+using FpEnv = std::unordered_map<uint32_t, FpSlot>;
+
+// FLEN=64 NaN boxing: 32-bit values get all-ones upper halves.
+uint64_t boxFp(uint64_t bits, uint32_t w) {
+    return w == 4 ? (bits | 0xFFFFFFFF00000000ull) : bits;
+}
+
+// A value produced by the typed evaluator: either a 32-bit integer
+// (isFp == false, bits zero-extended) or an FP value in stored form
+// (isFp == true, width = producing precision or 0 for a passthrough reg).
+struct WideVal {
+    bool isFp = false;
+    uint32_t width = 0;
+    uint64_t bits = 0;
+};
+
+// FP binop result. Compares (FEq/FLt/FLe S/D) produce int 0/1; arith,
+// min/max and sign-inject ops produce a boxed FP value. Mirrors
+// stepInsn's OP-FP cases and evalFpBin: NaN results canonicalize via
+// dc::fp helpers.
+bool fpBinWide(BinOp op, uint64_t a, uint64_t b, WideVal& out) {
+    const uint32_t w = dc::fpBinWidth(op);
+    if (w != 4 && w != 8) return false;
+    const double x = dc::fp::bitsToDouble(static_cast<int64_t>(a), w);
+    const double y = dc::fp::bitsToDouble(static_cast<int64_t>(b), w);
+    if (dc::isFpCompare(op)) {
+        const bool nan = std::isnan(x) || std::isnan(y);
+        uint32_t r = 0;
+        if (!nan) {
+            if (op == BinOp::FEqS || op == BinOp::FEqD) r = x == y ? 1u : 0u;
+            else if (op == BinOp::FLtS || op == BinOp::FLtD)
+                r = x < y ? 1u : 0u;
+            else
+                r = x <= y ? 1u : 0u;
+        }
+        out = WideVal{};
+        out.bits = r;
+        return true;
+    }
+    double r = 0.0;
+    switch (op) {
+        case BinOp::FAddS: case BinOp::FAddD:
+        case BinOp::FSubS: case BinOp::FSubD:
+        case BinOp::FMulS: case BinOp::FMulD:
+        case BinOp::FDivS: case BinOp::FDivD:
+            if (w == 4) {
+                const float fx = static_cast<float>(x);
+                const float fy = static_cast<float>(y);
+                const float fr = (op == BinOp::FAddS) ? fx + fy
+                    : (op == BinOp::FSubS) ? fx - fy
+                    : (op == BinOp::FMulS) ? fx * fy : fx / fy;
+                r = fr;
+            } else {
+                r = (op == BinOp::FAddD) ? x + y
+                    : (op == BinOp::FSubD) ? x - y
+                    : (op == BinOp::FMulD) ? x * y : x / y;
+            }
+            break;
+        case BinOp::FMinS: case BinOp::FMinD:
+        case BinOp::FMaxS: case BinOp::FMaxD: {
+            const bool isMax = (op == BinOp::FMaxS || op == BinOp::FMaxD);
+            out.isFp = true;
+            out.width = w;
+            out.bits = boxFp(static_cast<uint64_t>(dc::fp::minMaxBits(
+                                 x, y, isMax, w)), w);
+            return true;
+        }
+        case BinOp::FSGnjS: case BinOp::FSGnjD:
+        case BinOp::FSGnjnS: case BinOp::FSGnjnD:
+        case BinOp::FSGnjxS: case BinOp::FSGnjxD: {
+            // Sign injection on raw bits — mirror stepInsn case 5.
+            const uint64_t mask = w == 4 ? 0xffffffffull : ~0ull;
+            const uint64_t signMask = w == 4 ? 0x80000000ull
+                                             : 0x8000000000000000ull;
+            const uint64_t ab = a & mask, bb = b & mask;
+            const bool bSign = (bb & signMask) != 0;
+            uint64_t o = ab & ~signMask;
+            const bool inv = (op == BinOp::FSGnjnS || op == BinOp::FSGnjnD);
+            const bool xord = (op == BinOp::FSGnjxS || op == BinOp::FSGnjxD);
+            if ((!inv && !xord && bSign) || (inv && !bSign) ||
+                (xord && (((ab & signMask) != 0) != bSign)))
+                o |= signMask;
+            out.isFp = true;
+            out.width = w;
+            out.bits = boxFp(o, w);
+            return true;
+        }
+        default:
+            return false;
+    }
+    const uint64_t raw = std::isnan(r)
+        ? static_cast<uint64_t>(dc::fp::canonicalNan(w))
+        : static_cast<uint64_t>(dc::fp::doubleToBits(r, w));
+    out.isFp = true;
+    out.width = w;
+    out.bits = boxFp(raw, w);
+    return true;
+}
+
+// FP unop result. Operand/result typing follows stepInsn's OP-FP cases:
+// sqrt/class/fmv.x.w/fcvt.* consume FP values; fmv.w.x/fcvt.s.w*/d.w*
+// consume integers; fcvt.w*/wu* produce integers. Returns false on a
+// type mismatch (an IR bug surfaces as a skip, not a wrong value).
+bool fpUnWide(UnOp op, const WideVal& v, WideVal& out) {
+    switch (op) {
+        case UnOp::FSqrtS: case UnOp::FSqrtD: {
+            if (!v.isFp) return false;
+            const uint32_t w = op == UnOp::FSqrtS ? 4 : 8;
+            out.isFp = true;
+            out.width = w;
+            out.bits = boxFp(static_cast<uint64_t>(dc::fp::sqrtBits(
+                                 static_cast<int64_t>(v.bits), w)), w);
+            return true;
+        }
+        case UnOp::FClassS: case UnOp::FClassD: {
+            if (!v.isFp) return false;
+            const uint32_t w = op == UnOp::FClassS ? 4 : 8;
+            out = WideVal{};
+            out.bits = static_cast<uint64_t>(dc::fp::classBits(
+                static_cast<int64_t>(v.bits), w));
+            return true;
+        }
+        case UnOp::FMvXW:
+            if (!v.isFp) return false;
+            out = WideVal{};
+            out.bits = v.bits & 0xffffffffull;
+            return true;
+        case UnOp::FMvWX:
+            if (v.isFp) return false;
+            out.isFp = true;
+            out.width = 4;
+            out.bits = boxFp(v.bits, 4);
+            return true;
+        case UnOp::FCvtWS: case UnOp::FCvtWUS:
+        case UnOp::FCvtWD: case UnOp::FCvtWUD: {
+            if (!v.isFp) return false;
+            const uint32_t w =
+                (op == UnOp::FCvtWS || op == UnOp::FCvtWUS) ? 4 : 8;
+            const bool uns =
+                (op == UnOp::FCvtWUS || op == UnOp::FCvtWUD);
+            out = WideVal{};
+            out.bits = static_cast<uint32_t>(dc::fp::cvtToInt(
+                dc::fp::bitsToDouble(static_cast<int64_t>(v.bits), w),
+                uns));
+            return true;
+        }
+        case UnOp::FCvtSW: case UnOp::FCvtSWU:
+        case UnOp::FCvtDW: case UnOp::FCvtDWU: {
+            if (v.isFp) return false;
+            const uint32_t w =
+                (op == UnOp::FCvtSW || op == UnOp::FCvtSWU) ? 4 : 8;
+            const bool uns =
+                (op == UnOp::FCvtSWU || op == UnOp::FCvtDWU);
+            const double d = uns
+                ? static_cast<double>(static_cast<uint32_t>(v.bits))
+                : static_cast<double>(static_cast<int32_t>(v.bits));
+            out.isFp = true;
+            out.width = w;
+            out.bits = boxFp(static_cast<uint64_t>(
+                                 dc::fp::doubleToBits(d, w)), w);
+            return true;
+        }
+        case UnOp::FCvtSD: case UnOp::FCvtDS: {
+            if (!v.isFp) return false;
+            const uint32_t srcW = op == UnOp::FCvtSD ? 8 : 4;
+            const uint32_t dstW = op == UnOp::FCvtSD ? 4 : 8;
+            const double d = dc::fp::bitsToDouble(
+                static_cast<int64_t>(v.bits), srcW);
+            const uint64_t raw = std::isnan(d)
+                ? static_cast<uint64_t>(dc::fp::canonicalNan(dstW))
+                : static_cast<uint64_t>(dc::fp::doubleToBits(d, dstW));
+            out.isFp = true;
+            out.width = dstW;
+            out.bits = boxFp(raw, dstW);
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+// Typed expression evaluation. Pure-int subtrees (no FP anywhere) defer
+// to evalMem so integer semantics — including div-by-zero refusal and
+// load sign extension — stay identical by construction. FP-containing
+// exprs recurse; integer Bin/Un nodes inside them are rebuilt on Imm
+// leaves and re-evaluated through evalConst, preserving the same op
+// table. Select keeps evalConst's lazy-arm rule.
+EvalR evalWide(const ExprPtr& e, const Env& env, FpEnv& fenv,
+               dc::MemAccess* mem, WideVal& out, const ArchInfo& arch) {
+    if (!e) return EvalR::Uneval;
+    if (!exprHasFp(e)) {
+        uint32_t v = 0;
+        const EvalR r = evalMem(e, env, mem, v, arch);
+        if (r != EvalR::Ok) return r;
+        out = WideVal{};
+        out.bits = v;
+        return EvalR::Ok;
+    }
+    switch (e->kind) {
+        case Expr::Kind::Reg: {
+            // Only FP regs can appear here — a bare int Reg has no FP.
+            if (!dc::rv::isFpReg(e->reg)) return EvalR::Uneval;
+            const auto it = fenv.find(e->reg);
+            out.isFp = true;
+            if (it != fenv.end()) {
+                out.width = it->second.width;
+                out.bits = it->second.bits;
+            }
+            return EvalR::Ok;
+        }
+        case Expr::Kind::FImm: {
+            if (e->width != 4 && e->width != 8) return EvalR::Uneval;
+            out.isFp = true;
+            out.width = e->width;
+            out.bits = boxFp(static_cast<uint64_t>(e->imm), e->width);
+            return EvalR::Ok;
+        }
+        case Expr::Kind::Load: {
+            WideVal a;
+            const EvalR ra = evalWide(e->lhs, env, fenv, mem, a, arch);
+            if (ra != EvalR::Ok) return ra;
+            if (a.isFp) return EvalR::Uneval;  // address must be integer
+            const uint32_t addr = static_cast<uint32_t>(a.bits);
+            if (e->fpSize == 0) {
+                // Integer load inside an FP-typed expr: same rules as
+                // resolveLoads (width 1/2/4, signExt below 4 bytes).
+                if (!mem ||
+                    (e->width != 1 && e->width != 2 && e->width != 4))
+                    return EvalR::Uneval;
+                uint32_t v = 0;
+                if (!mem->read(addr, e->width, v)) return EvalR::Fault;
+                if (e->signExt && e->width < 4 &&
+                    (v & (1u << (e->width * 8 - 1))))
+                    v |= ~0u << (e->width * 8);
+                out = WideVal{};
+                out.bits = v;
+                return EvalR::Ok;
+            }
+            // FP load: flw (fpSize 4) / fld (fpSize 8), width == fpSize.
+            if (!mem || e->width != e->fpSize ||
+                (e->fpSize != 4 && e->fpSize != 8))
+                return EvalR::Uneval;
+            if (e->fpSize == 4) {
+                uint32_t v = 0;
+                if (!mem->read(addr, 4, v)) return EvalR::Fault;
+                out.isFp = true;
+                out.width = 4;
+                out.bits = boxFp(v, 4);
+                return EvalR::Ok;
+            }
+            // fld: two 32-bit reads, mirroring stepInsn's read64.
+            if (addr > 0xFFFFFFF8u) return EvalR::Fault;
+            uint32_t lo = 0, hi = 0;
+            if (!mem->read(addr, 4, lo) || !mem->read(addr + 4, 4, hi))
+                return EvalR::Fault;
+            out.isFp = true;
+            out.width = 8;
+            out.bits = static_cast<uint64_t>(lo) |
+                       (static_cast<uint64_t>(hi) << 32);
+            return EvalR::Ok;
+        }
+        case Expr::Kind::Bin: {
+            WideVal a, b;
+            EvalR r = evalWide(e->lhs, env, fenv, mem, a, arch);
+            if (r != EvalR::Ok) return r;
+            r = evalWide(e->rhs, env, fenv, mem, b, arch);
+            if (r != EvalR::Ok) return r;
+            if (dc::isFpBinOp(e->binOp)) {
+                if (!a.isFp || !b.isFp) return EvalR::Uneval;
+                if (!fpBinWide(e->binOp, a.bits, b.bits, out))
+                    return EvalR::Uneval;
+                return EvalR::Ok;
+            }
+            if (a.isFp || b.isFp) return EvalR::Uneval;
+            ExprPtr re = Expr::makeBin(e->binOp,
+                Expr::makeImm(static_cast<int64_t>(a.bits)),
+                Expr::makeImm(static_cast<int64_t>(b.bits)));
+            uint32_t v = 0;
+            if (!dc::detail::evalConst(re, env, v, arch))
+                return EvalR::Uneval;
+            out = WideVal{};
+            out.bits = v;
+            return EvalR::Ok;
+        }
+        case Expr::Kind::Un: {
+            WideVal a;
+            const EvalR r = evalWide(e->lhs, env, fenv, mem, a, arch);
+            if (r != EvalR::Ok) return r;
+            if (dc::isFpUnOp(e->unOp)) {
+                if (!fpUnWide(e->unOp, a, out)) return EvalR::Uneval;
+                return EvalR::Ok;
+            }
+            if (a.isFp) return EvalR::Uneval;
+            ExprPtr re = Expr::makeUn(e->unOp,
+                Expr::makeImm(static_cast<int64_t>(a.bits)));
+            uint32_t v = 0;
+            if (!dc::detail::evalConst(re, env, v, arch))
+                return EvalR::Uneval;
+            out = WideVal{};
+            out.bits = v;
+            return EvalR::Ok;
+        }
+        case Expr::Kind::Select: {
+            WideVal c;
+            const EvalR r = evalWide(e->lhs, env, fenv, mem, c, arch);
+            if (r != EvalR::Ok) return r;
+            if (c.isFp) return EvalR::Uneval;
+            // Only the taken arm is evaluated — same short-circuit rule.
+            return evalWide(c.bits != 0 ? e->rhs : e->selElse,
+                            env, fenv, mem, out, arch);
+        }
+        case Expr::Kind::Fma: {
+            if (e->width != 4 && e->width != 8) return EvalR::Uneval;
+            WideVal a, b, c;
+            EvalR r = evalWide(e->lhs, env, fenv, mem, a, arch);
+            if (r != EvalR::Ok) return r;
+            r = evalWide(e->rhs, env, fenv, mem, b, arch);
+            if (r != EvalR::Ok) return r;
+            r = evalWide(e->selElse, env, fenv, mem, c, arch);
+            if (r != EvalR::Ok) return r;
+            if (!a.isFp || !b.isFp || !c.isFp) return EvalR::Uneval;
+            const uint64_t raw = static_cast<uint64_t>(dc::fp::fmaBits(
+                e->fmaOp, e->width, static_cast<int64_t>(a.bits),
+                static_cast<int64_t>(b.bits), static_cast<int64_t>(c.bits)));
+            out.isFp = true;
+            out.width = e->width;
+            out.bits = boxFp(raw, e->width);
+            return EvalR::Ok;
+        }
+        default:
+            return EvalR::Uneval;
+    }
+}
+
 IrResult runIr(const Function& fn,
                const std::unordered_map<Addr, int>& blockAt,
-               Env& env, uint64_t budget, const ArchInfo& arch,
-               dc::MemAccess* mem) {
+               Env& env, FpEnv& fenv, uint64_t budget,
+               const ArchInfo& arch, dc::MemAccess* mem) {
     IrResult r;
     int cur = fn.entry;
     uint64_t steps = 0;
@@ -530,32 +940,83 @@ IrResult runIr(const Function& fn,
                 return r;
             }
             if (s.kind == StmtKind::Store) {
-                // Fragment scan guarantees: non-atomic, unmasked,
-                // fpSize == 0, width in {1,2,4}, addr/value supported.
-                uint32_t a = 0, v = 0;
-                const EvalR ra = evalMem(s.addr, env, mem, a, arch);
+                // Fragment scan guarantees: non-atomic, unmasked; int form
+                // fpSize == 0 width in {1,2,4}, FP form fpSize 4/8 with
+                // width == fpSize; addr/value supported.
+                WideVal a;
+                const EvalR ra = evalWide(s.addr, env, fenv, mem, a, arch);
                 if (ra == EvalR::Fault) return faultAt(s.insnAddr);
-                if (ra == EvalR::Uneval) {
+                if (ra == EvalR::Uneval || a.isFp) {
                     r.outcome = IrOutcome::Unevaluable;
                     return r;
                 }
-                const EvalR rv = evalMem(s.value, env, mem, v, arch);
+                const uint32_t addr = static_cast<uint32_t>(a.bits);
+                WideVal v;
+                const EvalR rv = evalWide(s.value, env, fenv, mem, v, arch);
                 if (rv == EvalR::Fault) return faultAt(s.insnAddr);
                 if (rv == EvalR::Uneval) {
                     r.outcome = IrOutcome::Unevaluable;
                     return r;
                 }
-                if (!mem->write(a, s.width, v)) return faultAt(s.insnAddr);
+                if (s.fpSize == 0) {
+                    if (v.isFp) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    if (!mem->write(addr, s.width,
+                                    static_cast<uint32_t>(v.bits)))
+                        return faultAt(s.insnAddr);
+                } else if (s.fpSize == 4) {
+                    // fsw: low 32 bits of the stored FP pattern.
+                    if (!v.isFp) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    if (!mem->write(addr, 4,
+                                    static_cast<uint32_t>(v.bits)))
+                        return faultAt(s.insnAddr);
+                } else {
+                    // fsd: full 64 bits, mirroring stepInsn's write64 —
+                    // probe both halves readable before committing either.
+                    if (!v.isFp) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    if (addr > 0xFFFFFFF8u)
+                        return faultAt(s.insnAddr);
+                    uint32_t probe = 0;
+                    if (!mem->read(addr, 4, probe) ||
+                        !mem->read(addr + 4, 4, probe))
+                        return faultAt(s.insnAddr);
+                    if (!mem->write(addr, 4,
+                                    static_cast<uint32_t>(v.bits)) ||
+                        !mem->write(addr + 4, 4,
+                                    static_cast<uint32_t>(v.bits >> 32)))
+                        return faultAt(s.insnAddr);
+                }
                 continue;  // stores define no register
             }
-            uint32_t v = 0;
-            const EvalR er = evalMem(s.value, env, mem, v, arch);
+            WideVal v;
+            const EvalR er = evalWide(s.value, env, fenv, mem, v, arch);
             if (er == EvalR::Fault) return faultAt(s.insnAddr);
             if (er == EvalR::Uneval) {
                 r.outcome = IrOutcome::Unevaluable;
                 return r;
             }
-            env[s.dst] = v;
+            if (v.isFp) {
+                // FP value must land in an FP register (f0..f31 ids).
+                if (!dc::rv::isFpReg(s.dst)) {
+                    r.outcome = IrOutcome::Unevaluable;
+                    return r;
+                }
+                fenv[s.dst] = FpSlot{v.bits, v.width};
+            } else {
+                if (dc::rv::isFpReg(s.dst)) {
+                    r.outcome = IrOutcome::Unevaluable;
+                    return r;
+                }
+                env[s.dst] = static_cast<uint32_t>(v.bits);
+            }
         }
         if (steps++ > budget) {
             r.outcome = IrOutcome::Budget;
@@ -565,12 +1026,15 @@ IrResult runIr(const Function& fn,
         switch (t.kind) {
             case TermKind::Return: {
                 if (t.retVal) {
-                    const EvalR er = evalMem(t.retVal, env, mem, r.a0, arch);
+                    WideVal rv;
+                    const EvalR er =
+                        evalWide(t.retVal, env, fenv, mem, rv, arch);
                     if (er == EvalR::Fault) return faultAt(t.insnAddr);
-                    if (er == EvalR::Uneval) {
+                    if (er == EvalR::Uneval || rv.isFp) {
                         r.outcome = IrOutcome::Unevaluable;
                         return r;
                     }
+                    r.a0 = static_cast<uint32_t>(rv.bits);
                 } else {
                     const auto it = env.find(dc::rv::A0);
                     r.a0 = it == env.end() ? 0u : it->second;
@@ -588,13 +1052,15 @@ IrResult runIr(const Function& fn,
                 break;
             }
             case TermKind::CondJump: {
-                uint32_t c = 0;
-                const EvalR er = evalMem(t.cond, env, mem, c, arch);
+                WideVal cv;
+                const EvalR er =
+                    evalWide(t.cond, env, fenv, mem, cv, arch);
                 if (er == EvalR::Fault) return faultAt(t.insnAddr);
-                if (er == EvalR::Uneval) {
+                if (er == EvalR::Uneval || cv.isFp) {
                     r.outcome = IrOutcome::Unevaluable;
                     return r;
                 }
+                const uint32_t c = static_cast<uint32_t>(cv.bits);
                 const Addr tgt = c != 0 ? t.target : t.fallthrough;
                 const auto it = blockAt.find(tgt);
                 if (it == blockAt.end()) {
@@ -650,7 +1116,8 @@ struct MachOut {
     uint32_t a0 = 0;
     Addr pc = 0;
     uint64_t steps = 0;
-    const uint32_t* regs = nullptr;  // x0..x31 post-run
+    const uint32_t* regs = nullptr;    // x0..x31 post-run
+    const uint64_t* fregs = nullptr;   // f0..f31 raw bits post-run
 };
 
 MachOut runMachineFlat(Addr entry, const std::vector<uint32_t>& args,
@@ -675,6 +1142,7 @@ MachOut runMachineFlat(Addr entry, const std::vector<uint32_t>& args,
         r.pc = sim.pc;
         r.steps = sim.steps;
         r.regs = sim.regs;
+        r.fregs = sim.fregs;
         return r;
     }
 }
@@ -761,6 +1229,7 @@ int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
         primeEnv(env, args, sp);
         FlatMem irMem, machMem;
         dc::Sim flatSim;
+        FpEnv fenv;  // fresh per case: machine fregs reset each run
         FlatMem* irMemPtr = nullptr;
         FlatMem* machMemPtr = nullptr;
         IrResult ir;
@@ -768,13 +1237,13 @@ int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
         if (usesMemory) {
             irMem = *memTempl;
             machMem = *memTempl;
-            ir = runIr(fn, blockAt, env, kIrBudget, arch, &irMem);
+            ir = runIr(fn, blockAt, env, fenv, kIrBudget, arch, &irMem);
             mo = runMachineFlat(sym.value, args, kEmuBudget, machMem, sp,
                                 flatSim);
             irMemPtr = &irMem;
             machMemPtr = &machMem;
         } else {
-            ir = runIr(fn, blockAt, env, kIrBudget, arch, &emu);
+            ir = runIr(fn, blockAt, env, fenv, kIrBudget, arch, &emu);
             const Emulator::Result er = emu.run(sym.value, args, kEmuBudget);
             mo.ok = er.ok;
             mo.faulted = er.faulted;
@@ -784,6 +1253,7 @@ int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
             mo.pc = er.pc;
             mo.steps = er.steps;
             mo.regs = emu.sim().regs;
+            mo.fregs = emu.sim().fregs;
         }
 
         if (ir.outcome == IrOutcome::Unevaluable) {
@@ -819,6 +1289,7 @@ int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
                 mo.pc = er.pc;
                 mo.steps = er.steps;
                 mo.regs = emu.sim().regs;
+                mo.fregs = emu.sim().fregs;
             }
         }
         const bool emuHalted2 = mo.ok;
@@ -843,6 +1314,20 @@ int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
                 if (!bad && ir.a0 != mo.a0) {
                     bad = true;
                     why = "a0 mismatch";
+                }
+                // FP register-file comparison: fenv holds the stored
+                // (NaN-boxed) patterns, identical in form to Sim::fregs.
+                // Untouched FP regs read as 0 on both sides.
+                if (!bad && mo.fregs) {
+                    for (uint32_t i = 0; i < 32 && !bad; ++i) {
+                        const auto it = fenv.find(dc::rv::F0 + i);
+                        const uint64_t irv =
+                            it == fenv.end() ? 0ull : it->second.bits;
+                        if (irv != mo.fregs[i]) {
+                            bad = true;
+                            why = "fp register mismatch";
+                        }
+                    }
                 }
                 // Memory diff: catches store bugs that no later load in
                 // this run would observe (dead stores, wrong addresses).
@@ -932,6 +1417,21 @@ int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
                             std::fprintf(stderr,
                                 "    x%-2u ir=0x%08x emu=0x%08x\n", r,
                                 irv, srv);
+                        }
+                    }
+                    if (mo.fregs) {
+                        for (uint32_t i = 0; i < 32; ++i) {
+                            const auto it = fenv.find(dc::rv::F0 + i);
+                            const uint64_t irv =
+                                it == fenv.end() ? 0ull : it->second.bits;
+                            if (irv != mo.fregs[i]) {
+                                std::fprintf(stderr,
+                                    "    f%-2u ir=0x%016llx emu=0x%016llx\n",
+                                    i,
+                                    static_cast<unsigned long long>(irv),
+                                    static_cast<unsigned long long>(
+                                        mo.fregs[i]));
+                            }
                         }
                     }
                 }
