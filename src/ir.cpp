@@ -161,7 +161,10 @@ BinOp invertComparison(BinOp op) {
 // is evaluated with native float/double; any NaN result is canonicalized to
 // the RISC-V canonical NaN for that precision (the spec requires canonical
 // NaN generation for invalid operations, and payload propagation is not
-// modeled).
+// modeled). This assumes the host uses IEEE-754 binary32/64 arithmetic with
+// FLT_EVAL_METHOD == 0 (no excess range/precision in intermediates) — true
+// for MSVC and default x86-64/GCC/Clang builds; results could differ on
+// exotic hosts (e.g. x87 excess precision).
 // ---------------------------------------------------------------------------
 
 // Evaluate an FP Bin op on two FImm operands. Returns the folded ExprPtr:
