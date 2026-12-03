@@ -1,3 +1,11 @@
+# Build script: Debug build via CMake + Ninja, then ctest.
+#
+# Required tools: CMake, Ninja, and a C++20 compiler (g++). Each is
+# resolved in this order: PATH first, then CLion's bundled toolchain
+# under 'C:\Program Files\JetBrains\CLion*' (bin\cmake\win\x64\bin,
+# bin\ninja\win\x64, bin\mingw\bin) — the fallback for machines with
+# CLion but no standalone CMake/Ninja/MinGW install. ctest is taken
+# from cmake's bin directory when present.
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path

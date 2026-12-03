@@ -20,6 +20,10 @@ void collectCallTargets(const dc::Function& fn, std::vector<Addr>& targets) {
         if (term.kind == dc::TermKind::TailCall) {
             targets.push_back(term.target);
         } else if (term.kind == dc::TermKind::CondJump) {
+            // A CondJump edge that is not a block start jumps out of the
+            // function body (shared epilogue / out-of-line path); treat it
+            // as a conditional tail-call edge so recursive export pulls the
+            // target in as a callee.
             if (!blockStarts.count(term.target)) targets.push_back(term.target);
             if (!blockStarts.count(term.fallthrough)) targets.push_back(term.fallthrough);
         }

@@ -263,6 +263,19 @@ emu session per ELF; `emuOpen` replaces any live session. See
 | `--save FILE` | Write a project file capturing all recovered metadata (names, signatures, struct layouts, frame slots, source marks). |
 | `--load FILE` | Apply a `--save` project file instead of re-deriving DWARF metadata — works on stripped binaries and rebuilt ELFs with matching fingerprints. |
 
+`--type` overrides are keyed by function address and applied through the
+emitter's `CalleeTypes` cache, so they are **interprocedural**: whenever
+callers are also emitted (`--all`, `--with-callees`, or `--func` on a
+caller), call sites and interprocedural type feedback see the overridden
+signature — not just the callee's own body. Example:
+
+```powershell
+.\riscv-decomp.exe --type helper=uint32_t(uint32_t) --all sample.elf
+```
+
+Every function calling `helper` prints the call with the overridden
+parameter/return types.
+
 Project files are versioned (currently v4); older versions load read-only
 compatible. `--load` warns when the ELF fingerprint differs.
 
@@ -384,6 +397,11 @@ functions for operations the target ISA expresses differently (e.g.
 `dc_f2u32`/`dc_u2f32` for float bit casts, `dc_clmul*` for carry-less
 multiply, `dc_ecall`/`dc_ebreak` markers). Helpers are emitted only when
 referenced.
+
+Output streams are separated: pseudo-C goes to **stdout** (or
+`--output FILE`), while `--stats`, `--progress`, report lines
+(`sig:`/`meta:`/`retypes:`), warnings, and errors go to **stderr** — so
+`riscv-decomp --all binary.elf > out.c` captures clean pseudo-C.
 
 Common annotations:
 

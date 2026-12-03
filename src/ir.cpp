@@ -1722,61 +1722,96 @@ bool sameExpr(const ExprPtr& a, const ExprPtr& b) {
     return exprFieldsEqual(*a, *b);
 }
 
-ExprPtr resolveRegExprs(const ExprPtr& e,
-                        const std::unordered_map<uint32_t, ExprPtr>& defs,
-                        int depth) {
-    if (!e || depth > 16) return e;
+namespace {
+
+// resolveRegExprs worker. `budget` bounds the total nodes expanded across
+// the whole traversal: a chained def-use can substitute a large shared
+// subtree at every Reg site, so the per-path depth cap alone does not bound
+// total work. Exhaustion returns the expression unresolved, matching the
+// depth-cap behavior.
+ExprPtr resolveRegExprsImpl(
+    const ExprPtr& e,
+    const std::unordered_map<uint32_t, ExprPtr>& defs,
+    int depth, int& budget) {
+    if (!e || depth > 16 || budget <= 0) return e;
+    --budget;
     switch (e->kind) {
         case Expr::Kind::Reg: {
             auto it = defs.find(e->reg);
             if (it != defs.end() && !sameExpr(it->second, e))
-                return resolveRegExprs(it->second, defs, depth + 1);
+                return resolveRegExprsImpl(it->second, defs, depth + 1,
+                                            budget);
             return e;
         }
         case Expr::Kind::Bin:
             return Expr::makeBin(e->binOp,
-                                 resolveRegExprs(e->lhs, defs, depth + 1),
-                                 resolveRegExprs(e->rhs, defs, depth + 1));
+                                 resolveRegExprsImpl(e->lhs, defs, depth + 1,
+                                                     budget),
+                                 resolveRegExprsImpl(e->rhs, defs, depth + 1,
+                                                     budget));
         case Expr::Kind::Un:
-            return Expr::makeUn(e->unOp, resolveRegExprs(e->lhs, defs, depth + 1));
+            return Expr::makeUn(e->unOp,
+                                resolveRegExprsImpl(e->lhs, defs, depth + 1,
+                                                    budget));
         case Expr::Kind::Load:
-            return Expr::makeLoad(resolveRegExprs(e->lhs, defs, depth + 1),
-                                  e->width, e->signExt, e->fpSize);
+            return Expr::makeLoad(
+                resolveRegExprsImpl(e->lhs, defs, depth + 1, budget),
+                e->width, e->signExt, e->fpSize);
         case Expr::Kind::Fma:
             return Expr::makeFma(e->fmaOp, e->width,
-                                 resolveRegExprs(e->lhs, defs, depth + 1),
-                                 resolveRegExprs(e->rhs, defs, depth + 1),
-                                 resolveRegExprs(e->selElse, defs, depth + 1));
+                                 resolveRegExprsImpl(e->lhs, defs, depth + 1,
+                                                     budget),
+                                 resolveRegExprsImpl(e->rhs, defs, depth + 1,
+                                                     budget),
+                                 resolveRegExprsImpl(e->selElse, defs,
+                                                     depth + 1, budget));
         case Expr::Kind::Select:
-            return Expr::makeSelect(resolveRegExprs(e->lhs, defs, depth + 1),
-                                    resolveRegExprs(e->rhs, defs, depth + 1),
-                                    resolveRegExprs(e->selElse, defs, depth + 1));
+            return Expr::makeSelect(
+                resolveRegExprsImpl(e->lhs, defs, depth + 1, budget),
+                resolveRegExprsImpl(e->rhs, defs, depth + 1, budget),
+                resolveRegExprsImpl(e->selElse, defs, depth + 1, budget));
         case Expr::Kind::Extract:
-            return Expr::makeExtract(resolveRegExprs(e->lhs, defs, depth + 1),
-                                     e->loBit, e->bits);
+            return Expr::makeExtract(
+                resolveRegExprsImpl(e->lhs, defs, depth + 1, budget),
+                e->loBit, e->bits);
         case Expr::Kind::Concat:
-            return Expr::makeConcat(resolveRegExprs(e->lhs, defs, depth + 1),
-                                    resolveRegExprs(e->rhs, defs, depth + 1));
+            return Expr::makeConcat(
+                resolveRegExprsImpl(e->lhs, defs, depth + 1, budget),
+                resolveRegExprsImpl(e->rhs, defs, depth + 1, budget));
         case Expr::Kind::ZeroExt:
-            return Expr::makeZeroExt(resolveRegExprs(e->lhs, defs, depth + 1),
-                                     e->bits);
+            return Expr::makeZeroExt(
+                resolveRegExprsImpl(e->lhs, defs, depth + 1, budget),
+                e->bits);
         case Expr::Kind::SignExt:
-            return Expr::makeSignExt(resolveRegExprs(e->lhs, defs, depth + 1),
-                                     e->bits);
+            return Expr::makeSignExt(
+                resolveRegExprsImpl(e->lhs, defs, depth + 1, budget),
+                e->bits);
         case Expr::Kind::Flag:
             return Expr::makeFlag(static_cast<FlagOp>(e->auxOp),
-                                  resolveRegExprs(e->lhs, defs, depth + 1),
-                                  resolveRegExprs(e->rhs, defs, depth + 1));
+                                  resolveRegExprsImpl(e->lhs, defs, depth + 1,
+                                                      budget),
+                                  resolveRegExprsImpl(e->rhs, defs, depth + 1,
+                                                      budget));
         case Expr::Kind::Intrinsic: {
             std::vector<ExprPtr> args;
             args.reserve(e->args.size());
             for (const auto& arg : e->args)
-                args.push_back(resolveRegExprs(arg, defs, depth + 1));
+                args.push_back(resolveRegExprsImpl(arg, defs, depth + 1,
+                                                   budget));
             return Expr::makeIntrinsic(e->auxOp, std::move(args));
         }
         default:
             return e;
     }
+}
+
+}  // namespace
+
+ExprPtr resolveRegExprs(const ExprPtr& e,
+                        const std::unordered_map<uint32_t, ExprPtr>& defs,
+                        int depth) {
+    int budget = 4096;
+    return resolveRegExprsImpl(e, defs, depth, budget);
 }
 
 void collectReads(const ExprPtr& expr, std::unordered_set<uint32_t>& reads) {
