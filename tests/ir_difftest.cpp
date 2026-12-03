@@ -8,8 +8,15 @@
 //      integer Imm/Reg/Bin/Un/Select/Load expressions plus the RV32F/D
 //      subset — FP binops/unops/fma, FImm, fpSize-marked Load/Store;
 //      non-atomic, unmasked Store stmts of width 1/2/4 (int) or fpSize
-//      4/8 (FP); Jump/CondJump/Return/Fall terminators — no calls,
-//      syscalls, atomics, CSR, masked stores, or indirect jumps),
+//      4/8 (FP); Jump/CondJump/Return/Fall terminators plus
+//      IndirectJump (computed goto / jump table — the target is evaluated
+//      like stepInsn's jalr, (expr) & ~1, and must land on a block start
+//      of the current function or the entry of another supported
+//      function) and TailCall (direct jump out of the function — the IR
+//      walker continues in the callee's lifted blocks with the register
+//      state carried over, exactly like the machine's pc flow; the
+//      callee must itself be in the supported set) — no calls, syscalls,
+//      atomics, CSR, or masked stores),
 //   3. interprets that IR directly on random/edge inputs with a tiny CFG
 //      walker. Integer expressions are evaluated by dc::detail::evalConst
 //      (the same canonical 32-bit constant evaluator the IR folds use);
@@ -44,6 +51,13 @@
 //   * evalConst is the project's own evaluator; a bug shared between it
 //     and the lifter would cancel out (unlikely — they are independent
 //     implementations of the same spec).
+//   * IndirectJump whose evaluated target is neither a block start of the
+//     current function nor the entry of a supported function (mid-block
+//     targets, foreign code, unsupported callees) cannot be followed by
+//     the IR walker; those cases are counted "skipped (foreign target)",
+//     not compared. TailCall targets are resolved statically: a function
+//     tail-calling into a non-function address or an unsupported
+//     function is rejected up front (fixpoint over the lifted set).
 //   * Memory: each case runs both sides on a FRESH copy of the ELF's
 //     initial memory image (Emulator::reset() does not restore memory,
 //     so a shared instance would leak stores across cases). Loads and
@@ -263,7 +277,12 @@ const char* termKindName(const Terminator& t) {
 
 // Returns nullptr when supported, else a short reason string. Sets
 // `usesMemory` when the function contains any Load expr or Store stmt.
-const char* scanSupported(const Function& fn, bool& usesMemory) {
+// `tailTargets` (optional) collects TailCall target addresses so the
+// driver can check them against the supported-function set; `hasIndirect`
+// (optional) reports whether any IndirectJump terminator is present.
+const char* scanSupported(const Function& fn, bool& usesMemory,
+                          std::vector<Addr>* tailTargets = nullptr,
+                          bool* hasIndirect = nullptr) {
     static thread_local std::string why;
     why.clear();
     usesMemory = false;
@@ -311,6 +330,36 @@ const char* scanSupported(const Function& fn, bool& usesMemory) {
             case TermKind::Jump:
             case TermKind::CondJump:
             case TermKind::Return:
+                break;
+            case TermKind::IndirectJump: {
+                // `goto *expr` (jalr with rd != ra). The target expression
+                // is validated like any other; whether it actually lands
+                // on a followable block/function is decided at run time
+                // (dynamic target — see runIr). A conditional indirect
+                // (`cond ? goto *expr : fallthrough`) additionally needs
+                // a supported cond; isSwitch is a pass-recovered shape
+                // that raw buildFunction never emits, so targetExpr is
+                // always the authority here.
+                const Terminator& t = b.term;
+                if (!t.targetExpr || !exprSupported(t.targetExpr)) {
+                    why = "indirectjump with unsupported targetExpr";
+                    return why.c_str();
+                }
+                if (t.cond && !exprSupported(t.cond)) {
+                    why = "indirectjump with unsupported cond";
+                    return why.c_str();
+                }
+                if (exprHasLoad(t.targetExpr) ||
+                    (t.cond && exprHasLoad(t.cond)))
+                    usesMemory = true;
+                if (hasIndirect) *hasIndirect = true;
+                break;
+            }
+            case TermKind::TailCall:
+                // Direct jump out of the function (jal x0 to another
+                // function). The target address is static; the driver
+                // verifies it names a supported function entry.
+                if (tailTargets) tailTargets->push_back(b.term.target);
                 break;
             default:
                 why = std::string("term ") + termKindName(b.term);
@@ -449,7 +498,9 @@ bool memoriesEqual(const FlatMem& a, const FlatMem& b) {
 // IR interpreter (supported fragment only)
 // ---------------------------------------------------------------------------
 
-enum class IrOutcome { Returned, Budget, Unevaluable, NavError, Fault };
+enum class IrOutcome {
+    Returned, Budget, Unevaluable, NavError, Fault, ForeignTarget
+};
 
 struct IrResult {
     IrOutcome outcome = IrOutcome::Unevaluable;
@@ -918,12 +969,26 @@ EvalR evalWide(const ExprPtr& e, const Env& env, FpEnv& fenv,
     }
 }
 
-IrResult runIr(const Function& fn,
-               const std::unordered_map<Addr, int>& blockAt,
+// Table of IR-runnable functions (the supported set after the driver's
+// fixpoint). `entryAt` maps a function's entry address to its index;
+// `blockAt[i]` maps block-start addresses to block ids inside fns[i].
+// TailCall and followable IndirectJump targets continue execution in the
+// callee's lifted blocks with env/fenv/memory carried over unchanged —
+// the same register state the machine's pc-flow would see.
+struct IrFuncTab {
+    std::vector<const Function*> fns;
+    std::vector<std::unordered_map<Addr, int>> blockAt;
+    std::unordered_map<Addr, int> entryAt;  // function entry addr -> index
+};
+
+IrResult runIr(const IrFuncTab& tab, int fi,
                Env& env, FpEnv& fenv, uint64_t budget,
                const ArchInfo& arch, dc::MemAccess* mem) {
     IrResult r;
-    int cur = fn.entry;
+    int curFn = fi;
+    const Function* fn = tab.fns[curFn];
+    const std::unordered_map<Addr, int>* blockAt = &tab.blockAt[curFn];
+    int cur = fn->entry;
     uint64_t steps = 0;
     // Records which lifted node faulted so the driver can compare the
     // fault point against the machine's fault pc.
@@ -933,8 +998,34 @@ IrResult runIr(const Function& fn,
         return r;
     };
     for (;;) {
-        const BasicBlock& b = fn.blocks[static_cast<size_t>(cur)];
+        const BasicBlock& b = fn->blocks[static_cast<size_t>(cur)];
+        const Terminator& term = b.term;
+        // For an IndirectJump terminator, targetExpr must be evaluated at
+        // the terminator instruction's boundary — BEFORE the stmts that
+        // instruction itself produced run. jalr rd, imm(rs1) lifts to
+        // `rd = pc + len` + `goto *(rs1 + imm)`; when rd == rs1 the link
+        // write would clobber the target base if evaluation waited for
+        // the stmt list to finish (stepInsn/Rv64Emu read operands before
+        // writes). Stmts are concatenated per instruction in pc order, so
+        // the terminator's own stmts are exactly those sharing
+        // term.insnAddr; evaluating lazily at the first of them sees all
+        // earlier instructions' writes but none of this one's.
+        const bool indJump = term.kind == TermKind::IndirectJump;
+        const Addr indInsn = indJump ? term.insnAddr : 0;
+        bool indDone = false;
+        WideVal indTarget;
         for (const Stmt& s : b.stmts) {
+            if (indJump && !indDone && indInsn != 0 &&
+                s.insnAddr == indInsn) {
+                const EvalR et = evalWide(term.targetExpr, env, fenv, mem,
+                                          indTarget, arch);
+                if (et == EvalR::Fault) return faultAt(term.insnAddr);
+                if (et == EvalR::Uneval) {
+                    r.outcome = IrOutcome::Unevaluable;
+                    return r;
+                }
+                indDone = true;
+            }
             if (steps++ > budget) {
                 r.outcome = IrOutcome::Budget;
                 return r;
@@ -1022,14 +1113,26 @@ IrResult runIr(const Function& fn,
             r.outcome = IrOutcome::Budget;
             return r;
         }
-        const Terminator& t = b.term;
-        switch (t.kind) {
+        if (indJump && !indDone) {
+            // No stmt carried the terminator's insnAddr (e.g. jalr x0 —
+            // `jr`/`jalr x0` writes no link register), or insnAddr was 0:
+            // evaluate the target against the post-stmt state, which is
+            // identical to the pre-insn state here.
+            const EvalR et = evalWide(term.targetExpr, env, fenv, mem,
+                                      indTarget, arch);
+            if (et == EvalR::Fault) return faultAt(term.insnAddr);
+            if (et == EvalR::Uneval) {
+                r.outcome = IrOutcome::Unevaluable;
+                return r;
+            }
+        }
+        switch (term.kind) {
             case TermKind::Return: {
-                if (t.retVal) {
+                if (term.retVal) {
                     WideVal rv;
                     const EvalR er =
-                        evalWide(t.retVal, env, fenv, mem, rv, arch);
-                    if (er == EvalR::Fault) return faultAt(t.insnAddr);
+                        evalWide(term.retVal, env, fenv, mem, rv, arch);
+                    if (er == EvalR::Fault) return faultAt(term.insnAddr);
                     if (er == EvalR::Uneval || rv.isFp) {
                         r.outcome = IrOutcome::Unevaluable;
                         return r;
@@ -1043,8 +1146,8 @@ IrResult runIr(const Function& fn,
                 return r;
             }
             case TermKind::Jump: {
-                const auto it = blockAt.find(t.target);
-                if (it == blockAt.end()) {
+                const auto it = blockAt->find(term.target);
+                if (it == blockAt->end()) {
                     r.outcome = IrOutcome::NavError;
                     return r;
                 }
@@ -1054,20 +1157,83 @@ IrResult runIr(const Function& fn,
             case TermKind::CondJump: {
                 WideVal cv;
                 const EvalR er =
-                    evalWide(t.cond, env, fenv, mem, cv, arch);
-                if (er == EvalR::Fault) return faultAt(t.insnAddr);
+                    evalWide(term.cond, env, fenv, mem, cv, arch);
+                if (er == EvalR::Fault) return faultAt(term.insnAddr);
                 if (er == EvalR::Uneval || cv.isFp) {
                     r.outcome = IrOutcome::Unevaluable;
                     return r;
                 }
                 const uint32_t c = static_cast<uint32_t>(cv.bits);
-                const Addr tgt = c != 0 ? t.target : t.fallthrough;
-                const auto it = blockAt.find(tgt);
-                if (it == blockAt.end()) {
+                const Addr tgt = c != 0 ? term.target : term.fallthrough;
+                const auto it = blockAt->find(tgt);
+                if (it == blockAt->end()) {
                     r.outcome = IrOutcome::NavError;
                     return r;
                 }
                 cur = it->second;
+                break;
+            }
+            case TermKind::IndirectJump: {
+                // The target was evaluated at the terminator insn's
+                // boundary (see the stmt loop). stepInsn computes jalr's
+                // next pc as (rs1 + imm) & ~1 — the lifter's targetExpr is
+                // the unmasked rs1 + imm, so apply the architectural
+                // bit-0 clear here. A conditional indirect takes the
+                // computed edge only when cond holds, else falls through.
+                Addr tgtAddr = term.fallthrough;
+                bool useTarget = !term.cond;
+                if (term.cond) {
+                    WideVal cv;
+                    const EvalR er =
+                        evalWide(term.cond, env, fenv, mem, cv, arch);
+                    if (er == EvalR::Fault) return faultAt(term.insnAddr);
+                    if (er == EvalR::Uneval || cv.isFp) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    useTarget = cv.bits != 0;
+                }
+                if (useTarget) {
+                    if (indTarget.isFp) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    tgtAddr = static_cast<uint32_t>(indTarget.bits) & ~1u;
+                }
+                const auto it = blockAt->find(tgtAddr);
+                if (it != blockAt->end()) {
+                    cur = it->second;
+                    break;
+                }
+                // Out of this function: followable only when it is the
+                // entry of another supported function (an indirect tail
+                // call — the machine would execute that code with the
+                // same register state). Anything else is outside the
+                // fragment for this case.
+                const auto fit = tab.entryAt.find(tgtAddr);
+                if (fit != tab.entryAt.end()) {
+                    curFn = fit->second;
+                    fn = tab.fns[curFn];
+                    blockAt = &tab.blockAt[curFn];
+                    cur = fn->entry;
+                    break;
+                }
+                r.outcome = IrOutcome::ForeignTarget;
+                return r;
+            }
+            case TermKind::TailCall: {
+                // Direct jump to another function (jal x0). The scan-time
+                // fixpoint guarantees t.target names a supported entry;
+                // missing here is an IR/table inconsistency -> NavError.
+                const auto it = tab.entryAt.find(term.target);
+                if (it == tab.entryAt.end()) {
+                    r.outcome = IrOutcome::NavError;
+                    return r;
+                }
+                curFn = it->second;
+                fn = tab.fns[curFn];
+                blockAt = &tab.blockAt[curFn];
+                cur = fn->entry;
                 break;
             }
             case TermKind::Fall: {
@@ -1159,6 +1325,7 @@ struct Stats {
     int memFunctions = 0;
     int casesCompared = 0;
     int casesSkippedUneval = 0;
+    int casesSkippedForeign = 0;
     int casesSkippedBudget = 0;
     int casesBothFault = 0;
     int failures = 0;
@@ -1173,14 +1340,10 @@ std::string hexArgs(const std::vector<uint32_t>& a) {
     return buf;
 }
 
-int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
+int runFunction(const ElfSymbol& sym, Emulator& emu,
                 uint32_t sp, bool bounded, int cases, std::mt19937& rng,
                 const ArchInfo& arch, Stats& st, const FlatMem* memTempl,
-                bool usesMemory) {
-    // block address -> index map (built once per function).
-    std::unordered_map<Addr, int> blockAt;
-    blockAt.reserve(fn.blocks.size() * 2);
-    for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
+                bool usesMemory, const IrFuncTab& tab, int fi) {
 
     Env env;
     env.reserve(64);
@@ -1237,13 +1400,13 @@ int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
         if (usesMemory) {
             irMem = *memTempl;
             machMem = *memTempl;
-            ir = runIr(fn, blockAt, env, fenv, kIrBudget, arch, &irMem);
+            ir = runIr(tab, fi, env, fenv, kIrBudget, arch, &irMem);
             mo = runMachineFlat(sym.value, args, kEmuBudget, machMem, sp,
                                 flatSim);
             irMemPtr = &irMem;
             machMemPtr = &machMem;
         } else {
-            ir = runIr(fn, blockAt, env, fenv, kIrBudget, arch, &emu);
+            ir = runIr(tab, fi, env, fenv, kIrBudget, arch, &emu);
             const Emulator::Result er = emu.run(sym.value, args, kEmuBudget);
             mo.ok = er.ok;
             mo.faulted = er.faulted;
@@ -1382,6 +1545,12 @@ int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
                 bad = true;
                 why = "IR faulted but emulator hit syscall";
             }
+        } else if (ir.outcome == IrOutcome::ForeignTarget) {
+            // Indirect jump left the function onto code the IR cannot
+            // follow (mid-block, foreign, or unsupported callee). The
+            // machine ran it; there is nothing honest to compare — skip.
+            ++st.casesSkippedForeign;
+            continue;
         } else if (ir.outcome == IrOutcome::NavError) {
             bad = true;
             why = "IR jump target outside block map";
@@ -1524,35 +1693,163 @@ int main(int argc, char** argv) {
     std::mt19937 rng(seed);
 
     std::vector<const ElfSymbol*> fns = elf.functions();
+
+    // Phase 1: lift and fragment-scan EVERY symbol — even ones filtered
+    // out by --func — because TailCall/IndirectJump continuation needs
+    // the callee's lifted blocks in the run table.
+    struct LiftedFn {
+        const ElfSymbol* sym = nullptr;
+        Function fn;
+        bool liftOk = false;
+        bool scanOk = false;
+        bool ownMem = false;    // this function's own fragment touches mem
+        bool hasInd = false;    // contains an IndirectJump terminator
+        std::vector<Addr> tailTargets;
+        std::string why;        // scan rejection reason (when !scanOk)
+        std::string liftErr;    // buildFunction error (when !liftOk)
+        Addr badTail = 0;       // first TailCall target that failed the
+                                // supported-set fixpoint (0 = none)
+        bool memNeed = false;   // ownMem or reachable-via-tail/indirect
+    };
+    std::vector<LiftedFn> lifted;
+    lifted.reserve(fns.size());
+    // First lifted function per entry address (symbol-table order wins).
+    std::unordered_map<Addr, int> liftIndex;
     for (const ElfSymbol* sym : fns) {
+        LiftedFn lf;
+        lf.sym = sym;
+        auto fr = dc::buildFunction(elf, *sym);
+        if (!fr) {
+            lf.liftErr = fr.error;
+        } else {
+            lf.fn = std::move(fr.value);
+            lf.liftOk = true;
+            bool usesMemory = false;
+            std::vector<Addr> tt;
+            bool hi = false;
+            const char* why = scanSupported(lf.fn, usesMemory, &tt, &hi);
+            if (why) {
+                lf.why = why;
+            } else {
+                lf.scanOk = true;
+                lf.ownMem = usesMemory;
+                lf.hasInd = hi;
+                lf.tailTargets = std::move(tt);
+            }
+            liftIndex.emplace(lf.fn.address,
+                              static_cast<int>(lifted.size()));
+        }
+        lifted.push_back(std::move(lf));
+    }
+    const auto entryOf = [&](Addr a) -> int {
+        const auto it = liftIndex.find(a);
+        return it == liftIndex.end() ? -1 : it->second;
+    };
+
+    // Phase 2: supported-set fixpoint. A fragment-clean function stays
+    // supported only while every TailCall target resolves to the entry
+    // of another supported function (chains like deepustash ->
+    // midustash collapse when the callee has a Call stmt). IndirectJump
+    // targets are dynamic and need no static check.
+    std::vector<char> supported(lifted.size(), 0);
+    for (size_t i = 0; i < lifted.size(); ++i)
+        supported[i] = lifted[i].scanOk ? 1 : 0;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = 0; i < lifted.size(); ++i) {
+            if (!supported[i]) continue;
+            for (Addr t : lifted[i].tailTargets) {
+                const int j = entryOf(t);
+                if (j < 0 || !supported[j]) {
+                    supported[i] = 0;
+                    lifted[i].badTail = t;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Memory need: a function needs the FlatMem path when its own
+    // fragment touches memory, when it can tail-call into one that does
+    // (transitive), or when it has an IndirectJump — the dynamic target
+    // could be the entry of ANY supported function, so if any supported
+    // function touches memory the indirect function must too. (Targets
+    // landing elsewhere are skipped per-case as ForeignTarget.)
+    bool anyOwnMem = false;
+    for (size_t i = 0; i < lifted.size(); ++i)
+        if (supported[i] && lifted[i].ownMem) anyOwnMem = true;
+    for (size_t i = 0; i < lifted.size(); ++i) {
+        if (!supported[i]) continue;
+        lifted[i].memNeed =
+            lifted[i].ownMem || (lifted[i].hasInd && anyOwnMem);
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = 0; i < lifted.size(); ++i) {
+            if (!supported[i] || lifted[i].memNeed) continue;
+            for (Addr t : lifted[i].tailTargets) {
+                const int j = entryOf(t);
+                if (j >= 0 && supported[j] && lifted[j].memNeed) {
+                    lifted[i].memNeed = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Phase 3: build the run table over the supported set only.
+    IrFuncTab tab;
+    std::vector<int> tabIndex(lifted.size(), -1);
+    for (size_t i = 0; i < lifted.size(); ++i) {
+        if (!supported[i]) continue;
+        tabIndex[i] = static_cast<int>(tab.fns.size());
+        tab.fns.push_back(&lifted[i].fn);
+        tab.blockAt.emplace_back();
+        auto& bm = tab.blockAt.back();
+        bm.reserve(lifted[i].fn.blocks.size() * 2);
+        for (const auto& b : lifted[i].fn.blocks) bm[b.start] = b.id;
+        tab.entryAt.emplace(lifted[i].fn.address, tabIndex[i]);
+    }
+
+    // Phase 4: report + run cases for the (possibly --func-filtered) set.
+    for (size_t i = 0; i < lifted.size(); ++i) {
+        LiftedFn& lf = lifted[i];
+        const ElfSymbol* sym = lf.sym;
         if (!only.empty() && !only.count(sym->name)) continue;
         ++st.functions;
 
-        auto fr = dc::buildFunction(elf, *sym);
-        if (!fr) {
+        if (!lf.liftOk) {
             ++st.liftFail;
             std::fprintf(stderr, "LIFT-FAIL %s @0x%x: %s\n",
                          sym->name.c_str(), static_cast<unsigned>(sym->value),
-                         fr.error.c_str());
+                         lf.liftErr.c_str());
             continue;
         }
-        Function& fn = fr.value;
-
-        bool usesMemory = false;
-        const char* why = scanSupported(fn, usesMemory);
-        if (why) {
+        if (!lf.scanOk) {
             ++st.unsupported;
-            std::printf("%-14s unsupported (%s)\n", sym->name.c_str(), why);
+            std::printf("%-14s unsupported (%s)\n", sym->name.c_str(),
+                        lf.why.c_str());
             continue;
         }
-        if (usesMemory && !memTemplOk) {
+        if (!supported[i]) {
+            ++st.unsupported;
+            char buf[96];
+            std::snprintf(buf, sizeof(buf),
+                          "term TailCall to unsupported target 0x%x",
+                          static_cast<unsigned>(lf.badTail));
+            std::printf("%-14s unsupported (%s)\n", sym->name.c_str(), buf);
+            continue;
+        }
+        if (lf.memNeed && !memTemplOk) {
             ++st.unsupported;
             std::printf("%-14s unsupported (no memory template)\n",
                         sym->name.c_str());
             continue;
         }
         ++st.supported;
-        if (usesMemory) ++st.memFunctions;
+        if (lf.memNeed) ++st.memFunctions;
 
         // Probe: does the function fail to halt on large arguments? If so
         // restrict a0 to the bounded domain like tests/difftest.cpp does.
@@ -1564,8 +1861,9 @@ int main(int argc, char** argv) {
         }
 
         const int before = st.failures;
-        runFunction(*sym, fn, emu, sp, bounded, cases, rng, arch, st,
-                    memTemplOk ? &memTempl : nullptr, usesMemory);
+        runFunction(*sym, emu, sp, bounded, cases, rng, arch, st,
+                    memTemplOk ? &memTempl : nullptr, lf.memNeed, tab,
+                    tabIndex[i]);
         std::printf("%-14s %s %d cases, %d new failures\n",
                     sym->name.c_str(), bounded ? "[bounded]" : "        ",
                     cases, st.failures - before);
@@ -1574,10 +1872,11 @@ int main(int argc, char** argv) {
     std::printf(
         "ir_difftest: %d functions (%d lift-fail, %d unsupported, "
         "%d supported, %d with memory), %d cases compared, %d skipped "
-        "(unevaluable), %d skipped (budget), %d both-fault, %d failures "
-        "(seed 0x%x)\n",
+        "(unevaluable), %d skipped (foreign target), %d skipped (budget), "
+        "%d both-fault, %d failures (seed 0x%x)\n",
         st.functions, st.liftFail, st.unsupported, st.supported,
         st.memFunctions, st.casesCompared, st.casesSkippedUneval,
-        st.casesSkippedBudget, st.casesBothFault, st.failures, seed);
+        st.casesSkippedForeign, st.casesSkippedBudget, st.casesBothFault,
+        st.failures, seed);
     return st.failures == 0 && st.liftFail == 0 ? 0 : 1;
 }
