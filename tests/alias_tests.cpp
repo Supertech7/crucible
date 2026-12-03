@@ -279,6 +279,157 @@ void testLoopBackedge() {
     CHECK(isRegRead(fn.blocks[1].stmts[2], rv::A0));
 }
 
+// ---------------------------------------------------------------------------
+// Refined store barrier — disjoint resolved ranges survive. A store whose
+// address resolves to the same abstract base but a provably non-overlapping
+// byte range must NOT clear the recorded load fact: Stack offsets are
+// sp-relative on a mod-2^32 circle, Arg facts share the slot's entry-value
+// base only at equal idx, and Globals compare absolute addresses.
+// ---------------------------------------------------------------------------
+void testDisjointStoreKeepsFacts() {
+    // Stack: `*(sp + 12)` w4 covers [12,16); `*(sp)` w4 covers [0,4) —
+    // disjoint, so the second `*(sp + 12)` still dedups to the first.
+    {
+        Function fn;
+        fn.name = "alias_disjoint_stack";
+        fn.address = 0x11000;
+        fn.size = 0x40;
+        fn.entry = 0;
+        BasicBlock b = mkBlock(0, 0x11000, TermKind::Return);
+        b.stmts.push_back(Stmt::makeAssign(rv::T0, add(reg(rv::SP), imm(8))));
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, loadAt(add(reg(rv::T0), imm(4)))));
+        b.stmts.push_back(Stmt::makeStore(reg(rv::SP), imm(7), 4));
+        b.stmts.push_back(Stmt::makeAssign(rv::A1, loadAt(add(reg(rv::SP), imm(12)))));
+        fn.blocks.push_back(b);
+
+        AliasStats st = aliasLite(fn);
+        CHECK(st.nonConverged == 0);
+        CHECK(st.resolvedAddrs == 1);
+        CHECK(isRegRead(fn.blocks[0].stmts[3], rv::A0));
+    }
+    // Arg, same slot: `*(a0)` w4 covers Arg(0)+[0,4); `*(a0 + 8)` w4 covers
+    // Arg(0)+[8,12) — disjoint, dedup fires.
+    {
+        Function fn;
+        fn.name = "alias_disjoint_arg";
+        fn.address = 0x12000;
+        fn.size = 0x40;
+        fn.entry = 0;
+        BasicBlock b = mkBlock(0, 0x12000, TermKind::Return);
+        b.stmts.push_back(Stmt::makeAssign(rv::T0, loadAt(reg(rv::A0))));
+        b.stmts.push_back(Stmt::makeStore(add(reg(rv::A0), imm(8)), imm(7), 4));
+        b.stmts.push_back(Stmt::makeAssign(rv::T1, loadAt(reg(rv::A0))));
+        fn.blocks.push_back(b);
+
+        AliasStats st = aliasLite(fn);
+        CHECK(st.nonConverged == 0);
+        CHECK(st.resolvedAddrs == 1);
+        CHECK(isRegRead(fn.blocks[0].stmts[2], rv::T0));
+    }
+    // Global: `*(0x2000)` w4 vs store `*(0x2008)` w4 — disjoint absolutes.
+    {
+        Function fn;
+        fn.name = "alias_disjoint_global";
+        fn.address = 0x13000;
+        fn.size = 0x40;
+        fn.entry = 0;
+        BasicBlock b = mkBlock(0, 0x13000, TermKind::Return);
+        b.stmts.push_back(Stmt::makeAssign(rv::T0, loadAt(imm(0x2000))));
+        b.stmts.push_back(Stmt::makeStore(imm(0x2008), imm(7), 4));
+        b.stmts.push_back(Stmt::makeAssign(rv::T1, loadAt(imm(0x2000))));
+        fn.blocks.push_back(b);
+
+        AliasStats st = aliasLite(fn);
+        CHECK(st.nonConverged == 0);
+        CHECK(st.resolvedAddrs == 1);
+        CHECK(isRegRead(fn.blocks[0].stmts[2], rv::T0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refined store barrier — overlapping or unprovable ranges still kill.
+// A store overlapping the fact's bytes clobbers it; a store through a
+// DIFFERENT Arg slot index may alias (two arg registers can hold equal
+// pointers); an unresolved store address clears everything.
+// ---------------------------------------------------------------------------
+void testOverlappingStoreKillsFacts() {
+    // Stack overlap: `*(sp + 12)` w4 = [12,16); `*(sp + 14)` w4 = [14,18)
+    // shares bytes 14-15 -> no dedup.
+    {
+        Function fn;
+        fn.name = "alias_overlap_stack";
+        fn.address = 0x14000;
+        fn.size = 0x40;
+        fn.entry = 0;
+        BasicBlock b = mkBlock(0, 0x14000, TermKind::Return);
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, loadAt(add(reg(rv::SP), imm(12)))));
+        b.stmts.push_back(Stmt::makeStore(add(reg(rv::SP), imm(14)), imm(7), 4));
+        b.stmts.push_back(Stmt::makeAssign(rv::A1, loadAt(add(reg(rv::SP), imm(12)))));
+        fn.blocks.push_back(b);
+
+        AliasStats st = aliasLite(fn);
+        CHECK(st.nonConverged == 0);
+        CHECK(st.resolvedAddrs == 0);
+        CHECK(isLoad(fn.blocks[0].stmts[2]));
+    }
+    // Arg different index: `*(a0)` fact vs store `*(a1 + 8)` — a0/a1 may
+    // hold the same pointer, so the fact dies.
+    {
+        Function fn;
+        fn.name = "alias_arg_idx";
+        fn.address = 0x15000;
+        fn.size = 0x40;
+        fn.entry = 0;
+        BasicBlock b = mkBlock(0, 0x15000, TermKind::Return);
+        b.stmts.push_back(Stmt::makeAssign(rv::T0, loadAt(reg(rv::A0))));
+        b.stmts.push_back(Stmt::makeStore(add(reg(rv::A1), imm(8)), imm(7), 4));
+        b.stmts.push_back(Stmt::makeAssign(rv::T1, loadAt(reg(rv::A0))));
+        fn.blocks.push_back(b);
+
+        AliasStats st = aliasLite(fn);
+        CHECK(st.nonConverged == 0);
+        CHECK(st.resolvedAddrs == 0);
+        CHECK(isLoad(fn.blocks[0].stmts[2]));
+    }
+    // Global overlap: `*(0x2000)` w4 vs store `*(0x2002)` w4 share bytes.
+    {
+        Function fn;
+        fn.name = "alias_overlap_global";
+        fn.address = 0x16000;
+        fn.size = 0x40;
+        fn.entry = 0;
+        BasicBlock b = mkBlock(0, 0x16000, TermKind::Return);
+        b.stmts.push_back(Stmt::makeAssign(rv::T0, loadAt(imm(0x2000))));
+        b.stmts.push_back(Stmt::makeStore(imm(0x2002), imm(7), 4));
+        b.stmts.push_back(Stmt::makeAssign(rv::T1, loadAt(imm(0x2000))));
+        fn.blocks.push_back(b);
+
+        AliasStats st = aliasLite(fn);
+        CHECK(st.nonConverged == 0);
+        CHECK(st.resolvedAddrs == 0);
+        CHECK(isLoad(fn.blocks[0].stmts[2]));
+    }
+    // Cross-kind: Stack fact vs Global store may alias (sp's absolute
+    // value is unknown) -> fact dies.
+    {
+        Function fn;
+        fn.name = "alias_cross_kind";
+        fn.address = 0x17000;
+        fn.size = 0x40;
+        fn.entry = 0;
+        BasicBlock b = mkBlock(0, 0x17000, TermKind::Return);
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, loadAt(add(reg(rv::SP), imm(12)))));
+        b.stmts.push_back(Stmt::makeStore(imm(0x9000), imm(7), 4));
+        b.stmts.push_back(Stmt::makeAssign(rv::A1, loadAt(add(reg(rv::SP), imm(12)))));
+        fn.blocks.push_back(b);
+
+        AliasStats st = aliasLite(fn);
+        CHECK(st.nonConverged == 0);
+        CHECK(st.resolvedAddrs == 0);
+        CHECK(isLoad(fn.blocks[0].stmts[2]));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -289,6 +440,8 @@ int main() {
     testCallEscapeAndClobber();
     testStoreBarrier();
     testLoopBackedge();
+    testDisjointStoreKeepsFacts();
+    testOverlappingStoreKillsFacts();
     if (failures == 0) {
         std::printf("alias_tests: all checks passed\n");
         return 0;

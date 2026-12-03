@@ -292,10 +292,13 @@ void eliminateCrossBlockCse(Function& fn, const ArchInfo& arch = rv32Arch());
 // aliases. Two Load exprs with different syntax (`*(t0 + 4)` vs
 // `*(sp + 12)`) dedup to the earlier destination when their addresses
 // resolve to the SAME abstract location with identical width/signExt/
-// fpSize and no intervening store/call/syscall or sp redefinition. Any
-// store clears the facts — Stack/Arg/Global inequality does NOT prove
-// disjointness (an Arg pointer may point into the stack frame), so the
-// kill stays maximally conservative, mirroring eliminateRedundantLoads.
+// fpSize and no intervening store/call/syscall or sp redefinition. A
+// store clears only the facts it may clobber: an unresolved store address
+// still clears everything (Stack/Arg/Global inequality alone does NOT
+// prove disjointness — an Arg pointer may point into the stack frame),
+// but a resolved store address keeps facts on the same base whose byte
+// ranges provably do not overlap the store's (modular offset arithmetic,
+// so wraparound accesses stay exact). Calls/syscalls still clear all.
 //
 // Soundness: every rewrite is justified by must-facts only; when the
 // fixpoint fails to converge within the iteration cap the pass bails

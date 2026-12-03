@@ -126,6 +126,42 @@ std::optional<AliasAccessKey> aliasAccessKey(const ExprPtr& load,
     return AliasAccessKey{*loc, load->width, load->signExt, load->fpSize};
 }
 
+// Byte-range disjointness inside one location domain. `a`/`b` are offsets
+// in the SAME base space (absolute address for Global, delta-from-current-sp
+// for Stack, delta-from-entry-value for Arg — the caller checks kind/idx
+// identity first, so the bases provably coincide). Offsets and widths are
+// interpreted modulo the address width: accesses near the top of the space
+// wrap, and the modular distance test stays exact. Returns true only when
+// the [off, off+w) ranges cannot share a byte.
+bool aliasRangesDisjoint(Addr aOff, uint64_t aW, Addr bOff, uint64_t bW,
+                         const ArchInfo& arch) {
+    if (aW == 0 || bW == 0) return true;  // empty range touches nothing
+    // d = (b.start - a.start) mod 2^addrBits: where the second range begins
+    // relative to the first on the address circle.
+    const uint64_t d = static_cast<uint64_t>(maskAddr(bOff - aOff, arch));
+    // Ranges overlap iff d < aW (b starts inside a) or b wraps past the top
+    // of the space into a's head (d + bW > M). Disjoint otherwise.
+    if (d < aW) return false;
+    if (arch.addrBits >= 64)
+        return d <= (~uint64_t{0} - bW + 1);  // d + bW <= 2^64
+    const uint64_t m = uint64_t{1} << arch.addrBits;
+    return d + bW <= m;
+}
+
+// May-alias test between a recorded load fact and a store: true when the
+// store could write any byte the load observed. Cross-kind pairs always
+// may-alias (an Arg entry value can point into the stack frame or at any
+// absolute address; sp's absolute value is unknown so Stack vs Global is
+// unprovable); Arg facts with different slot indices may hold equal
+// pointers; same-base pairs fall back to the modular range test.
+bool aliasStoreMayClobber(const AliasAccessKey& fact, const PtLoc& storeLoc,
+                          uint64_t storeW, const ArchInfo& arch) {
+    const PtLoc& fl = fact.loc;
+    if (fl.kind != storeLoc.kind) return true;
+    if (fl.kind == PtLoc::Arg && fl.idx != storeLoc.idx) return true;
+    return !aliasRangesDisjoint(fl.off, fact.width, storeLoc.off, storeW, arch);
+}
+
 void aliasNoteEscape(const ExprPtr& e, AliasState& st, const ArchInfo& arch) {
     const auto loc = aliasEvalLoc(e, st, arch);
     if (loc) st.escaped.insert(*loc);
@@ -282,10 +318,12 @@ AliasState aliasSeed(const ArchInfo& arch) {
 // Intra-block resolved-alias load dedup: mirrors eliminateRedundantLoads'
 // recursion and kill discipline, but keys loads by their resolved abstract
 // location instead of the syntactic address expression. Conservative:
-// ANY store/call/syscall clears the facts (a Stack vs Arg loc mismatch
-// does not prove disjointness), a reg redefinition drops only facts
-// naming that dst, and an sp redefinition clears everything (Stack locs
-// rebase, so recorded absolute accesses would be stale).
+// an unresolved store/call/syscall clears the facts (a Stack vs Arg loc
+// mismatch does not prove disjointness), while a resolved store address
+// keeps only facts on provably-disjoint byte ranges; a reg redefinition
+// drops only facts naming that dst, and an sp redefinition clears
+// everything (Stack locs rebase, so recorded absolute accesses would be
+// stale).
 ExprPtr aliasDedupLoads(const ExprPtr& e, std::vector<AliasLoadFact>& facts,
                         const AliasState& st, const ArchInfo& arch,
                         AliasStats& stats, int depth = 0) {
@@ -428,9 +466,26 @@ AliasStats aliasLite(Function& fn, const ArchInfo& arch) {
                     stmt.addr = aliasDedupLoads(stmt.addr, lfacts, st, arch, stats);
                     stmt.value = aliasDedupLoads(stmt.value, lfacts, st, arch, stats);
                     stmt.mask = aliasDedupLoads(stmt.mask, lfacts, st, arch, stats);
-                    // Any store may write any location (loc inequality is
-                    // not disjointness) — clear like eliminateRedundantLoads.
-                    lfacts.clear();
+                    // Refined kill: an unresolved store address may write
+                    // anything (clear all, like eliminateRedundantLoads).
+                    // A resolved one only clobbers facts whose byte range
+                    // may overlap its own — same-base disjoint slots (e.g.
+                    // `*(sp)` vs a recorded `*(sp + 12)` load) survive.
+                    {
+                        const auto sloc = stmt.addr
+                            ? aliasEvalLoc(stmt.addr, st, arch)
+                            : std::nullopt;
+                        if (!sloc) {
+                            lfacts.clear();
+                        } else {
+                            lfacts.erase(std::remove_if(lfacts.begin(), lfacts.end(),
+                                [&](const AliasLoadFact& f) {
+                                    return aliasStoreMayClobber(f.key, *sloc,
+                                                                 stmt.width, arch);
+                                }),
+                                lfacts.end());
+                        }
+                    }
                     stepEscape(stmt);
                     break;
                 case StmtKind::Call:
