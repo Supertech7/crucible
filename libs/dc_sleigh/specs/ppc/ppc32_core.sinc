@@ -12,13 +12,15 @@
 #            extsb extsh divw divwu mullw
 #            mflr mfctr mtlr mtctr  (mfspr/mtspr decode-only)
 #            sync lwsync eieio tw cntlzw mulhw mulhwu  (decode-only)
-#   M-form : rlwinm rlwinm.             (decode-only)
+#   M-form : rlwinm rlwinm.             (rotate+mask; "." writes CR0)
 #   B/XL   : b bl ba bla  (b/bl pc-relative since v10 — real edges)
 #            bc bcl                    (BO/BI conditional branches)
 #            blr blrl bctr bctrl        (unconditional ind. branches)
 #            bclr bcctr                (conditional ind. branches, LK=0)
-#            bclrl bcctrl isync        (decode-only — see below)
-#   Other  : sc cmpw cmplw cmpwi cmplwi bc-conds (see CR notes below)
+#            bclrl bcctrl isync         (decode-only — see below)
+#   CR/XER : cmpw cmplw cmpwi cmplwi bc-conds crand crandc creqv crnand
+#            crnor cror crorc crxor mfcr mtcrf mfxer mtxer
+#            (see CR notes below)
 #   Deliberately NOT covered: all FP (lfs/lfd/stfs/stfd/...), lmw/stmw,
 #   lwarx/stwcx, rlwimi/rlwnm, isel, extsw (ppc64), cmp/cmpl 64-bit
 #   forms, mulli-less immediate forms not listed, and every encoding
@@ -49,9 +51,10 @@
 # (r0, sp=r1, rtoc=r2, a0..a7=r3..r10, r11, r12, sda=r13, r14..r31)
 # plus the special registers lr, ctr, cr (the 32-bit condition
 # register: CR bit BI is bit (31-BI) — BI=0 is the MSB = CR0.LT),
-# and xer (modeled ONLY as the XER[SO] summary-overflow bit at bit 0;
-# no covered constructor writes it, so SO-tested conditions read an
-# opaque input rather than a fabricated constant).
+# and xer (models ONLY the XER[SO] summary-overflow bit at bit 0;
+# mfxer/mtxer move the whole modeled `xer` value and addic/addic.
+# set bit 0 on signed overflow — XER[OV]/[CA] and the rest of XER
+# are not modeled).
 # 'attach variables' binds the
 # rs/rt/ra/rb operand fields to the 32-entry GPR value table (field
 # value == register index).
@@ -65,9 +68,9 @@
 #     the `ctr`/`cr` registers.  cmpw/cmplw/cmpwi/cmplwi write the
 #     LT/GT/EQ bits of their target CR field and the record (".")
 #     forms write CR0; the SO bit is XER[SO] in hardware and is
-#     modeled as `xer` bit 0 — an opaque input no constructor writes,
-#     so SO-tested conditions keep both CFG edges with an unknown
-#     predicate instead of folding to a wrong constant.
+#     modeled as `xer` bit 0 — written by addic/addic. (sticky signed
+#     overflow) and mtxer, so SO-tested conditions are real dataflow
+#     when a producer exists and stay an opaque input otherwise.
 #   * ba/bla (AA=1) ARE expressible as absolute targets via li<<2;
 #     exact only while the image's absolute targets keep bit25 of the
 #     26-bit sign-extended LI<<2 value clear (below 32 MiB — larger
@@ -97,16 +100,26 @@
 #     The Rc=1 X-form variants (add. subf. and. or. xor. nand. slw.
 #     srw. sraw. extsb. extsh. divw. divwu. mullw.) have dedicated
 #     patterns declared before their base forms (fix rc = 1) that
-#     write CR0 = signed-compare(result, 0); rlwinm. stays
-#     decode-only.  The IR has no condition registers, so the LT/GT/
-#     EQ bits are real but the SO bit reads `xer` bit 0 (XER[SO] is
-#     not produced by any covered instruction — see the `xer`
-#     register note above).  cmpw/cmplw/cmpwi/cmplwi write the
-#     LT/GT/EQ bits of CR field crfd with the same SO treatment.
-#   * rlwinm/rlwinm. are decode-only: the MB..ME mask is an
-#     arbitrary rotate-mask whose bit pattern depends on two
-#     immediate fields and cannot be built safely for wrap-around
-#     (MB>ME) cases in this IR subset.
+#     write CR0 = signed-compare(result, 0).  The IR has no condition
+#     registers, so the LT/GT/EQ bits are real but the SO bit reads
+#     `xer` bit 0 — produced only by addic/addic. signed overflow
+#     (sticky) and mtxer, both modeled (see the `xer` register note).
+#     cmpw/cmplw/cmpwi/cmplwi write the LT/GT/EQ bits of CR field
+#     crfd with the same SO treatment.  crand/crandc/creqv/crnand/
+#     crnor/cror/crorc/crxor are single-bit ops on CR bit indices
+#     (4*field+bitpos, bitpos 0=LT 1=GT 2=EQ 3=SO): they write
+#     exactly one `cr` bit and have NO SO/XER side effects.  mfcr
+#     copies all of `cr` to a GPR; mtcrf writes the FXM-selected CR
+#     fields from a GPR (FXM is an immediate so the per-field masks
+#     fold to constants); mfxer/mtxer move `xer` to/from a GPR —
+#     only bit 0 (SO) is architecturally meaningful in this model.
+#   * rlwinm/rlwinm. lift for real: the rotate uses the
+#     (x<<n)|(x>>((32-n)&31)) form which is exact for n=0, and the
+#     MB..ME mask is built as rotl32((1<<len)-1, 31-ME) with
+#     len=(ME-MB+1)&31 plus an all-ones term for the len==0
+#     (MB=0,ME=31) case — every term is an immediate-folded constant.
+#     rlwinm. (Rc=1) additionally writes CR0 like the other record
+#     forms.
 #   * mulhw/mulhwu are decode-only: they produce the HIGH 32 bits of
 #     a 64-bit product, which the 32-bit IR cannot express.
 #   * Load/store with RA field = 0 uses r0 as a normal register;
@@ -181,6 +194,17 @@ define token x19 offset=0 size=4 {
   lk  : 1
 }
 
+# cr-logical XL form (opcode 19): crbD/crbA/crbB are 5-bit CR *bit*
+# indices (value = 4*field + bitpos; bitpos 0=LT 1=GT 2=EQ 3=SO).
+define token crtype offset=0 size=4 {
+  op   : 6
+  crbd : 5
+  crba : 5
+  crbb : 5
+  xo   : 10
+  lk   : 1
+}
+
 define token liform offset=0 size=4 {
   op : 6
   li : 24
@@ -232,6 +256,19 @@ define token cwtype offset=0 size=4 {
   simm : 16
 }
 
+# mtcrf (opcode 31 XO 144): rs = source GPR; z1/z2 are the reserved
+# bits at positions 11 and 20 (must be 0); fxm is the 8-bit field
+# mask at positions 12-19 (FXM MSB = position 12 = CR0 selector).
+define token mttype offset=0 size=4 {
+  op  : 6
+  rs  : 5
+  z1  : 1
+  fxm : 8
+  z2  : 1
+  xo  : 10
+  rc  : 1
+}
+
 # ---------------------------------------------------------------------------
 # iform patterns — logical-immediate group (primary opcodes 24-29).
 # 'nop' (ori r0,r0,0) must precede 'ori'.  op25/27/28/29 are the record
@@ -275,8 +312,8 @@ define pattern oris. {
 # forms: besides the data result they set CR0 to a signed compare of the
 # result against 0.  fv packs the field as SO|EQ<<1|GT<<2|LT<<3 at the
 # field's LSB (cr bit 28-4n); mask/insert on `cr` preserves CR1..CR7.
-# SO reads `xer` bit 0 — XER[SO] is copied by hardware but no covered
-# instruction produces it, so it stays an opaque input (documented).
+# SO reads `xer` bit 0 — XER[SO] is copied by hardware; `xer` is
+# written by addic/addic. overflow and mtxer (documented).
 define constructor oris. {
   t = INT_OR(rs, INT_LEFT(ui, 16));
   ra = t;
@@ -394,9 +431,15 @@ define pattern addic {
   reg rt
   reg ra
 }
+# addic also sets XER[SO] (sticky): SO |= signed-overflow of ra+simm.
+# INT_SCARRY maps to the IR Flag(OverflowAdd) node — a real 1-bit
+# overflow result, printed as overflow_add(a,b) downstream.  XER[CA]
+# is also affected by addic in hardware but is not modeled.
 define constructor addic {
   local sx : 4
   sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
+  # SCARRY must read ra BEFORE rt is written (rt may alias ra).
+  xer = INT_OR(xer, INT_SCARRY(ra, sx));
   rt = INT_ADD(ra, sx);
 }
 # addic. is the record form (opcode 13): same data result plus CR0 =
@@ -415,6 +458,9 @@ define constructor addic. {
   local sx : 4
   sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   t = INT_ADD(ra, sx);
+  # XER[SO] update happens BEFORE the CR0 SO copy (hardware order) and
+  # before rt is written so SCARRY reads the OLD ra (rt may alias ra).
+  xer = INT_OR(xer, INT_SCARRY(ra, sx));
   rt = t;
   fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
   fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
@@ -1310,6 +1356,48 @@ define pattern mtctr {
 define constructor mtctr {
   ctr = rt;
 }
+# mfcr (XO 19, spr fields 0): copies the whole modeled `cr` register
+# to a GPR.  mtcrf is a separate token (mttype) — see below.
+define pattern mfcr {
+  token = sprtype
+  fix op = 31
+  fix xo = 19
+  fix sprlo = 0
+  fix sprhi = 0
+  field rt
+  reg rt
+}
+define constructor mfcr {
+  rt = cr;
+}
+# mfxer/mtxer are the SPR=1 (XER) special cases of mfspr/mtspr.  The
+# modeled `xer` register carries only bit 0 (XER[SO]); mtxer writes
+# the full GPR value so bit 0 becomes rs[0] (the architectural SO
+# source), upper bits are stored but never read by any constructor.
+define pattern mfxer {
+  token = sprtype
+  fix op = 31
+  fix xo = 339
+  fix sprlo = 1
+  fix sprhi = 0
+  field rt
+  reg rt
+}
+define constructor mfxer {
+  rt = xer;
+}
+define pattern mtxer {
+  token = sprtype
+  fix op = 31
+  fix xo = 467
+  fix sprlo = 1
+  fix sprhi = 0
+  field rt
+  reg rt
+}
+define constructor mtxer {
+  xer = rt;
+}
 define pattern mfspr {
   token = sprtype
   fix op = 31
@@ -1325,6 +1413,51 @@ define pattern mtspr {
   field rt
   field sprlo
   field sprhi
+}
+# mtcrf FXM,RS (opcode 31 XO 144): writes the CR fields selected by
+# the immediate FXM mask from the corresponding nibbles of RS.  FXM
+# bit (7-i) gates CR field i (FXM MSB = CR0).  Field i sits at cr
+# bits [28-4i .. 31-4i] (SO at the LSB, LT at the MSB) and the same
+# bit positions in the GPR, so the source nibble is
+# (rs >> (28-4i)) & 0xF — identical layout to the `cr` packing.
+# fxm is an Imm operand, so every mask term folds to a constant and
+# the eight read-modify-write steps collapse to (cr & keep) | fields.
+define pattern mtcrf {
+  token = mttype
+  fix op = 31
+  fix z1 = 0
+  fix z2 = 0
+  fix xo = 144
+  fix rc = 0
+  field rs
+  field fxm
+  reg rs
+}
+define constructor mtcrf {
+  m0 = INT_AND(INT_RIGHT(fxm, 7), 1);
+  b0 = INT_AND(INT_RIGHT(rs, 28), 15);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(INT_MULT(m0, 15), 28))), INT_LEFT(INT_MULT(b0, m0), 28));
+  m1 = INT_AND(INT_RIGHT(fxm, 6), 1);
+  b1 = INT_AND(INT_RIGHT(rs, 24), 15);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(INT_MULT(m1, 15), 24))), INT_LEFT(INT_MULT(b1, m1), 24));
+  m2 = INT_AND(INT_RIGHT(fxm, 5), 1);
+  b2 = INT_AND(INT_RIGHT(rs, 20), 15);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(INT_MULT(m2, 15), 20))), INT_LEFT(INT_MULT(b2, m2), 20));
+  m3 = INT_AND(INT_RIGHT(fxm, 4), 1);
+  b3 = INT_AND(INT_RIGHT(rs, 16), 15);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(INT_MULT(m3, 15), 16))), INT_LEFT(INT_MULT(b3, m3), 16));
+  m4 = INT_AND(INT_RIGHT(fxm, 3), 1);
+  b4 = INT_AND(INT_RIGHT(rs, 12), 15);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(INT_MULT(m4, 15), 12))), INT_LEFT(INT_MULT(b4, m4), 12));
+  m5 = INT_AND(INT_RIGHT(fxm, 2), 1);
+  b5 = INT_AND(INT_RIGHT(rs, 8), 15);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(INT_MULT(m5, 15), 8))), INT_LEFT(INT_MULT(b5, m5), 8));
+  m6 = INT_AND(INT_RIGHT(fxm, 1), 1);
+  b6 = INT_AND(INT_RIGHT(rs, 4), 15);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(INT_MULT(m6, 15), 4))), INT_LEFT(INT_MULT(b6, m6), 4));
+  m7 = INT_AND(INT_RIGHT(fxm, 0), 1);
+  b7 = INT_AND(INT_RIGHT(rs, 0), 15);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(INT_MULT(m7, 15), 0))), INT_LEFT(INT_MULT(b7, m7), 0));
 }
 
 # ---------------------------------------------------------------------------
@@ -1450,6 +1583,146 @@ define pattern isync {
 }
 
 # ---------------------------------------------------------------------------
+# crtype patterns — opcode 19 cr-logical ops (crand/crandc/creqv/crnand/
+# crnor/cror/crorc/crxor).  Each operates on ONE CR bit: crbD receives
+# crbA OP crbB where the crb fields are 5-bit CR bit indices
+# (4*field + bitpos; bitpos 0=LT 1=GT 2=EQ 3=SO).  CR bit index b sits
+# at bit (31-b) of `cr`, so the RMW is a single-bit mask/insert.
+# These ops have NO XER/SO side effects — writing an SO-position bit is
+# just a bit write (verified against the PowerISA definitions).
+# lk (bit 31) is reserved 0.
+# ---------------------------------------------------------------------------
+
+define pattern crand {
+  token = crtype
+  fix op = 19
+  fix xo = 257
+  fix lk = 0
+  field crbd
+  field crba
+  field crbb
+}
+define constructor crand {
+  posd = INT_SUB(31, crbd);
+  abit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crba)), 1);
+  bbit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crbb)), 1);
+  res = INT_AND(abit, bbit);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(1, posd))), INT_LEFT(res, posd));
+}
+define pattern crandc {
+  token = crtype
+  fix op = 19
+  fix xo = 129
+  fix lk = 0
+  field crbd
+  field crba
+  field crbb
+}
+define constructor crandc {
+  posd = INT_SUB(31, crbd);
+  abit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crba)), 1);
+  bbit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crbb)), 1);
+  res = INT_AND(abit, INT_NOT(bbit));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(1, posd))), INT_LEFT(res, posd));
+}
+define pattern creqv {
+  token = crtype
+  fix op = 19
+  fix xo = 289
+  fix lk = 0
+  field crbd
+  field crba
+  field crbb
+}
+define constructor creqv {
+  posd = INT_SUB(31, crbd);
+  abit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crba)), 1);
+  bbit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crbb)), 1);
+  res = INT_EQUAL(abit, bbit);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(1, posd))), INT_LEFT(res, posd));
+}
+define pattern crnand {
+  token = crtype
+  fix op = 19
+  fix xo = 225
+  fix lk = 0
+  field crbd
+  field crba
+  field crbb
+}
+define constructor crnand {
+  posd = INT_SUB(31, crbd);
+  abit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crba)), 1);
+  bbit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crbb)), 1);
+  res = INT_EQUAL(INT_AND(abit, bbit), 0);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(1, posd))), INT_LEFT(res, posd));
+}
+define pattern crnor {
+  token = crtype
+  fix op = 19
+  fix xo = 33
+  fix lk = 0
+  field crbd
+  field crba
+  field crbb
+}
+define constructor crnor {
+  posd = INT_SUB(31, crbd);
+  abit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crba)), 1);
+  bbit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crbb)), 1);
+  res = INT_EQUAL(INT_OR(abit, bbit), 0);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(1, posd))), INT_LEFT(res, posd));
+}
+define pattern cror {
+  token = crtype
+  fix op = 19
+  fix xo = 449
+  fix lk = 0
+  field crbd
+  field crba
+  field crbb
+}
+define constructor cror {
+  posd = INT_SUB(31, crbd);
+  abit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crba)), 1);
+  bbit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crbb)), 1);
+  res = INT_OR(abit, bbit);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(1, posd))), INT_LEFT(res, posd));
+}
+define pattern crorc {
+  token = crtype
+  fix op = 19
+  fix xo = 417
+  fix lk = 0
+  field crbd
+  field crba
+  field crbb
+}
+define constructor crorc {
+  posd = INT_SUB(31, crbd);
+  abit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crba)), 1);
+  bbit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crbb)), 1);
+  res = INT_OR(abit, INT_EQUAL(bbit, 0));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(1, posd))), INT_LEFT(res, posd));
+}
+define pattern crxor {
+  token = crtype
+  fix op = 19
+  fix xo = 193
+  fix lk = 0
+  field crbd
+  field crba
+  field crbb
+}
+define constructor crxor {
+  posd = INT_SUB(31, crbd);
+  abit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crba)), 1);
+  bbit = INT_AND(INT_RIGHT(cr, INT_SUB(31, crbb)), 1);
+  res = INT_XOR(abit, bbit);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(1, posd))), INT_LEFT(res, posd));
+}
+
+# ---------------------------------------------------------------------------
 # liform patterns — opcode 18 b/bl.  AA=1 (ba/bla) gives an absolute
 # target expressible as li<<2; AA=0 (b/bl) is pc-relative and therefore
 # decode-only (loud unsupported marker — see header notes).
@@ -1551,19 +1824,71 @@ define constructor bcl {
 }
 
 # ---------------------------------------------------------------------------
-# rmtype — rlwinm/rlwinm. (primary opcode 21).  Decode-only: the
-# MB..ME rotate-mask cannot be constructed safely for wrap-around
-# (MB>ME) cases in this IR subset.
+# rmtype — rlwinm/rlwinm. (primary opcode 21, Rc bit selects the record
+# form).  rA = ROTL32(rS, SH) & MASK(MB,ME).
+#
+# Rotate: rotl32(x,n) = (x<<n) | (x>>((32-n)&31)) — the &31 keeps n=0
+# exact (RIGHT by 0 yields x, LEFT by 0 yields x, x|x = x) and is a
+# no-op for n in 1..31.
+#
+# Mask: the MB..ME field selects a (possibly wrapping) cyclic range of
+# set bits.  With len = (ME-MB+1)&31 (architectural count mod 32; the
+# only len==0 case is MB=0,ME=31 = all ones) and s = 31-ME, the mask is
+# rotl32((1<<len)-1, s): the len low bits rotated left by s land
+# exactly on LSB bits [31-ME .. 31-MB] = CR-style MSB positions
+# [MB..ME].  MB/ME/SH are immediate operand fields, so len, s, the
+# rotate amounts and the whole mask fold to constants at lift time.
+# The len==0 case is covered by OR-ing (len==0 ? 0xFFFFFFFF : 0).
+# rlwinm. (rc=1) additionally writes CR0 = signed-compare(result,0)
+# with the same SO=xer-bit-0 treatment as the other record forms.
 # ---------------------------------------------------------------------------
 
-define pattern rlwinm {
+define pattern rlwinm. {
   token = rmtype
   fix op = 21
+  fix rc = 1
   field rs
   field ra
   field sh
   field mb
   field me
+  reg rs
+  reg ra
+}
+define constructor rlwinm. {
+  rot = INT_OR(INT_LEFT(rs, sh), INT_RIGHT(rs, INT_AND(INT_SUB(32, sh), 31)));
+  len = INT_AND(INT_ADD(INT_SUB(me, mb), 1), 31);
+  base = INT_SUB(INT_LEFT(1, len), 1);
+  sft = INT_SUB(31, me);
+  mrot = INT_OR(INT_LEFT(base, sft), INT_RIGHT(base, INT_AND(INT_SUB(32, sft), 31)));
+  mask = INT_OR(mrot, INT_MULT(INT_EQUAL(len, 0), INT_SUB(0, 1)));
+  t = INT_AND(rot, mask);
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern rlwinm {
+  token = rmtype
+  fix op = 21
+  fix rc = 0
+  field rs
+  field ra
+  field sh
+  field mb
+  field me
+  reg rs
+  reg ra
+}
+define constructor rlwinm {
+  rot = INT_OR(INT_LEFT(rs, sh), INT_RIGHT(rs, INT_AND(INT_SUB(32, sh), 31)));
+  len = INT_AND(INT_ADD(INT_SUB(me, mb), 1), 31);
+  base = INT_SUB(INT_LEFT(1, len), 1);
+  sft = INT_SUB(31, me);
+  mrot = INT_OR(INT_LEFT(base, sft), INT_RIGHT(base, INT_AND(INT_SUB(32, sft), 31)));
+  mask = INT_OR(mrot, INT_MULT(INT_EQUAL(len, 0), INT_SUB(0, 1)));
+  ra = INT_AND(rot, mask);
 }
 
 # ---------------------------------------------------------------------------
@@ -1580,10 +1905,10 @@ define pattern sc {
 # cptype/cwtype — cmpw/cmplw (opcode 31 XO 0/32) and cmpwi/cmplwi
 # (opcodes 11/10).  These WRITE condition-register field crfd: LT/GT/EQ
 # come from the (un)signed comparison of rA against rB/SIMM; SO is a
-# copy of XER[SO] in hardware — modeled as `xer` bit 0, an opaque input
-# no covered instruction writes (documented approximation, same as the
-# record forms).  The l/z bits are fixed to 0 (the 64-bit cmp/cmpl forms
-# do not exist on ppc32).
+# copy of XER[SO] in hardware — modeled as `xer` bit 0 (produced by
+# addic/addic. overflow and mtxer — documented approximation, same
+# as the record forms).  The l/z bits are fixed to 0 (the 64-bit
+# cmp/cmpl forms do not exist on ppc32).
 #
 # CR field packing: field n occupies cr bits [28-4n .. 31-4n] with SO at
 # the field LSB (28-4n) and LT at the field MSB (31-4n).  fv = the 4-bit

@@ -105,6 +105,29 @@ def cptype(crfd, ra, rb, xo):
             | (xo << 1))
 
 
+def crform(xo, bd, ba, bb):
+    # crtype token (op 19 cr-logical): crbd[25:21] crba[20:16]
+    # crbb[15:11] xo[10:1] lk[0]=0.  crb* are 5-bit CR *bit* indices
+    # (4*field + bitpos; bitpos 0=LT 1=GT 2=EQ 3=SO).
+    # xo: 257 crand 129 crandc 289 creqv 225 crnand 33 crnor
+    #     449 cror 417 crorc 193 crxor
+    return ((19 << 26) | (bd << 21) | (ba << 16) | (bb << 11)
+            | (xo << 1))
+
+
+def mtcrf(rs, fxm):
+    # mttype token (op 31 XO 144): rs[25:21] z1[20]=0 fxm[19:12]
+    # z2[11]=0 xo[10:1]=144 rc[0]=0.  fxm bit (7-i) gates CR field i.
+    return ((31 << 26) | (rs << 21) | (fxm << 12) | (144 << 1))
+
+
+def rlm(rs, ra, sh, mb, me, rc=0):
+    # rmtype token (op 21 rlwinm): rs[25:21] ra[20:16] sh[15:11]
+    # mb[10:6] me[5:1] rc[0]
+    return ((21 << 26) | (rs << 21) | (ra << 16) | (sh << 11)
+            | (mb << 6) | (me << 1) | rc)
+
+
 # fn.bin: a prologue/epilogue-style function exercising the integer
 # core.  r1=sp r2=rtoc r3=a0 r11/r12 scratch r14 callee-saved.
 #   stwu sp,sp,-32 ; mflr r0 ; stw r0,36(sp) ; stw r14,28(sp)
@@ -298,6 +321,114 @@ FNSO_WORDS = [
     0x4E800020,                   # blr
 ]
 
+# fncro.bin: cror (cr-logical, single-bit op) combines CR GT bits:
+#   cmpwi cr0,r3,0 ; cmpwi cr1,r4,0 ; cror cr0.EQ(2) = cr0.GT(1)|cr1.GT(5)
+#   ; bc BO=12 BI=2 (beq on cr0.EQ) -> condition = (a0>0)|(a1>0).
+#   cr-logical ops have no SO/XER side effects.
+FNCRO_WORDS = [
+    cwtype(11, 0, 3, 0),          # cmpwi cr0,r3,0
+    cwtype(11, 1, 4, 0),          # cmpwi cr1,r4,0
+    crform(449, 2, 1, 5),         # cror 2,1,5
+    bcform(12, 2, 3, 0, 0),       # bc -> 0x10018 when cr0.EQ == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fncrx.bin: crxor crb,crb,crb = crclr — clears cr0.EQ after cmpwi,
+# so the beq condition is constant-false and the whole compare chain
+# is dead-code-eliminated (single return path, void signature).
+FNCRX_WORDS = [
+    cwtype(11, 0, 3, 0),          # cmpwi cr0,r3,0
+    crform(193, 2, 2, 2),         # crxor 2,2,2 (crclr cr0.EQ)
+    bcform(12, 2, 3, 0, 0),       # bc -> 0x10010 when cr0.EQ == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fnmfcr.bin: mfcr/mtcrf roundtrip — cmpwi writes CR0, mfcr r4 copies
+# all of `cr`, mtcrf 0xff,r4 writes every field back unchanged, then
+# bc on cr0.EQ still sees (a0 == 0).
+FNMFCR_WORDS = [
+    cwtype(11, 0, 3, 0),          # cmpwi cr0,r3,0
+    spr(31, 4, 0, 19),            # mfcr r4
+    mtcrf(4, 0xFF),               # mtcrf 0xff,r4
+    bcform(12, 2, 3, 0, 0),       # bc -> 0x10018 when cr0.EQ == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fnmtcrf.bin: mtcrf with FXM=0x80 writes ONLY CR0 — the cr1 field
+# produced by cmpw must be preserved (unselected fields untouched).
+#   cmpw cr1,r3,r4 ; cmpwi cr0,r3,0 ; mfcr r5 ; mtcrf 0x80,r5
+#   ; bc BO=12 BI=5 (cr1.GT) -> condition = (a1 < a0).
+FNMTCRF_WORDS = [
+    cptype(1, 3, 4, 0),           # cmpw cr1,r3,r4
+    cwtype(11, 0, 3, 0),          # cmpwi cr0,r3,0
+    spr(31, 5, 0, 19),            # mfcr r5
+    mtcrf(5, 0x80),               # mtcrf 0x80,r5 (CR0 only)
+    bcform(12, 5, 3, 0, 0),       # bc -> 0x1001c when cr1.GT == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fnxer.bin: mtxer r5 -> xer = a2 (SO = a2 bit0); cmpwi cr0,r3,0 ;
+# bc on cr0.SO (BI=3) -> condition reads the mtxer-produced SO bit.
+FNXER_WORDS = [
+    spr(31, 5, 1, 467),           # mtxer r5
+    cwtype(11, 0, 3, 0),          # cmpwi cr0,r3,0
+    bcform(12, 3, 3, 0, 0),       # bc -> 0x10014 when cr0.SO == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fnaddic.bin: addic r3,r3,1 sets XER[SO] = old-SO | overflow(a0,1);
+# cmpwi cr0,r3,0 ; bc on cr0.SO -> condition contains the real
+# overflow_add flag (sticky OR with the opaque incoming xer bit).
+FNADDIC_WORDS = [
+    ityp(12, 3, 3, 1),            # addic r3,r3,1
+    cwtype(11, 0, 3, 0),          # cmpwi cr0,r3,0
+    bcform(12, 3, 3, 0, 0),       # bc -> 0x10014 when cr0.SO == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fnrlm.bin: rlwinm r3,r3,8,0,23 -> r3 = rotl(a0,8) & 0xffffff00
+# (= a0<<8 after masking); cmpwi cr0,r3,0 ; bc beq -> real compare of
+# the rotate-masked value.
+FNRLM_WORDS = [
+    rlm(3, 3, 8, 0, 23, 0),       # rlwinm r3,r3,8,0,23
+    cwtype(11, 0, 3, 0),          # cmpwi cr0,r3,0
+    bcform(12, 2, 3, 0, 0),       # bc -> 0x10014 when cr0.EQ == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fnrlmr.bin: rlwinm. r4,r4,4,8,27 (record form) writes CR0 =
+# signed-compare(rotl(a1,4)&mask, 0) directly; bc beq on cr0.EQ.
+# The wrap-around MB>ME mask must produce 0xfffff0.
+FNRLMR_WORDS = [
+    rlm(4, 4, 4, 8, 27, 1),       # rlwinm. r4,r4,4,8,27
+    bcform(12, 2, 3, 0, 0),       # bc -> 0x10010 when cr0.EQ == 1
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -329,6 +460,14 @@ def main() -> int:
         fnrec = os.path.join(td, "fnrec.bin")
         fnxrec = os.path.join(td, "fnxrec.bin")
         fnso = os.path.join(td, "fnso.bin")
+        fncro = os.path.join(td, "fncro.bin")
+        fncrx = os.path.join(td, "fncrx.bin")
+        fnmfcr = os.path.join(td, "fnmfcr.bin")
+        fnmtcrf = os.path.join(td, "fnmtcrf.bin")
+        fnxer = os.path.join(td, "fnxer.bin")
+        fnaddic = os.path.join(td, "fnaddic.bin")
+        fnrlm = os.path.join(td, "fnrlm.bin")
+        fnrlmr = os.path.join(td, "fnrlmr.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -344,6 +483,14 @@ def main() -> int:
         open(fnrec, "wb").write(be32(FNREC_WORDS))
         open(fnxrec, "wb").write(be32(FNXREC_WORDS))
         open(fnso, "wb").write(be32(FNSO_WORDS))
+        open(fncro, "wb").write(be32(FNCRO_WORDS))
+        open(fncrx, "wb").write(be32(FNCRX_WORDS))
+        open(fnmfcr, "wb").write(be32(FNMFCR_WORDS))
+        open(fnmtcrf, "wb").write(be32(FNMTCRF_WORDS))
+        open(fnxer, "wb").write(be32(FNXER_WORDS))
+        open(fnaddic, "wb").write(be32(FNADDIC_WORDS))
+        open(fnrlm, "wb").write(be32(FNRLM_WORDS))
+        open(fnrlmr, "wb").write(be32(FNRLMR_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -540,6 +687,83 @@ def main() -> int:
         check("xer" in out,
               "fnso: SO-tested bc did not reference the xer input:\n"
               + out)
+
+        # 6i. cr-logical ops (single-bit CR ops, no SO/XER side
+        #     effects): cror combines two GT bits into cr0.EQ, and
+        #     crxor crb,crb,crb (crclr) forces the beq condition
+        #     constant-false so the producers die.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fncro)
+        check(d.returncode == 0,
+              f"fncro --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("(a0 > 0)" in out and "(a1 > 0)" in out,
+              "fncro: cror did not combine the GT bits:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fncro: unexpected unsupported marker:\n" + out)
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fncrx)
+        check(d.returncode == 0,
+              f"fncrx --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("sub_10000(void)" in out,
+              "fncrx: crclr did not fold the beq condition false:\n" + out)
+
+        # 6j. mfcr/mtcrf field moves: full-mask roundtrip preserves the
+        #     cmpwi result; FXM=0x80 writes only CR0 and must preserve
+        #     the cmpw-produced cr1 field.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnmfcr)
+        check(d.returncode == 0,
+              f"fnmfcr --all failed: {d.stderr.decode()}")
+        check("(a0 == 0)" in d.stdout.decode(),
+              "fnmfcr: mfcr/mtcrf roundtrip lost the CR0 field:\n"
+              + d.stdout.decode())
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnmtcrf)
+        check(d.returncode == 0,
+              f"fnmtcrf --all failed: {d.stderr.decode()}")
+        check("(a1 < a0)" in d.stdout.decode(),
+              "fnmtcrf: mtcrf 0x80 did not preserve the cr1 field:\n"
+              + d.stdout.decode())
+
+        # 6k. XER producers: mtxer makes SO = a2 bit0; addic sets
+        #     XER[SO] = old-SO | overflow_add(a0,1) — the bc-on-SO
+        #     conditions must reference the real producers.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnxer)
+        check(d.returncode == 0,
+              f"fnxer --all failed: {d.stderr.decode()}")
+        check("a2 & 1" in d.stdout.decode(),
+              "fnxer: mtxer did not feed the SO bit:\n"
+              + d.stdout.decode())
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnaddic)
+        check(d.returncode == 0,
+              f"fnaddic --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("__dc_flag_overflow_add" in out,
+              "fnaddic: addic did not produce the overflow flag:\n"
+              + out)
+
+        # 6l. rlwinm/rlwinm.: rotate+mask lifts for real (wrap-around
+        #     MB>ME mask -> 0xfffff0) and the record form writes CR0.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnrlm)
+        check(d.returncode == 0,
+              f"fnrlm --all failed: {d.stderr.decode()}")
+        check("a0 << 8" in d.stdout.decode(),
+              "fnrlm: rlwinm rotate+mask not in output:\n"
+              + d.stdout.decode())
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnrlmr)
+        check(d.returncode == 0,
+              f"fnrlmr --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("0xfffff0" in out,
+              "fnrlmr: rlwinm. wrap-around mask wrong/missing:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnrlmr: unexpected unsupported marker:\n" + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",

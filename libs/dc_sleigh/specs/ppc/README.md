@@ -38,27 +38,26 @@ riscv-decomp --image --raw 0x10000 --sleigh ppc32be.slaspec --dump-disasm fw.bin
 `extsh.` `divw` `divw.` `divwu` `divwu.` `mullw` `mullw.` `mflr`
 `mfctr` `mtlr` `mtctr` `ba` `bla` `b` `bl` `bc` `bcl` `blr` `blrl`
 `bctr` `bctrl` `nop` `cmpw` `cmplw` `cmpwi` `cmplwi`
+`crand` `crandc` `creqv` `crnand` `crnor` `cror` `crorc` `crxor`
+(single-bit CR ops) `mfcr` `mtcrf` `mfxer` `mtxer` `rlwinm` `rlwinm.`
 (the `.`-suffixed record forms also write CR0 — see approximations)
 
-**Decode + operands, lift fails loudly (opaque unsupported marker):**
+**Decode-only, no constructor (same loud marker at lift):**
 conditional `bclrl`/`bcctrl` forms (LK=1 needs a conditional-call form
 the IR lacks) and `isync` — `if (cond) { lr = pc+4; goto lr/ctr }`
 cannot be expressed (a computed Select target would lose the
-fall-through CFG edge).
-
-**Decode-only, no constructor (same loud marker at lift):**
-`rlwinm`/`rlwinm.` (rotate-mask needs arbitrary MB..ME bit patterns),
-`mfspr`/`mtspr` to SPRs other than lr/ctr, `mulhw`/`mulhwu` (64-bit
-product-high), `tw`, `sync`/`lwsync`/`eieio` (memory barriers),
-`cntlzw`, `sc` (syscall).
+fall-through CFG edge); `mfspr`/`mtspr` to SPRs other than
+lr/ctr/xer, `mulhw`/`mulhwu` (64-bit product-high), `tw`,
+`sync`/`lwsync`/`eieio` (memory barriers), `cntlzw`, `sc` (syscall),
+`mcrf` and other opcode-19 XL-form encodings not listed above.
 
 **Not covered — fail to decode entirely:**
 all FP (`lfs`/`lfd`/`stfs`/`stfd`/`fcmpu`/...), `lmw`/`stm`,
 `lwarx`/`stwcx.`/`lwarx`, `rlwimi`/`rlwnm`, `isel`, `extsw` and other
 ppc64-only forms, 64-bit `cmp`/`cmpl` (L=1), `dcbf`/`dcbst`/`dcbt`/
 `icbi`/`tlbie` and every other cache/TLB op, `mftb`/`mttb`, `mfsrin`/
-`mtsrin`, `mfsr`/`mtsr`, `mtmsr`/`mfmsr`, `mtcrf`/`mfcr`/`mtxer`/`mfxer`
-/`mttb`, paired-single/VMX/VSX AltiVec encodings, SPE, and every other
+`mtsrin`, `mfsr`/`mtsr`, `mtmsr`/`mfmsr`, `mcrf`/`mcrxr`,
+paired-single/VMX/VSX AltiVec encodings, SPE, and every other
 encoding. Nonzero values in architecturally reserved fields also fail
 to decode rather than mis-decode.
 
@@ -74,9 +73,10 @@ to decode rather than mis-decode.
   `cmpl*`) and every record (`.`) form writes CR0 as a signed compare
   of its result against 0, so `bc`/`bclr`/`bcctr` conditions on those
   fields are real data-dependent expressions. The SO bit is XER[SO]
-  in hardware; XER is not modeled, so SO reads `xer` bit 0 — an opaque
-  input no constructor writes — and SO-tested conditions keep both
-  CFG edges with an unknown predicate rather than folding to a
+  in hardware; `xer` bit 0 models it and is produced by `addic`/
+  `addic.` (sticky signed overflow via the IR `overflow_add` flag)
+  and `mtxer` — with no producer it stays an opaque input, so
+  SO-tested conditions keep both CFG edges rather than folding to a
   possibly-wrong constant. `bcl`/`bcla` write `lr = pc+4`
   unconditionally per the ISA, then degrade to a conditional branch
   (the IR has no conditional-call form).
@@ -90,11 +90,27 @@ to decode rather than mis-decode.
   `lr` value, which a read-modify-write on `lr` would clobber before
   `CALLIND` reads it, so they stay indirect calls through the stale
   register.
+* **CR-logical ops** (`crand` `crandc` `creqv` `crnand` `crnor`
+  `cror` `crorc` `crxor`) operate on single CR bits (operand =
+  `4*field+bitpos`, bitpos 0=LT 1=GT 2=EQ 3=SO) and have no
+  XER/SO side effects — modeled as exact single-bit RMW on `cr`.
+* **`mfcr`/`mtcrf`** move the whole `cr` to/from a GPR; `mtcrf`'s FXM
+  field mask is an immediate so the selected-field inserts fold to
+  constants. Only the 32 modeled `cr` bits exist — the architecture
+  has no other CR state, so this is exact.
+* **`mfxer`/`mtxer`** move the modeled `xer` (bit 0 = XER[SO]) to/from
+  a GPR; XER[OV]/[CA] and upper bits are not modeled.
+* **`addic`/`addic.`** set XER[SO] sticky (`SO |= signed overflow`)
+  via the IR `overflow_add` flag node; XER[CA] is not modeled.
 * **Record (".") forms** (`addic.` `oris.` `xoris.` `andi.` `andis.`
   `rlwinm.` and the `Rc=1` bit on X-form ops) set CR0 in hardware.
   The LT/GT/EQ bits are modeled exactly (signed compare of the result
-  against 0); the SO bit reads `xer` bit 0 (XER[SO] copy — XER is not
-  modeled). `rlwinm.` stays decode-only.
+  against 0); the SO bit is `xer` bit 0 after any XER update the
+  instruction performs (only `addic.` produces one among covered
+  record forms).
+* **`rlwinm`/`rlwinm.`** are exact: rotate via
+  `(x<<n)|(x>>((32-n)&31))` and mask via `rotl32((1<<len)-1, 31-ME)`
+  with `len=(ME-MB+1)&31` — all immediate-folded.
 * **`mulhw`/`mulhwu`** are decode-only (need 64-bit product-high).
 * **Load/store with RA=0** treats `r0` as a normal register; the
   architecture's "RA=0 means literal 0" absolute-addressing rule is
@@ -109,7 +125,8 @@ to decode rather than mis-decode.
 r2=rtoc, r3-r10=args/returns, r13=sda, r14-r31 callee-saved) plus `lr`,
 `ctr`, `cr` (32-bit condition register), and `xer` (only bit 0 is
 meaningful: it stands in for XER[SO], which hardware copies into CR
-SO bits; nothing writes it). `rs`/`rt`/`ra`/`rb` operand fields are
+SO bits; `addic`/`addic.` set it on signed overflow and `mtxer`
+writes it). `rs`/`rt`/`ra`/`rb` operand fields are
 bound to the GPR
 table via `attach variables`. The `.cspec` declares the SysV-ish ppc32
 ABI: args `a0..a7`, returns `a0`/`a1`, stack pointer `sp`, link `lr`,
