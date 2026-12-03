@@ -18,7 +18,7 @@
 #            blr blrl bctr bctrl        (unconditional ind. branches)
 #            bclr bcctr                (conditional ind. branches, LK=0)
 #            bclrl bcctrl isync        (decode-only — see below)
-#   Other  : sc cmpw cmplw cmpwi cmplwi (decode-only)
+#   Other  : sc cmpw cmplw cmpwi cmplwi bc-conds (see CR notes below)
 #   Deliberately NOT covered: all FP (lfs/lfd/stfs/stfd/...), lmw/stmw,
 #   lwarx/stwcx, rlwimi/rlwnm, isel, extsw (ppc64), cmp/cmpl 64-bit
 #   forms, mulli-less immediate forms not listed, and every encoding
@@ -47,8 +47,11 @@
 #
 # Register model: r0..r31 use conventional ppc32 ELF names
 # (r0, sp=r1, rtoc=r2, a0..a7=r3..r10, r11, r12, sda=r13, r14..r31)
-# plus the special registers lr, ctr, and cr (the 32-bit condition
-# register: CR bit BI is bit (31-BI) — BI=0 is the MSB = CR0.LT).
+# plus the special registers lr, ctr, cr (the 32-bit condition
+# register: CR bit BI is bit (31-BI) — BI=0 is the MSB = CR0.LT),
+# and xer (modeled ONLY as the XER[SO] summary-overflow bit at bit 0;
+# no covered constructor writes it, so SO-tested conditions read an
+# opaque input rather than a fabricated constant).
 # 'attach variables' binds the
 # rs/rt/ra/rb operand fields to the 32-entry GPR value table (field
 # value == register index).
@@ -59,9 +62,12 @@
 #     pseudo-varnode lowers to Imm(insnAddr), so CIA + sext(BD||00)
 #     constant-folds into real Jump/CondJump targets.  bc/bcl decode
 #     the full BO/BI condition (CTR decrement + CR-bit test) against
-#     the `ctr`/`cr` registers; `cr` is never written by any covered
-#     constructor (cmpw/cmpwi stay decode-only), so CR-tested
-#     conditions keep both CFG edges with an unknown predicate.
+#     the `ctr`/`cr` registers.  cmpw/cmplw/cmpwi/cmplwi write the
+#     LT/GT/EQ bits of their target CR field and the record (".")
+#     forms write CR0; the SO bit is XER[SO] in hardware and is
+#     modeled as `xer` bit 0 — an opaque input no constructor writes,
+#     so SO-tested conditions keep both CFG edges with an unknown
+#     predicate instead of folding to a wrong constant.
 #   * ba/bla (AA=1) ARE expressible as absolute targets via li<<2;
 #     exact only while the image's absolute targets keep bit25 of the
 #     26-bit sign-extended LI<<2 value clear (below 32 MiB — larger
@@ -87,10 +93,16 @@
 #     expressed — a computed Select target would lose the fall-through
 #     CFG edge.
 #   * The record (".") forms — addic. oris. xoris. andi. andis.
-#     rlwinm. and the Rc=1 bit on X-form ops — set CR0 in hardware;
-#     the IR has no condition registers, so the update is DROPPED
-#     (the data result is still correct).  cmpw/cmplw/cmpwi/cmplwi
-#     are decode-only because they only write CR fields.
+#     rlwinm. and the Rc=1 bit on X-form ops — set CR0 in hardware.
+#     The Rc=1 X-form variants (add. subf. and. or. xor. nand. slw.
+#     srw. sraw. extsb. extsh. divw. divwu. mullw.) have dedicated
+#     patterns declared before their base forms (fix rc = 1) that
+#     write CR0 = signed-compare(result, 0); rlwinm. stays
+#     decode-only.  The IR has no condition registers, so the LT/GT/
+#     EQ bits are real but the SO bit reads `xer` bit 0 (XER[SO] is
+#     not produced by any covered instruction — see the `xer`
+#     register note above).  cmpw/cmplw/cmpwi/cmplwi write the
+#     LT/GT/EQ bits of CR field crfd with the same SO treatment.
 #   * rlwinm/rlwinm. are decode-only: the MB..ME mask is an
 #     arbitrary rotate-mask whose bit pattern depends on two
 #     immediate fields and cannot be built safely for wrap-around
@@ -114,7 +126,7 @@ define register offset=0 size=4 [
     r0 sp rtoc a0 a1 a2 a3 a4 a5 a6 a7
     r11 r12 sda r14 r15 r16 r17 r18 r19 r20
     r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
-    lr ctr cr
+    lr ctr cr xer
 ];
 
 # rs/rt/ra/rb operand fields index the shared 32-GPR table.
@@ -223,7 +235,8 @@ define token cwtype offset=0 size=4 {
 # ---------------------------------------------------------------------------
 # iform patterns — logical-immediate group (primary opcodes 24-29).
 # 'nop' (ori r0,r0,0) must precede 'ori'.  op25/27/28/29 are the record
-# (".") encodings — the only forms at those opcodes; CR0 update dropped.
+# (".") encodings — the only forms at those opcodes; they also write
+# CR0 (see the oris. constructor comment below).
 # ---------------------------------------------------------------------------
 
 define pattern nop {
@@ -258,8 +271,19 @@ define pattern oris. {
   reg rs
   reg ra
 }
+# oris./xoris./andi./andis. (opcodes 25/27/28/29) exist ONLY as record
+# forms: besides the data result they set CR0 to a signed compare of the
+# result against 0.  fv packs the field as SO|EQ<<1|GT<<2|LT<<3 at the
+# field's LSB (cr bit 28-4n); mask/insert on `cr` preserves CR1..CR7.
+# SO reads `xer` bit 0 — XER[SO] is copied by hardware but no covered
+# instruction produces it, so it stays an opaque input (documented).
 define constructor oris. {
-  ra = INT_OR(rs, INT_LEFT(ui, 16));
+  t = INT_OR(rs, INT_LEFT(ui, 16));
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
 }
 define pattern xori {
   token = iform
@@ -283,7 +307,12 @@ define pattern xoris. {
   reg ra
 }
 define constructor xoris. {
-  ra = INT_XOR(rs, INT_LEFT(ui, 16));
+  t = INT_XOR(rs, INT_LEFT(ui, 16));
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
 }
 define pattern andi. {
   token = iform
@@ -295,7 +324,12 @@ define pattern andi. {
   reg ra
 }
 define constructor andi. {
-  ra = INT_AND(rs, ui);
+  t = INT_AND(rs, ui);
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
 }
 define pattern andis. {
   token = iform
@@ -307,7 +341,12 @@ define pattern andis. {
   reg ra
 }
 define constructor andis. {
-  ra = INT_AND(rs, INT_LEFT(ui, 16));
+  t = INT_AND(rs, INT_LEFT(ui, 16));
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
 }
 
 # ---------------------------------------------------------------------------
@@ -329,7 +368,7 @@ define pattern subfic {
 }
 define constructor subfic {
   local sx : 4
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   rt = INT_SUB(sx, ra);
 }
 define pattern mulli {
@@ -343,7 +382,7 @@ define pattern mulli {
 }
 define constructor mulli {
   local sx : 4
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   rt = INT_MULT(ra, sx);
 }
 define pattern addic {
@@ -357,11 +396,12 @@ define pattern addic {
 }
 define constructor addic {
   local sx : 4
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   rt = INT_ADD(ra, sx);
 }
-# addic. is the record form (opcode 13): same data result, CR0 update
-# dropped (no CR registers in this IR subset).
+# addic. is the record form (opcode 13): same data result plus CR0 =
+# signed compare of the result against 0 (SO reads `xer` bit 0 — see
+# the oris. comment for the CR-field packing).
 define pattern addic. {
   token = itype
   fix op = 13
@@ -373,8 +413,13 @@ define pattern addic. {
 }
 define constructor addic. {
   local sx : 4
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
-  rt = INT_ADD(ra, sx);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
+  t = INT_ADD(ra, sx);
+  rt = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
 }
 define pattern addi {
   token = itype
@@ -387,7 +432,7 @@ define pattern addi {
 }
 define constructor addi {
   local sx : 4
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   rt = INT_ADD(ra, sx);
 }
 define pattern addis {
@@ -416,7 +461,7 @@ define pattern lwz {
 }
 define constructor lwz {
   local sx : 4
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   rt = LOAD(INT_ADD(ra, sx));
 }
 define pattern lbz {
@@ -431,7 +476,7 @@ define pattern lbz {
 define constructor lbz {
   local sx : 4
   local t : 1
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   t = LOAD(INT_ADD(ra, sx));
   rt = INT_ZEXT(t);
 }
@@ -447,7 +492,7 @@ define pattern lhz {
 define constructor lhz {
   local sx : 4
   local t : 2
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   t = LOAD(INT_ADD(ra, sx));
   rt = INT_ZEXT(t);
 }
@@ -463,7 +508,7 @@ define pattern lha {
 define constructor lha {
   local sx : 4
   local t : 2
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   t = LOAD(INT_ADD(ra, sx));
   rt = INT_SEXT(t);
 }
@@ -481,7 +526,7 @@ define pattern stw {
 }
 define constructor stw {
   local sx : 4
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   STORE(INT_ADD(ra, sx), rt);
 }
 define pattern stb {
@@ -496,7 +541,7 @@ define pattern stb {
 define constructor stb {
   local sx : 4
   local t : 1
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   t = INT_AND(rt, 255);
   STORE(INT_ADD(ra, sx), t);
 }
@@ -512,7 +557,7 @@ define pattern sth {
 define constructor sth {
   local sx : 4
   local t : 2
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   t = INT_AND(rt, 65535);
   STORE(INT_ADD(ra, sx), t);
 }
@@ -531,7 +576,7 @@ define pattern lwzu {
 define constructor lwzu {
   local sx : 4
   local ea : 4
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   ea = INT_ADD(ra, sx);
   rt = LOAD(ea);
   ra = ea;
@@ -549,7 +594,7 @@ define constructor lbzu {
   local sx : 4
   local ea : 4
   local t : 1
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   ea = INT_ADD(ra, sx);
   t = LOAD(ea);
   rt = INT_ZEXT(t);
@@ -568,7 +613,7 @@ define constructor lhzu {
   local sx : 4
   local ea : 4
   local t : 2
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   ea = INT_ADD(ra, sx);
   t = LOAD(ea);
   rt = INT_ZEXT(t);
@@ -587,7 +632,7 @@ define constructor lhau {
   local sx : 4
   local ea : 4
   local t : 2
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   ea = INT_ADD(ra, sx);
   t = LOAD(ea);
   rt = INT_SEXT(t);
@@ -605,7 +650,7 @@ define pattern stwu {
 define constructor stwu {
   local sx : 4
   local ea : 4
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   ea = INT_ADD(ra, sx);
   STORE(ea, rt);
   ra = ea;
@@ -623,7 +668,7 @@ define constructor stbu {
   local sx : 4
   local ea : 4
   local t : 1
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   ea = INT_ADD(ra, sx);
   t = INT_AND(rt, 255);
   STORE(ea, t);
@@ -642,7 +687,7 @@ define constructor sthu {
   local sx : 4
   local ea : 4
   local t : 2
-  sx = INT_SRIGHT(INT_LEFT(sx, 16), 16);
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   ea = INT_ADD(ra, sx);
   t = INT_AND(rt, 65535);
   STORE(ea, t);
@@ -654,10 +699,294 @@ define constructor sthu {
 #   * rt-dest : add subf divw divwu mullw   (rT = f(rA, rB))
 #   * ra-dest : and or xor nand slw srw sraw extsb extsh
 #               (rA = f(rT, rB) — the "logical" X-form layout)
-# The Rc bit (rc field) is unconstrained: record (".") variants share the
-# encoding and their CR0 update is dropped (documented).
+# The Rc bit (rc field) selects the record form: each op has a `X.`
+# variant (fix rc = 1) declared BEFORE its base pattern that additionally
+# writes CR0 = signed-compare(result, 0) — same packing/SO treatment as
+# the I-form record constructors (see the oris. comment).  The base
+# patterns stay rc-unconstrained and catch rc=0.
 # ---------------------------------------------------------------------------
 
+# Record (Rc=1) variants — CR0 write tail is identical for all:
+#   fv = LT<<3 | GT<<2 | EQ<<1 | SO   (SO = xer bit 0, XER unmodeled)
+#   cr = (cr & ~0xF0000000) | (fv << 28)
+define pattern add. {
+  token = xtype
+  fix op = 31
+  fix xo = 266
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor add. {
+  t = INT_ADD(ra, rb);
+  rt = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern subf. {
+  token = xtype
+  fix op = 31
+  fix xo = 40
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor subf. {
+  t = INT_SUB(rb, ra);
+  rt = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern and. {
+  token = xtype
+  fix op = 31
+  fix xo = 28
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor and. {
+  t = INT_AND(rt, rb);
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern or. {
+  token = xtype
+  fix op = 31
+  fix xo = 444
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor or. {
+  t = INT_OR(rt, rb);
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern xor. {
+  token = xtype
+  fix op = 31
+  fix xo = 316
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor xor. {
+  t = INT_XOR(rt, rb);
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern nand. {
+  token = xtype
+  fix op = 31
+  fix xo = 476
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor nand. {
+  t = INT_NOT(INT_AND(rt, rb));
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern slw. {
+  token = xtype
+  fix op = 31
+  fix xo = 24
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor slw. {
+  t = INT_LEFT(rt, INT_AND(rb, 31));
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern srw. {
+  token = xtype
+  fix op = 31
+  fix xo = 536
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor srw. {
+  t = INT_RIGHT(rt, INT_AND(rb, 31));
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern sraw. {
+  token = xtype
+  fix op = 31
+  fix xo = 792
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor sraw. {
+  t = INT_SRIGHT(rt, INT_AND(rb, 31));
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern extsb. {
+  token = xtype
+  fix op = 31
+  fix xo = 954
+  fix rb = 0
+  fix rc = 1
+  field rt
+  field ra
+  reg rt
+  reg ra
+}
+define constructor extsb. {
+  t = INT_SRIGHT(INT_LEFT(rt, 24), 24);
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern extsh. {
+  token = xtype
+  fix op = 31
+  fix xo = 922
+  fix rb = 0
+  fix rc = 1
+  field rt
+  field ra
+  reg rt
+  reg ra
+}
+define constructor extsh. {
+  t = INT_SRIGHT(INT_LEFT(rt, 16), 16);
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern divw. {
+  token = xtype
+  fix op = 31
+  fix xo = 491
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor divw. {
+  t = INT_SDIV(ra, rb);
+  rt = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern divwu. {
+  token = xtype
+  fix op = 31
+  fix xo = 459
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor divwu. {
+  t = INT_DIV(ra, rb);
+  rt = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern mullw. {
+  token = xtype
+  fix op = 31
+  fix xo = 235
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor mullw. {
+  t = INT_MULT(ra, rb);
+  rt = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
 define pattern add {
   token = xtype
   fix op = 31
@@ -1249,9 +1578,18 @@ define pattern sc {
 
 # ---------------------------------------------------------------------------
 # cptype/cwtype — cmpw/cmplw (opcode 31 XO 0/32) and cmpwi/cmplwi
-# (opcodes 11/10).  Decode-only: they only write condition-register
-# fields, which this IR subset does not model.  The l/z bits are fixed
-# to 0 (the 64-bit cmp/cmpl forms do not exist on ppc32).
+# (opcodes 11/10).  These WRITE condition-register field crfd: LT/GT/EQ
+# come from the (un)signed comparison of rA against rB/SIMM; SO is a
+# copy of XER[SO] in hardware — modeled as `xer` bit 0, an opaque input
+# no covered instruction writes (documented approximation, same as the
+# record forms).  The l/z bits are fixed to 0 (the 64-bit cmp/cmpl forms
+# do not exist on ppc32).
+#
+# CR field packing: field n occupies cr bits [28-4n .. 31-4n] with SO at
+# the field LSB (28-4n) and LT at the field MSB (31-4n).  fv = the 4-bit
+# field value (SO|EQ<<1|GT<<2|LT<<3); pos = 28-4*crfd folds to a
+# constant because crfd is an Imm operand, so the merge is a plain
+# mask/insert on `cr` that preserves the other seven fields.
 # ---------------------------------------------------------------------------
 
 define pattern cmpw {
@@ -1263,6 +1601,18 @@ define pattern cmpw {
   field crfd
   field ra
   field rb
+  reg ra
+  reg rb
+}
+define constructor cmpw {
+  pos = INT_SUB(28, INT_MULT(crfd, 4));
+  lt = INT_SLESS(ra, rb);
+  gt = INT_SLESS(rb, ra);
+  eq = INT_EQUAL(ra, rb);
+  fv = INT_OR(INT_LEFT(lt, 3), INT_LEFT(gt, 2));
+  fv = INT_OR(fv, INT_LEFT(eq, 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, pos))), INT_LEFT(fv, pos));
 }
 define pattern cmplw {
   token = cptype
@@ -1273,6 +1623,18 @@ define pattern cmplw {
   field crfd
   field ra
   field rb
+  reg ra
+  reg rb
+}
+define constructor cmplw {
+  pos = INT_SUB(28, INT_MULT(crfd, 4));
+  lt = INT_LESS(ra, rb);
+  gt = INT_LESS(rb, ra);
+  eq = INT_EQUAL(ra, rb);
+  fv = INT_OR(INT_LEFT(lt, 3), INT_LEFT(gt, 2));
+  fv = INT_OR(fv, INT_LEFT(eq, 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, pos))), INT_LEFT(fv, pos));
 }
 define pattern cmpwi {
   token = cwtype
@@ -1282,6 +1644,19 @@ define pattern cmpwi {
   field crfd
   field ra
   field simm
+  reg ra
+}
+define constructor cmpwi {
+  local sx : 4
+  pos = INT_SUB(28, INT_MULT(crfd, 4));
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
+  lt = INT_SLESS(ra, sx);
+  gt = INT_SLESS(sx, ra);
+  eq = INT_EQUAL(ra, sx);
+  fv = INT_OR(INT_LEFT(lt, 3), INT_LEFT(gt, 2));
+  fv = INT_OR(fv, INT_LEFT(eq, 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, pos))), INT_LEFT(fv, pos));
 }
 define pattern cmplwi {
   token = cwtype
@@ -1291,4 +1666,15 @@ define pattern cmplwi {
   field crfd
   field ra
   field simm
+  reg ra
+}
+define constructor cmplwi {
+  pos = INT_SUB(28, INT_MULT(crfd, 4));
+  lt = INT_LESS(ra, simm);
+  gt = INT_LESS(simm, ra);
+  eq = INT_EQUAL(ra, simm);
+  fv = INT_OR(INT_LEFT(lt, 3), INT_LEFT(gt, 2));
+  fv = INT_OR(fv, INT_LEFT(eq, 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, pos))), INT_LEFT(fv, pos));
 }

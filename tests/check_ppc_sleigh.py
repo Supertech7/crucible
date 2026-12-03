@@ -14,6 +14,10 @@ verifies disassembly/decompile output.  Covers:
   * bc (pc-relative conditional branch) -> real CondJump edge via the
     `pc` pseudo-varnode: the BO/BI condition folds to a ternary on the
     `cr` register; divw/mullw/or block -> decompiles.
+  * cmpw/cmpwi/cmplw/cmplwi write CR fields and the record (".")
+    forms write CR0, so bc conditions on produced fields are real
+    data-dependent expressions (signed vs unsigned compares,
+    sign-extended immediates, per-field crfd, opaque `xer` SO bit).
   * b (pc-relative unconditional branch) -> direct Jump/tail-call edge;
     bl -> call statement + lr link write; bc CTR-loop (bdnz-style) ->
     do-while; ba (absolute branch) -> direct Jump edge; sc ->
@@ -88,6 +92,19 @@ def x19form(bo, bi, xo, lk=0):
             | (xo << 1) | lk)
 
 
+def cwtype(op, crfd, ra, simm):
+    # cwtype token: op[31:26] crfd[25:23] l[22] z[21] ra[20:16]
+    #               simm/ui[15:0]  (l=z=0 fixed in the spec)
+    return ((op << 26) | (crfd << 23) | (ra << 16) | (simm & 0xFFFF))
+
+
+def cptype(crfd, ra, rb, xo):
+    # cptype token: op=31, crfd[25:23] l[22] z[21] ra[20:16] rb[15:11]
+    #               xo[10:1] rc[0]  (l=z=rc=0 fixed; xo 0=cmpw 32=cmplw)
+    return ((31 << 26) | (crfd << 23) | (ra << 16) | (rb << 11)
+            | (xo << 1))
+
+
 # fn.bin: a prologue/epilogue-style function exercising the integer
 # core.  r1=sp r2=rtoc r3=a0 r11/r12 scratch r14 callee-saved.
 #   stwu sp,sp,-32 ; mflr r0 ; stw r0,36(sp) ; stw r14,28(sp)
@@ -114,8 +131,10 @@ FN_WORDS = [
 # fn2.bin: bc (conditional edge on `cr`) + divw/mullw/mr block.
 #   @0x10000: bc 12,0,+2 -> 0x10008 (blr) ; li r3,42 ; blr
 #   @0x1000c: divw r11,r12,r3 ; mullw r12,r11,r3 ; mr r3,r12 ; blr
+# (No cmp/record insn precedes the bc, so `cr` is still an opaque
+# input here — the condition stays symbolic rather than vacuous.)
 FN2_WORDS = [
-    bcform(12, 0, 2, 0, 0),       # bc -> unsupported marker
+    bcform(12, 0, 2, 0, 0),       # bc -> conditional edge on `cr`
     ityp(14, 3, 0, 42),           # li r3,42
     0x4E800020,                   # blr
     xform(31, 11, 12, 3, 491),    # divw r11,r12,r3
@@ -186,6 +205,99 @@ FNBC_WORDS = [
     0x4E800020,                   # blr
 ]
 
+# fncmp.bin: cmpwi cr0,r3,0 + bc on cr0.EQ (BI=2) -> data-dependent
+# CondJump: the condition is the signed compare of a0 against 0.
+#   @0x10000: cmpwi cr0,r3,0 ; bc BO=4 BI=2 -> 0x10010 (bne)
+#   @0x10008: li r3,1 ; b -> 0x10014 ; @0x10010: li r3,0 ; @0x10014: blr
+FNCMP_WORDS = [
+    cwtype(11, 0, 3, 0),          # cmpwi cr0,r3,0
+    bcform(4, 2, 3, 0, 0),        # bc -> 0x10010 when cr0.EQ == 0
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> 0x10014
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fncmp2.bin: cmpw cr1,r3,r4 + bc on cr1.GT (BI=4*1+1=5) -> per-field
+# CR modeling: field 1 sits at cr bits [24..27], condition reads
+# (cr >> 26) & 1.
+#   @0x10000: cmpw cr1,r3,r4 ; bc BO=12 BI=5 -> 0x1000c
+#   @0x10008: li r3,11 ; blr ; @0x10010: li r3,22 ; blr
+FNCMP2_WORDS = [
+    cptype(1, 3, 4, 0),           # cmpw cr1,r3,r4
+    bcform(12, 5, 2, 0, 0),       # bc -> 0x1000c when cr1.GT == 1
+    ityp(14, 3, 0, 11),           # li r3,11
+    0x4E800020,                   # blr
+    ityp(14, 3, 0, 22),           # li r3,22
+    0x4E800020,                   # blr
+]
+
+# fnsxt.bin: cmpwi cr0,r3,-1 -> the 16-bit SIMM is sign-extended, so
+# the compares are against -1, not 65535.
+#   @0x10000: cmpwi cr0,r3,-1 ; bc BO=12 BI=2 -> 0x1000c (beq)
+#   @0x10008: li r3,7 ; blr ; @0x10010: li r3,8 ; blr
+FNSXT_WORDS = [
+    cwtype(11, 0, 3, 0xFFFF),     # cmpwi cr0,r3,-1
+    bcform(12, 2, 2, 0, 0),       # bc -> 0x1000c when cr0.EQ == 1
+    ityp(14, 3, 0, 7),            # li r3,7
+    0x4E800020,                   # blr
+    ityp(14, 3, 0, 8),            # li r3,8
+    0x4E800020,                   # blr
+]
+
+# fnupc.bin: cmplwi cr0,r3,0xffff -> UNSIGNED compares (UI is
+# zero-extended; LT/GT must not sign-extend).
+#   @0x10000: cmplwi cr0,r3,0xffff ; bc BO=4 BI=2 -> 0x1000c (bne)
+#   @0x10008: li r3,7 ; blr ; @0x10010: li r3,8 ; blr
+FNUPC_WORDS = [
+    cwtype(10, 0, 3, 0xFFFF),     # cmplwi cr0,r3,0xffff
+    bcform(4, 2, 2, 0, 0),        # bc -> 0x1000c when cr0.EQ == 0
+    ityp(14, 3, 0, 7),            # li r3,7
+    0x4E800020,                   # blr
+    ityp(14, 3, 0, 8),            # li r3,8
+    0x4E800020,                   # blr
+]
+
+# fnrec.bin: andi. r3,r3,1 (always-record I-form) writes CR0, then bc
+# on cr0.EQ -> condition is a signed compare of (a0 & 1) against 0.
+#   @0x10000: andi. r3,r3,1 ; bc BO=12 BI=2 -> 0x1000c (beq)
+#   @0x10008: li r3,7 ; blr ; @0x10010: li r3,8 ; blr
+FNREC_WORDS = [
+    iform(28, 3, 3, 1),           # andi. r3,r3,1
+    bcform(12, 2, 2, 0, 0),       # bc -> 0x1000c when cr0.EQ == 1
+    ityp(14, 3, 0, 7),            # li r3,7
+    0x4E800020,                   # blr
+    ityp(14, 3, 0, 8),            # li r3,8
+    0x4E800020,                   # blr
+]
+
+# fnxrec.bin: add. r3,r3,r4 (Rc=1 X-form record variant) writes CR0,
+# then bc on cr0.EQ -> condition is a signed compare of (a0+a1) vs 0.
+#   @0x10000: add. r3,r3,r4 ; bc BO=12 BI=2 -> 0x1000c (beq)
+#   @0x10008: li r3,7 ; blr ; @0x10010: li r3,8 ; blr
+FNXREC_WORDS = [
+    xform(31, 3, 3, 4, 266, 1),   # add. r3,r3,r4
+    bcform(12, 2, 2, 0, 0),       # bc -> 0x1000c when cr0.EQ == 1
+    ityp(14, 3, 0, 7),            # li r3,7
+    0x4E800020,                   # blr
+    ityp(14, 3, 0, 8),            # li r3,8
+    0x4E800020,                   # blr
+]
+
+# fnso.bin: cmpwi + bc on cr0.SO (BI=3) -> the SO bit is XER[SO] in
+# hardware; XER is unmodeled so the condition must reference the
+# opaque `xer` input, never a folded constant.
+#   @0x10000: cmpwi cr0,r3,0 ; bc BO=12 BI=3 -> 0x1000c (bso)
+#   @0x10008: li r3,7 ; blr ; @0x10010: li r3,8 ; blr
+FNSO_WORDS = [
+    cwtype(11, 0, 3, 0),          # cmpwi cr0,r3,0
+    bcform(12, 3, 2, 0, 0),       # bc -> 0x1000c when cr0.SO == 1
+    ityp(14, 3, 0, 7),            # li r3,7
+    0x4E800020,                   # blr
+    ityp(14, 3, 0, 8),            # li r3,8
+    0x4E800020,                   # blr
+]
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -210,6 +322,13 @@ def main() -> int:
         fnc = os.path.join(td, "fnc.bin")
         fnl = os.path.join(td, "fnl.bin")
         fnbc = os.path.join(td, "fnbc.bin")
+        fncmp = os.path.join(td, "fncmp.bin")
+        fncmp2 = os.path.join(td, "fncmp2.bin")
+        fnsxt = os.path.join(td, "fnsxt.bin")
+        fnupc = os.path.join(td, "fnupc.bin")
+        fnrec = os.path.join(td, "fnrec.bin")
+        fnxrec = os.path.join(td, "fnxrec.bin")
+        fnso = os.path.join(td, "fnso.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -218,6 +337,13 @@ def main() -> int:
         open(fnc, "wb").write(be32(FNC_WORDS))
         open(fnl, "wb").write(be32(FNL_WORDS))
         open(fnbc, "wb").write(be32(FNBC_WORDS))
+        open(fncmp, "wb").write(be32(FNCMP_WORDS))
+        open(fncmp2, "wb").write(be32(FNCMP2_WORDS))
+        open(fnsxt, "wb").write(be32(FNSXT_WORDS))
+        open(fnupc, "wb").write(be32(FNUPC_WORDS))
+        open(fnrec, "wb").write(be32(FNREC_WORDS))
+        open(fnxrec, "wb").write(be32(FNXREC_WORDS))
+        open(fnso, "wb").write(be32(FNSO_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -227,7 +353,9 @@ def main() -> int:
               f"{d.stderr.decode()}")
         out = d.stdout.decode()
         check("sub_10000" in out, "BE: function name missing:\n" + out)
-        check("int32_t sub_10000(int32_t a0)" in out,
+        # (a0 is int32_t* once real load/store offsets lift — the
+        # function genuinely dereferences it.)
+        check("int32_t sub_10000(int32_t" in out,
               "BE: a0-arg signature missing (cspec not applied?):\n" + out)
         check("return" in out, "BE: no return in output:\n" + out)
         check("big-endian" in d.stderr.decode(),
@@ -323,6 +451,95 @@ def main() -> int:
               "fnbc: bcctr still lifted as a decode-only marker:\n" + out)
         check("return" in out,
               "fnbc: fall-through block not emitted:\n" + out)
+
+        # 6c. cmpwi + bc -> the CR field has a real producer, so the
+        #     CondJump condition is a data-dependent signed compare of
+        #     a0 against 0 (previously `cr` had no writer and the
+        #     predicate was a vacuous register read).
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fncmp)
+        check(d.returncode == 0,
+              f"fncmp --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("(a0 == 0)" in out,
+              "fncmp: bc condition is not the cmpwi result:\n" + out)
+        check("xer" in out,
+              "fncmp: SO bit should read the opaque xer input:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fncmp: unexpected unsupported marker:\n" + out)
+        # Same fixture through the little-endian spec.
+        open(os.path.join(td, "fncmp_le.bin"), "wb").write(
+            le32(FNCMP_WORDS))
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", le, "--all",
+                os.path.join(td, "fncmp_le.bin"))
+        check(d.returncode == 0 and b"(a0 == 0)" in d.stdout,
+              f"fncmp LE failed: rc={d.returncode} "
+              f"out={d.stdout.decode()} err={d.stderr.decode()}")
+
+        # 6d. cmpw cr1 + bc on cr1.GT (BI=5) -> per-field modeling: the
+        #     condition must be the signed register-register compare
+        #     a0 vs a1 placed at field 1's bit slice.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fncmp2)
+        check(d.returncode == 0,
+              f"fncmp2 --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("(a0 < a1)" in out and "(a1 < a0)" in out,
+              "fncmp2: cr1 condition is not the cmpw result:\n" + out)
+
+        # 6e. cmpwi with SIMM=-1 -> sign-extended immediate (compares
+        #     against -1, NOT 65535).
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnsxt)
+        check(d.returncode == 0,
+              f"fnsxt --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("(a0 == -1)" in out,
+              "fnsxt: cmpwi did not sign-extend the immediate:\n" + out)
+
+        # 6f. cmplwi -> UNSIGNED compares (zero-extended UI).
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnupc)
+        check(d.returncode == 0,
+              f"fnupc --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("(uint32_t)(0xffff)" in out,
+              "fnupc: cmplwi did not produce unsigned compares:\n" + out)
+
+        # 6g. Record forms write CR0: andi. (I-form) and add. (Rc=1
+        #     X-form variant) both feed a real bc condition.
+        for name, path in (("fnrec", fnrec), ("fnxrec", fnxrec)):
+            d = run(args.decomp, "--image", "--raw", "0x10000",
+                    "--sleigh", be, "--all", path)
+            check(d.returncode == 0,
+                  f"{name} --all failed: {d.stderr.decode()}")
+            out = d.stdout.decode()
+            check("xer" in out and "ebreak" not in out,
+                  f"{name}: record-form CR0 write missing/unsupported:\n"
+                  + out)
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnrec)
+        check("a0 & 1" in d.stdout.decode(),
+              "fnrec: andi. result not feeding the CR0 compare:\n"
+              + d.stdout.decode())
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnxrec)
+        check("a0 + a1" in d.stdout.decode(),
+              "fnxrec: add. result not feeding the CR0 compare:\n"
+              + d.stdout.decode())
+
+        # 6h. bc on cr0.SO -> the SO bit is XER[SO] in hardware; XER is
+        #     unmodeled so the condition must stay an opaque `xer`
+        #     input (both CFG edges kept), never a folded constant.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnso)
+        check(d.returncode == 0,
+              f"fnso --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("xer" in out,
+              "fnso: SO-tested bc did not reference the xer input:\n"
+              + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",
