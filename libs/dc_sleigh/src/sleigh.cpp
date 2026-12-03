@@ -2864,6 +2864,37 @@ private:
                     return Result<void>::success();
                 }
             }
+            // v10: built-in 'pc' pseudo-varnode — the address of the
+            // instruction being lifted. Lowered to Imm(insnAddr) at
+            // lift time so pc-relative branch targets fold to a
+            // constant CondJump/Jump target. A spec-declared register,
+            // macro, ctor var, or constructor of the same name wins
+            // (checked above/below), matching real SLEIGH where `pc`
+            // is just a varnode name.
+            if (name == "pc") {
+                int32_t idx = -1;
+                auto vit2 = varIndex.find(name);
+                if (vit2 != varIndex.end()) {
+                    idx = vit2->second;
+                } else {
+                    if (ctor.vars.size() >= 500) {
+                        return Result<void>::failure(errAtLine(
+                            at, "constructor '" + ctor.name +
+                                    "' has too many variables (>500)"));
+                    }
+                    PCtorVar v;
+                    v.name = name;
+                    v.kind = PVarKind::Pc;
+                    v.sizeBytes = addrBytes;
+                    idx = static_cast<int32_t>(ctor.vars.size());
+                    varIndex.emplace(name, idx);
+                    ctor.vars.push_back(std::move(v));
+                }
+                out.kind = PArg::Kind::Var;
+                out.var = idx;
+                out.name.clear();
+                return Result<void>::success();
+            }
             if (ctorNames.count(name)) {
                 out.kind = PArg::Kind::UserOp;
                 out.name = name;
@@ -2934,6 +2965,15 @@ private:
                     out = idx;
                     return Result<void>::success();
                 }
+            }
+            // v10: 'pc' is the read-only instruction-address
+            // pseudo-varnode — never an assignment target (unless the
+            // spec declared a real register of that name, handled
+            // above).
+            if (name == "pc") {
+                return Result<void>::failure(errAtLine(
+                    at, "cannot assign to 'pc' in constructor '" +
+                            ctor.name + "' (read-only pseudo-varnode)"));
             }
             // Implicit temp, addrBits-sized.
             if (ctor.vars.size() >= 500) {

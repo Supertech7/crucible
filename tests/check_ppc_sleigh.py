@@ -11,10 +11,13 @@ verifies disassembly/decompile output.  Covers:
   * little-endian spec (ppc32le.slaspec) — same image, LE byte order.
   * --dump-disasm shows the spec mnemonics (stwu, mflr, lwz, add,
     blr, nop).
-  * bc (pc-relative conditional branch) -> loud unsupported marker,
-    never a wrong edge; divw/mullw/or block -> decompiles.
-  * ba (absolute branch) -> direct Jump edge; sc -> decode-only
-    ebreak marker.
+  * bc (pc-relative conditional branch) -> real CondJump edge via the
+    `pc` pseudo-varnode: the BO/BI condition folds to a ternary on the
+    `cr` register; divw/mullw/or block -> decompiles.
+  * b (pc-relative unconditional branch) -> direct Jump/tail-call edge;
+    bl -> call statement + lr link write; bc CTR-loop (bdnz-style) ->
+    do-while; ba (absolute branch) -> direct Jump edge; sc ->
+    decode-only ebreak marker.
   * ppc.ldefs language selection (default=BE, littleendian=LE).
 """
 
@@ -68,7 +71,9 @@ def spr(op, rt, sprv, xo):
 
 
 def bcform(bo, bi, bd, aa, lk):
-    return (16 << 26) | (bo << 21) | (bi << 16) | (bd << 2) | (aa << 1) | lk
+    # bd is a signed 14-bit field; mask so negative offsets (backward
+    # branches) encode correctly.
+    return (16 << 26) | (bo << 21) | (bi << 16) | ((bd & 0x3FFF) << 2) | (aa << 1) | lk
 
 
 def liform(li, aa, lk):
@@ -98,8 +103,8 @@ FN_WORDS = [
     0x4E800020,                   # blr
 ]
 
-# fn2.bin: bc (must fail loudly) + divw/mullw/mr block.
-#   @0x10000: bc 12,0,+2 (decode-only) ; li r3,42 ; blr
+# fn2.bin: bc (conditional edge on `cr`) + divw/mullw/mr block.
+#   @0x10000: bc 12,0,+2 -> 0x10008 (blr) ; li r3,42 ; blr
 #   @0x1000c: divw r11,r12,r3 ; mullw r12,r11,r3 ; mr r3,r12 ; blr
 FN2_WORDS = [
     bcform(12, 0, 2, 0, 0),       # bc -> unsupported marker
@@ -127,6 +132,42 @@ FNJ_WORDS = [
     0x4E800020,                   # blr
 ]
 
+# fnb.bin: b (AA=0 pc-relative) -> direct Jump edge -> tail call.
+#   @0x10000: b +0x10 -> 0x10010 ; blr ; nop ; nop
+#   @0x10010: li r3,7 ; blr
+FNBR_WORDS = [
+    liform(4, 0, 0),              # b 0x10010
+    0x4E800020,                   # blr
+    iform(24, 0, 0, 0),           # nop
+    iform(24, 0, 0, 0),           # nop
+    ityp(14, 3, 0, 7),            # li r3,7
+    0x4E800020,                   # blr
+]
+
+# fnc.bin: bl (AA=0 pc-relative, LK=1) -> CALL stmt + lr=pc+4 link
+# write; callee stores through sp so the call is not dead-code-eliminated.
+#   @0x10000: bl +0x10 -> 0x10010 ; li r3,1 ; blr ; nop
+#   @0x10010: stw r3,0(r1) ; blr
+FNC_WORDS = [
+    liform(4, 0, 1),              # bl 0x10010
+    ityp(14, 3, 0, 1),            # li r3,1
+    0x4E800020,                   # blr
+    iform(24, 0, 0, 0),           # nop
+    ityp(36, 3, 1, 0),            # stw r3,0(r1)
+    0x4E800020,                   # blr
+]
+
+# fnl.bin: bc CTR-loop (BO=16 -> decrement CTR, branch while CTR!=0,
+# bd=-1 -> self-loop on the bc's own block predecessor) -> do-while.
+#   li r3,3 ; mtctr r3 ; li r4,r4+1 ; bc 16,0,-1 ; blr
+FNL_WORDS = [
+    ityp(14, 3, 0, 3),            # li r3,3
+    spr(31, 3, 9, 467),           # mtctr r3
+    ityp(14, 4, 4, 1),            # addi r4,r4,1
+    bcform(16, 0, -1, 0, 0),      # bc -> loop back to 0x10008
+    0x4E800020,                   # blr
+]
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -147,10 +188,16 @@ def main() -> int:
         fn_le = os.path.join(td, "fn_le.bin")
         fn2 = os.path.join(td, "fn2.bin")
         fnj = os.path.join(td, "fnj.bin")
+        fnb = os.path.join(td, "fnb.bin")
+        fnc = os.path.join(td, "fnc.bin")
+        fnl = os.path.join(td, "fnl.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
         open(fnj, "wb").write(be32(FNJ_WORDS))
+        open(fnb, "wb").write(be32(FNBR_WORDS))
+        open(fnc, "wb").write(be32(FNC_WORDS))
+        open(fnl, "wb").write(be32(FNL_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -188,19 +235,22 @@ def main() -> int:
         for mnem in ("stwu", "mflr", "lwz", "add", "blr"):
             check(mnem in dis, f"BE disasm missing '{mnem}':\n" + dis)
 
-        # 4. bc -> loud unsupported marker; divw/mullw block ->
-        #    discovered function.
+        # 4. bc -> real conditional edge (ternary on the `cr`
+        #    pseudo-register — cmpw is decode-only so `cr` stays 0);
+        #    divw/mullw block -> discovered function.
         d = run(args.decomp, "--image", "--raw", "0x10000",
                 "--sleigh", be, "--all", fn2)
         check(d.returncode == 0,
               f"fn2 --all failed: {d.stderr.decode()}")
         out = d.stdout.decode()
-        check("ebreak" in out or "unsupported" in out.lower(),
-              "fn2: bc did not surface the unsupported marker:\n" + out)
+        check("(cr >> 31)" in out,
+              "fn2: bc did not produce a conditional edge:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fn2: unexpected unsupported marker:\n" + out)
         check("sub_1000C" in out or "sub_1000c" in out,
               "fn2: divw/mullw function missing:\n" + out)
 
-        # 5. ba -> direct jump edge (sub_10008 tail call); sc ->
+        # 5. ba -> direct jump edge (sub_10010 tail call); sc ->
         #    decode halts loudly.
         d = run(args.decomp, "--image", "--raw", "0x10000",
                 "--sleigh", be, "--all", fnj)
@@ -212,7 +262,31 @@ def main() -> int:
         check("ebreak" in out or "unsupported" in out.lower(),
               "fnj: unsupported sc did not surface the marker:\n" + out)
 
-        # 6. .ldefs path: default variant is BE, littleendian is LE.
+        # 6. b -> tail call; bl -> call statement; bc CTR-loop ->
+        #    do-while (real backward CFG edge).
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnb)
+        check(d.returncode == 0,
+              f"fnb --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("return sub_10010()" in out,
+              "fnb: b did not become a direct tail call:\n" + out)
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnc)
+        check(d.returncode == 0,
+              f"fnc --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("sub_10010();" in out,
+              "fnc: bl did not produce a call statement:\n" + out)
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnl)
+        check(d.returncode == 0,
+              f"fnl --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("ctr -= 1" in out and "while (ctr)" in out,
+              "fnl: bc CTR-loop did not produce a do-while:\n" + out)
+
+        # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",
                 "--sleigh", ldefs, "--all", fn_be)
         check(d.returncode == 0 and b"sub_10000" in d.stdout,

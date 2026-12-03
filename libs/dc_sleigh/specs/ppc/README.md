@@ -34,16 +34,14 @@ riscv-decomp --image --raw 0x10000 --sleigh ppc32be.slaspec --dump-disasm fw.bin
 `lbzu` `lhz` `lhzu` `lha` `lhau` `stw` `stwu` `stb` `stbu` `sth`
 `sthu` `ori` `oris.` `xori` `xoris.` `andi.` `andis.` `add` `subf`
 `and` `or` `xor` `nand` `slw` `srw` `sraw` `extsb` `extsh` `divw`
-`divwu` `mullw` `mflr` `mfctr` `mtlr` `mtctr` `ba` `bla` `blr` `blrl`
-`bctr` `bctrl` `nop`
+`divwu` `mullw` `mflr` `mfctr` `mtlr` `mtctr` `ba` `bla` `b` `bl`
+`bc` `bcl` `blr` `blrl` `bctr` `bctrl` `nop`
 
 **Decode + operands, lift fails loudly (opaque unsupported marker):**
-`b` `bl` `bc` `bcl` — pc-relative targets cannot be named in this IR
-subset (no `pc`/`inst_start` varnode, `CBRANCH` requires a constant
-target, and the BO/BI condition of `bc` is not expressible). They have
-NO constructor, so lift produces the loud unsupported marker instead of
-guessing an edge. Same for the conditional `bclr`/`bcctr` family
-(`bdnzlr`, `bgelr`, `bsoctr`, ...) and `isync`.
+conditional `bclr`/`bcctr` forms (`bdnzlr`, `bgelr`, `bsoctr`, ...) and
+`isync` — the IR has no conditional-indirect terminator, so
+`if (cond) goto lr/ctr` cannot be expressed (a computed Select target
+would lose the fall-through CFG edge).
 
 **Decode-only, no constructor (same loud marker at lift):**
 `rlwinm`/`rlwinm.` (rotate-mask needs arbitrary MB..ME bit patterns),
@@ -65,16 +63,26 @@ to decode rather than mis-decode.
 ## Documented approximations
 
 * **No delay slots** — PPC has none; nothing to model.
-* **`b`/`bl` (AA=0) and all `bc`/`bcl`** are decode-only: pc-relative
-  targets and the BO/BI condition cannot be expressed (see above).
-  `ba`/`bla` (AA=1) DO lift: target = `li << 2`, exact only while the
-  absolute target's bit25 of the 26-bit sign-extended value is clear
-  (images below 32 MiB); larger/negative targets are approximated as
-  unsigned `li<<2`.
-* **`blr`/`bctr` return/jump through `lr`/`ctr`** which the spec never
-  writes (`blrl`/`bctrl` do not model the `lr = pc+4` link update —
-  `pc` is inexpressible); they emit `RETURN`/indirect `BRANCH`/`CALL`
-  markers respectively.
+* **`b`/`bl`/`bc`/`bcl` (AA=0)** lift to real edges: the `pc`
+  pseudo-varnode supplies `Imm(insnAddr)`, so `CIA + sext16(BD||00)`
+  folds to a constant `Jump`/`CondJump` target. `bc`/`bcl` decode the
+  full BO/BI condition (CTR decrement + CR-bit test) against the
+  `ctr`/`cr` registers — but `cr` is never written by any covered
+  constructor (`cmpw`/`cmpwi` stay decode-only), so CR-tested
+  conditions keep both CFG edges with an unknown (constant-0)
+  predicate. `bcl`/`bcla` write `lr = pc+4` unconditionally per the
+  ISA, then degrade to a conditional branch (the IR has no
+  conditional-call form).
+* **`ba`/`bla` (AA=1)** lift as absolute targets via `li << 2`;
+  exact only while the image's absolute targets keep bit25 of the
+  26-bit sign-extended LI<<2 value clear (below 32 MiB — larger
+  or negative targets would need the sign extension we cannot
+  name, so they are approximated as unsigned index<<2).
+* **`bl`/`bla`/`bcl`/`bcla` write `lr = pc+4`** — modeled. `blrl`/
+  `bctrl` do NOT model the link write: the branch target is the OLD
+  `lr` value, which a read-modify-write on `lr` would clobber before
+  `CALLIND` reads it, so they stay indirect calls through the stale
+  register.
 * **Record (".") forms** (`addic.` `oris.` `xoris.` `andi.` `andis.`
   `rlwinm.` and the `Rc=1` bit on X-form ops) set CR0 in hardware; the
   IR has no condition registers so the CR0 update is dropped — the

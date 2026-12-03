@@ -13,10 +13,10 @@
 #            mflr mfctr mtlr mtctr  (mfspr/mtspr decode-only)
 #            sync lwsync eieio tw cntlzw mulhw mulhwu  (decode-only)
 #   M-form : rlwinm rlwinm.             (decode-only)
-#   B/XL   : b bl ba bla  (pc-relative b/bl decode-only)
-#            bc bcl                    (decode-only — see below)
+#   B/XL   : b bl ba bla  (b/bl pc-relative since v10 — real edges)
+#            bc bcl                    (BO/BI conditional branches)
 #            blr blrl bctr bctrl        (unconditional ind. branches)
-#            bclr bcctr isync           (decode-only)
+#            bclr bcctr isync           (decode-only — see below)
 #   Other  : sc cmpw cmplw cmpwi cmplwi (decode-only)
 #   Deliberately NOT covered: all FP (lfs/lfd/stfs/stfd/...), lmw/stmw,
 #   lwarx/stwcx, rlwimi/rlwnm, isel, extsw (ppc64), cmp/cmpl 64-bit
@@ -46,25 +46,37 @@
 #
 # Register model: r0..r31 use conventional ppc32 ELF names
 # (r0, sp=r1, rtoc=r2, a0..a7=r3..r10, r11, r12, sda=r13, r14..r31)
-# plus the special registers lr and ctr.  'attach variables' binds the
+# plus the special registers lr, ctr, and cr (the 32-bit condition
+# register: CR bit BI is bit (31-BI) — BI=0 is the MSB = CR0.LT).
+# 'attach variables' binds the
 # rs/rt/ra/rb operand fields to the 32-entry GPR value table (field
 # value == register index).
 #
 # Deliberate approximations (documented, not silent):
 #   * No delay slots exist on PPC — nothing to model.
-#   * b/bl with AA=0 and ALL bc/bcl are PC-RELATIVE: the IR has no
-#     `pc`/`inst_start` varnode and CBRANCH requires a constant
-#     target, so they are DECODE-ONLY (no constructor) and lift to
-#     the loud unsupported marker — never a wrong edge.
+#   * b/bl with AA=0 and bc/bcl are PC-RELATIVE: since v10 the `pc`
+#     pseudo-varnode lowers to Imm(insnAddr), so CIA + sext(BD||00)
+#     constant-folds into real Jump/CondJump targets.  bc/bcl decode
+#     the full BO/BI condition (CTR decrement + CR-bit test) against
+#     the `ctr`/`cr` registers; `cr` is never written by any covered
+#     constructor (cmpw/cmpwi stay decode-only), so CR-tested
+#     conditions keep both CFG edges with an unknown predicate.
 #   * ba/bla (AA=1) ARE expressible as absolute targets via li<<2;
 #     exact only while the image's absolute targets keep bit25 of the
 #     26-bit sign-extended LI<<2 value clear (below 32 MiB — larger
 #     or negative targets would need the sign extension we cannot
 #     name, so they are approximated as unsigned index<<2).
-#   * blr/bctr return/jump through lr/ctr registers that our
-#     constructors never WRITE (blrl/bctrl do not model the
-#     lr=pc+4 link update — pc is inexpressible), so they stay
-#     unknown-valued; blrl/bctrl emit indirect CALL markers.
+#   * bl/bla/blrl/bctrl write lr=pc+4 — modeled for the Imm-target
+#     forms (bl/bla) and for bcl/bcla (the ISA writes LR
+#     unconditionally when LK=1).  blrl/bctrl do NOT model the link
+#     write: the branch target is the OLD lr value, which a
+#     read-modify-write on `lr` would clobber before CALLIND reads
+#     it, so they stay indirect calls through the stale register.
+#   * Conditional bclr/bcctr (all BO/BI/LK combos other than the
+#     unconditional BO=20 BI=0 forms matched by blr/blrl/bctr/bctrl)
+#     remain DECODE-ONLY: the IR has no conditional-indirect
+#     terminator, so `if (cond) goto lr/ctr` cannot be expressed —
+#     a computed Select target would lose the fall-through CFG edge.
 #   * The record (".") forms — addic. oris. xoris. andi. andis.
 #     rlwinm. and the Rc=1 bit on X-form ops — set CR0 in hardware;
 #     the IR has no condition registers, so the update is DROPPED
@@ -93,7 +105,7 @@ define register offset=0 size=4 [
     r0 sp rtoc a0 a1 a2 a3 a4 a5 a6 a7
     r11 r12 sda r14 r15 r16 r17 r18 r19 r20
     r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
-    lr ctr
+    lr ctr cr
 ];
 
 # rs/rt/ra/rb operand fields index the shared 32-GPR table.
@@ -1036,7 +1048,10 @@ define constructor bctrl {
   CALLIND(ctr);
 }
 # Decode-only: conditional bclr/bcctr (all BO/BI/LK combos not matched
-# above) and isync (XO=150).
+# above — `if (cond) goto lr/ctr` needs a conditional-indirect
+# terminator the IR lacks) and isync (XO=150).  The unconditional
+# blr/blrl/bctr/bctrl forms above DO lift; blrl/bctrl keep the
+# stale-lr call semantics documented in the header notes.
 define pattern bclr {
   token = x19
   fix op = 19
@@ -1085,14 +1100,22 @@ define pattern bla {
   field li
 }
 define constructor bla {
+  lr = INT_ADD(pc, 4);
   CALL(INT_LEFT(li, 2));
 }
+# b/bl (AA=0): pc-relative branch-and-(link).  Target =
+# CIA + sext26(LI||00); sext24(li)<<2 is the same offset spelled via
+# the shift-pair trick (the IR SignExt node cannot recover the
+# source width).  `bl` also writes lr=pc+4 (LK=1).
 define pattern b {
   token = liform
   fix op = 18
   fix aa = 0
   fix lk = 0
   field li
+}
+define constructor b {
+  BRANCH(INT_ADD(pc, INT_LEFT(INT_SRIGHT(INT_LEFT(li, 8), 8), 2)));
 }
 define pattern bl {
   token = liform
@@ -1101,13 +1124,30 @@ define pattern bl {
   fix lk = 1
   field li
 }
+define constructor bl {
+  lr = INT_ADD(pc, 4);
+  CALL(INT_ADD(pc, INT_LEFT(INT_SRIGHT(INT_LEFT(li, 8), 8), 2)));
+}
 
 # ---------------------------------------------------------------------------
-# bcform patterns — opcode 16 bc/bcl.  ALL are pc-relative conditional
-# branches: the condition lives in BO/BI (CR or CTR tests) and the
-# target is PC+EXTRS(BD||00); neither is expressible, so decode-only.
+# bcform patterns — opcode 16 bc/bcl.  Conditional branches on the
+# BO/BI selector (CTR decrement + CR-bit test — see the ISA formula in
+# the constructor comment).  AA=0 target = CIA + sext16(BD||00);
+# AA=1 target = sext16(BD||00) absolute.  Since v10 `pc` supplies
+# Imm(insnAddr) and INT_MULT(pc, 1-aa) selects relative vs absolute,
+# both fold to a constant CondJump target.  bcl (LK=1) additionally
+# writes lr=pc+4 — the ISA updates LR unconditionally, even when the
+# branch is not taken — then degrades to a conditional branch (the IR
+# has no conditional-call form; a function-leaving CondJump target is
+# the closest approximation).
 # ---------------------------------------------------------------------------
 
+# Shared BO/BI decode (PowerISA "bc" operation, BO[0] = MSB):
+#   ctr_ok <- BO[2] | ((CTR-1 != 0) XOR BO[3])   when BO[2]=0 CTR <- CTR-1
+#   cr_ok  <- BO[0] | (CR[BI] == BO[1])
+# bo/bi/aa are Imm operand fields, so every BO-bit select folds; only
+# the ctr/cr register reads survive into the CondJump condition.
+# CR bit BI is bit (31-BI) of `cr` (BI=0 -> MSB = CR0.LT).
 define pattern bc {
   token = bcform
   fix op = 16
@@ -1115,6 +1155,12 @@ define pattern bc {
   field bo
   field bi
   field bd
+  field aa
+}
+define constructor bc {
+  # dec = 1 - BO[2]: CTR decrements exactly when BO[2]=0.
+  ctr = INT_SUB(ctr, INT_SUB(1, INT_RIGHT(INT_AND(bo, 4), 2)));
+  CBRANCH(INT_AND(INT_OR(INT_RIGHT(INT_AND(bo, 4), 2), INT_XOR(INT_NOTEQUAL(ctr, 0), INT_RIGHT(INT_AND(bo, 2), 1))), INT_OR(INT_RIGHT(INT_AND(bo, 16), 4), INT_EQUAL(INT_AND(INT_RIGHT(cr, INT_SUB(31, bi)), 1), INT_RIGHT(INT_AND(bo, 8), 3)))), INT_ADD(INT_SRIGHT(INT_LEFT(INT_LEFT(bd, 2), 16), 16), INT_MULT(pc, INT_SUB(1, aa))));
 }
 define pattern bcl {
   token = bcform
@@ -1123,6 +1169,12 @@ define pattern bcl {
   field bo
   field bi
   field bd
+  field aa
+}
+define constructor bcl {
+  lr = INT_ADD(pc, 4);
+  ctr = INT_SUB(ctr, INT_SUB(1, INT_RIGHT(INT_AND(bo, 4), 2)));
+  CBRANCH(INT_AND(INT_OR(INT_RIGHT(INT_AND(bo, 4), 2), INT_XOR(INT_NOTEQUAL(ctr, 0), INT_RIGHT(INT_AND(bo, 2), 1))), INT_OR(INT_RIGHT(INT_AND(bo, 16), 4), INT_EQUAL(INT_AND(INT_RIGHT(cr, INT_SUB(31, bi)), 1), INT_RIGHT(INT_AND(bo, 8), 3)))), INT_ADD(INT_SRIGHT(INT_LEFT(INT_LEFT(bd, 2), 16), 16), INT_MULT(pc, INT_SUB(1, aa))));
 }
 
 # ---------------------------------------------------------------------------

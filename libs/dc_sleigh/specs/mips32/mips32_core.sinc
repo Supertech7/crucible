@@ -9,8 +9,7 @@
 #            sync syscall break (decode-only -> unsupported marker)
 #   I-type : addi addiu slti sltiu andi ori xori lui
 #            lb lbu lh lhu lw sb sh sw
-#            beq bne blez bgtz bltz bgez   (decode + operands; the
-#            constructor deliberately fails lift — see below)
+#            beq bne blez bgtz bltz bgez   (pc-relative CondJump)
 #   J-type : j jal
 #   Deliberately NOT covered: MIPS16/micromips, all FP/COP1/COP2/CP0
 #   encodings, unaligned load/store (lwl/lwr/swl/swr), ll/sc,
@@ -35,16 +34,15 @@
 #     treated as ordinary fall-through code.
 #   * mult/multu write only LO (HI needs a 64-bit product-high the IR
 #     lacks); div/divu write both LO (quotient) and HI (remainder).
-#   * jalr does not model the link-register write (the return address
-#     pc+8 is not expressible); it emits an indirect CALL and falls
-#     through.  jal likewise cannot write ra.
 #   * j/jal cannot express the {PC+4}[31:28] region merge, so their
 #     targets are emitted as index<<2 expressions — exact only when
 #     the image sits below 256 MiB.
-#   * Conditional branches cannot name an absolute target in this IR
-#     subset, so their constructors deliberately build a CBRANCH whose
-#     target is NOT constant: lift fails loudly and the instruction
-#     becomes the opaque unsupported marker (never a wrong edge).
+#   * Conditional branches (beq/bne/blez/bgtz/bltz/bgez) lift to real
+#     CondJump edges since v10: the `pc` pseudo-varnode supplies
+#     Imm(insnAddr), so (PC+4) + sext16(imm)<<2 folds to a constant
+#     target.  Link writes (jal ra=pc+8, jalr rd=pc+8) are also
+#     modeled now; the remaining gaps are the region merge above and
+#     the missing delay-slot semantics.
 #   * Reserved/unused encoding fields are constrained with `fix`
 #     wherever the architecture requires zero (e.g. rs in sll-class
 #     ops, sa in logic ops, rd/sa in mult/div, rt in blez/bgtz,
@@ -151,10 +149,11 @@ define constructor jr {
   BRANCH(rs);
 }
 
-# jalr rd, rs — the standard MIPS call idiom uses rd=31 (ra).  The
-# link write rd=pc+8 cannot be expressed; emit the indirect call and
-# fall through.  (jalr with rd=31 is NOT a return — it is the common
-# call form; only `jr` returns.)
+# jalr rd, rs — link write rd=pc+8 IS expressible since v10 (the `pc`
+# pseudo-varnode lowers to Imm(insnAddr)).  The jump target is read
+# into a temp first so rd==rs still jumps through the OLD rs value
+# (architectural read-before-write).  The call itself remains an
+# indirect CALL with fall-through — no delay-slot modeling.
 define pattern jalr {
   token = rtype
   fix op = 0
@@ -167,7 +166,10 @@ define pattern jalr {
   reg rs
 }
 define constructor jalr {
-  CALLIND(rs);
+  local tgt : 4
+  tgt = rs;
+  rd = INT_ADD(pc, 8);
+  CALLIND(tgt);
 }
 
 # HI/LO move instructions (rs/rt/sa are the unused zero fields).
@@ -505,13 +507,14 @@ define pattern sync {
 # immediate forms, and loads/stores; `fix op` distinguishes them.
 # ---------------------------------------------------------------------------
 
-# ---- branches: decode + operands, but the constructor deliberately
-# builds a CBRANCH whose target can NEVER be an Imm (the offset<<2
-# term is folded with a register operand on purpose): the IR has no
-# conditional-indirect terminator and no way to name a pc-relative
-# target, so lift ALWAYS fails loudly -> opaque unsupported marker.
-# (Note: a bare INT_LEFT(imm,2) would constant-fold to Imm and produce
-# a WRONG absolute CondJump � the +rs term exists to prevent that.)
+# ---- branches: pc-relative conditional branches.  The `pc`
+# pseudo-varnode (v10) lowers to Imm(insnAddr), so the architectural
+# target (PC+4) + sext16(imm)<<2 constant-folds through the IR's Imm
+# folding into a real CondJump edge.  sext16 is spelled as the
+# INT_LEFT/INT_SRIGHT shift pair (same trick as `simm` below) because
+# the IR SignExt node cannot recover a 16-bit source width.
+# Target expr (shared shape):
+#   INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm,16),16),2))
 define pattern beq {
   token = itype
   fix op = 4
@@ -522,7 +525,7 @@ define pattern beq {
   reg rt
 }
 define constructor beq {
-  CBRANCH(INT_EQUAL(rs, rt), INT_ADD(INT_LEFT(imm, 2), rs));
+  CBRANCH(INT_EQUAL(rs, rt), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
 }
 define pattern bne {
   token = itype
@@ -534,7 +537,7 @@ define pattern bne {
   reg rt
 }
 define constructor bne {
-  CBRANCH(INT_NOTEQUAL(rs, rt), INT_ADD(INT_LEFT(imm, 2), rs));
+  CBRANCH(INT_NOTEQUAL(rs, rt), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
 }
 # blez/bgtz: the rt field is the unused zero field -> constrained.
 define pattern blez {
@@ -546,7 +549,7 @@ define pattern blez {
   reg rs
 }
 define constructor blez {
-  CBRANCH(INT_SLESSEQUAL(rs, 0), INT_ADD(INT_LEFT(imm, 2), rs));
+  CBRANCH(INT_SLESSEQUAL(rs, 0), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
 }
 define pattern bgtz {
   token = itype
@@ -557,7 +560,7 @@ define pattern bgtz {
   reg rs
 }
 define constructor bgtz {
-  CBRANCH(INT_SLESS(0, rs), INT_ADD(INT_LEFT(imm, 2), rs));
+  CBRANCH(INT_SLESS(0, rs), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
 }
 # REGIMM group (op=1): the rt field is the branch sub-opcode, not a
 # GPR -> fixed, not a register operand.  bltz rt=0, bgez rt=1.
@@ -571,7 +574,7 @@ define pattern bltz {
   reg rs
 }
 define constructor bltz {
-  CBRANCH(INT_SLESS(rs, 0), INT_ADD(INT_LEFT(imm, 2), rs));
+  CBRANCH(INT_SLESS(rs, 0), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
 }
 define pattern bgez {
   token = itype
@@ -582,7 +585,7 @@ define pattern bgez {
   reg rs
 }
 define constructor bgez {
-  CBRANCH(INT_SLESSEQUAL(0, rs), INT_ADD(INT_LEFT(imm, 2), rs));
+  CBRANCH(INT_SLESSEQUAL(0, rs), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
 }
 
 # ---- ALU-immediate.  `simm` sign-extends the raw 16-bit field via a
@@ -839,13 +842,16 @@ define constructor j {
   BRANCH(INT_LEFT(index, 2));
 }
 
-# jal target  ->  indirect CALL on (index << 2) + fall-through.  The
-# link write ra=pc+8 cannot be expressed (documented gap).
+# jal target  ->  CALL on (index << 2) + fall-through, with the
+# architecturally correct link write ra=pc+8 (v10 `pc` pseudo-varnode).
+# The jump target itself still cannot express the {PC+4}[31:28] region
+# merge — exact only below 256 MiB (same approximation as `j`).
 define pattern jal {
   token = jtype
   fix op = 3
   field index
 }
 define constructor jal {
+  ra = INT_ADD(pc, 8);
   CALL(INT_LEFT(index, 2));
 }

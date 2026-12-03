@@ -138,6 +138,14 @@
 // temps created by assignment LHS — then macro constants (@define /
 // define NAME = ...), then other constructors (recorded as POp::UserOp,
 // rejected at lift time), else a line-numbered parse error.
+// v10 exception: the identifier `pc` resolves to a built-in
+// PVarKind::Pc pseudo-varnode (the address of the instruction being
+// lifted) when no ctor var, macro, or 'define register' varnode of
+// that name exists — real SLEIGH specs spell the program counter
+// register `pc`, and giving it Imm(insnAddr) semantics lets
+// pc-relative branch targets (`CBRANCH(c, pc + off)`) fold to a
+// constant CondJump target. `pc` is read-only; assigning to it is a
+// parse/lift error.
 //
 // WHAT v2 STILL REJECTS (clean error, never a crash)
 // -------------------------------------------------
@@ -359,8 +367,15 @@
 //     IndirectJump{targetExpr}. BRANCHIND(t) uses the same mapping
 //     (a constant offset is a valid direct target). CBRANCH(cond, t):
 //     cond -> TermKind::CondJump{cond, target, fallthrough=pc+len};
-//     the target MUST be Imm — the IR has no conditional indirect
-//     terminator, so anything else is a lift diagnostic.
+//     the target must evaluate to an Imm — the IR has no conditional
+//     indirect terminator, so anything else is a lift diagnostic.
+//     Since v10 the `pc` pseudo-varnode lowers to Imm(insnAddr), so
+//     pc-relative targets written as ordinary p-code arithmetic
+//     (`pc + off`, `(pc + 4) + (simm << 2)`, ...) constant-fold
+//     through makeBin/makeUn's Imm folding and DO produce real
+//     CondJump edges. Arithmetic is folded at the IR's 32-bit wrap
+//     width — exact for addrsize=32 specs, an approximation for
+//     addrsize=64 (documented).
 //   * Statements after a terminator are still emitted; the LAST
 //     terminator-kind statement wins. Multi-exit constructors are out
 //     of scope for v2.
@@ -718,6 +733,11 @@ enum class PVarKind : uint8_t {
                  // sequence on the base register (v7). Byte-aligned
                  // bitranges never reach this kind — they are
                  // synthesized into `registers`.
+    Pc,          // built-in 'pc' pseudo-varnode: reads lower to
+                 // Imm(current instruction address) so pc-relative
+                 // branch targets constant-fold through the usual
+                 // makeBin/makeUn Imm folding (v10). NOT a register:
+                 // writes are a lift diagnostic.
 };
 
 struct PCtorVar {

@@ -157,6 +157,7 @@ uint32_t varRegId(TranslateCtx& cx, int32_t varIdx, const PStmt& st,
         case PVarKind::Temp:
             return kSleighTempRegBase + static_cast<uint32_t>(varIdx);
         case PVarKind::OperandImm:
+        case PVarKind::Pc:  // pseudo-varnode: Imm(insnAddr), not a reg
         case PVarKind::BitRange:  // never a plain register id
             bad = true;
             return 0;
@@ -279,6 +280,13 @@ ExprPtr varExpr(TranslateCtx& cx, int32_t varIdx, const PStmt& st) {
             }
             return Expr::makeImm(static_cast<int64_t>(op->second));
         }
+        case PVarKind::Pc:
+            // v10: 'pc' reads as the address of the instruction being
+            // lifted. Emitting a plain Imm lets pc-relative branch
+            // targets (pc + off) fold to a constant through
+            // makeBin/makeUn's Imm folding — the IR itself has no pc
+            // varnode.
+            return Expr::makeImm(static_cast<int64_t>(cx.pc));
         case PVarKind::BitRange:
             // v7: non-byte-aligned bitrange read -> Extract of the
             // base register's bit slice.
@@ -374,6 +382,19 @@ uint32_t defaultAccessWidthBytes(const SleighSpec& spec) {
     uint32_t w = spec.addrBits / 8;
     if (w == 0 || w > 16) w = 4;
     return w;
+}
+
+// Branch/call target address from a folded Imm: mask to the spec's
+// address width so sign-extended pc-relative offsets that wrap below
+// zero (or above 2^addrBits) land on the architecturally correct
+// wrapped address instead of a sign-extended 64-bit Addr. Exact for
+// addrsize<=64; addrBits==0/oversized falls back to the raw cast.
+Addr branchTargetAddr(const SleighSpec& spec, int64_t imm) {
+    if (spec.addrBits >= 1 && spec.addrBits < 64) {
+        const uint64_t mask = (uint64_t{1} << spec.addrBits) - 1;
+        return static_cast<Addr>(static_cast<uint64_t>(imm) & mask);
+    }
+    return static_cast<Addr>(imm);
 }
 
 // Byte size of a p-code operand for width-sensitive ops: Var args use
@@ -826,7 +847,7 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
             cx.out.term.insnAddr = cx.pc;
             if (t->kind == Expr::Kind::Imm) {
                 cx.out.term.kind = TermKind::Jump;
-                cx.out.term.target = static_cast<Addr>(t->imm);
+                cx.out.term.target = branchTargetAddr(cx.spec, t->imm);
             } else {
                 cx.out.term.kind = TermKind::IndirectJump;
                 cx.out.term.targetExpr = std::move(t);
@@ -850,7 +871,7 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
             }
             cx.out.term.kind = TermKind::CondJump;
             cx.out.term.cond = std::move(cond);
-            cx.out.term.target = static_cast<Addr>(tgt->imm);
+            cx.out.term.target = branchTargetAddr(cx.spec, tgt->imm);
             cx.out.term.fallthrough =
                 cx.pc + static_cast<Addr>(cx.dec.insnBytes);
             return;

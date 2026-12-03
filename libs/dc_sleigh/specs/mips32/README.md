@@ -34,13 +34,7 @@ riscv-decomp --image --raw 0x10000 --sleigh mips32be.slaspec --dump-disasm fw.bi
 `slt` `sltu` `mfhi` `mthi` `mflo` `mtlo` `mult` `multu` `div` `divu`
 `jr`(generic) `jalr` `addi` `addiu` `slti` `sltiu` `andi` `ori`
 `xori` `lui` `lb` `lbu` `lh` `lhu` `lw` `sb` `sh` `sw` `j` `jal`
-
-**Decode + operands, lift fails loudly (opaque unsupported marker):**
-`beq` `bne` `blez` `bgtz` `bltz` `bgez` — pc-relative targets cannot be
-named in this IR subset (no `pc`/`inst_start` varnode, `CBRANCH`
-requires a constant target). Their constructors deliberately emit a
-non-constant-target `CBRANCH`, which the lifter rejects with a
-diagnostic instead of guessing an edge.
+`beq` `bne` `blez` `bgtz` `bltz` `bgez`
 
 **Decode-only, no constructor (same loud marker at lift):**
 `sync` `syscall` `break`
@@ -59,11 +53,14 @@ also fail to decode rather than mis-decode.
 
 * **No delay slots** — the instruction after a branch/jump/return is
   treated as ordinary fall-through.
+* **Conditional branches** (`beq` `bne` `blez` `bgtz` `bltz` `bgez`)
+  lift to real `CondJump` edges: the `pc` pseudo-varnode supplies
+  `Imm(insnAddr)`, so `(PC+4) + sext16(imm)<<2` folds to a constant
+  target. `jal`/`jalr` also model the `ra = pc+8`/`rd = pc+8` link
+  write.
 * **`mult`/`multu` write only `lo`** — `hi` needs a 64-bit
   product-high the IR lacks. `div`/`divu` write both (`lo`=quotient,
   `hi`=remainder).
-* **`jalr`/`jal` cannot write the link register** — `pc+8` is not
-  expressible; `jalr` emits an indirect `CALL` + fall-through.
 * **`j`/`jal` targets** are emitted as `index << 2` expressions —
   exact only for images below 256 MiB (the `{PC+4}[31:28]` region
   merge is inexpressible).
