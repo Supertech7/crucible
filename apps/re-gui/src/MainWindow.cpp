@@ -235,6 +235,8 @@ void MainWindow::buildUi() {
             &MainWindow::onXrefActivated);
     connect(collabDock_, &CollabDock::statusMessage, this,
             &MainWindow::onDiffStatus);
+    connect(collabDock_, &CollabDock::peersUpdated, this,
+            &MainWindow::onPeersUpdated);
     tabifyDockWidget(aiDock_, collabDock_);
 
     // Debug dock (bottom, tabbed with Disassembly/Hex): drives a
@@ -473,6 +475,7 @@ void MainWindow::onImageLoadFailed(const QString& path,
 void MainWindow::onFunctionActivated(dc::Addr addr) {
     if (!controller_->hasImage() || addr == 0) return;
     activeAddr_ = addr;
+    followPendingCursor_ = 0;  // any pending follow select is stale
     cursorAddr_ = 0;  // cleared; the disasm listing re-arms it
     if (aiDock_) aiDock_->setCurrentFunction(addr);
 
@@ -525,6 +528,14 @@ void MainWindow::onDisasmFinished(
     const QVector<WorkspaceController::DisasmLine>& lines) {
     if (addr != activeAddr_) return;
     disasmView_->setLines(lines);
+    // Follow-peer: a pending cursor lands once its function's listing
+    // arrives (requestDisasmFunction is async). One-shot — cleared
+    // whether or not the address matched a row.
+    if (followPendingCursor_ != 0) {
+        const dc::Addr want = followPendingCursor_;
+        followPendingCursor_ = 0;
+        disasmView_->selectAddress(want);
+    }
 }
 
 void MainWindow::refreshXrefs(dc::Addr addr) {
@@ -617,6 +628,104 @@ void MainWindow::broadcastPresence(bool immediate) {
     lastPresenceJson_ = json;
     presenceClock_.start();
     collabDock_->setLocalPresence(json);
+}
+
+namespace {
+
+// Parses a presence address string ("0x…" hex, as presenceJson() and
+// the CollabDock peers list emit) into an Addr. Returns 0 on anything
+// else — presence state is opaque, so be liberal in what we accept
+// but never trust it blindly.
+dc::Addr presenceAddr(const QJsonValue& v) {
+    if (!v.isString()) return 0;
+    QString s = v.toString().trimmed();
+    if (s.startsWith(QLatin1String("0x")) ||
+        s.startsWith(QLatin1String("0X")))
+        s = s.mid(2);
+    if (s.isEmpty()) return 0;
+    bool ok = false;
+    const qulonglong a = s.toULongLong(&ok, 16);
+    return ok ? static_cast<dc::Addr>(a) : 0;
+}
+
+}  // namespace
+
+void MainWindow::onPeersUpdated(
+    const QList<CollabSession::PeerRow>& peers) {
+    if (!collabDock_ || !controller_->hasImage()) return;
+    const QString target = collabDock_->followPeer();
+    if (target.isEmpty()) return;
+    for (const auto& p : peers) {
+        if (p.author == target) {
+            onFollowPeerState(p.stateJson);
+            return;
+        }
+    }
+    // The followed peer left the roster (disconnect). peersUpdated
+    // only fires on roster change, so this status is one-shot.
+    statusBar()->showMessage(
+        QStringLiteral("Follow: peer '%1' left the session")
+            .arg(target),
+        5000);
+}
+
+void MainWindow::onFollowPeerState(const QString& stateJson) {
+    if (!controller_->hasImage() || stateJson.isEmpty()) return;
+    QJsonParseError perr;
+    const QJsonDocument doc =
+        QJsonDocument::fromJson(stateJson.toUtf8(), &perr);
+    if (perr.error || !doc.isObject()) return;
+    const QJsonObject state = doc.object();
+
+    const dc::Addr cursor = presenceAddr(state.value("cursor"));
+    const dc::Addr funcAddr = presenceAddr(state.value("addr"));
+    const dc::Addr hexAddr = presenceAddr(state.value("hex"));
+
+    // Resolve which function the peer is in: prefer their disasm
+    // cursor (interior addresses normalize to the entry), then the
+    // reported function entry itself.
+    dc::Addr entry = cursor != 0 ? controller_->functionEntryFor(cursor)
+                                 : 0;
+    dc::Addr cursorInFunc = 0;
+    if (entry != 0 && cursor != 0 &&
+        controller_->functionEntryFor(cursor) == entry) {
+        cursorInFunc = cursor;
+    }
+    if (entry == 0 && funcAddr != 0)
+        entry = controller_->functionEntryFor(funcAddr);
+    if (entry == 0) {
+        // Peer reports an address we can't map to a function (data
+        // view, different image, or analysis pending) — fall back to
+        // the hex view when they gave us a hex cursor.
+        if (hexAddr != 0) hexView_->followAddress(hexAddr);
+        return;
+    }
+
+    const dc::Addr activeEntry =
+        controller_->functionEntryFor(activeAddr_);
+    if (entry != activeEntry) {
+        // Jump functions first; the cursor select is armed for when
+        // the async disasm listing lands (onDisasmFinished).
+        onFunctionActivated(entry);
+        followPendingCursor_ = cursorInFunc;
+        statusBar()->showMessage(
+            QStringLiteral("Following peer -> 0x%1")
+                .arg(entry, 0, 16),
+            3000);
+        return;
+    }
+
+    // Same function: scroll the disasm listing to the peer's row.
+    // selectAddress emits addressChanged, which updates our own
+    // presence cursor + the hex view — the same path a user click
+    // takes, so no special casing is needed.
+    if (cursorInFunc != 0 &&
+        !disasmView_->selectAddress(cursorInFunc)) {
+        // Listing may still be loading; retry on next disasmFinished.
+        followPendingCursor_ = cursorInFunc;
+    } else if (cursorInFunc == 0 && hexAddr != 0) {
+        hexView_->followAddress(hexAddr);
+    }
 }
 
 void MainWindow::onXrefActivated(dc::Addr addr) {
@@ -758,6 +867,13 @@ bool MainWindow::renameFunctionAt(dc::Addr addr, const QString& name) {
         cfgView_->setFunction(activeAddr_);
         refreshXrefs(activeAddr_);
     }
+    // Op streaming (collab): broadcast the rename through the active
+    // Collab session so it merges into the shared .reops op log —
+    // server mode pushes it to peers, file mode records it into the
+    // sidecar. No-op when no session is open.
+    if (collabDock_)
+        collabDock_->submitRenameFunction(
+            renamedEntry != 0 ? renamedEntry : addr, name.trimmed());
     statusBar()->showMessage(
         QStringLiteral("Renamed function at 0x%1 -> %2")
             .arg(addr, 0, 16)

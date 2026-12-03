@@ -100,8 +100,22 @@ CollabDock::CollabDock(QWidget* parent)
     layout->addWidget(connBox);
 
     // ---- presence roster (ephemeral; server mode only) ----
+    auto* peersRow = new QHBoxLayout;
+    peersRow->setContentsMargins(0, 0, 0, 0);
+    peersRow->setSpacing(4);
     peersLabel_ = new QLabel(QStringLiteral("Peers: 0"), box);
-    layout->addWidget(peersLabel_);
+    peersRow->addWidget(peersLabel_);
+    peersRow->addStretch(1);
+    peersRow->addWidget(new QLabel(QStringLiteral("Follow:"), box));
+    followCombo_ = new QComboBox(box);
+    followCombo_->addItem(QStringLiteral("— off —"), QString());
+    followCombo_->setToolTip(QStringLiteral(
+        "Follow a peer's cursor: the disassembly view navigates to "
+        "the peer's reported function and scrolls to their cursor "
+        "row whenever their presence state changes. Ephemeral "
+        "presence only — never part of the .reops op log."));
+    peersRow->addWidget(followCombo_, 1);
+    layout->addLayout(peersRow);
     peersList_ = new QListWidget(box);
     peersList_->setMaximumHeight(90);
     peersList_->setToolTip(QStringLiteral(
@@ -286,11 +300,26 @@ int CollabDock::conflictRowCount() const { return table_->rowCount(); }
 
 int CollabDock::peerRowCount() const { return peersList_->count(); }
 
+QString CollabDock::followPeer() const {
+    return followCombo_ ? followCombo_->currentData().toString()
+                        : QString();
+}
+
 void CollabDock::setLocalPresence(const QString& stateJson) {
     if (session_) {
         QMetaObject::invokeMethod(session_, "sendPresence",
                                   Qt::QueuedConnection,
                                   Q_ARG(QString, stateJson));
+    }
+}
+
+void CollabDock::submitRenameFunction(dc::Addr addr,
+                                      const QString& name) {
+    if (session_) {
+        QMetaObject::invokeMethod(
+            session_, "submitRenameFunction", Qt::QueuedConnection,
+            Q_ARG(quint64, static_cast<quint64>(addr)),
+            Q_ARG(QString, name));
     }
 }
 
@@ -403,6 +432,20 @@ void CollabDock::onConflictsChanged(
 
 void CollabDock::onPeersChanged(
     const QList<CollabSession::PeerRow>& peers) {
+    // Rebuild the follow picker, preserving the current selection
+    // (item 0 = off). A peer that left the roster drops the selection
+    // back to off — the host sees followPeer()=="" on the next
+    // peersUpdated and stops following.
+    const QString keep = followPeer();
+    followCombo_->blockSignals(true);
+    followCombo_->clear();
+    followCombo_->addItem(QStringLiteral("— off —"), QString());
+    for (const auto& p : peers)
+        followCombo_->addItem(p.author, p.author);
+    const int idx = followCombo_->findData(keep);
+    followCombo_->setCurrentIndex(idx >= 0 ? idx : 0);
+    followCombo_->blockSignals(false);
+
     peersList_->clear();
     for (const auto& p : peers) {
         QString text = p.author;
@@ -445,6 +488,9 @@ void CollabDock::onPeersChanged(
         peersList_->addItem(text);
     }
     peersLabel_->setText(QStringLiteral("Peers: %1").arg(peers.size()));
+    // Forward the snapshot: the host's follow-peer handler reads
+    // followPeer() + this list (emitted only on roster change).
+    emit peersUpdated(peers);
 }
 
 void CollabDock::onSessionNote(const QString& text) {

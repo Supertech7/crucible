@@ -57,9 +57,27 @@ public:
     // queued onto the session thread.
     void setLocalPresence(const QString& stateJson);
 
+    // Follow-peer view sync (opt-in): author id selected in the
+    // "Follow:" picker, "" when off. The host polls this whenever
+    // peersUpdated fires and scrolls/navigates to that peer's last
+    // reported function/cursor — no protocol change, it reuses the
+    // presence "addr"/"cursor"/"hex" keys.
+    QString followPeer() const;
+
+    // Broadcast a session rename as a collab op
+    // (CollabSession::submitRenameFunction) — queued onto the session
+    // thread, silently ignored when no session is open. The host calls
+    // this after a successful WorkspaceController::renameFunction.
+    void submitRenameFunction(dc::Addr addr, const QString& name);
+
 signals:
     // Double-click/Enter on a conflict row: navigate to `addr`.
     void conflictActivated(dc::Addr addr);
+    // Presence roster refreshed (emitted only when it changed — same
+    // cadence as the session's peersChanged). Carries the full peer
+    // snapshot so the host can resolve followPeer() without another
+    // round-trip.
+    void peersUpdated(const QList<CollabSession::PeerRow>& peers);
     // Free-form status text for the host's status bar.
     void statusMessage(const QString& text);
 
@@ -100,8 +118,10 @@ private:
 
     // Presence roster (ephemeral, proto >= 1): connected peers with
     // their last reported state (function/view/cursor when offered).
+    // followCombo_ is the opt-in "follow this peer's cursor" picker.
     QLabel* peersLabel_ = nullptr;
     QListWidget* peersList_ = nullptr;
+    QComboBox* followCombo_ = nullptr;
 
     // Conflict table + actions.
     QTableWidget* table_ = nullptr;

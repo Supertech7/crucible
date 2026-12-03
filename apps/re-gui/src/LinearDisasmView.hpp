@@ -23,6 +23,13 @@ public:
     // Address of the row under the cursor, 0 when none.
     dc::Addr currentAddress() const;
 
+    // Selects and scrolls to the row for `addr`: exact match wins,
+    // otherwise the nearest preceding instruction row (peer cursors
+    // from collab presence can land mid-instruction-stream). Returns
+    // false when the listing is empty; emits addressChanged through
+    // currentCellChanged like a user selection.
+    bool selectAddress(dc::Addr addr);
+
 signals:
     void addressActivated(dc::Addr addr);
     // Emitted when the selected row changes (0 when the selection is

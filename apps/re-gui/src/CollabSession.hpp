@@ -154,6 +154,16 @@ public slots:
     // drops the frame silently; real send failures still emit
     // sessionNote. Fire-and-forget otherwise.
     void sendPresence(const QString& stateJson);
+    // Broadcast a local function rename as a collab op
+    // (OpKind::RenameFunction) through the active session: server
+    // mode submits it via CollabClient (merged + broadcast by the
+    // server); file mode applies it to the local .reproj and records
+    // it into the .reops sidecar. Silent no-op when no session is
+    // open; submit failures surface via sessionNote. The host calls
+    // this after a successful WorkspaceController::renameFunction so
+    // the rename propagates through the normal op-log merge instead
+    // of staying a session-local view override.
+    void submitRenameFunction(quint64 addr, const QString& name);
 
 signals:
     // Emitted once per open attempt (ok=false carries the reason).

@@ -7,6 +7,7 @@
 #include "dc/arch.hpp"
 #include "dc/emit.hpp"
 
+#include "CollabSession.hpp"  // PeerRow (collab follow-peer slot)
 #include "WorkspaceController.hpp"
 
 #include <QElapsedTimer>
@@ -229,6 +230,12 @@ private slots:
     // View → Load Findings Database… (file dialog, then the
     // prompt-less loadFindingsDatabase() path).
     void onLoadFindingsDatabase();
+    // CollabDock presence roster refreshed: when the dock's "Follow:"
+    // picker names a peer, navigate/scroll the disassembly view to the
+    // peer's reported function + cursor (follow-peer view sync —
+    // reuses the ephemeral presence "addr"/"cursor"/"hex" keys, no
+    // protocol change).
+    void onPeersUpdated(const QList<CollabSession::PeerRow>& peers);
 
 private:
     void buildUi();
@@ -243,6 +250,10 @@ private:
     // one frame per 500 ms (cursor moves fire per-row). `immediate`
     // (function activation) bypasses the rate limit but not dedupe.
     void broadcastPresence(bool immediate);
+    // Follow-peer helpers: locate the followed peer in a roster
+    // snapshot and apply its presence state (function activation +
+    // disasm cursor select, or hex follow when only "hex" is reported).
+    void onFollowPeerState(const QString& stateJson);
     // Shared tail of the metadata-apply paths (batch button + per-row
     // context menu): runs WorkspaceController::applyMetaRenames and
     // refreshes the docks/views a rename invalidates.
@@ -274,6 +285,9 @@ private:
     dc::Addr activeAddr_ = 0;    // function the async query slots reflect
     dc::Addr cursorAddr_ = 0;    // disasm row under the cursor (presence)
     dc::Addr hexCursorAddr_ = 0; // hex-dock row under the cursor (presence)
+    // Follow-peer: disasm cursor to select once the async listing for
+    // the followed function lands (0 = none pending).
+    dc::Addr followPendingCursor_ = 0;
     // Presence broadcast throttle state (see broadcastPresence).
     QString lastPresenceJson_;
     QElapsedTimer presenceClock_;

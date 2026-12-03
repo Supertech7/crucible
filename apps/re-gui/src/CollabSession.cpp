@@ -492,6 +492,22 @@ void CollabSession::sendPresence(const QString& stateJson) {
     }
 }
 
+void CollabSession::submitRenameFunction(quint64 addr,
+                                         const QString& name) {
+    const QString n = name.trimmed();
+    if (n.isEmpty()) return;  // validation already happened upstream
+    auto r = submitOp(dc::Operation::renameFunction(
+        static_cast<dc::Addr>(addr), n.toStdString()));
+    if (!r) {
+        emit sessionNote(QStringLiteral("rename op: %1")
+                             .arg(QString::fromStdString(r.error)));
+    } else {
+        // A rename can lose its conflict key to a peer's newer op —
+        // rescan so the table reflects the merged state.
+        rescan();
+    }
+}
+
 QString CollabSession::summarize(const dc::Operation& op) {
     const QString kind = QString::fromLatin1(
         dc::opKindName(op.kind) != nullptr ? dc::opKindName(op.kind)

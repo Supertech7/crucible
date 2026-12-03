@@ -43,6 +43,27 @@ dc::Addr LinearDisasmView::currentAddress() const {
     return pending_[row].addr;
 }
 
+bool LinearDisasmView::selectAddress(dc::Addr addr) {
+    if (addr == 0 || pending_.isEmpty()) return false;
+    // Rows are address-sorted: scan for an exact hit, tracking the
+    // last row at-or-before `addr` as the nearest-preceding fallback.
+    int best = -1;
+    for (int r = 0; r < pending_.size(); ++r) {
+        const dc::Addr a = pending_[r].addr;
+        if (a == addr) {
+            best = r;
+            break;
+        }
+        if (a < addr) {
+            best = r;  // nearest-preceding fallback (listing is sorted)
+        }
+    }
+    if (best < 0) return false;
+    setCurrentCell(best, 0);
+    scrollToItem(item(best, 0));
+    return true;
+}
+
 void LinearDisasmView::rebuild() {
     setUpdatesEnabled(false);
     setRowCount(pending_.size());
