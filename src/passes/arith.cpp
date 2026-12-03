@@ -738,6 +738,7 @@ void rewriteFunctionExprs(Function& fn, const RulePool& pool,
                     break;
                 case StmtKind::Call:
                     rw(s.callee);
+                    rw(s.cond);
                     for (auto& a : s.args) rw(a);
                     break;
                 case StmtKind::Syscall:
@@ -998,6 +999,7 @@ void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
                     break;
                 case StmtKind::Call:
                     stmt.callee = rw(stmt.callee, i);
+                    stmt.cond = rw(stmt.cond, i);
                     for (auto& a : stmt.args) a = rw(a, i);
                     break;
                 case StmtKind::Syscall:
@@ -1111,6 +1113,7 @@ void foldPow2DivRem(Function& fn, const ArchInfo& arch) {
                     break;
                 case StmtKind::Call:
                     s.callee = foldDivRemExpr(s.callee, defs, i, block.stmts, 0, arch);
+                    s.cond = foldDivRemExpr(s.cond, defs, i, block.stmts, 0, arch);
                     for (auto& a : s.args)
                         a = foldDivRemExpr(a, defs, i, block.stmts, 0, arch);
                     for (auto it = defs.begin(); it != defs.end();) {
@@ -1927,6 +1930,7 @@ void solverDeobfuscateFunction(Function& fn, const ArchInfo& arch) {
                     break;
                 case StmtKind::Call:
                     rw(s.callee);
+                    rw(s.cond);
                     for (auto& a : s.args) rw(a);
                     break;
                 case StmtKind::Syscall:

@@ -724,6 +724,7 @@ void mbaSimplifyFunction(Function& fn, const ArchInfo& arch) {
                     break;
                 case StmtKind::Call:
                     s.callee = mbaSimplifyExpr(s.callee, arch);
+                    s.cond = mbaSimplifyExpr(s.cond, arch);
                     for (auto& a : s.args) a = mbaSimplifyExpr(a, arch);
                     break;
                 case StmtKind::Syscall:

@@ -938,6 +938,7 @@ void scanStmtUses(const Stmt& stmt, std::unordered_map<uint32_t, UseInfo>& uses,
             break;
         case StmtKind::Call:
             scanExprUses(stmt.callee, false, uses);
+            scanExprUses(stmt.cond, false, uses);
             for (const auto& arg : stmt.args) scanExprUses(arg, false, uses);
             break;
         case StmtKind::Syscall:

@@ -2005,6 +2005,34 @@ void testAbiReadWriteModels() {
         CHECK(has(r, rv::A0) && has(r, rv::A1));
         CHECK(!has(r, rv::A2));
     }
+    // Conditional call (Stmt::cond, SLEIGH CCALL/CCALLIND — e.g. PPC
+    // bclrl/bcctrl): the condition is a value-position read like
+    // callee/args — collectors must see it, defs still clobber (the
+    // call is a may-call), and formatStmt renders the `if (c)` guard.
+    {
+        auto call = Stmt::makeCall(Expr::makeReg(rv::T0),
+                                   {Expr::makeReg(rv::A0)});
+        call.cond = Expr::makeBin(BinOp::Ne, Expr::makeReg(rv::A1),
+                                  Expr::makeImm(0));
+        std::unordered_set<uint32_t> r;
+        collectStmtReads(call, r);
+        CHECK(has(r, rv::T0));   // callee
+        CHECK(has(r, rv::A0));   // arg
+        CHECK(has(r, rv::A1));   // cond
+        std::unordered_set<Addr> imms;
+        collectStmtImms(call, imms);
+        CHECK(imms.count(0) == 1);
+        // A conditional call is still a may-call: full clobber set.
+        std::unordered_set<uint32_t> d;
+        collectStmtDefs(call, d);
+        CHECK(has(d, rv::T0) || has(d, rv::RA));
+        const std::string fs = formatStmt(call);
+        CHECK(fs.rfind("if (", 0) == 0);
+        CHECK(fs.find("call ") != std::string::npos);
+        // A null cond leaves the statement unconditional.
+        call.cond.reset();
+        CHECK(formatStmt(call).rfind("if (", 0) != 0);
+    }
 }
 
 void testInferRegTypes() {

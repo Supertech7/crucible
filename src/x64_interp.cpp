@@ -993,6 +993,14 @@ bool X64Emu::execStmt(const Stmt& s, uint32_t insnLen, Addr pc) {
             return true;
         }
         case StmtKind::Call: {
+            // Conditional call (`if (cond) call ...`): a false
+            // condition skips the call — no return-address push, no
+            // jump; execution continues with the next statement.
+            if (s.cond) {
+                Bits c;
+                if (!evalExpr(s.cond, c)) return false;
+                if (bitsLow64(c) == 0) return true;
+            }
             // Near call: push pc+insnLen, jump to callee. Evaluate the
             // target BEFORE adjusting rsp (call qword [rsp] reads the
             // pre-push stack pointer).

@@ -148,7 +148,7 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                     bad = fpOffsetOf(s.addr, r, fpOff, off0, arch) ||
                           fpUsedBefore(s.addr, 0) || fpUsedBefore(s.value, 0);
                 } else if (s.kind == StmtKind::Call) {
-                    bad = fpUsedBefore(s.callee, 0);
+                    bad = fpUsedBefore(s.callee, 0) || fpUsedBefore(s.cond, 0);
                     for (const auto& a : s.args) bad = bad || fpUsedBefore(a, 0);
                 }
                 if (bad) { validFp.erase(r); break; }
@@ -279,6 +279,7 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                 }
                 case StmtKind::Call:
                     if (!checkExpr(stmt.callee, false)) ok = false;
+                    if (!checkExpr(stmt.cond, false)) ok = false;
                     for (const auto& arg : stmt.args) {
                         if (!checkExpr(arg, false)) ok = false;
                     }
@@ -435,6 +436,7 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                 stmt.value = rewrite(stmt.value, cur);
             } else if (stmt.kind == StmtKind::Call) {
                 stmt.callee = rewrite(stmt.callee, cur);
+                stmt.cond = rewrite(stmt.cond, cur);
                 for (auto& arg : stmt.args) arg = rewrite(arg, cur);
             }
             kept.push_back(std::move(stmt));
@@ -492,7 +494,8 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                         closed = false;
                     }
                 } else if (stmt.kind == StmtKind::Call) {
-                    if (exprReadsReg(stmt.callee, S) || exprReadsReg(stmt.callee, Ru)) closed = false;
+                    if (exprReadsReg(stmt.callee, S) || exprReadsReg(stmt.callee, Ru) ||
+                        exprReadsReg(stmt.cond, S) || exprReadsReg(stmt.cond, Ru)) closed = false;
                     for (const auto& arg : stmt.args) {
                         if (exprReadsReg(arg, S) || exprReadsReg(arg, Ru)) closed = false;
                     }

@@ -83,6 +83,7 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
                     break;
                 case StmtKind::Call:
                     noteRead(stmt.callee);
+                    noteRead(stmt.cond);
                     // Argument exprs carry the real reads; only slots the
                     // args vector does not cover read their ABI register.
                     {

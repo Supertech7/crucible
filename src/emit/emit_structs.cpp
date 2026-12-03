@@ -106,6 +106,7 @@ void collectStmtAccesses(const Stmt& stmt, AccessTable& acc,
             collectExprAccesses(stmt.mask, acc, 0, arch);
             break;
         case StmtKind::Call:
+            collectExprAccesses(stmt.cond, acc, 0, arch);
             collectExprAccesses(stmt.callee, acc, 0, arch);
             for (const auto& a : stmt.args) collectExprAccesses(a, acc, 0, arch);
             break;

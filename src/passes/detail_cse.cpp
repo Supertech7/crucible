@@ -144,6 +144,7 @@ void xcseCollectForests(const Function& fn, std::vector<ExprPtr>& nodes, const A
                     cseCollect(stmt.mask, nodes);
                     break;
                 case StmtKind::Call:
+                    cseCollect(stmt.cond, nodes);
                     for (const auto& arg : stmt.args) cseCollect(arg, nodes);
                     break;
                 default:

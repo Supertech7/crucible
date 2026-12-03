@@ -895,6 +895,28 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
             cx.out.stmts.push_back(std::move(s));
             return;
         }
+        case PStmtKind::CCode: {
+            // CCALL/CCALLIND(cond, target[, args...]): conditional call —
+            // `if (cond) call target(args)`. Control always falls
+            // through; carried on Stmt::cond (Call-only). cond ->
+            // st.expr, target -> st.storeVal, args -> st.callArgs.
+            ExprPtr cond = translateExpr(cx, st.expr, st, 0, true);
+            if (cx.failed() || !cond) return;
+            ExprPtr callee = translateArg(cx, st.storeVal, st, 0);
+            if (cx.failed() || !callee) return;
+            std::vector<ExprPtr> args;
+            args.reserve(st.callArgs.size());
+            for (const auto& a : st.callArgs) {
+                ExprPtr e = translateArg(cx, a, st, 0);
+                if (cx.failed() || !e) return;
+                args.push_back(std::move(e));
+            }
+            Stmt s = Stmt::makeCall(std::move(callee), std::move(args));
+            s.cond = std::move(cond);
+            s.insnAddr = cx.pc;
+            cx.out.stmts.push_back(std::move(s));
+            return;
+        }
         case PStmtKind::Return: {
             ExprPtr v = translateExpr(cx, st.expr, st, 0, true);
             if (cx.failed() || !v) return;

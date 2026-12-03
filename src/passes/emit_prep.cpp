@@ -20,6 +20,7 @@ void foldConstDataLoads(
                     break;
                 case StmtKind::Call:
                     stmt.callee = foldConstDataLoad(stmt.callee, elf, 0, widths, arch);
+                    stmt.cond = foldConstDataLoad(stmt.cond, elf, 0, widths, arch);
                     for (auto& arg : stmt.args)
                         arg = foldConstDataLoad(arg, elf, 0, widths, arch);
                     break;

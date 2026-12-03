@@ -571,6 +571,13 @@ int Rv64Emu::execInsn(const DecodedInsn& d) {
                 break;
             }
             case StmtKind::Call: {
+                // Conditional call (`if (cond) call ...`): a false
+                // condition skips the call — no link write, no jump.
+                if (s.cond) {
+                    uint64_t c;
+                    if (!evalExpr(s.cond, c)) return -1;
+                    if (c == 0) break;
+                }
                 // jal/jalr rd=ra: link = pc + insnLen, jump to callee.
                 uint64_t target;
                 if (!evalExpr(s.callee, target)) return -1;

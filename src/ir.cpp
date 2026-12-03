@@ -1873,6 +1873,7 @@ void collectStmtReads(const Stmt& stmt, std::unordered_set<uint32_t>& reads) {
             break;
         case StmtKind::Call:
             collectReads(stmt.callee, reads);
+            collectReads(stmt.cond, reads);
             if (stmt.argCount >= 0) {
                 const size_t count = std::min<size_t>(static_cast<size_t>(stmt.argCount), stmt.args.size());
                 for (size_t i = 0; i < count; ++i) collectReads(stmt.args[i], reads);
@@ -2051,6 +2052,7 @@ void collectStmtImms(const Stmt& stmt, std::unordered_set<Addr>& imms) {
             break;
         case StmtKind::Call:
             collectExprImms(stmt.callee, imms);
+            collectExprImms(stmt.cond, imms);
             for (const auto& arg : stmt.args) collectExprImms(arg, imms);
             break;
         case StmtKind::Syscall:

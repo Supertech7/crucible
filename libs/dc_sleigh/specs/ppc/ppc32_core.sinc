@@ -92,10 +92,13 @@
 #     specific patterns win); BO=20 with BI!=0 is architecturally
 #     unconditional too and arrives here with a condition that folds
 #     to true — semantically identical.  Conditional bclrl/bcctrl
-#     (LK=1: `if (cond) { lr = pc+4; goto lr/ctr }`) remain DECODE-ONLY:
-#     the IR has no conditional-call form, so the link write cannot be
-#     expressed — a computed Select target would lose the fall-through
-#     CFG edge.
+#     (LK=1) lift as conditional calls: the ISA writes lr=pc+4
+#     UNCONDITIONALLY when LK=1, and the taken path calls the OLD
+#     lr/ctr value — bclrl saves lr to a local first (the mips jalr
+#     trick), bcctrl reuses the post-decrement ctr exactly like
+#     bcctr.  CCALLIND lowers to a Call stmt whose `cond` field carries
+#     the BO/BI condition; control always falls through, matching the
+#     ISA's not-taken path.
 #   * The record (".") forms — addic. oris. xoris. andi. andis.
 #     rlwinm. and the Rc=1 bit on X-form ops — set CR0 in hardware.
 #     The Rc=1 X-form variants (add. subf. and. or. xor. nand. slw.
@@ -1645,9 +1648,13 @@ define constructor bcctr {
   ctr = INT_SUB(ctr, INT_SUB(1, INT_RIGHT(INT_AND(bo, 4), 2)));
   CBRANCH(INT_AND(INT_OR(INT_RIGHT(INT_AND(bo, 4), 2), INT_XOR(INT_NOTEQUAL(ctr, 0), INT_RIGHT(INT_AND(bo, 2), 1))), INT_OR(INT_RIGHT(INT_AND(bo, 16), 4), INT_EQUAL(INT_AND(INT_RIGHT(cr, INT_SUB(31, bi)), 1), INT_RIGHT(INT_AND(bo, 8), 3)))), ctr);
 }
-# Decode-only: conditional bclrl/bcctrl (LK=1 — `if (cond) { lr = pc+4;
-# goto lr/ctr }` needs a conditional-call form the IR lacks), isync
-# (XO=150), and every other x19 encoding not matched above.
+# Conditional bclrl/bcctrl (LK=1): the ISA writes lr=pc+4
+# UNCONDITIONALLY when LK=1 (even when the branch is not taken), and
+# the taken path calls the OLD lr/ctr value — so bclrl saves lr to a
+# local before the link write (same trick as mips jalr).  These lower
+# to Stmt::cond conditional calls: `if (cond) call tgt` with the
+# ctr decrement + CR-bit test identical to bclr/bcctr; control always
+# falls through, matching the ISA's not-taken path.
 define pattern bclrl {
   token = x19
   fix op = 19
@@ -1657,6 +1664,13 @@ define pattern bclrl {
   field bo
   field bi
 }
+define constructor bclrl {
+  local tgt : 4
+  tgt = lr;
+  lr = INT_ADD(pc, 4);
+  ctr = INT_SUB(ctr, INT_SUB(1, INT_RIGHT(INT_AND(bo, 4), 2)));
+  CCALLIND(INT_AND(INT_OR(INT_RIGHT(INT_AND(bo, 4), 2), INT_XOR(INT_NOTEQUAL(ctr, 0), INT_RIGHT(INT_AND(bo, 2), 1))), INT_OR(INT_RIGHT(INT_AND(bo, 16), 4), INT_EQUAL(INT_AND(INT_RIGHT(cr, INT_SUB(31, bi)), 1), INT_RIGHT(INT_AND(bo, 8), 3)))), tgt);
+}
 define pattern bcctrl {
   token = x19
   fix op = 19
@@ -1665,6 +1679,11 @@ define pattern bcctrl {
   fix lk = 1
   field bo
   field bi
+}
+define constructor bcctrl {
+  lr = INT_ADD(pc, 4);
+  ctr = INT_SUB(ctr, INT_SUB(1, INT_RIGHT(INT_AND(bo, 4), 2)));
+  CCALLIND(INT_AND(INT_OR(INT_RIGHT(INT_AND(bo, 4), 2), INT_XOR(INT_NOTEQUAL(ctr, 0), INT_RIGHT(INT_AND(bo, 2), 1))), INT_OR(INT_RIGHT(INT_AND(bo, 16), 4), INT_EQUAL(INT_AND(INT_RIGHT(cr, INT_SUB(31, bi)), 1), INT_RIGHT(INT_AND(bo, 8), 3)))), ctr);
 }
 define pattern isync {
   token = x19

@@ -114,6 +114,7 @@ uint32_t nextFreeTmpReg(const Function& fn, const ArchInfo& arch) {
                     break;
                 case StmtKind::Call:
                     noteExpr(s.callee);
+                    noteExpr(s.cond);
                     for (const auto& a : s.args) noteExpr(a);
                     break;
                 case StmtKind::Syscall:

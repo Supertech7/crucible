@@ -4976,6 +4976,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                 }
                 if (st.kind == StmtKind::Call &&
                     (exprUsesFp(st.callee, exprUsesFp) ||
+                     exprUsesFp(st.cond, exprUsesFp) ||
                      std::any_of(st.args.begin(), st.args.end(),
                                  [&](const ExprPtr& a) {
                                      return exprUsesFp(a, exprUsesFp);

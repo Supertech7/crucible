@@ -402,6 +402,7 @@ void coalescePseudoRegs(
                     blockReads(s.mask);
                     break;
                 case StmtKind::Call:
+                    blockReads(s.cond);
                     blockReads(s.callee);
                     for (const auto& a : s.args) blockReads(a);
                     break;

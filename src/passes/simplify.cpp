@@ -86,6 +86,7 @@ static void ssaPropagateSweep(Function& fn, const ArchInfo& arch) {
                     break;
                 case StmtKind::Call:
                     stmt.callee = forwardLoads(substituteSsa(stmt.callee, block.id, i, ssa, &useCounts, &memBarriers));
+                    stmt.cond = forwardLoads(substituteSsa(stmt.cond, block.id, i, ssa, &useCounts, &memBarriers));
                     for (auto& arg : stmt.args) arg = forwardLoads(substituteSsa(arg, block.id, i, ssa, &useCounts, &memBarriers));
                     mem.clear();  // the callee may read or write any memory
                     kept.push_back(std::move(stmt));
@@ -869,6 +870,7 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
                     break;
                 case StmtKind::Call:
                     addReads(stmt.callee, use[i]);
+                    addReads(stmt.cond, use[i]);
                     addCallArgReads(stmt, use[i]);
                     addClobberDefs(def[i]);
                     break;
@@ -951,6 +953,7 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
                         if (isCallerSaved(r, arch)) live.erase(r);
                     }
                     addReads(stmt.callee, live);
+                    addReads(stmt.cond, live);
                     addCallArgReads(stmt, live);
                     break;
                 case StmtKind::Assign:

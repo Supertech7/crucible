@@ -804,6 +804,14 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 }
                 out += " */";
             }
+            // Conditional call (`if (cond) call ...`): every `out` shape
+            // above is a single statement ending in ';', so a bare
+            // `if (cond) <stmt>;` guard is valid C for all of them —
+            // `return f(...)`, `a0 = f(...)`, and bare `f(...)` alike.
+            if (stmt.cond) {
+                out = "if (" + printer.print(tidyCond(stmt.cond), 0) +
+                      ") " + out;
+            }
             return out;
         }
         case StmtKind::Syscall: {
@@ -1005,7 +1013,10 @@ std::string formatStmt(const Stmt& stmt, const ArchInfo& arch) {
                    " *)(intptr_t)(" + printer.print(stmt.addr, 0) +
                    ") = " + printer.print(stmt.value, 0);
         case StmtKind::Call: {
-            std::string out = "call " + printer.print(stmt.callee, 0) + "(";
+            std::string out = stmt.cond
+                                  ? "if (" + printer.print(stmt.cond, 0) + ") "
+                                  : "";
+            out += "call " + printer.print(stmt.callee, 0) + "(";
             for (size_t i = 0; i < stmt.args.size(); ++i) {
                 if (i != 0) out += ", ";
                 out += printer.print(stmt.args[i], 0);

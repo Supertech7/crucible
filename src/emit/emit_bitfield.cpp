@@ -663,6 +663,7 @@ void scanBitfieldStmt(const Stmt& stmt, StructMap& structs,
             break;
         }
         case StmtKind::Call:
+            scanBitfieldExpr(stmt.cond, structs, scan, temps, slots, 0, arch);
             scanBitfieldExpr(stmt.callee, structs, scan, temps, slots, 0, arch);
             for (const auto& a : stmt.args)
                 scanBitfieldExpr(a, structs, scan, temps, slots, 0, arch);
@@ -729,6 +730,7 @@ void collectStmtRegUsePos(const Stmt& stmt, int block, int stmtIdx,
             collectRegUsePos(stmt.mask, block, stmtIdx, reg, out);
             break;
         case StmtKind::Call:
+            collectRegUsePos(stmt.cond, block, stmtIdx, reg, out);
             collectRegUsePos(stmt.callee, block, stmtIdx, reg, out);
             for (const auto& a : stmt.args)
                 collectRegUsePos(a, block, stmtIdx, reg, out);
@@ -809,6 +811,7 @@ bool stmtExposesTemp(const Stmt& stmt, uint32_t reg,
                    exprExposesTemp(stmt.value, reg, lookup);
         }
         case StmtKind::Call:
+            if (exprExposesTemp(stmt.cond, reg, lookup)) return true;
             if (exprExposesTemp(stmt.callee, reg, lookup)) return true;
             for (const auto& a : stmt.args)
                 if (exprExposesTemp(a, reg, lookup)) return true;
@@ -1126,6 +1129,7 @@ void collectChainStmtAccesses(const Stmt& stmt, uint32_t reg,
             break;
         }
         case StmtKind::Call:
+            collectChainExprAccesses(stmt.cond, reg, lk, out, 0);
             collectChainExprAccesses(stmt.callee, reg, lk, out, 0);
             for (const auto& a : stmt.args)
                 collectChainExprAccesses(a, reg, lk, out, 0);
@@ -1762,6 +1766,7 @@ void stmtRegLeaves(const Stmt& stmt, std::vector<uint32_t>& out) {
             exprRegLeaves(stmt.mask, out);
             break;
         case StmtKind::Call:
+            exprRegLeaves(stmt.cond, out);
             exprRegLeaves(stmt.callee, out);
             for (const auto& a : stmt.args) exprRegLeaves(a, out);
             break;

@@ -193,6 +193,7 @@ FuncFeature featureFromFunction(const Function& fn, ArchId arch,
             } else if (st.kind == StmtKind::Assign) {
                 collectRefImms(st.value, refs);
             } else if (st.kind == StmtKind::Call) {
+                collectRefImms(st.cond, refs);
                 for (const ExprPtr& a : st.args) collectRefImms(a, refs);
             }
             for (Addr a : refs)

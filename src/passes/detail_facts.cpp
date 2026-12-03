@@ -79,6 +79,7 @@ void eliminateRedundantLoads(Function& fn, const ArchInfo& arch) {
                     break;
                 case StmtKind::Call:
                     stmt.callee = dedupLoads(stmt.callee, facts);
+                    stmt.cond = dedupLoads(stmt.cond, facts);
                     for (auto& arg : stmt.args) arg = dedupLoads(arg, facts);
                     break;
                 case StmtKind::Syscall:
@@ -253,6 +254,7 @@ int countStmtRegReads(const Stmt& stmt, uint32_t r, const ArchInfo& arch) {
         case StmtKind::Store: return countRegReads(stmt.addr, r, arch) + countRegReads(stmt.value, r, arch) + countRegReads(stmt.mask, r, arch);
         case StmtKind::Call: {
             int n = countRegReads(stmt.callee, r, arch);
+            n += countRegReads(stmt.cond, r, arch);
             for (const auto& a : stmt.args) n += countRegReads(a, r, arch);
             return n;
         }
@@ -317,6 +319,7 @@ void replaceStmtRegRead(Stmt& stmt, uint32_t r, const ExprPtr& repl, const ArchI
             break;
         case StmtKind::Call:
             stmt.callee = replaceRegReads(stmt.callee, r, repl, arch);
+            stmt.cond = replaceRegReads(stmt.cond, r, repl, arch);
             for (auto& a : stmt.args) a = replaceRegReads(a, r, repl, arch);
             break;
         case StmtKind::Syscall: break;

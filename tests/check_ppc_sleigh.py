@@ -243,6 +243,27 @@ FNBC_WORDS = [
     0x4E800020,                   # blr
 ]
 
+# fnbcl.bin: conditional bclrl (BO=4 BI=0 -> CR-bit condition, no CTR
+# decrement, LK=1) -> UNCONDITIONAL lr=pc+4 link write plus a
+# conditional indirect call through the OLD lr value (CCALLIND ->
+# Stmt::cond on a Call; control always falls through).
+#   @0x10000: bclrl ; li r3,7 ; blr
+FNBBCL_WORDS = [
+    x19form(4, 0, 16, 1),          # bclrl: lr=pc+4; if (cond) call *lr_old
+    ityp(14, 3, 0, 7),             # li r3,7
+    0x4E800020,                    # blr
+]
+
+# fnbcc.bin: conditional bcctrl (XO=528, LK=1) -> lr=pc+4 plus a
+# conditional indirect call through ctr (post-decrement value, same
+# as bcctr — BO=4 does not decrement).
+#   @0x10000: bcctrl ; li r3,7 ; blr
+FNBBCC_WORDS = [
+    x19form(4, 0, 528, 1),         # bcctrl: lr=pc+4; if (cond) call *ctr
+    ityp(14, 3, 0, 7),             # li r3,7
+    0x4E800020,                    # blr
+]
+
 # fncmp.bin: cmpwi cr0,r3,0 + bc on cr0.EQ (BI=2) -> data-dependent
 # CondJump: the condition is the signed compare of a0 against 0.
 #   @0x10000: cmpwi cr0,r3,0 ; bc BO=4 BI=2 -> 0x10010 (bne)
@@ -527,6 +548,8 @@ def main() -> int:
         fnc = os.path.join(td, "fnc.bin")
         fnl = os.path.join(td, "fnl.bin")
         fnbc = os.path.join(td, "fnbc.bin")
+        fnbcl = os.path.join(td, "fnbcl.bin")
+        fnbcc = os.path.join(td, "fnbcc.bin")
         fncmp = os.path.join(td, "fncmp.bin")
         fncmp2 = os.path.join(td, "fncmp2.bin")
         fnsxt = os.path.join(td, "fnsxt.bin")
@@ -554,6 +577,8 @@ def main() -> int:
         open(fnc, "wb").write(be32(FNC_WORDS))
         open(fnl, "wb").write(be32(FNL_WORDS))
         open(fnbc, "wb").write(be32(FNBC_WORDS))
+        open(fnbcl, "wb").write(be32(FNBBCL_WORDS))
+        open(fnbcc, "wb").write(be32(FNBBCC_WORDS))
         open(fncmp, "wb").write(be32(FNCMP_WORDS))
         open(fncmp2, "wb").write(be32(FNCMP2_WORDS))
         open(fnsxt, "wb").write(be32(FNSXT_WORDS))
@@ -680,6 +705,29 @@ def main() -> int:
               "fnbc: bcctr still lifted as a decode-only marker:\n" + out)
         check("return" in out,
               "fnbc: fall-through block not emitted:\n" + out)
+
+        # 6b2. Conditional bclrl/bcctrl -> conditional CALL: the LK=1
+        #      link write (lr=pc+4) is unconditional, the call itself is
+        #      guarded by the BO/BI condition on Stmt::cond, and control
+        #      always falls through (no CFG edge, no goto).
+        for name, path, tgtreg in (
+                ("fnbcl", fnbcl, "lr"), ("fnbcc", fnbcc, "ctr")):
+            d = run(args.decomp, "--image", "--raw", "0x10000",
+                    "--sleigh", be, "--all", path)
+            check(d.returncode == 0,
+                  f"{name} --all failed: {d.stderr.decode()}")
+            out = d.stdout.decode()
+            check("if (" in out,
+                  f"{name}: conditional call guard missing:\n" + out)
+            check(tgtreg in out,
+                  f"{name}: call target is not {tgtreg}:\n" + out)
+            check("goto" not in out,
+                  f"{name}: conditional call must not add a CFG edge:\n"
+                  + out)
+            check("ebreak" not in out and "unsupported" not in out.lower(),
+                  f"{name}: still lifted as a decode-only marker:\n" + out)
+            check("return" in out,
+                  f"{name}: fall-through block not emitted:\n" + out)
 
         # 6c. cmpwi + bc -> the CR field has a real producer, so the
         #     CondJump condition is a data-dependent signed compare of

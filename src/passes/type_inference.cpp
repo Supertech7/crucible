@@ -615,6 +615,8 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                 scanArithTree(stmt.mask);
             } else if (stmt.kind == StmtKind::Call) {
                 scanCmp(stmt.callee);
+                scanCmp(stmt.cond);
+                scanArithTree(stmt.cond);
                 for (const auto& arg : stmt.args) {
                     scanCmp(arg);
                     scanArithTree(arg);

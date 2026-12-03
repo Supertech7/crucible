@@ -444,6 +444,14 @@ struct Stmt {
     // Call
     ExprPtr callee;
     std::vector<ExprPtr> args;
+    // Call only: conditional call — `if (cond) result = callee(args)`.
+    // When set, the call executes only if cond evaluates nonzero; control
+    // ALWAYS falls through to the next statement either way (a conditional
+    // call adds no CFG edge — it is a may-call for every analysis, exactly
+    // like an unconditional one). nullptr = unconditional call. Produced
+    // by SLEIGH CCALL/CCALLIND (e.g. PPC bclrl/bcctrl). Carries the same
+    // read/def/clobber contract as callee/args: walkers must visit it.
+    ExprPtr cond;
     int argCount = -1;  // filled in by the emitter prepass
     // FP argument count (fa0..fa{fpArgCount-1}) from the same forward
     // analysis as argCount. FP args carry no expression slots: emission

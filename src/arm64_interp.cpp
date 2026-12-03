@@ -632,6 +632,14 @@ bool Arm64Emu::execStmt(const Stmt& s, const arm64::Insn& insn, Addr pc) {
             return true;
         }
         case StmtKind::Call: {
+            // Conditional call (`if (cond) call ...`): a false
+            // condition skips the call entirely — no link write, no
+            // jump; execution continues with the next statement.
+            if (s.cond) {
+                uint64_t c = 0;
+                if (!evalExpr(s.cond, c)) return false;
+                if (c == 0) return true;
+            }
             // AAPCS64 link: x30 = pc+4, then jump to callee. Evaluate the
             // target BEFORE writing the link register (blr x30 reads
             // the old x30).

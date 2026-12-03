@@ -223,7 +223,10 @@ void xferStmtA(ConstEnv& env, const Stmt& s, const ArchInfo& arch,
                     rv = static_cast<uint32_t>(it->second.val);
                 }
             }
-            if (has) env[arch.conv.retReg] = rv;
+            // A conditional call (`if (cond) call`) leaves the result
+            // register untouched on the not-taken path — the post-state
+            // is `cond ? rv : old`, which this env cannot express.
+            if (has && !s.cond) env[arch.conv.retReg] = rv;
             else env.erase(arch.conv.retReg);
             break;
         }
@@ -425,7 +428,10 @@ void xferA0(A0Fact& st, const Stmt& s, const ArchInfo& arch,
             break;
         case StmtKind::Call:
             st.known = false;
-            if (s.callee && s.callee->kind == Expr::Kind::Imm) {
+            // A conditional call does not always produce the callee's
+            // result — on the not-taken path the return register keeps
+            // its previous (unproven) value.
+            if (!s.cond && s.callee && s.callee->kind == Expr::Kind::Imm) {
                 const auto it = facts.find(static_cast<Addr>(s.callee->imm));
                 if (it != facts.end() && it->second.known) {
                     st.known = true;

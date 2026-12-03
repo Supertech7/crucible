@@ -114,6 +114,7 @@ void countStmtUses(const Stmt& stmt, int block, int stmtIdx, const SsaForm& ssa,
             countVersionUses(stmt.mask, block, stmtIdx, ssa, counts, unresolved, clobberReads);
             break;
         case StmtKind::Call: {
+            countVersionUses(stmt.cond, block, stmtIdx, ssa, counts, unresolved, clobberReads);
             countVersionUses(stmt.callee, block, stmtIdx, ssa, counts, unresolved, clobberReads);
             for (const auto& arg : stmt.args)
                 countVersionUses(arg, block, stmtIdx, ssa, counts, unresolved, clobberReads);
@@ -556,6 +557,7 @@ void forwardStoresAcrossBlocks(Function& fn, const ArchInfo& arch) {
                     }
                     break;
                 case StmtKind::Call:
+                    stmt.cond = forwardLoadsWithFacts(stmt.cond, facts);
                     stmt.callee = forwardLoadsWithFacts(stmt.callee, facts);
                     for (auto& arg : stmt.args) arg = forwardLoadsWithFacts(arg, facts);
                     facts.clear();
@@ -854,6 +856,7 @@ bool detectVarArgs(const Function& fn, const ArchInfo& arch) {
                     walkExpr(s.mask);
                     break;
                 case StmtKind::Call:
+                    walkExpr(s.cond);
                     walkExpr(s.callee);
                     for (const auto& a : s.args) walkExpr(a);
                     break;
@@ -1053,6 +1056,11 @@ void stmtUseContexts(const Stmt& s, std::unordered_set<uint32_t>& addr,
             if (s.mask) valueReadsOf(s.mask, esc, arch);
             break;
         case StmtKind::Call:
+            if (s.cond) {
+                // The call condition is an internal predicate read —
+                // same position context as a terminator condition.
+                collectAddrReads(s.cond, addr);
+            }
             if (s.callee) {
                 // The callee operand is a control-flow boundary use.
                 std::unordered_set<uint32_t> cr;

@@ -668,6 +668,9 @@ POp pOpFromName(const std::string& name) {
         {"BOOL_XOR", POp::BoolXor},    {"BOOL_NEGATE", POp::BoolNegate},
         {"BRANCH", POp::Branch},       {"CALL", POp::Call},
         {"CALLIND", POp::CallInd},     {"RETURN", POp::Return},
+        // Statement-only forms: mapped so an expr-position use reports
+        // "cannot appear in expression position" instead of Unknown.
+        {"CCALL", POp::Call},          {"CCALLIND", POp::CallInd},
     };
     auto it = kOps.find(u);
     return it == kOps.end() ? POp::Unknown : it->second;
@@ -1619,6 +1622,22 @@ private:
                 st.kind = PStmtKind::Call;
                 st.expr = atomExpr(ex.value.args[0]);
                 st.callArgs.assign(ex.value.args.begin() + 1,
+                                   ex.value.args.end());
+                return Result<PStmt>::success(std::move(st));
+            }
+            if (upper == "CCALL" || upper == "CCALLIND") {
+                // CCALL(cond, target[, args...]): conditional call —
+                // `if (cond) call target(args)`, control always falls
+                // through. cond -> expr (Copy-wrapped), target ->
+                // storeVal PArg (Imm = direct call, else indirect),
+                // trailing args -> callArgs. See PStmtKind::CCode.
+                if (ex.value.args.size() < 2)
+                    return failP<PStmt>(
+                        ln, upper + " needs (cond, target[, args...])");
+                st.kind = PStmtKind::CCode;
+                st.expr = atomExpr(ex.value.args[0]);
+                st.storeVal = ex.value.args[1];
+                st.callArgs.assign(ex.value.args.begin() + 2,
                                    ex.value.args.end());
                 return Result<PStmt>::success(std::move(st));
             }
@@ -3057,9 +3076,11 @@ private:
                 if (!r.ok) return r;
             }
             if (st.kind == PStmtKind::Store ||
-                st.kind == PStmtKind::CBranch) {
-                // Store: value operand; CBranch: branch target (reuses
-                // the storeVal PArg slot — see PStmtKind::CBranch).
+                st.kind == PStmtKind::CBranch ||
+                st.kind == PStmtKind::CCode) {
+                // Store: value operand; CBranch: branch target; CCode:
+                // call target (the cond lives in expr, args in callArgs —
+                // see PStmtKind::CCode).
                 auto r = resolveArg(st.storeVal, at);
                 if (!r.ok) return r;
             }

@@ -116,6 +116,7 @@ void collectFnConstTests(const Function& fn, const ArchInfo& arch,
                     break;
                 case StmtKind::Call:
                     collectConstTests(s.callee, arch, tests);
+                    collectConstTests(s.cond, arch, tests);
                     for (const auto& a : s.args)
                         collectConstTests(a, arch, tests);
                     break;

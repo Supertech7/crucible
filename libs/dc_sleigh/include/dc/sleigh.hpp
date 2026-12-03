@@ -106,6 +106,13 @@
 //                                          indirect terminator)
 //   CALL(<target>[, <args...>])            call marker
 //   CALLIND(<target>[, <args...>])         indirect call marker
+//   CCALL(<cond>, <target>[, <args...>])   conditional call marker —
+//   CCALLIND(<cond>, <target>[, ...])      `if (cond) call target(args)`;
+//                                          control ALWAYS falls through
+//                                          (no new CFG edge). cond ->
+//                                          expr (Copy-wrapped), target ->
+//                                          storeVal (PArg: Imm = direct
+//                                          call, else indirect).
 //   RETURN(<value>)                        return marker
 // <atom> is a number, an identifier, or a parenthesized nested op call.
 // Op names are the standard p-code spellings. Mapped ops (see POp below):
@@ -121,7 +128,7 @@
 //   FLOAT_SQRT FLOAT_EQUAL FLOAT_NOTEQUAL FLOAT_LESS FLOAT_LESSEQUAL
 //   FLOAT_NAN
 //   BOOL_AND BOOL_OR BOOL_XOR BOOL_NEGATE
-//   BRANCH BRANCHIND CBRANCH CALL CALLIND RETURN
+//   BRANCH BRANCHIND CBRANCH CALL CALLIND CCALL CCALLIND RETURN
 // Everything else parses into POp::Unknown and fails at lift time with a
 // diagnostic — never a silent miscompile. Deliberately unmapped (no
 // matching dc IR op): FLOAT_CEIL FLOAT_FLOOR FLOAT_ROUND (no floor/ceil/
@@ -716,6 +723,9 @@ enum class PStmtKind : uint8_t {
     CBranch,    // CBRANCH(cond, target): cond -> expr (Copy-wrapped),
                 // target -> storeVal (PArg, must be Imm at lift)
     Call,       // CALL / CALLIND (callee + callArgs)
+    CCode,      // CCALL / CCALLIND(cond, target[, args...]): cond -> expr
+                // (Copy-wrapped), target -> storeVal (PArg, Imm = direct
+                // call else indirect), callArgs -> trailing args
     Return,     // RETURN(value)
 };
 

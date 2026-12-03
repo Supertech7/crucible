@@ -490,6 +490,7 @@ AliasStats aliasLite(Function& fn, const ArchInfo& arch) {
                     break;
                 case StmtKind::Call:
                     stmt.callee = aliasDedupLoads(stmt.callee, lfacts, st, arch, stats);
+                    stmt.cond = aliasDedupLoads(stmt.cond, lfacts, st, arch, stats);
                     for (auto& arg : stmt.args)
                         arg = aliasDedupLoads(arg, lfacts, st, arch, stats);
                     lfacts.clear();

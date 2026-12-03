@@ -82,6 +82,7 @@ void eliminateCrossBlockCse(Function& fn, const ArchInfo& arch) {
                     stmt.mask = xcseRewrite(stmt.mask, avail, cand);
                     break;
                 case StmtKind::Call:
+                    stmt.cond = xcseRewrite(stmt.cond, avail, cand);
                     for (auto& arg : stmt.args) arg = xcseRewrite(arg, avail, cand);
                     xcseStep(stmt, nullptr, avail, cand, reads, arch);
                     break;
@@ -142,6 +143,13 @@ void eliminateCommonSubexprs(Function& fn, const ArchInfo& arch) {
                     default:
                         break;
                 }
+            }
+            // The call condition is a value position too — CSE its
+            // subexpressions with temps emitted before the statement.
+            if (stmt.kind == StmtKind::Call && stmt.cond) {
+                std::vector<ExprPtr> cf{stmt.cond};
+                cseForest(cf, temps, nextTemp, arch);
+                stmt.cond = cf[0];
             }
             for (auto& t : temps) out.push_back(std::move(t));
             out.push_back(std::move(stmt));
