@@ -5,15 +5,21 @@
 //      lift — no decompiler passes run, so what is checked is exactly what
 //      the lifter emits),
 //   2. checks the IR stays inside a supported fragment (Assign stmts with
-//      integer Imm/Reg/Bin/Un/Select expressions; Jump/CondJump/Return/
-//      Fall terminators — no loads, stores, calls, syscalls, FP, atomics,
-//      or indirect jumps),
+//      integer Imm/Reg/Bin/Un/Select/Load expressions; non-atomic,
+//      unmasked integer Store stmts of width 1/2/4; Jump/CondJump/Return/
+//      Fall terminators — no calls, syscalls, FP, atomics, CSR, or
+//      indirect jumps),
 //   3. interprets that IR directly on random/edge inputs with a tiny CFG
-//      walker whose expression evaluator is dc::detail::evalConst (the
-//      same canonical 32-bit constant evaluator the IR folds use), and
-//   4. compares the result against dc::Emulator (src/interp.cpp) running
-//      the original machine code on identical inputs — full x0..x31
-//      register file, not just a0.
+//      walker. Expressions are evaluated by dc::detail::evalConst (the
+//      same canonical 32-bit constant evaluator the IR folds use); Load
+//      leaves are resolved through a flat byte memory model first, and
+//      Store stmts write through the same model,
+//   4. compares the result against the machine code on identical inputs —
+//      full x0..x31 register file, not just a0. For memory-touching
+//      functions the machine side runs through the same public
+//      stepInsn() core over a FlatMem replicating Emulator's region
+//      semantics, so post-run memory can be diffed byte-for-byte
+//      against the IR side's memory.
 //
 // This catches LIFT bugs: wrong operand order, wrong BinOp selection,
 // sign/zero-extension slips, branch-condition inversion, wrong register
@@ -33,6 +39,16 @@
 //   * evalConst is the project's own evaluator; a bug shared between it
 //     and the lifter would cancel out (unlikely — they are independent
 //     implementations of the same spec).
+//   * Memory: each case runs both sides on a FRESH copy of the ELF's
+//     initial memory image (Emulator::reset() does not restore memory,
+//     so a shared instance would leak stores across cases). Loads and
+//     stores see identical region maps because FlatMem is built from a
+//     pristine Emulator's public region/readMem interface. Unmapped
+//     accesses fault on both sides and are counted consistent; when the
+//     lifter attributed the faulting node (Stmt/Terminator::insnAddr)
+//     the machine's fault pc must equal it, otherwise it is a failure.
+//     Post-run memory is diffed only when both sides returned cleanly;
+//     faulted/budget cases skip the diff.
 //
 // Usage: dc_ir_difftest <fixture.elf> [--cases N] [--seed S] [--func NAME]...
 // Exit: 0 = no divergence, 1 = divergence/lift failure, 2 = usage error.
@@ -44,9 +60,11 @@
 #include "dc/ir.hpp"
 #include "dc/program_view.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -123,6 +141,16 @@ bool unOpSupported(UnOp op) {
     }
 }
 
+bool exprSupported(const ExprPtr& e);
+
+// Integer loads only: width 1/2/4, no FP typing. The address operand is
+// checked recursively (it is itself a supported expr).
+bool loadExprSupported(const Expr& e) {
+    return e.fpSize == 0 &&
+           (e.width == 1 || e.width == 2 || e.width == 4) &&
+           exprSupported(e.lhs);
+}
+
 bool exprSupported(const ExprPtr& e) {
     if (!e) return false;
     switch (e->kind) {
@@ -137,9 +165,20 @@ bool exprSupported(const ExprPtr& e) {
         case Expr::Kind::Select:
             return exprSupported(e->lhs) && exprSupported(e->rhs) &&
                    exprSupported(e->selElse);
+        case Expr::Kind::Load:
+            return loadExprSupported(*e);
         default:
-            return false;  // Load/Ssa/Opaque/FImm/Fma/v2 kinds
+            return false;  // Ssa/Opaque/FImm/Fma/v2 kinds
     }
+}
+
+// True when the expr tree contains at least one Load node (used to flag
+// memory-touching functions and to pick the evalConst fast path).
+bool exprHasLoad(const ExprPtr& e, int depth = 0) {
+    if (!e || depth > 64) return false;
+    if (e->kind == Expr::Kind::Load) return true;
+    return exprHasLoad(e->lhs, depth + 1) || exprHasLoad(e->rhs, depth + 1) ||
+           exprHasLoad(e->selElse, depth + 1);
 }
 
 // Why a function is outside the fragment (for reporting).
@@ -165,12 +204,38 @@ const char* termKindName(const Terminator& t) {
     return "?";
 }
 
-// Returns nullptr when supported, else a short reason string.
-const char* scanSupported(const Function& fn) {
+// Returns nullptr when supported, else a short reason string. Sets
+// `usesMemory` when the function contains any Load expr or Store stmt.
+const char* scanSupported(const Function& fn, bool& usesMemory) {
     static thread_local std::string why;
     why.clear();
+    usesMemory = false;
     for (const auto& b : fn.blocks) {
         for (const auto& s : b.stmts) {
+            if (s.kind == StmtKind::Store) {
+                // Integer non-atomic stores only: width 1/2/4, no FP
+                // payload, no per-lane mask, no lr/sc/amo RMW.
+                if (s.atomic) {
+                    why = "stmt Store(atomic)";
+                    return why.c_str();
+                }
+                if (s.mask) {
+                    why = "stmt Store(masked)";
+                    return why.c_str();
+                }
+                if (s.fpSize != 0 ||
+                    (s.width != 1 && s.width != 2 && s.width != 4) ||
+                    !s.addr || !s.value) {
+                    why = "stmt Store with unsupported form";
+                    return why.c_str();
+                }
+                if (!exprSupported(s.addr) || !exprSupported(s.value)) {
+                    why = "stmt Store with unsupported expr";
+                    return why.c_str();
+                }
+                usesMemory = true;
+                continue;
+            }
             if (s.kind != StmtKind::Assign || !s.value ||
                 !exprSupported(s.value)) {
                 why = std::string("stmt ") + stmtKindName(s);
@@ -179,6 +244,7 @@ const char* scanSupported(const Function& fn) {
                     why += " with unsupported expr";
                 return why.c_str();
             }
+            if (exprHasLoad(s.value)) usesMemory = true;
         }
         switch (b.term.kind) {
             case TermKind::Fall:
@@ -195,32 +261,267 @@ const char* scanSupported(const Function& fn) {
             why = "condjump with unsupported cond";
             return why.c_str();
         }
+        if (b.term.kind == TermKind::CondJump && exprHasLoad(b.term.cond))
+            usesMemory = true;
         if (b.term.kind == TermKind::Return && b.term.retVal &&
             !exprSupported(b.term.retVal)) {
             why = "return with unsupported retVal";
             return why.c_str();
         }
+        if (b.term.kind == TermKind::Return && b.term.retVal &&
+            exprHasLoad(b.term.retVal))
+            usesMemory = true;
     }
     return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Flat memory model — test-side replica of dc::Emulator's MemAccess
+// semantics (src/interp.cpp Emulator::read/write). Regions are captured
+// from a pristine Emulator through its public region/readMem interface,
+// so the region map and initial bytes are identical by construction.
+// read/write copy Emulator's byte-wise little-endian rules exactly:
+// size 1..4, no 2^32 wrap, every byte must land in a region, stores are
+// permissive about writability (emulated stores ignore SHF_WRITE).
+// ---------------------------------------------------------------------------
+
+struct FlatMem : dc::MemAccess {
+    struct Region {
+        Addr base = 0;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<Region> regions;
+
+    static bool fromEmu(Emulator& emu, FlatMem& out) {
+        out.regions.clear();
+        uint64_t total = 0;
+        for (size_t i = 0; i < emu.regionCount(); ++i) {
+            Region r;
+            r.base = emu.regionBase(i);
+            const uint64_t sz = emu.regionSize(i);
+            if (sz == 0 || sz > (64ull << 20) ||
+                total + sz > (512ull << 20))
+                return false;
+            total += sz;
+            r.bytes.resize(static_cast<size_t>(sz));
+            for (uint64_t off = 0; off < sz;) {
+                const uint32_t chunk =
+                    static_cast<uint32_t>(std::min<uint64_t>(8, sz - off));
+                uint64_t v = 0;
+                if (!emu.readMem(static_cast<Addr>(r.base + off), chunk, v))
+                    return false;
+                std::memcpy(r.bytes.data() + off, &v, chunk);
+                off += chunk;
+            }
+            out.regions.push_back(std::move(r));
+        }
+        return !out.regions.empty();
+    }
+
+    // Region containment mirrors Emulator::read/write: the bound is
+    // computed in 64 bits so a region ending past 4 GiB behaves the same.
+    static bool contains(const Region& r, Addr a) {
+        return static_cast<uint64_t>(a) >= r.base &&
+               static_cast<uint64_t>(a) <
+                   static_cast<uint64_t>(r.base) + r.bytes.size();
+    }
+
+    bool read(Addr addr, uint32_t size, uint32_t& out) override {
+        out = 0;
+        if (size == 0 || size > 4) return false;
+        if (static_cast<uint64_t>(addr) + size > 0x100000000ull) return false;
+        for (uint32_t i = 0; i < size; ++i) {
+            const Addr a = addr + i;
+            bool found = false;
+            for (const auto& r : regions) {
+                if (contains(r, a)) {
+                    out |= static_cast<uint32_t>(r.bytes[a - r.base])
+                           << (8 * i);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    bool write(Addr addr, uint32_t size, uint32_t val) override {
+        if (size == 0 || size > 4) return false;
+        if (static_cast<uint64_t>(addr) + size > 0x100000000ull) return false;
+        // Validate the whole byte range before committing any of it,
+        // matching Emulator::write.
+        for (uint32_t i = 0; i < size; ++i) {
+            const Addr a = addr + i;
+            bool found = false;
+            for (const auto& r : regions) {
+                if (contains(r, a)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        for (uint32_t i = 0; i < size; ++i) {
+            const Addr a = addr + i;
+            for (auto& r : regions) {
+                if (contains(r, a)) {
+                    r.bytes[a - r.base] = static_cast<uint8_t>(val >> (8 * i));
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+};
+
+bool memoriesEqual(const FlatMem& a, const FlatMem& b) {
+    if (a.regions.size() != b.regions.size()) return false;
+    for (size_t i = 0; i < a.regions.size(); ++i) {
+        if (a.regions[i].base != b.regions[i].base ||
+            a.regions[i].bytes != b.regions[i].bytes)
+            return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
 // IR interpreter (supported fragment only)
 // ---------------------------------------------------------------------------
 
-enum class IrOutcome { Returned, Budget, Unevaluable, NavError };
+enum class IrOutcome { Returned, Budget, Unevaluable, NavError, Fault };
 
 struct IrResult {
     IrOutcome outcome = IrOutcome::Unevaluable;
     uint32_t a0 = 0;
+    // insnAddr of the stmt/terminator whose evaluation faulted (0 when
+    // not attributable). Compared against the machine's fault pc.
+    Addr faultAddr = 0;
 };
+
+// ---------------------------------------------------------------------------
+// Memory-aware expression evaluation.
+//
+// evalMem resolves Load leaves through a MemAccess and then defers ALL
+// arithmetic to dc::detail::evalConst, so binop/div-by-zero/extension
+// semantics stay identical to the pure path by construction. Loads are
+// resolved lazily: a Select evaluates its condition first and resolves
+// only the taken arm, matching evalConst's short-circuit.
+// ---------------------------------------------------------------------------
+
+enum class EvalR { Ok, Uneval, Fault };
+
+constexpr int kEvalDepth = 64;
+
+// Returns an expr with every Load replaced by Imm(loaded value), or the
+// input unchanged when it contains no Load. `st` reports Uneval (bad
+// expr/div-fold later) or Fault (memory access failed).
+ExprPtr resolveLoads(const ExprPtr& e, const Env& env, dc::MemAccess* mem,
+                     const ArchInfo& arch, EvalR& st, int depth = 0) {
+    if (st != EvalR::Ok) return nullptr;
+    if (!e || depth > kEvalDepth) {
+        st = EvalR::Uneval;
+        return nullptr;
+    }
+    if (!exprHasLoad(e)) return e;
+    switch (e->kind) {
+        case Expr::Kind::Load: {
+            // Integer loads only — the fragment scan already rejected
+            // fpSize != 0 and widths outside {1,2,4}; re-check anyway so
+            // an IR bug surfaces as a skip/fault, not a wrong value.
+            if (!mem || e->fpSize != 0 ||
+                (e->width != 1 && e->width != 2 && e->width != 4)) {
+                st = EvalR::Uneval;
+                return nullptr;
+            }
+            ExprPtr a = resolveLoads(e->lhs, env, mem, arch, st, depth + 1);
+            if (st != EvalR::Ok) return nullptr;
+            uint32_t addr = 0;
+            if (!dc::detail::evalConst(a, env, addr, arch)) {
+                st = EvalR::Uneval;
+                return nullptr;
+            }
+            uint32_t v = 0;
+            if (!mem->read(addr, e->width, v)) {
+                st = EvalR::Fault;
+                return nullptr;
+            }
+            // Mirror stepInsn's extension rule: signExt widths < 4
+            // sign-extend from the loaded width; everything else is the
+            // raw little-endian composition (already zero-extended).
+            if (e->signExt && e->width < 4 &&
+                (v & (1u << (e->width * 8 - 1))))
+                v |= ~0u << (e->width * 8);
+            return Expr::makeImm(v);
+        }
+        case Expr::Kind::Bin: {
+            ExprPtr l = resolveLoads(e->lhs, env, mem, arch, st, depth + 1);
+            if (st != EvalR::Ok) return nullptr;
+            ExprPtr r = resolveLoads(e->rhs, env, mem, arch, st, depth + 1);
+            if (st != EvalR::Ok) return nullptr;
+            if (!l || !r) {
+                st = EvalR::Uneval;
+                return nullptr;
+            }
+            return Expr::makeBin(e->binOp, l, r);
+        }
+        case Expr::Kind::Un: {
+            ExprPtr l = resolveLoads(e->lhs, env, mem, arch, st, depth + 1);
+            if (st != EvalR::Ok) return nullptr;
+            if (!l) {
+                st = EvalR::Uneval;
+                return nullptr;
+            }
+            return Expr::makeUn(e->unOp, l);
+        }
+        case Expr::Kind::Select: {
+            ExprPtr c = resolveLoads(e->lhs, env, mem, arch, st, depth + 1);
+            if (st != EvalR::Ok) return nullptr;
+            uint32_t cv = 0;
+            if (!dc::detail::evalConst(c, env, cv, arch)) {
+                st = EvalR::Uneval;
+                return nullptr;
+            }
+            // Only the taken arm is resolved — a Load in the dead arm
+            // must not fault or consume memory like the machine would.
+            return resolveLoads(cv != 0 ? e->rhs : e->selElse, env, mem,
+                                arch, st, depth + 1);
+        }
+        default:
+            st = EvalR::Uneval;
+            return nullptr;
+    }
+}
+
+// Evaluates `e` under `env`, resolving Loads through `mem` (may be
+// nullptr only when the expr contains no Load). Ok -> `out` set;
+// Uneval -> same cases evalConst refuses (div-by-zero etc.);
+// Fault -> a memory access failed.
+EvalR evalMem(const ExprPtr& e, const Env& env, dc::MemAccess* mem,
+              uint32_t& out, const ArchInfo& arch) {
+    if (!e) return EvalR::Uneval;
+    EvalR st = EvalR::Ok;
+    ExprPtr r = resolveLoads(e, env, mem, arch, st);
+    if (st != EvalR::Ok) return st;
+    if (!dc::detail::evalConst(r ? r : e, env, out, arch))
+        return EvalR::Uneval;
+    return EvalR::Ok;
+}
 
 IrResult runIr(const Function& fn,
                const std::unordered_map<Addr, int>& blockAt,
-               Env& env, uint64_t budget, const ArchInfo& arch) {
+               Env& env, uint64_t budget, const ArchInfo& arch,
+               dc::MemAccess* mem) {
     IrResult r;
     int cur = fn.entry;
     uint64_t steps = 0;
+    // Records which lifted node faulted so the driver can compare the
+    // fault point against the machine's fault pc.
+    const auto faultAt = [&](Addr a) {
+        r.faultAddr = a;
+        r.outcome = IrOutcome::Fault;
+        return r;
+    };
     for (;;) {
         const BasicBlock& b = fn.blocks[static_cast<size_t>(cur)];
         for (const Stmt& s : b.stmts) {
@@ -228,8 +529,29 @@ IrResult runIr(const Function& fn,
                 r.outcome = IrOutcome::Budget;
                 return r;
             }
+            if (s.kind == StmtKind::Store) {
+                // Fragment scan guarantees: non-atomic, unmasked,
+                // fpSize == 0, width in {1,2,4}, addr/value supported.
+                uint32_t a = 0, v = 0;
+                const EvalR ra = evalMem(s.addr, env, mem, a, arch);
+                if (ra == EvalR::Fault) return faultAt(s.insnAddr);
+                if (ra == EvalR::Uneval) {
+                    r.outcome = IrOutcome::Unevaluable;
+                    return r;
+                }
+                const EvalR rv = evalMem(s.value, env, mem, v, arch);
+                if (rv == EvalR::Fault) return faultAt(s.insnAddr);
+                if (rv == EvalR::Uneval) {
+                    r.outcome = IrOutcome::Unevaluable;
+                    return r;
+                }
+                if (!mem->write(a, s.width, v)) return faultAt(s.insnAddr);
+                continue;  // stores define no register
+            }
             uint32_t v = 0;
-            if (!dc::detail::evalConst(s.value, env, v, arch)) {
+            const EvalR er = evalMem(s.value, env, mem, v, arch);
+            if (er == EvalR::Fault) return faultAt(s.insnAddr);
+            if (er == EvalR::Uneval) {
                 r.outcome = IrOutcome::Unevaluable;
                 return r;
             }
@@ -243,7 +565,9 @@ IrResult runIr(const Function& fn,
         switch (t.kind) {
             case TermKind::Return: {
                 if (t.retVal) {
-                    if (!dc::detail::evalConst(t.retVal, env, r.a0, arch)) {
+                    const EvalR er = evalMem(t.retVal, env, mem, r.a0, arch);
+                    if (er == EvalR::Fault) return faultAt(t.insnAddr);
+                    if (er == EvalR::Uneval) {
                         r.outcome = IrOutcome::Unevaluable;
                         return r;
                     }
@@ -265,7 +589,9 @@ IrResult runIr(const Function& fn,
             }
             case TermKind::CondJump: {
                 uint32_t c = 0;
-                if (!dc::detail::evalConst(t.cond, env, c, arch)) {
+                const EvalR er = evalMem(t.cond, env, mem, c, arch);
+                if (er == EvalR::Fault) return faultAt(t.insnAddr);
+                if (er == EvalR::Uneval) {
                     r.outcome = IrOutcome::Unevaluable;
                     return r;
                 }
@@ -305,6 +631,55 @@ void primeEnv(Env& env, const std::vector<uint32_t>& args, uint32_t sp) {
 }
 
 // ---------------------------------------------------------------------------
+// Machine side for memory-touching functions.
+//
+// Runs the original machine code through the public dc::stepInsn()
+// interpreter core over a FlatMem — the same Sim/MemAccess contract
+// Emulator::run() uses, minus the Emulator wrapper (which adds only
+// tracing/watchpoint bookkeeping, not semantics). Priming replicates
+// Emulator::reset() exactly: zeroed reg/fp/csr files, sp = stack top,
+// ra = kEmuHalt, args in a0..a7, pc = entry. Result flags mirror
+// Emulator::Result.
+// ---------------------------------------------------------------------------
+
+struct MachOut {
+    bool ok = false;        // reached kEmuHalt
+    bool faulted = false;   // bad memory/encoding
+    bool syscall = false;   // stopped at ecall/ebreak
+    bool budgetOut = false; // none of the above -> step budget exhausted
+    uint32_t a0 = 0;
+    Addr pc = 0;
+    uint64_t steps = 0;
+    const uint32_t* regs = nullptr;  // x0..x31 post-run
+};
+
+MachOut runMachineFlat(Addr entry, const std::vector<uint32_t>& args,
+                       uint64_t budget, FlatMem& mem, uint32_t sp,
+                       dc::Sim& sim) {
+    sim = dc::Sim{};
+    sim.regs[dc::rv::SP] = sp;
+    sim.regs[dc::rv::RA] = static_cast<uint32_t>(dc::kEmuHalt);
+    for (size_t i = 0; i < args.size() && i < 8; ++i)
+        sim.regs[dc::rv::A0 + i] = args[i];
+    sim.pc = entry;
+
+    MachOut r;
+    for (;;) {
+        const int rc = dc::stepInsn(sim, mem, budget, nullptr);
+        if (rc == 0) continue;
+        r.ok = rc == 1;
+        r.faulted = rc == -1;
+        r.syscall = rc == -3;
+        r.budgetOut = !r.ok && !r.faulted && !r.syscall;
+        r.a0 = sim.regs[dc::rv::A0];
+        r.pc = sim.pc;
+        r.steps = sim.steps;
+        r.regs = sim.regs;
+        return r;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------
 
@@ -313,9 +688,11 @@ struct Stats {
     int liftFail = 0;
     int unsupported = 0;
     int supported = 0;
+    int memFunctions = 0;
     int casesCompared = 0;
     int casesSkippedUneval = 0;
     int casesSkippedBudget = 0;
+    int casesBothFault = 0;
     int failures = 0;
 };
 
@@ -330,7 +707,8 @@ std::string hexArgs(const std::vector<uint32_t>& a) {
 
 int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
                 uint32_t sp, bool bounded, int cases, std::mt19937& rng,
-                const ArchInfo& arch, Stats& st) {
+                const ArchInfo& arch, Stats& st, const FlatMem* memTempl,
+                bool usesMemory) {
     // block address -> index map (built once per function).
     std::unordered_map<Addr, int> blockAt;
     blockAt.reserve(fn.blocks.size() * 2);
@@ -376,78 +754,148 @@ int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
 
         if (std::getenv("IRDIFF_TRACE"))
             std::fprintf(stderr, "  case %d a0=0x%x\n", i, args[0]);
-        // IR side first.
+
+        // IR side first. Memory-touching functions evaluate against a
+        // fresh FlatMem copy; pure functions never touch `mem` (the
+        // shared Emulator is passed only to satisfy the interface).
         primeEnv(env, args, sp);
-        IrResult ir = runIr(fn, blockAt, env, kIrBudget, arch);
+        FlatMem irMem, machMem;
+        dc::Sim flatSim;
+        FlatMem* irMemPtr = nullptr;
+        FlatMem* machMemPtr = nullptr;
+        IrResult ir;
+        MachOut mo;
+        if (usesMemory) {
+            irMem = *memTempl;
+            machMem = *memTempl;
+            ir = runIr(fn, blockAt, env, kIrBudget, arch, &irMem);
+            mo = runMachineFlat(sym.value, args, kEmuBudget, machMem, sp,
+                                flatSim);
+            irMemPtr = &irMem;
+            machMemPtr = &machMem;
+        } else {
+            ir = runIr(fn, blockAt, env, kIrBudget, arch, &emu);
+            const Emulator::Result er = emu.run(sym.value, args, kEmuBudget);
+            mo.ok = er.ok;
+            mo.faulted = er.faulted;
+            mo.syscall = er.syscall;
+            mo.budgetOut = !mo.ok && !mo.faulted && !mo.syscall;
+            mo.a0 = er.a0;
+            mo.pc = er.pc;
+            mo.steps = er.steps;
+            mo.regs = emu.sim().regs;
+        }
 
         if (ir.outcome == IrOutcome::Unevaluable) {
             ++st.casesSkippedUneval;
             continue;
         }
 
-        Emulator::Result er = emu.run(sym.value, args, kEmuBudget);
-        bool emuHalted = er.ok;
-        bool emuFault = er.faulted;
-        bool emuSyscall = er.syscall;
-        bool emuBudgetOut = !emuHalted && !emuFault && !emuSyscall;
-
         // One-sided budget exhaustion is ambiguous (the two budgets are
-        // calibrated, not identical): give the emulator a larger budget
-        // before judging. IR-returned + emu-still-running after the retry
-        // means the machine genuinely does not terminate where the IR
-        // does — a real divergence. IR-budget + emu-halted-on-retry is a
-        // budget-calibration artifact (IR charges slightly differently
-        // per insn), counted as a skip, not a failure.
-        if (emuBudgetOut &&
+        // calibrated, not identical): give the machine side a larger
+        // budget before judging. IR-returned/faulted + machine-still-
+        // running after the retry means the machine genuinely does not
+        // terminate where the IR does — a real divergence. IR-budget +
+        // machine-halted-on-retry is a budget-calibration artifact (IR
+        // charges slightly differently per insn), counted as a skip, not
+        // a failure. The flat path re-runs on a fresh memory copy so the
+        // retry sees the same initial image as the first attempt.
+        if (mo.budgetOut &&
             (ir.outcome == IrOutcome::Returned ||
-             ir.outcome == IrOutcome::Budget)) {
-            er = emu.run(sym.value, args, kEmuBudgetRetry);
-            emuHalted = er.ok;
-            emuFault = er.faulted;
-            emuSyscall = er.syscall;
-            emuBudgetOut = !emuHalted && !emuFault && !emuSyscall;
+             ir.outcome == IrOutcome::Budget ||
+             ir.outcome == IrOutcome::Fault)) {
+            if (usesMemory) {
+                machMem = *memTempl;
+                mo = runMachineFlat(sym.value, args, kEmuBudgetRetry,
+                                    machMem, sp, flatSim);
+            } else {
+                const Emulator::Result er =
+                    emu.run(sym.value, args, kEmuBudgetRetry);
+                mo.ok = er.ok;
+                mo.faulted = er.faulted;
+                mo.syscall = er.syscall;
+                mo.budgetOut = !mo.ok && !mo.faulted && !mo.syscall;
+                mo.a0 = er.a0;
+                mo.pc = er.pc;
+                mo.steps = er.steps;
+                mo.regs = emu.sim().regs;
+            }
         }
+        const bool emuHalted2 = mo.ok;
+        const bool emuFault2 = mo.faulted;
+        const bool emuSyscall2 = mo.syscall;
+        const bool emuBudgetOut2 = mo.budgetOut;
 
         bool bad = false;
         const char* why = nullptr;
         if (ir.outcome == IrOutcome::Returned) {
-            if (emuHalted) {
+            if (emuHalted2) {
                 // Full register-file comparison: every architectural
                 // write the lifter models must land in the same register.
                 for (uint32_t r = 0; r < 32 && !bad; ++r) {
                     const auto it = env.find(r);
                     const uint32_t irv = it == env.end() ? 0u : it->second;
-                    if (irv != emu.sim().regs[r]) {
+                    if (irv != mo.regs[r]) {
                         bad = true;
                         why = "register mismatch";
                     }
                 }
-                if (!bad && ir.a0 != er.a0) {
+                if (!bad && ir.a0 != mo.a0) {
                     bad = true;
                     why = "a0 mismatch";
                 }
-            } else if (emuBudgetOut) {
+                // Memory diff: catches store bugs that no later load in
+                // this run would observe (dead stores, wrong addresses).
+                if (!bad && irMemPtr && machMemPtr &&
+                    !memoriesEqual(*irMemPtr, *machMemPtr)) {
+                    bad = true;
+                    why = "memory mismatch";
+                }
+            } else if (emuBudgetOut2) {
                 bad = true;
                 why = "IR returned but emulator exhausted budget";
             } else {
                 bad = true;
-                why = emuFault ? "IR returned but emulator faulted"
-                               : "IR returned but emulator hit syscall";
+                why = emuFault2 ? "IR returned but emulator faulted"
+                                : "IR returned but emulator hit syscall";
             }
         } else if (ir.outcome == IrOutcome::Budget) {
-            if (emuHalted) {
+            if (emuHalted2) {
                 // The emulator finished where the IR walker did not:
                 // with calibrated budgets this means the IR run needed
                 // more work units than the machine needed steps — a
                 // budget artifact, not a semantic divergence. Skipped.
                 ++st.casesSkippedBudget;
                 continue;
-            } else if (!emuBudgetOut) {
+            } else if (!emuBudgetOut2) {
                 bad = true;
                 why = "IR exhausted budget but emulator stopped";
             } else {
                 ++st.casesSkippedBudget;  // both sides non-terminating
                 continue;
+            }
+        } else if (ir.outcome == IrOutcome::Fault) {
+            if (emuHalted2) {
+                bad = true;
+                why = "IR faulted but emulator returned";
+            } else if (emuFault2) {
+                // Both sides trapped. When the lifter attributed the
+                // faulting node (insnAddr), require the machine's fault
+                // pc to be that same instruction — a mismatch means the
+                // two sides diverged before/at the fault. insnAddr==0
+                // (unattributed) falls back to the weak both-fault count.
+                if (ir.faultAddr != 0 && mo.pc != ir.faultAddr) {
+                    bad = true;
+                    why = "fault pc mismatch";
+                } else {
+                    ++st.casesBothFault;
+                }
+            } else if (emuBudgetOut2) {
+                bad = true;
+                why = "IR faulted but emulator exhausted budget";
+            } else {
+                bad = true;
+                why = "IR faulted but emulator hit syscall";
             }
         } else if (ir.outcome == IrOutcome::NavError) {
             bad = true;
@@ -463,13 +911,12 @@ int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
                     "  emu: ok=%d fault=%d sys=%d a0=0x%x steps=%llu pc=0x%x\n"
                     "  ir : outcome=%d a0=0x%x\n",
                     sym.name.c_str(), hexArgs(args).c_str(), why,
-                    emuHalted ? 1 : 0, emuFault ? 1 : 0,
-                    emuSyscall ? 1 : 0, er.a0,
-                    static_cast<unsigned long long>(er.steps),
-                    static_cast<unsigned>(er.pc),
+                    emuHalted2 ? 1 : 0, emuFault2 ? 1 : 0,
+                    emuSyscall2 ? 1 : 0, mo.a0,
+                    static_cast<unsigned long long>(mo.steps),
+                    static_cast<unsigned>(mo.pc),
                     static_cast<int>(ir.outcome), ir.a0);
-                if (ir.outcome == IrOutcome::Returned) {
-                    const dc::Sim& sim = emu.sim();
+                if (ir.outcome == IrOutcome::Returned && mo.regs) {
                     if (std::getenv("IRDIFF_TRACE"))
                         std::fprintf(stderr, "    got sim\n");
                     for (uint32_t r = 0; r < 32; ++r) {
@@ -477,7 +924,7 @@ int runFunction(const ElfSymbol& sym, const Function& fn, Emulator& emu,
                             std::fprintf(stderr, "    reg %u\n", r);
                         const auto it = env.find(r);
                         const uint32_t irv = it == env.end() ? 0u : it->second;
-                        const uint32_t srv = sim.regs[r];
+                        const uint32_t srv = mo.regs[r];
                         if (std::getenv("IRDIFF_TRACE") && r == 0)
                             std::fprintf(stderr, "    r0 ir=0x%x srv=0x%x\n",
                                          irv, srv);
@@ -556,6 +1003,22 @@ int main(int argc, char** argv) {
                                    emu.regionSize(last) - 16);
     }
 
+    // Pristine memory template for the load/store fragment, captured
+    // BEFORE any emu.run(): Emulator::reset() does not restore memory,
+    // so probes and cases leave stored bytes behind on the shared
+    // instance. Built through a second Emulator::create so the region
+    // map and initial bytes are exactly what a fresh run would see.
+    FlatMem memTempl;
+    bool memTemplOk = false;
+    {
+        auto pristineR = Emulator::create(elf);
+        if (pristineR) memTemplOk = FlatMem::fromEmu(pristineR.value, memTempl);
+    }
+    if (!memTemplOk)
+        std::fprintf(stderr,
+            "ir_difftest: warning: no memory template; load/store "
+            "functions will be skipped\n");
+
     const ArchInfo& arch = dc::rv32Arch();
     Stats st;
     std::mt19937 rng(seed);
@@ -575,13 +1038,21 @@ int main(int argc, char** argv) {
         }
         Function& fn = fr.value;
 
-        const char* why = scanSupported(fn);
+        bool usesMemory = false;
+        const char* why = scanSupported(fn, usesMemory);
         if (why) {
             ++st.unsupported;
             std::printf("%-14s unsupported (%s)\n", sym->name.c_str(), why);
             continue;
         }
+        if (usesMemory && !memTemplOk) {
+            ++st.unsupported;
+            std::printf("%-14s unsupported (no memory template)\n",
+                        sym->name.c_str());
+            continue;
+        }
         ++st.supported;
+        if (usesMemory) ++st.memFunctions;
 
         // Probe: does the function fail to halt on large arguments? If so
         // restrict a0 to the bounded domain like tests/difftest.cpp does.
@@ -593,7 +1064,8 @@ int main(int argc, char** argv) {
         }
 
         const int before = st.failures;
-        runFunction(*sym, fn, emu, sp, bounded, cases, rng, arch, st);
+        runFunction(*sym, fn, emu, sp, bounded, cases, rng, arch, st,
+                    memTemplOk ? &memTempl : nullptr, usesMemory);
         std::printf("%-14s %s %d cases, %d new failures\n",
                     sym->name.c_str(), bounded ? "[bounded]" : "        ",
                     cases, st.failures - before);
@@ -601,10 +1073,11 @@ int main(int argc, char** argv) {
 
     std::printf(
         "ir_difftest: %d functions (%d lift-fail, %d unsupported, "
-        "%d supported), %d cases compared, %d skipped (unevaluable), "
-        "%d skipped (budget), %d failures (seed 0x%x)\n",
+        "%d supported, %d with memory), %d cases compared, %d skipped "
+        "(unevaluable), %d skipped (budget), %d both-fault, %d failures "
+        "(seed 0x%x)\n",
         st.functions, st.liftFail, st.unsupported, st.supported,
-        st.casesCompared, st.casesSkippedUneval, st.casesSkippedBudget,
-        st.failures, seed);
+        st.memFunctions, st.casesCompared, st.casesSkippedUneval,
+        st.casesSkippedBudget, st.casesBothFault, st.failures, seed);
     return st.failures == 0 && st.liftFail == 0 ? 0 : 1;
 }
