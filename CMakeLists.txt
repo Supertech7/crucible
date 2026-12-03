@@ -1215,6 +1215,29 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/reproj_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/image_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/emulate_image_tests.cmake OPTIONAL)
+
+    # Translation-validation pilot (tests/ir_difftest.cpp): for every
+    # fixture function whose raw lifted IR stays inside the supported
+    # fragment (Assign + integer exprs + Jump/CondJump/Return/Fall — no
+    # loads/stores/calls/FP/indirect jumps), interpret the IR on random
+    # and edge-biased inputs and compare the full x0..x31 register file
+    # against dc::Emulator running the original machine code. Catches
+    # lift bugs (operand order, op selection, extension, branch
+    # condition, destination register); functions outside the fragment
+    # are counted as coverage gaps, not failures.
+    add_executable(dc_ir_difftest tests/ir_difftest.cpp)
+    target_link_libraries(dc_ir_difftest PRIVATE dc)
+    if(MINGW)
+        target_link_options(dc_ir_difftest PRIVATE -static-libgcc -static-libstdc++)
+        get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        add_custom_command(TARGET dc_ir_difftest POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_ir_difftest>")
+    endif()
+    add_test(NAME ir_difftest COMMAND dc_ir_difftest ${DC_FIXTURE} --cases 300)
+    set_tests_properties(ir_difftest PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        TIMEOUT 600)
 endif()
 
 # RV64 end-to-end CFG-build tests: hand-built BinaryImage (arch=RV64)
