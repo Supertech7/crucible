@@ -2,6 +2,10 @@
 
 #include "dc/ehframe.hpp"
 
+#include <atomic>
+#include <mutex>
+#include <thread>
+
 namespace dc {
 using namespace detail;
 
@@ -5396,12 +5400,44 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     // via structLayoutKey; printer-only state (loadTemps/valueTemps) is
     // excluded. Only groups spanning multiple recovered defs hoist to
     // file scope; singletons keep their block-scope declarations.
+    // Per-function emission is independent once the whole-program passes
+    // above have run: each Emitter binds one Function, owns its signature
+    // types and lazy CalleeTypes cache, and every shared input (the elf
+    // view, override maps, scalar objects, DWARF data, call-type maps) is
+    // read-only from here on. Workers write disjoint emitters[i] /
+    // fnDocs[i] slots; results are consumed in index order, so --jobs N
+    // output is byte-identical to --jobs 1. The whole-program passes
+    // (constant propagation, callee-type resolution, prototype/extern
+    // emission, program-scope aggregate dedup) deliberately stay serial.
+    const bool parEmit = jobs > 1 && functions.size() > 1;
+    const unsigned emitWorkers =
+        parEmit ? std::min<unsigned>(jobs, static_cast<unsigned>(functions.size())) : 1;
+    const auto runEmitPool = [&](const auto& fn) {
+        if (!parEmit) {
+            for (size_t i = 0; i < functions.size(); ++i) fn(i);
+            return;
+        }
+        std::atomic<size_t> next{0};
+        auto worker = [&]() {
+            for (;;) {
+                const size_t i = next.fetch_add(1);
+                if (i >= functions.size()) break;
+                fn(i);
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(emitWorkers);
+        for (unsigned t = 0; t < emitWorkers; ++t)
+            threads.emplace_back(worker);
+        for (auto& thread : threads) thread.join();
+    };
+
     std::vector<std::unique_ptr<Emitter>> emitters(functions.size());
-    for (size_t i = 0; i < functions.size(); ++i) {
+    const auto buildEmitter = [&](size_t i) {
         Function& fn = functions[i];
         // Skip PLT stubs bound to undefined symbols (see the prototype
         // loop): their calls print the extern name.
-        if (elf.pltExternAt(fn.address)) continue;
+        if (elf.pltExternAt(fn.address)) return;
         // Same transform chain emitFunction runs before constructing its
         // Emitter — kept in lockstep so bodies stay byte-identical.
         foldTailCallArgs(fn, arch);
@@ -5427,7 +5463,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
             &fnCallParams[fn.address], typeOverrides, &scalarObjs,
             structOverrides, regNames, frameSlots, sourceLocs, lineMarks,
             arch, comments, inlineMarks, rustFp, dwarfTypes, ehInfo);
-    }
+    };
+    runEmitPool(buildEmitter);
 
     struct StructInst {
         Addr fn;
@@ -5559,19 +5596,29 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         out += "\n";
     }
 
-    for (size_t i = 0; i < functions.size(); ++i) {
+    // Body emission + per-function finalize: same per-index independence
+    // as the construction pool above (each Emitter's emit() touches only
+    // its own Function and its own lazy CalleeTypes cache).
+    std::vector<EmitDocument> fnDocs(functions.size());
+    const auto emitOne = [&](size_t i) {
         // Skip PLT stubs bound to undefined symbols (see the prototype
         // loop): their calls print the extern name.
-        if (elf.pltExternAt(functions[i].address)) continue;
+        if (elf.pltExternAt(functions[i].address)) return;
         Emitter& emitter = *emitters[i];
         const std::string text = emitter.emit();
         std::unordered_set<Addr> addrs;
         collectEmitAddrs(functions[i], elf, addrs);
-        EmitDocument fd =
+        fnDocs[i] =
             finalizeEmitDocument(text, addrs, emitter.stmtMarks());
+    };
+    runEmitPool(emitOne);
+    // Concatenation stays serial and index-ordered: byte-identical to the
+    // historical single pass regardless of worker scheduling.
+    for (size_t i = 0; i < functions.size(); ++i) {
+        if (elf.pltExternAt(functions[i].address)) continue;
         const size_t fnBase = out.size();
-        out += fd.text;
-        for (SourceSpan& sp : fd.sources) {
+        out += fnDocs[i].text;
+        for (SourceSpan& sp : fnDocs[i].sources) {
             sp.offset += fnBase;
             allSources.push_back(std::move(sp));
         }

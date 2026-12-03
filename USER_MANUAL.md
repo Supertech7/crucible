@@ -139,7 +139,7 @@ rejected.
 | `--no-structure` | Emit labels/`goto` instead of structured `if`/`else`/loops/`switch`. |
 | `--with-callees` | Include direct callees recursively (bounded export). |
 | `--depth N` | Bound `--with-callees`/`--transitive` depth (`0` = roots only; default unlimited; max 1024). Also `--depth=N`. |
-| `--jobs N` | Worker threads for non-recursive builds (`0` = auto up to 64, `1`–`64` explicit; default auto = hardware concurrency capped at 64). Output order is unchanged. Recursive export stays sequential. |
+| `--jobs N` | Worker threads for non-recursive function builds and per-function emission (`0` = auto up to 64, `1`–`64` explicit; default auto = hardware concurrency capped at 64). Output order is unchanged. Recursive export stays sequential. |
 | `--output FILE` | Write pseudo-C to `FILE` instead of stdout. Also `--output=FILE`. |
 
 ### Call graph
