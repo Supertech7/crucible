@@ -237,6 +237,8 @@ void MainWindow::buildUi() {
             &MainWindow::onDiffStatus);
     connect(collabDock_, &CollabDock::peersUpdated, this,
             &MainWindow::onPeersUpdated);
+    connect(collabDock_, &CollabDock::remoteEdits, this,
+            &MainWindow::onCollabRemoteEdits);
     tabifyDockWidget(aiDock_, collabDock_);
 
     // Debug dock (bottom, tabbed with Disassembly/Hex): drives a
@@ -852,7 +854,25 @@ bool MainWindow::renameFunctionAt(dc::Addr addr, const QString& name) {
             QStringLiteral("Rename failed: %1").arg(error), 8000);
         return false;
     }
+    refreshRenameViews(addr);
+    // Op streaming (collab): broadcast the rename through the active
+    // Collab session so it merges into the shared .reops op log —
+    // server mode pushes it to peers, file mode records it into the
+    // sidecar. No-op when no session is open.
+    if (collabDock_) {
+        const dc::Addr entry = controller_->functionEntryFor(addr);
+        collabDock_->submitRenameFunction(
+            entry != 0 ? entry : addr, name.trimmed());
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Renamed function at 0x%1 -> %2")
+            .arg(addr, 0, 16)
+            .arg(name.trimmed()),
+        5000);
+    return true;
+}
 
+void MainWindow::refreshRenameViews(dc::Addr addr) {
     // Refresh everything derived from symbol names: the inventory
     // always; the side views only when the renamed function is the one
     // they are showing (queries re-issue under activeAddr_ so the
@@ -867,19 +887,25 @@ bool MainWindow::renameFunctionAt(dc::Addr addr, const QString& name) {
         cfgView_->setFunction(activeAddr_);
         refreshXrefs(activeAddr_);
     }
-    // Op streaming (collab): broadcast the rename through the active
-    // Collab session so it merges into the shared .reops op log —
-    // server mode pushes it to peers, file mode records it into the
-    // sidecar. No-op when no session is open.
-    if (collabDock_)
-        collabDock_->submitRenameFunction(
-            renamedEntry != 0 ? renamedEntry : addr, name.trimmed());
-    statusBar()->showMessage(
-        QStringLiteral("Renamed function at 0x%1 -> %2")
-            .arg(addr, 0, 16)
-            .arg(name.trimmed()),
-        5000);
-    return true;
+}
+
+void MainWindow::streamCollabEdit(int kind, quint64 addr,
+                                  const QString& a, const QString& b) {
+    if (!collabDock_) return;
+    switch (kind) {
+        case 0:  // rename — a = new name
+            collabDock_->submitRenameFunction(
+                static_cast<dc::Addr>(addr), a);
+            break;
+        case 1:  // setType — a = signature spec
+            collabDock_->submitSetType(static_cast<dc::Addr>(addr), a);
+            break;
+        case 2:  // comment — a = kind, b = text
+            collabDock_->submitComment(static_cast<dc::Addr>(addr), a, b);
+            break;
+        default:
+            break;
+    }
 }
 
 void MainWindow::onSetSignature() { onSetSignatureAt(activeAddr_); }
@@ -925,19 +951,19 @@ bool MainWindow::setSignatureAt(dc::Addr addr, const QString& spec) {
         s.isEmpty() ||
         s.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0;
 
+    // Op streaming (collab): broadcast the override through the active
+    // session — same channel as renames. Clears are not representable
+    // as a collab op (no delete-type verb); the session reports that
+    // via its status note and the clear stays session-local.
+    if (!cleared && collabDock_)
+        collabDock_->submitSetType(entry != 0 ? entry : addr, s);
+
     // Refresh the views that embed decompiled text. Only the central
     // view and a populated compare pair show signatures — disassembly,
     // hex, CFG and xrefs are unaffected (same scope as the Decompile
     // options refresh). Re-issue under activeAddr_ so the stale-address
     // guards accept the fresh result.
-    decompileView_->clearDocument();
-    const dc::Addr activeEntry = controller_->functionEntryFor(activeAddr_);
-    if (entry != 0 && entry == activeEntry && activeAddr_ != 0)
-        controller_->requestDecompile(activeAddr_);
-    if (compareView_ && compareView_->hasComparison()) {
-        compareView_->compare(compareView_->addrA(),
-                              compareView_->addrB());
-    }
+    refreshSignatureViews(entry);
     statusBar()->showMessage(
         cleared
             ? QStringLiteral("Signature override cleared for 0x%1")
@@ -947,6 +973,98 @@ bool MainWindow::setSignatureAt(dc::Addr addr, const QString& spec) {
                   .arg(s),
         5000);
     return true;
+}
+
+void MainWindow::refreshSignatureViews(dc::Addr entry) {
+    decompileView_->clearDocument();
+    const dc::Addr activeEntry = controller_->functionEntryFor(activeAddr_);
+    if (entry != 0 && entry == activeEntry && activeAddr_ != 0)
+        controller_->requestDecompile(activeAddr_);
+    if (compareView_ && compareView_->hasComparison()) {
+        compareView_->compare(compareView_->addrA(),
+                              compareView_->addrB());
+    }
+}
+
+void MainWindow::onCollabRemoteEdits(
+    const QList<CollabSession::RemoteEdit>& edits) {
+    if (!controller_->hasImage() || edits.isEmpty()) return;
+    int applied = 0;
+    int skipped = 0;
+    for (const auto& e : edits) {
+        const dc::Addr addr = static_cast<dc::Addr>(e.addr);
+        QString err;
+        switch (static_cast<dc::OpKind>(e.kind)) {
+            case dc::OpKind::RenameFunction: {
+                if (!controller_->renameFunction(addr, e.text, &err)) {
+                    ++skipped;
+                    break;
+                }
+                refreshRenameViews(addr);
+                ++applied;
+                break;
+            }
+            case dc::OpKind::SetType: {
+                // Name-keyed ops resolve through the inventory; the
+                // address-keyed ones go straight to the override map
+                // (setSignatureOverride resolves interior addresses).
+                dc::Addr target = addr;
+                if (!e.target.isEmpty()) {
+                    target = controller_->functionEntryForName(e.target);
+                    if (target == 0) {
+                        ++skipped;
+                        break;
+                    }
+                }
+                if (!controller_->setSignatureOverride(target, e.text,
+                                                       &err)) {
+                    ++skipped;
+                    break;
+                }
+                refreshSignatureViews(
+                    controller_->functionEntryFor(target));
+                ++applied;
+                break;
+            }
+            case dc::OpKind::Comment: {
+                // RemoteEdit.commentKind is the dc::kComment* value;
+                // setCommentAt takes the display-kind name.
+                QString kindName;
+                switch (e.commentKind) {
+                    case dc::kCommentPre: kindName = QStringLiteral("pre"); break;
+                    case dc::kCommentPost: kindName = QStringLiteral("post"); break;
+                    case dc::kCommentEol: kindName = QStringLiteral("eol"); break;
+                    case dc::kCommentRepeatable: kindName = QStringLiteral("repeatable"); break;
+                    case dc::kCommentFunctionHeader: kindName = QStringLiteral("function"); break;
+                    default: ++skipped; break;
+                }
+                if (kindName.isEmpty()) break;
+                if (!controller_->setCommentAt(addr, kindName, e.text,
+                                               &err)) {
+                    ++skipped;
+                    break;
+                }
+                ++applied;
+                break;
+            }
+            default:
+                break;  // session only surfaces the three kinds above
+        }
+    }
+    if (applied > 0) {
+        statusBar()->showMessage(
+            QStringLiteral("Applied %1 remote collab edit(s)%2")
+                .arg(applied)
+                .arg(skipped > 0
+                         ? QStringLiteral(" (%1 skipped)").arg(skipped)
+                         : QString()),
+            5000);
+    } else if (skipped > 0) {
+        statusBar()->showMessage(
+            QStringLiteral("Remote collab edits skipped: %1")
+                .arg(skipped),
+            5000);
+    }
 }
 
 void MainWindow::onCompareFunction() {

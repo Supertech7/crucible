@@ -77,6 +77,18 @@ public:
     static QString roundTrip(quint16 port, const QString& request,
                              int timeoutMs = 30000, bool* ok = nullptr);
 
+signals:
+    // Emitted (queued, on the GUI thread) after a mutating op
+    // succeeds, so the host can stream the edit into the active collab
+    // session — bridge-driven edits propagate like menu edits.
+    // `kind` is a GuiBridge edit kind: 0 = rename (a = new name),
+    // 1 = setType (a = signature spec; only when an override is
+    // active — clears are not representable as collab ops),
+    // 2 = comment (a = kind name, b = text). `addr` is the resolved
+    // function entry / comment anchor.
+    void localEditApplied(int kind, quint64 addr, const QString& a,
+                          const QString& b);
+
 private:
     WorkspaceController* controller_;
     QThread* workerThread_ = nullptr;

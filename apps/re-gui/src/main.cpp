@@ -2011,6 +2011,13 @@ int selfTestGui(int argc, char** argv, const QString& path) {
     // calls the GUI itself uses.
     {
         GuiBridge bridge(ctl, &window);
+        // Bridge mutations (rename/type_override/add_comment) stream
+        // into the collab session like menu edits — no-op without one.
+        QObject::connect(&bridge, &GuiBridge::localEditApplied, &window,
+                         [&window](int kind, quint64 addr,
+                                  const QString& a, const QString& b) {
+                             window.streamCollabEdit(kind, addr, a, b);
+                         });
         QString berr;
         const bool started = bridge.start(0, &berr);
         int bridgeChecks = 0, bridgeFails = 0;
@@ -2320,6 +2327,13 @@ int main(int argc, char** argv) {
         // Parent to the window so the bridge (and its worker thread)
         // dies with the GUI session.
         auto* bridge = new GuiBridge(window.controller(), &window);
+        // Bridge mutations stream into the collab session (see the
+        // selftest bridge wiring above).
+        QObject::connect(bridge, &GuiBridge::localEditApplied, &window,
+                         [&window](int kind, quint64 addr,
+                                  const QString& a, const QString& b) {
+                             window.streamCollabEdit(kind, addr, a, b);
+                         });
         QString berr;
         if (bridge->start(bridgePort, &berr)) {
             std::fprintf(stderr,

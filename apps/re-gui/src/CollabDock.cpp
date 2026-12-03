@@ -14,6 +14,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMetaType>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -182,6 +183,10 @@ CollabDock::CollabDock(QWidget* parent)
     setWidget(box);
 
     // ---- worker session ----
+    // RemoteEdit travels session thread -> dock -> host as a queued
+    // signal argument; register the metatypes before any emit.
+    qRegisterMetaType<CollabSession::RemoteEdit>();
+    qRegisterMetaType<QList<CollabSession::RemoteEdit>>();
     sessionThread_ = new QThread(this);
     session_ = new CollabSession;
     session_->moveToThread(sessionThread_);
@@ -248,6 +253,11 @@ CollabDock::CollabDock(QWidget* parent)
             &CollabDock::onSessionNote);
     connect(session_, &CollabSession::resolutionFinished, this,
             &CollabDock::onResolutionFinished);
+    // Forward peer edits to the host (signal-to-signal: the queued
+    // connection lands on the GUI thread like every other session
+    // signal).
+    connect(session_, &CollabSession::remoteEdits, this,
+            &CollabDock::remoteEdits);
     connect(table_, &QTableWidget::itemSelectionChanged, this,
             &CollabDock::onSelectionChanged);
     connect(table_, &QTableWidget::itemDoubleClicked, this,
@@ -320,6 +330,25 @@ void CollabDock::submitRenameFunction(dc::Addr addr,
             session_, "submitRenameFunction", Qt::QueuedConnection,
             Q_ARG(quint64, static_cast<quint64>(addr)),
             Q_ARG(QString, name));
+    }
+}
+
+void CollabDock::submitSetType(dc::Addr addr, const QString& spec) {
+    if (session_) {
+        QMetaObject::invokeMethod(
+            session_, "submitSetType", Qt::QueuedConnection,
+            Q_ARG(quint64, static_cast<quint64>(addr)),
+            Q_ARG(QString, spec));
+    }
+}
+
+void CollabDock::submitComment(dc::Addr addr, const QString& kind,
+                               const QString& text) {
+    if (session_) {
+        QMetaObject::invokeMethod(
+            session_, "submitComment", Qt::QueuedConnection,
+            Q_ARG(quint64, static_cast<quint64>(addr)),
+            Q_ARG(QString, kind), Q_ARG(QString, text));
     }
 }
 

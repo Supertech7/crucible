@@ -438,6 +438,44 @@ bool WorkspaceController::addComment(dc::Addr addr, const QString& kind,
     return true;
 }
 
+bool WorkspaceController::setCommentAt(dc::Addr addr,
+                                      const QString& kind,
+                                      const QString& text,
+                                      QString* error) {
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return false;
+    }
+    if (text.trimmed().isEmpty()) {
+        if (error) *error = QStringLiteral("empty comment text");
+        return false;
+    }
+    uint8_t k = dc::kCommentEol;
+    if (!parseCommentKind(kind, k)) {
+        if (error)
+            *error = QStringLiteral(
+                "invalid comment kind '%1' (pre|post|eol|repeatable|"
+                "function)").arg(kind);
+        return false;
+    }
+    // Same write-side hold as addComment: db_ mutation must exclude
+    // in-flight query readers.
+    QWriteLocker locker(&queryLock_);
+    if (!db_ || !analysisReady_) {
+        if (error)
+            *error = QStringLiteral(
+                "no session database (image analysis not ready)");
+        return false;
+    }
+    const std::string utf8 = text.toUtf8().toStdString();
+    auto r = db_->setComment(addr, k, utf8);
+    if (!r) {
+        if (error) *error = QString::fromUtf8(r.error.c_str());
+        return false;
+    }
+    return true;
+}
+
 QList<WorkspaceController::EntropyRegionInfo>
 WorkspaceController::entropyRegions() const {
     QList<EntropyRegionInfo> out;

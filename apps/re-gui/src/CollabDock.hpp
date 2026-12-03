@@ -69,6 +69,18 @@ public:
     // thread, silently ignored when no session is open. The host calls
     // this after a successful WorkspaceController::renameFunction.
     void submitRenameFunction(dc::Addr addr, const QString& name);
+    // Broadcast a session signature override as a collab op
+    // (CollabSession::submitSetType, OpKind::SetType). `spec` is the
+    // --type grammar string; empty/`auto` clears are NOT representable
+    // (no delete-type verb) and stay session-local — the session
+    // reports that via its status note. Call after a successful
+    // WorkspaceController::setSignatureOverride.
+    void submitSetType(dc::Addr addr, const QString& spec);
+    // Broadcast a session comment as a collab op
+    // (CollabSession::submitComment, OpKind::Comment). `kind` is one
+    // of pre|post|eol|repeatable|function (empty = eol).
+    void submitComment(dc::Addr addr, const QString& kind,
+                       const QString& text);
 
 signals:
     // Double-click/Enter on a conflict row: navigate to `addr`.
@@ -80,6 +92,11 @@ signals:
     void peersUpdated(const QList<CollabSession::PeerRow>& peers);
     // Free-form status text for the host's status bar.
     void statusMessage(const QString& text);
+    // rename/setType/comment ops that should be reflected in the
+    // local view (forwards CollabSession::remoteEdits). The host
+    // applies them WITHOUT re-submitting — they are already in the
+    // shared op log.
+    void remoteEdits(const QList<CollabSession::RemoteEdit>& edits);
 
 private slots:
     void onConnectClicked();

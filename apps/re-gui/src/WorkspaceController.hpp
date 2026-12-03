@@ -137,6 +137,14 @@ public:
     // holding a queryLock_ read lock.
     bool addComment(dc::Addr addr, const QString& kind,
                     const QString& text, QString* error = nullptr);
+    // Upsert variant of addComment for collab replay: routes to
+    // ReprojDb::setComment (edit-in-place by (addr, kind), else
+    // insert) — the same write SyncEngine's Comment op applies — so a
+    // peer's comment op replaces the local row instead of appending a
+    // duplicate. Same kind vocabulary and locking contract as
+    // addComment (takes the queryLock_ write side internally).
+    bool setCommentAt(dc::Addr addr, const QString& kind,
+                      const QString& text, QString* error = nullptr);
 
     // Exposes the query read-write lock so off-GUI-thread callers (the
     // GuiBridge worker thread) can hold the read side across the

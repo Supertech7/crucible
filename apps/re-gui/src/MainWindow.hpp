@@ -71,6 +71,14 @@ public:
     // QInputDialog). Returns false with a status-bar message on
     // invalid spec or when no image is loaded.
     bool setSignatureAt(dc::Addr addr, const QString& spec);
+    // Streams a mutation that happened OUTSIDE the Edit-menu paths
+    // (today: GuiBridge ops — MCP-driven rename/type_override/
+    // add_comment) into the active collab session as an op, so bridge
+    // edits propagate like menu edits. `kind` is a GuiBridge edit
+    // kind (0=rename: a=name; 1=setType: a=spec; 2=comment: a=kind,
+    // b=text). No-op without a collab session or collab dock.
+    void streamCollabEdit(int kind, quint64 addr, const QString& a,
+                          const QString& b);
 
     // Prompt-less decompile-options path — the same code the Decompile
     // menu's checkable actions run. Applies `opt` to the controller and
@@ -236,6 +244,12 @@ private slots:
     // reuses the ephemeral presence "addr"/"cursor"/"hex" keys, no
     // protocol change).
     void onPeersUpdated(const QList<CollabSession::PeerRow>& peers);
+    // Peer-authored collab ops (CollabSession::remoteEdits forwarded
+    // by CollabDock): apply each live rename/setType/comment op to the
+    // local view. These paths deliberately do NOT call the
+    // submit* streaming methods — the ops are already in the shared
+    // log, so re-submitting would echo them back as new ops.
+    void onCollabRemoteEdits(const QList<CollabSession::RemoteEdit>& edits);
 
 private:
     void buildUi();
@@ -254,6 +268,15 @@ private:
     // snapshot and apply its presence state (function activation +
     // disasm cursor select, or hex follow when only "hex" is reported).
     void onFollowPeerState(const QString& stateJson);
+    // Shared post-rename refresh: repopulates the function inventory
+    // and re-issues the disasm/decompile/CFG/xref queries when the
+    // renamed function is the active one. Does NOT stream a collab
+    // op — callers decide (local edits stream, remote replay must not).
+    void refreshRenameViews(dc::Addr addr);
+    // Shared post-signature refresh: clears + re-issues the central
+    // decompile (and a populated compare pair) for `entry`. Same
+    // no-streaming contract as refreshRenameViews.
+    void refreshSignatureViews(dc::Addr entry);
     // Shared tail of the metadata-apply paths (batch button + per-row
     // context menu): runs WorkspaceController::applyMetaRenames and
     // refreshes the docks/views a rename invalidates.

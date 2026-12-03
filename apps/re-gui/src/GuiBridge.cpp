@@ -723,6 +723,13 @@ public:
     quint16 serverPort() const { return port_; }
     int clientCount() const { return static_cast<int>(clients_.size()); }
 
+signals:
+    // Forwarded to GuiBridge::localEditApplied (see its doc for the
+    // kind/a/b encoding). Emitted from handleLine on the worker
+    // thread; the queued delivery lands on the GUI thread.
+    void localEditApplied(int kind, quint64 addr, const QString& a,
+                          const QString& b);
+
 private slots:
     void onNewConnection() {
         while (server_ && server_->hasPendingConnections()) {
@@ -858,7 +865,41 @@ private:
             // write side internally).
             ok = e->fn(ctl_, args, result, err);
         }
+        if (ok) reportLocalEdit(op, result);
         return respond(ok, err, result);
+    }
+
+    // After a successful mutating op, derive the collab-streamable
+    // edit from the op's result object (every mutation op already
+    // reports address + payload there — no op-fn signature change).
+    // Clears (type_override with hasOverride=false) are skipped: the
+    // collab vocabulary has no delete-type verb.
+    void reportLocalEdit(const QString& op, const QJsonValue& result) {
+        const QJsonObject r = result.toObject();
+        const QString addrStr = r.value(QStringLiteral("address"))
+                                    .toString();
+        bool aok = false;
+        const qulonglong addr = addrStr.toULongLong(&aok, 0);
+        if (!aok || addr == 0) return;
+        if (op == QLatin1String("rename")) {
+            const QString name = r.value(QStringLiteral("name")).toString();
+            if (!name.isEmpty())
+                emit localEditApplied(0, addr, name, QString());
+        } else if (op == QLatin1String("type_override")) {
+            if (r.value(QStringLiteral("hasOverride")).toBool(false)) {
+                const QString sig =
+                    r.value(QStringLiteral("signature")).toString();
+                if (!sig.isEmpty())
+                    emit localEditApplied(1, addr, sig, QString());
+            }
+        } else if (op == QLatin1String("add_comment")) {
+            const QString kind =
+                r.value(QStringLiteral("kind")).toString();
+            const QString text =
+                r.value(QStringLiteral("text")).toString();
+            if (!text.isEmpty())
+                emit localEditApplied(2, addr, kind, text);
+        }
     }
 
     WorkspaceController* ctl_;
@@ -876,6 +917,10 @@ GuiBridge::GuiBridge(WorkspaceController* controller, QObject* parent)
     worker_ = new GuiBridgeWorker(controller_);
     worker_->moveToThread(workerThread_);
     workerThread_->start();
+    // Bridge mutation edits -> host (MainWindow streams them into the
+    // collab session). Queued: worker thread -> GUI thread.
+    connect(worker_, &GuiBridgeWorker::localEditApplied, this,
+            &GuiBridge::localEditApplied);
 }
 
 GuiBridge::~GuiBridge() {

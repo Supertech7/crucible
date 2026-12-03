@@ -58,6 +58,7 @@ void CollabSession::teardown() {
     dismissedSeqs_.clear();
     lastFingerprint_.clear();
     lastPeersFingerprint_.clear();
+    remoteSeq_ = 0;
     modeDesc_.clear();
 }
 
@@ -271,6 +272,24 @@ void CollabSession::rescan() {
         if (!dismissedSeqs_.contains(op.seq)) found.push_back(rd);
     }
 
+    // View-sync ops: surface every live peer-authored
+    // rename/setType/comment op newer than the watermark. Conflicted
+    // losers never revive (OpLog::markConflicted is permanent — a
+    // !conflicted op IS its key's live winner) and ops we submitted
+    // echo back with authorId == ours, so both are skipped: applying
+    // what we emit locally never produces a new op, hence no feedback
+    // loop. remoteSeq_ advances over EVERY op (any kind, conflicted
+    // or not) so each op is surfaced at most once.
+    QList<RemoteEdit> edits;
+    const std::string ourAuthor = authorId_.toStdString();
+    for (const dc::Operation& op : eng->log().opsSince(remoteSeq_)) {
+        remoteSeq_ = op.seq;
+        if (op.conflicted || op.authorId == ourAuthor) continue;
+        if (!viewSyncKind(op.kind)) continue;
+        edits.push_back(remoteEditOf(op));
+    }
+    if (!edits.isEmpty()) emit remoteEdits(edits);
+
     // Fingerprint: skip the signal when nothing visible changed (the
     // 1.5 s poll would otherwise spam the table every tick).
     QString fp;
@@ -388,13 +407,22 @@ void CollabSession::resolveConflict(quint64 loserSeq, int action) {
                                .arg(rd.row.winnerAuthor));
                 return;
             }
-            auto r = submitOp(forResubmit(rd.loser));
+            dc::Operation resub = forResubmit(rd.loser);
+            // Snapshot for view-sync BEFORE submit moves the op: a
+            // successful UseMine makes OUR payload the live winner,
+            // but ops we author are never surfaced by the watermark
+            // scan — emit it explicitly so the local view returns to
+            // our value (it may currently show the displaced winner's).
+            const bool resubSync = viewSyncKind(resub.kind);
+            const RemoteEdit resubEdit = remoteEditOf(resub);
+            auto r = submitOp(std::move(resub));
             if (!r) {
                 emit resolutionFinished(
                     false, QString::fromStdString(r.error));
                 rescan();
                 return;
             }
+            if (resubSync) emit remoteEdits({resubEdit});
             // A real flip happened: un-dismiss everything so the new
             // state (old winner now conflicted) is visible.
             dismissedSeqs_.clear();
@@ -457,6 +485,9 @@ void CollabSession::resolveConflict(quint64 loserSeq, int action) {
             }
             dc::Operation both = forResubmit(rd.loser);
             both.commentKind = static_cast<uint8_t>(chosen);
+            // Same explicit view-sync as UseMine: the resubmitted
+            // comment is ours, so the watermark scan won't surface it.
+            const RemoteEdit bothEdit = remoteEditOf(both);
             auto r = submitOp(std::move(both));
             if (!r) {
                 emit resolutionFinished(
@@ -464,6 +495,7 @@ void CollabSession::resolveConflict(quint64 loserSeq, int action) {
                 rescan();
                 return;
             }
+            emit remoteEdits({bothEdit});
             dismissedSeqs_.clear();
             rescan();
             emit resolutionFinished(
@@ -504,6 +536,50 @@ void CollabSession::submitRenameFunction(quint64 addr,
     } else {
         // A rename can lose its conflict key to a peer's newer op —
         // rescan so the table reflects the merged state.
+        rescan();
+    }
+}
+
+void CollabSession::submitSetType(quint64 addr, const QString& spec) {
+    const QString s = spec.trimmed();
+    // The op vocabulary cannot express "clear the override": an empty
+    // str fails validateOperation ("setType: empty signature") and
+    // `auto` would be stored as a literal return type by peers'
+    // retype(). Keep clears session-local and say so.
+    if (s.isEmpty() ||
+        s.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0) {
+        emit sessionNote(QStringLiteral(
+            "setType: clearing a signature override is not "
+            "representable as a collab op — kept session-local"));
+        return;
+    }
+    auto r = submitOp(dc::Operation::setTypeAt(
+        static_cast<dc::Addr>(addr), s.toStdString()));
+    if (!r) {
+        emit sessionNote(QStringLiteral("setType op: %1")
+                             .arg(QString::fromStdString(r.error)));
+    } else {
+        rescan();
+    }
+}
+
+void CollabSession::submitComment(quint64 addr, const QString& kind,
+                                  const QString& text) {
+    const int k = commentKindValue(kind);
+    if (k < 0) {
+        emit sessionNote(QStringLiteral(
+            "comment op: unknown kind '%1' (pre|post|eol|repeatable|"
+            "function)")
+                             .arg(kind));
+        return;
+    }
+    auto r = submitOp(dc::Operation::comment(
+        static_cast<dc::Addr>(addr), static_cast<uint8_t>(k),
+        text.toUtf8().toStdString()));
+    if (!r) {
+        emit sessionNote(QStringLiteral("comment op: %1")
+                             .arg(QString::fromStdString(r.error)));
+    } else {
         rescan();
     }
 }
@@ -556,6 +632,33 @@ QString CollabSession::summarize(const dc::Operation& op) {
                 .arg(op.xrefKind);
     }
     return kind;
+}
+
+bool CollabSession::viewSyncKind(dc::OpKind kind) {
+    return kind == dc::OpKind::RenameFunction ||
+           kind == dc::OpKind::SetType || kind == dc::OpKind::Comment;
+}
+
+CollabSession::RemoteEdit
+CollabSession::remoteEditOf(const dc::Operation& op) {
+    RemoteEdit e;
+    e.kind = static_cast<int>(op.kind);
+    e.addr = static_cast<quint64>(op.addr);
+    e.target = QString::fromStdString(op.target);
+    e.text = QString::fromStdString(op.str);
+    e.commentKind = op.commentKind;
+    return e;
+}
+
+int CollabSession::commentKindValue(const QString& kind) {
+    const QString k = kind.trimmed().toLower();
+    if (k.isEmpty() || k == QLatin1String("eol"))
+        return dc::kCommentEol;
+    if (k == QLatin1String("pre")) return dc::kCommentPre;
+    if (k == QLatin1String("post")) return dc::kCommentPost;
+    if (k == QLatin1String("repeatable")) return dc::kCommentRepeatable;
+    if (k == QLatin1String("function")) return dc::kCommentFunctionHeader;
+    return -1;
 }
 
 QString CollabSession::commentKindName(uint8_t kind) {
