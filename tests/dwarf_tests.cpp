@@ -1815,6 +1815,225 @@ void testClassAndSpec() {
     }
 }
 
+// Abbrev table for the origin-chain CU (DWARF4):
+//   1 compile_unit(children)   name strp, stmt_list sec_offset, low_pc addr
+//   2 sub_min_org(children)    low_pc, high_pc data4, abstract_origin ref4
+//   3 sub_full_org(children)   low_pc, high_pc, type ref4, name strp,
+//                              decl_file, decl_line, abstract_origin ref4
+//   4 sub_abs(children)        name, type ref4, decl_file, decl_line
+//   5 sub_mid                  abstract_origin ref4 (no children)
+//   6 param_full               name, type ref4, location exprloc
+//   7 param_stub               abstract_origin ref4, location exprloc
+//   8 base_type                name, byte_size, encoding
+std::vector<uint8_t> makeOriginAbbrev() {
+    Buf b;
+    b.uleb(1); b.uleb(0x11); b.u8(1);                    // compile_unit
+    pair(b, 0x03, 0x0e); pair(b, 0x10, 0x17);            // name, stmt_list
+    pair(b, 0x11, 0x01);                                 // low_pc
+    pair(b, 0, 0);
+    b.uleb(2); b.uleb(0x2e); b.u8(1);                    // minimal concrete
+    pair(b, 0x11, 0x01); pair(b, 0x12, 0x06);            // low/high_pc
+    pair(b, 0x31, 0x13);                                 // abstract_origin
+    pair(b, 0, 0);
+    b.uleb(3); b.uleb(0x2e); b.u8(1);                    // full concrete
+    pair(b, 0x11, 0x01); pair(b, 0x12, 0x06);            // low/high_pc
+    pair(b, 0x49, 0x13);                                 // type ref4
+    pair(b, 0x03, 0x0e);                                 // name strp
+    pair(b, 0x3a, 0x0b); pair(b, 0x3b, 0x0b);            // decl file/line
+    pair(b, 0x31, 0x13);                                 // abstract_origin
+    pair(b, 0, 0);
+    b.uleb(4); b.uleb(0x2e); b.u8(1);                    // abstract decl
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13);            // name, type
+    pair(b, 0x3a, 0x0b); pair(b, 0x3b, 0x0b);            // decl file/line
+    pair(b, 0, 0);
+    b.uleb(5); b.uleb(0x2e); b.u8(0);                    // mid link
+    pair(b, 0x31, 0x13);                                 // abstract_origin
+    pair(b, 0, 0);
+    b.uleb(6); b.uleb(0x05); b.u8(0);                    // formal_parameter
+    pair(b, 0x03, 0x0e); pair(b, 0x49, 0x13);            // name, type
+    pair(b, 0x02, 0x18);                                 // location exprloc
+    pair(b, 0, 0);
+    b.uleb(7); b.uleb(0x05); b.u8(0);                    // param stub
+    pair(b, 0x31, 0x13);                                 // abstract_origin
+    pair(b, 0x02, 0x18);                                 // location exprloc
+    pair(b, 0, 0);
+    b.uleb(8); b.uleb(0x24); b.u8(0);                    // base_type
+    pair(b, 0x03, 0x0e); pair(b, 0x0b, 0x0b);            // name, byte_size
+    pair(b, 0x3e, 0x0b);                                 // encoding
+    pair(b, 0, 0);
+    b.uleb(0);
+    return b.b;
+}
+
+struct OriginStrs {
+    std::vector<uint8_t> b;
+    uint32_t testC = 0, integer = 0, chr = 0;
+    uint32_t deep = 0, p = 0, cw = 0, q = 0;
+    OriginStrs() {
+        auto add = [&](const char* str) {
+            const uint32_t off = static_cast<uint32_t>(b.size());
+            for (const char* p = str; *p; ++p)
+                b.push_back(static_cast<uint8_t>(*p));
+            b.push_back(0);
+            return off;
+        };
+        testC = add("test.c"); integer = add("int"); chr = add("chr");
+        deep = add("deep"); p = add("p"); cw = add("cw"); q = add("q");
+    }
+};
+
+// DWARF4 CU exercising origin-chain resolution:
+//   - `deep`: abstract decl (name/type/param `p` only here) <- mid link
+//     <- concrete copy at [0x3000,0x3020) whose only param child is an
+//     abstract_origin stub. Depth-2 chain must recover name, return type,
+//     and the parameter.
+//   - `cw`: abstract decl returning int <- concrete copy at [0x4000,0x4020)
+//     declaring its OWN DW_AT_type (chr -> int8_t) and decl line 60.
+//     Concrete declarations must win over the origin's.
+//   - cycA <-> cycB at [0x5000)/[0x6000): mutual abstract_origin cycle —
+//     must terminate and degrade to void/no-params.
+// `absDie`/`midDie`/`cwAbsDie` receive the CU-relative DIE offsets so the
+// test can aim .debug_names hits at the declaration DIEs.
+std::vector<uint8_t> makeOriginInfo(const OriginStrs& ss, uint32_t& absDie,
+                                    uint32_t& midDie, uint32_t& cwAbsDie) {
+    Buf b;
+    const size_t lenAt = b.tell();
+    b.u32(0); b.u16(4); b.u32(0); b.u8(4);               // v4 header
+    b.uleb(1); b.u32(ss.testC); b.u32(0); b.u32(0x1000);
+    const size_t intDie = b.tell();
+    b.uleb(8); b.u32(ss.integer); b.u8(4); b.u8(5);      // int
+    const size_t chrDie = b.tell();
+    b.uleb(8); b.u32(ss.chr); b.u8(1); b.u8(5);          // chr -> int8_t
+    // deep: abstract decl with name/type/decl + param p.
+    absDie = static_cast<uint32_t>(b.tell());
+    b.uleb(4); b.u32(ss.deep);
+    const size_t absTy = b.tell(); b.u32(0);             // -> int
+    b.u8(1); b.u8(40);                                    // decl 1:40
+    const size_t pDie = b.tell();
+    b.uleb(6); b.u32(ss.p);
+    const size_t pTy = b.tell(); b.u32(0);               // -> int
+    b.uleb(2); b.u8(0x91); b.u8(0x64);                   // loc fbreg -28
+    b.u8(0);                                             // end deep children
+    // mid: bare abstract_origin link to deep.
+    midDie = static_cast<uint32_t>(b.tell());
+    b.uleb(5);
+    const size_t midRef = b.tell(); b.u32(0);            // -> deep
+    // concrete copy of deep at [0x3000,0x3020): minimal attrs + a param
+    // stub whose abstract_origin reaches deep's formal_parameter.
+    b.uleb(2); b.u32(0x3000); b.u32(0x20);
+    const size_t concRef = b.tell(); b.u32(0);           // -> mid
+    const size_t stubDie = b.tell();
+    b.uleb(7);
+    const size_t stubRef = b.tell(); b.u32(0);           // -> p
+    b.uleb(2); b.u8(0x91); b.u8(0x68);                   // loc fbreg -24
+    b.u8(0);                                             // end concrete children
+    // cw: abstract decl returning int at decl 1:50, param q.
+    cwAbsDie = static_cast<uint32_t>(b.tell());
+    b.uleb(4); b.u32(ss.cw);
+    const size_t cwAbsTy = b.tell(); b.u32(0);           // -> int
+    b.u8(1); b.u8(50);
+    const size_t qDie = b.tell();
+    b.uleb(6); b.u32(ss.q);
+    const size_t qTy = b.tell(); b.u32(0);               // -> int
+    b.uleb(2); b.u8(0x91); b.u8(0x64);
+    b.u8(0);                                             // end cw-abs children
+    // concrete cw at [0x4000,0x4020): own type (chr), name, decl 1:60.
+    b.uleb(3); b.u32(0x4000); b.u32(0x20);
+    const size_t cwConcTy = b.tell(); b.u32(0);          // -> chr
+    b.u32(ss.cw);
+    b.u8(1); b.u8(60);
+    const size_t cwRef = b.tell(); b.u32(0);             // -> cw-abs
+    b.u8(0);                                             // end cw children
+    // cycA <-> cycB: mutual abstract_origin cycle, both concrete.
+    const size_t cycADie = b.tell();
+    b.uleb(2); b.u32(0x5000); b.u32(0x10);
+    const size_t cycARef = b.tell(); b.u32(0);           // -> cycB
+    b.u8(0);
+    const size_t cycBDie = b.tell();
+    b.uleb(2); b.u32(0x6000); b.u32(0x10);
+    const size_t cycBRef = b.tell(); b.u32(0);           // -> cycA
+    b.u8(0);
+    b.u8(0);                                             // end CU children
+    b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
+    b.patch32(absTy, static_cast<uint32_t>(intDie));
+    b.patch32(pTy, static_cast<uint32_t>(intDie));
+    b.patch32(qTy, static_cast<uint32_t>(intDie));
+    b.patch32(cwAbsTy, static_cast<uint32_t>(intDie));
+    b.patch32(cwConcTy, static_cast<uint32_t>(chrDie));
+    b.patch32(midRef, static_cast<uint32_t>(absDie));
+    b.patch32(concRef, static_cast<uint32_t>(midDie));
+    b.patch32(stubRef, static_cast<uint32_t>(pDie));
+    b.patch32(cwRef, static_cast<uint32_t>(cwAbsDie));
+    b.patch32(cycARef, static_cast<uint32_t>(cycBDie));
+    b.patch32(cycBRef, static_cast<uint32_t>(cycADie));
+    (void)stubDie;
+    return b.b;
+}
+
+void testOriginChains() {
+    using namespace dc;
+    const OriginStrs ss;
+    uint32_t absDie = 0, midDie = 0, cwAbsDie = 0;
+    const auto abbrev = makeOriginAbbrev();
+    const auto info = makeOriginInfo(ss, absDie, midDie, cwAbsDie);
+    const auto line = makeLine(4, 4);  // file index 1 -> "test.c"
+    const DwarfInfo di = parseDwarfSections(info, abbrev, ss.b, {},
+                                            line, {}, {}, {});
+    CHECK(di.ok);
+    // Four concrete functions: deep copy, cw copy, and the cycle pair.
+    CHECK(di.funcs.size() == 4);
+    // Depth-2 chain (concrete -> mid -> abstract): signature recovered
+    // entirely from the abstract end; the param stub resolves through
+    // its own abstract_origin to deep's formal_parameter.
+    const auto deepIt = di.funcs.find(0x3000);
+    CHECK(deepIt != di.funcs.end());
+    if (deepIt != di.funcs.end()) {
+        const DwarfFunc& f = deepIt->second;
+        CHECK(f.hasRetType);
+        CHECK(f.retType == "int32_t");
+        CHECK(!f.returnsVoid);
+        CHECK(f.paramsComplete);
+        CHECK(f.params.size() == 1);
+        if (!f.params.empty()) {
+            CHECK(f.params[0].name == "p");
+            CHECK(f.params[0].type == "int32_t");
+        }
+        CHECK(f.srcFile == "test.c");
+        CHECK(f.srcLine == 40);
+    }
+    // Concrete-declared fields win: own DW_AT_type (chr -> int8_t) and
+    // decl line 60 override the abstract decl's int / line 50; params
+    // still come from the abstract decl (concrete has none).
+    const auto cwIt = di.funcs.find(0x4000);
+    CHECK(cwIt != di.funcs.end());
+    if (cwIt != di.funcs.end()) {
+        const DwarfFunc& f = cwIt->second;
+        CHECK(f.hasRetType);
+        CHECK(f.retType == "int8_t");
+        CHECK(f.paramsComplete);
+        CHECK(f.params.size() == 1);
+        if (!f.params.empty()) {
+            CHECK(f.params[0].name == "q");
+            CHECK(f.params[0].type == "int32_t");
+        }
+        CHECK(f.srcFile == "test.c");
+        CHECK(f.srcLine == 60);
+    }
+    // Mutual abstract_origin cycle terminates; no signature anywhere in
+    // the chain degrades honestly (void, no params).
+    const auto cycAIt = di.funcs.find(0x5000);
+    const auto cycBIt = di.funcs.find(0x6000);
+    CHECK(cycAIt != di.funcs.end());
+    CHECK(cycBIt != di.funcs.end());
+    if (cycAIt != di.funcs.end()) {
+        CHECK(cycAIt->second.returnsVoid);
+        CHECK(!cycAIt->second.hasRetType);
+        CHECK(cycAIt->second.paramsComplete);
+        CHECK(cycAIt->second.params.empty());
+    }
+
+}
+
 // Skeleton-unit abbrev: compile_unit DIE carrying name + DW_AT_dwo_name
 // (0x76, strp), no children.
 std::vector<uint8_t> makeSkeletonAbbrev() {
@@ -2431,6 +2650,49 @@ std::vector<uint8_t> makeDebugNames(
     for (uint8_t x : poolBuf.b) b.u8(x);                      // entry pool
     b.patch32(lenAt, static_cast<uint32_t>(b.tell() - lenAt - 4));
     return b.b;
+}
+
+// Name recovery through origin chains: .debug_names hits aimed at the
+// declaration DIEs (which carry no low_pc) resolve via funcDieAddrs to
+// the concrete instance's entry address. Split from testOriginChains
+// because the .debug_names fixture helpers are defined further down.
+void testOriginChainNames() {
+    using namespace dc;
+    const OriginStrs ss;
+    uint32_t absDie = 0, midDie = 0, cwAbsDie = 0;
+    const auto abbrev = makeOriginAbbrev();
+    const auto info = makeOriginInfo(ss, absDie, midDie, cwAbsDie);
+    const auto line = makeLine(4, 4);
+    NamesPool pool;
+    std::vector<NamesName> names;
+    names.push_back({"deep", {{1, {0, absDie}}}});
+    names.push_back({"_Z4deepv", {{1, {0, absDie}}}});
+    names.push_back({"midlink", {{1, {0, midDie}}}});
+    names.push_back({"cw", {{1, {0, cwAbsDie}}}});
+    for (const auto& n : names) pool.add(n.str);
+    const auto sec = makeDebugNames(pool, names, 5, {0});
+    const DwarfInfo di = parseDwarfSections(
+        info, abbrev, pool.sec, {}, line, {}, {}, {}, {}, {}, sec);
+    CHECK(di.ok);
+    const auto it = di.funcNames.find(0x3000);
+    CHECK(it != di.funcNames.end());
+    if (it != di.funcNames.end()) {
+        // Sorted spellings; hits on both the abstract end and the
+        // intermediate link DIE name the concrete instance.
+        CHECK(it->second.size() == 3);
+        if (it->second.size() == 3) {
+            CHECK(it->second[0] == "_Z4deepv");
+            CHECK(it->second[1] == "deep");
+            CHECK(it->second[2] == "midlink");
+        }
+    }
+    const auto cwNames = di.funcNames.find(0x4000);
+    CHECK(cwNames != di.funcNames.end());
+    if (cwNames != di.funcNames.end()) {
+        CHECK(cwNames->second.size() == 1);
+        if (!cwNames->second.empty())
+            CHECK(cwNames->second[0] == "cw");
+    }
 }
 
 void checkNamesHit(const dc::DwarfNameHit& h, uint64_t cu, uint64_t die,
@@ -5765,6 +6027,8 @@ int main() {
     testRnglistx();
     testInlineSites();
     testClassAndSpec();
+    testOriginChains();
+    testOriginChainNames();
     testSplitDwarf();
     testTypeUnits();
     testRefSigResolution();

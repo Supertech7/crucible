@@ -1154,53 +1154,37 @@ void collectStructMembers(const CuContext& cu, const Die& sd, DwarfParam& prm) {
     prm.structName = aggregateLayoutName(cu, sd);
 }
 
-// Reads one DW_TAG_formal_parameter DIE into prm: name, canonical type,
-// and pointee aggregate members. Returns false when the parameter cannot
-// contribute a usable type (artificial, abstract_origin reference,
-// missing/unresolvable DW_AT_type) — callers mark the signature
-// incomplete, matching the historical subprogram behavior.
-bool readParamDie(const CuContext& cu, const Die& pd, DwarfParam& prm) {
-    if (pd.attrs.count(kAttrArtificial) || pd.attrs.count(kAttrAbstractOrigin))
-        return false;
-    const auto nm = pd.attrs.find(kAttrName);
-    if (nm != pd.attrs.end()) prm.name = resolveStr(cu, nm->second);
-    const auto pt = pd.attrs.find(kAttrType);
-    if (pt == pd.attrs.end()) return false;
-    // DW_FORM_ref_sig8 parameters resolve through the type-unit pool;
-    // a dangling signature fails here exactly like an unresolvable ref.
-    TypeTarget tgt;
-    if (!attrTypeTarget(cu, pt->second, tgt)) return false;
-    TypeVisitSet visiting;
-    prm.type = resolveType(*tgt.cu, tgt.off, 0, visiting);
-    if (prm.type.empty()) return false;
-    const CuDie sd = structPointee(*tgt.cu, tgt.off);
-    if (sd.d) collectStructMembers(*sd.cu, *sd.d, prm);
-    return true;
-}
-
-// True when the DIE's direct children include a DW_TAG_formal_parameter.
-bool hasFormalParams(const CuContext& cu, const Die& d) {
-    const auto it = cu.children.find(d.offset);
-    if (it == cu.children.end()) return false;
-    for (uint32_t ci : it->second)
-        if (cu.dies[ci].tag == kTagFormalParameter) return true;
-    return false;
-}
+// Maximum abstract_origin/specification hops followed when resolving a
+// DIE's signature chain. Deeper chains are producer bugs or hostile
+// input; the walk stops and consumers use whatever was reached.
+constexpr int kMaxOriginChainDepth = 8;
 
 // Follows a DIE's DW_AT_abstract_origin / DW_AT_specification reference
-// chain (bounded depth, terminates on missing/self/cyclic references) to
-// the DIE carrying the signature. Per the DWARF rules this codebase
-// follows: concrete out-of-line copies keep their own low_pc but inherit
-// the signature from the origin DIE; member-function definitions reach
-// their in-class declaration through DW_AT_specification. Returns the
-// last DIE in the chain (the starting DIE itself when it has no refs).
-const Die* resolveSigDie(const CuContext& cu, uint32_t startOff) {
+// chain and returns the DIEs visited, starting with `startOff` itself
+// (the concrete instance) and ending at the last resolvable DIE — empty
+// when `startOff` names no DIE. Bounded by kMaxOriginChainDepth and a
+// visited-offset set, so cyclic references (A->B->A) terminate.
+//
+// Scope: these attributes carry CU-relative ref forms, so resolution
+// never leaves `cu` — a concrete instance parsed from a .dwo stream
+// resolves its origin inside that same unit's DIE table, and primary-
+// stream origins never reach into .dwo units. AttrKind::RefSig
+// (DW_FORM_ref_sig8) is intentionally not followed: the DWARF spec
+// restricts abstract_origin/specification to unit-relative references.
+// Concrete out-of-line copies keep their own low_pc but inherit missing
+// signature fields from the origin DIE; member-function definitions
+// reach their in-class declaration through DW_AT_specification.
+std::vector<const Die*> resolveOriginChain(const CuContext& cu,
+                                           uint32_t startOff) {
+    std::vector<const Die*> chain;
     uint32_t cur = startOff;
-    const Die* sig = dieAt(cu, cur);
-    for (int depth = 0; depth < 8 && cur != 0xffffffffu; ++depth) {
+    std::unordered_set<uint32_t> seen;
+    for (int depth = 0; depth < kMaxOriginChainDepth &&
+                        cur != 0xffffffffu;
+         ++depth) {
         const Die* od = dieAt(cu, cur);
-        if (!od) break;
-        sig = od;
+        if (!od || !seen.insert(cur).second) break;
+        chain.push_back(od);
         uint32_t next = 0xffffffffu;
         for (const uint64_t attr :
              {kAttrAbstractOrigin, kAttrSpecification}) {
@@ -1213,7 +1197,69 @@ const Die* resolveSigDie(const CuContext& cu, uint32_t startOff) {
         if (next == 0xffffffffu || next == cur) break;
         cur = next;
     }
-    return sig;
+    return chain;
+}
+
+// First DIE in `chain` (concrete instance first) whose direct children
+// include a DW_TAG_formal_parameter or DW_TAG_unspecified_parameters —
+// the DIE supplying the parameter list. Falls back to the chain end so
+// callers can probe its children harmlessly when no DIE declares params.
+const Die* paramSourceDie(const CuContext& cu,
+                          const std::vector<const Die*>& chain) {
+    if (chain.empty()) return nullptr;
+    for (const Die* cd : chain) {
+        const auto it = cu.children.find(cd->offset);
+        if (it == cu.children.end()) continue;
+        for (uint32_t ci : it->second) {
+            const uint64_t t = cu.dies[ci].tag;
+            if (t == kTagFormalParameter || t == kTagUnspecifiedParameters)
+                return cd;
+        }
+    }
+    return chain.back();
+}
+
+// Reads one DW_TAG_formal_parameter DIE into prm: name, canonical type,
+// and pointee aggregate members. The parameter DIE itself may carry
+// DW_AT_abstract_origin / DW_AT_specification (inlined-instance
+// parameter stubs reference the abstract instance's formal_parameter);
+// its own chain is walked with the same fill-missing rule as
+// subprograms — the concrete DIE's declarations win and the first chain
+// DIE supplying each field fills the rest. Returns false when the
+// parameter cannot contribute a usable type (artificial, or no chain DIE
+// carries a resolvable DW_AT_type) — callers mark the signature
+// incomplete, matching the historical subprogram behavior.
+bool readParamDie(const CuContext& cu, const Die& pd, DwarfParam& prm) {
+    if (pd.attrs.count(kAttrArtificial)) return false;
+    const std::vector<const Die*> chain = resolveOriginChain(cu, pd.offset);
+    if (chain.empty()) return false;
+    TypeTarget tgt;
+    bool typeDeclared = false;
+    for (const Die* cd : chain) {
+        if (prm.name.empty()) {
+            const auto nm = cd->attrs.find(kAttrName);
+            if (nm != cd->attrs.end())
+                prm.name = resolveStr(cu, nm->second);
+        }
+        const auto pt = cd->attrs.find(kAttrType);
+        if (pt == cd->attrs.end()) continue;
+        // The first chain DIE declaring DW_AT_type decides, resolved or
+        // not: a present-but-unresolvable reference fails here exactly
+        // like an unresolvable ref did historically (no guessing at
+        // later links, no void/empty-type mislabel).
+        typeDeclared = true;
+        // DW_FORM_ref_sig8 parameters resolve through the type-unit
+        // pool; a dangling signature fails like an unresolvable ref.
+        if (attrTypeTarget(cu, pt->second, tgt)) {
+            TypeVisitSet visiting;
+            prm.type = resolveType(*tgt.cu, tgt.off, 0, visiting);
+        }
+        break;
+    }
+    if (!typeDeclared || prm.type.empty()) return false;
+    const CuDie sd = structPointee(*tgt.cu, tgt.off);
+    if (sd.d) collectStructMembers(*sd.cu, *sd.d, prm);
+    return true;
 }
 
 // U64 attribute value of `d`, or `fallback` when absent/non-U64.
@@ -4175,7 +4221,7 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             // own. DW_AT_specification does NOT disqualify: out-of-line
             // member-function definitions reference their in-class
             // declaration through it while keeping a concrete low_pc —
-            // resolveSigDie recovers the signature from the spec target.
+            // resolveOriginChain recovers the signature from the spec target.
             if (d.attrs.count(kAttrCallFile) || d.attrs.count(kAttrCallLine))
                 continue;
             const auto lo = d.attrs.find(kAttrLowPc);
@@ -4206,10 +4252,14 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             }
             if (!haveLo) continue;
             // Concrete out-of-line copies of an abstract (inlined) function
-            // and out-of-line member-function definitions inherit their
-            // signature from the abstract_origin / specification chain.
-            const Die* sigDie = resolveSigDie(cu, d.offset);
-            if (!sigDie) continue;
+            // and out-of-line member-function definitions inherit the
+            // signature fields they lack from the abstract_origin /
+            // specification chain. `chain` runs concrete instance first,
+            // so the DIE's own declarations always win over the origin's.
+            const std::vector<const Die*> chain =
+                resolveOriginChain(cu, d.offset);
+            if (chain.empty()) continue;
+            const Die* sigDie = chain.back();
             // DW_AT_frame_base (concrete DIE, then signature DIE, then CU
             // DIE) governs breg-of-frame-base and loclist-form frame-base
             // resolution for every location collected below.
@@ -4237,11 +4287,18 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                 f.hasHighPc = true;
                 f.highPc = static_cast<uint32_t>(rngEnd);
             }
-            const auto tt = sigDie->attrs.find(kAttrType);
-            if (tt != sigDie->attrs.end()) {
+            // Return type: the first chain DIE (concrete instance first)
+            // declaring DW_AT_type wins — a concrete declaration
+            // overrides the abstract/specification target's. A
+            // declared-but-unresolvable type leaves both flags clear (no
+            // void mislabel); no chain DIE declaring a type means void.
+            bool retDeclared = false;
+            for (const Die* cd : chain) {
+                const auto tt = cd->attrs.find(kAttrType);
+                if (tt == cd->attrs.end()) continue;
+                retDeclared = true;
                 // DW_FORM_ref_sig8 return types resolve through the
-                // type-unit pool; a present-but-unresolvable reference
-                // leaves both flags clear (no void mislabel).
+                // type-unit pool.
                 TypeTarget rt_tgt;
                 if (attrTypeTarget(cu, tt->second, rt_tgt)) {
                     TypeVisitSet visiting;
@@ -4249,19 +4306,21 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                         *rt_tgt.cu, rt_tgt.off, 0, visiting);
                     if (!rt.empty()) { f.hasRetType = true; f.retType = rt; }
                 }
-            } else {
-                f.returnsVoid = true;
+                break;
             }
-            // Formal parameters: direct children of the signature DIE in
-            // declaration order. When the signature DIE declares none but
-            // the concrete DIE does (out-of-line member-function
-            // definitions keep their parameter list — and locations — on
-            // the definition itself), the concrete DIE supplies them.
-            const Die* paramDie = sigDie;
-            if (!hasFormalParams(cu, *sigDie) && hasFormalParams(cu, d))
-                paramDie = &d;
+            if (!retDeclared) f.returnsVoid = true;
+            // Formal parameters: direct children, in declaration order, of
+            // the first chain DIE declaring any — concrete definitions
+            // keep their parameter list (and locations) on the definition
+            // itself; the abstract/specification target supplies them
+            // only when no closer DIE declares parameters. Parameter DIEs
+            // that are themselves origin references resolve through
+            // readParamDie's own chain walk.
+            const Die* paramDie = paramSourceDie(cu, chain);
             bool complete = true;
-            const auto cit = cu.children.find(paramDie->offset);
+            const auto cit =
+                paramDie ? cu.children.find(paramDie->offset)
+                         : cu.children.end();
             if (cit != cu.children.end()) {
                 for (uint32_t ci : cit->second) {
                     const Die& pd = cu.dies[ci];
@@ -4312,12 +4371,13 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                 }
             }
             f.paramsComplete = complete;
-            // Source location: decl_file/decl_line live on the signature
-            // DIE for abstract-origin copies, else on the concrete DIE.
+            // Source location: decl_file/decl_line are filled per-field
+            // from the first chain DIE (concrete instance first) carrying
+            // each — concrete declarations win over the origin's.
             {
                 const AttrVal* df = nullptr;
                 const AttrVal* dl = nullptr;
-                for (const Die* ld : {sigDie, &d}) {
+                for (const Die* ld : chain) {
                     if (!df) {
                         const auto it = ld->attrs.find(kAttrDeclFile);
                         if (it != ld->attrs.end() && it->second.kind == AttrKind::U64)
@@ -4346,9 +4406,8 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             // function's PC ranges.
             {
                 std::vector<uint32_t> varDies;
-                collectLocalDies(cu, d.offset, varDies, 0);
-                if (sigDie->offset != d.offset)
-                    collectLocalDies(cu, sigDie->offset, varDies, 0);
+                for (const Die* cd : chain)
+                    collectLocalDies(cu, cd->offset, varDies, 0);
                 std::unordered_set<std::string> seen;
                 for (const DwarfLocal& pl : f.locals)
                     seen.insert(pl.name + (pl.reg >= 0 && !pl.isParam
@@ -4459,8 +4518,16 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             }
             // Tie the DIE's section-absolute .debug_info offset to this
             // function's entry address so .debug_names hits can be
-            // resolved back to it (DwarfInfo::funcNames).
-            info.funcDieAddrs.try_emplace(cu.infoOffset + d.offset, f.lowPc);
+            // resolved back to it (DwarfInfo::funcNames). Every DIE in
+            // the origin chain is keyed too: producers index the name on
+            // the abstract/specification declaration DIE, which has no
+            // low_pc of its own, while funcNames attaches to the
+            // concrete instance's entry address. When several concrete
+            // copies share one abstract DIE the first harvested wins —
+            // funcNames candidates are advisory spellings, not identity.
+            for (const Die* cd : chain)
+                info.funcDieAddrs.try_emplace(cu.infoOffset + cd->offset,
+                                              f.lowPc);
             info.funcs[f.lowPc] = std::move(f);
         }
 
@@ -4508,33 +4575,13 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                 continue;
 
             // Signature chain: walk abstract_origin/specification refs from
-            // the instance outward. The FIRST DIE providing each field wins
-            // for name/decl location (nearest the instance is most
-            // specific); the chain end supplies the parameter list, same
-            // rule as concrete subprogram copies.
-            std::vector<const Die*> chain;
-            {
-                uint32_t cur = d.offset;
-                std::unordered_set<uint32_t> seen;
-                for (int depth = 0; depth < 8 && cur != 0xffffffffu;
-                     ++depth) {
-                    const Die* od = dieAt(cu, cur);
-                    if (!od || !seen.insert(cur).second) break;
-                    chain.push_back(od);
-                    uint32_t next = 0xffffffffu;
-                    for (const uint64_t attr :
-                         {kAttrAbstractOrigin, kAttrSpecification}) {
-                        const auto it = od->attrs.find(attr);
-                        if (it != od->attrs.end() &&
-                            it->second.kind == AttrKind::Ref) {
-                            next = static_cast<uint32_t>(it->second.u);
-                            break;
-                        }
-                    }
-                    if (next == 0xffffffffu || next == cur) break;
-                    cur = next;
-                }
-            }
+            // the instance outward (bounded, cycle-safe). The FIRST DIE
+            // providing each field wins for name/decl location (nearest
+            // the instance is most specific); the first chain DIE
+            // declaring parameters supplies the parameter list, same
+            // fill-missing rule as concrete subprogram copies.
+            const std::vector<const Die*> chain =
+                resolveOriginChain(cu, d.offset);
             const Die* sigDie = chain.empty() ? nullptr : chain.back();
             if (sigDie && sigDie->offset != d.offset) {
                 for (const Die* cd2 : chain) {
@@ -4574,10 +4621,15 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
                     const auto tt = sigDie->attrs.find(kAttrType);
                     if (tt == sigDie->attrs.end()) s.returnsVoid = true;
                 }
-                // Parameters: formal_parameter children of the chain-end
-                // DIE (the abstract declaration), same as subprograms.
+                // Parameters: formal_parameter children of the first
+                // chain DIE declaring any (the instance's own stubs
+                // resolve their name/type through readParamDie's origin
+                // walk), same fill-missing rule as subprograms.
                 bool complete = true;
-                const auto pcit = cu.children.find(sigDie->offset);
+                const Die* psd = paramSourceDie(cu, chain);
+                const auto pcit =
+                    psd ? cu.children.find(psd->offset)
+                        : cu.children.end();
                 if (pcit != cu.children.end()) {
                     for (uint32_t ci : pcit->second) {
                         const Die& pd = cu.dies[ci];
