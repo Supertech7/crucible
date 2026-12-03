@@ -1308,6 +1308,22 @@ if(MINGW)
 endif()
 add_test(NAME dc_ir_fold_tests COMMAND dc_ir_fold_tests)
 
+# ELF relocation-application and CFG/function-discovery unit tests:
+# in-memory ELF32 builder exercising R_RISCV_32/64/RELATIVE/JUMP_SLOT/
+# 32_PCREL plus COPY/TLS skip and extern recording, and hand-built RV32
+# BinaryImage cases for jump-table discovery (absolute + PIC offset) and
+# the mid-instruction call-target guard. Self-contained, no fixture.
+add_executable(dc_elf_cfg_unit_tests tests/elf_cfg_unit_tests.cpp)
+target_link_libraries(dc_elf_cfg_unit_tests PRIVATE dc dc_arch)
+if(MINGW)
+    target_link_options(dc_elf_cfg_unit_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_elf_cfg_unit_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_elf_cfg_unit_tests>")
+endif()
+add_test(NAME dc_elf_cfg_unit_tests COMMAND dc_elf_cfg_unit_tests)
+
 # Indirect-call target annotation tests (annotateIndirectCallTargets in
 # src/emit/emit_recover.cpp): Call-site resolveIndirectTargets results
 # carried on Stmt::callTargets and rendered as /* targets: ... */.
