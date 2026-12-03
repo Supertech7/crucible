@@ -1027,6 +1027,150 @@ int selfTestGui(int argc, char** argv, const QString& path) {
             QFile::remove(reprojPath + suffix);
     }
 
+    // ---- project diff dock ----
+    // Builds two throwaway .reproj files with hand-picked analyst
+    // state and diffs them (file-vs-file — .reproj stores no
+    // history). Db A vs db B at shared addresses:
+    //   0x1000 renamed + retyped + comment changed -> 3 rows
+    //   0x2000 only in A -> removed; 0x4000 only in B -> added
+    //   0x3000 identical -> no row
+    //   orphan comment at 0x9000 identical in both -> no row
+    // Expected: 5 rows total.
+    {
+        const QString diffA = QDir::temp().filePath(
+            QStringLiteral("re-gui-selftest-diff-a-%1.reproj")
+                .arg(QCoreApplication::applicationPid()));
+        const QString diffB = QDir::temp().filePath(
+            QStringLiteral("re-gui-selftest-diff-b-%1.reproj")
+                .arg(QCoreApplication::applicationPid()));
+        for (const QString& p : {diffA, diffB})
+            for (const QString& suffix :
+                 {QString(), QStringLiteral("-wal"),
+                  QStringLiteral("-shm")})
+                QFile::remove(p + suffix);
+
+        auto fnRow = [](dc::Addr addr, const char* name,
+                        dc::Addr end) {
+            dc::FunctionRow fr;
+            fr.addr = addr;
+            fr.name = name;
+            fr.end = end;
+            return fr;
+        };
+        bool dbOk = false;
+        {
+            auto openedA = dc::ReprojDb::open(
+                diffA.toUtf8().toStdString());
+            auto openedB = dc::ReprojDb::open(
+                diffB.toUtf8().toStdString());
+            if (openedA && openedB) {
+                dbOk =
+                    openedA.value.upsertFunction(
+                        fnRow(0x1000, "alpha", 0x1040)).ok &&
+                    openedA.value.upsertFunction(
+                        fnRow(0x2000, "beta", 0x2080)).ok &&
+                    openedA.value.upsertFunction(
+                        fnRow(0x3000, "gamma", 0x30c0)).ok &&
+                    openedA.value.retype("0x1000", "int alpha(int)")
+                        .has_value() &&
+                    openedA.value.addComment(
+                        0x1000, dc::kCommentEol, "note A").has_value() &&
+                    openedA.value.addComment(
+                        0x1010, dc::kCommentPre, "inner A").has_value() &&
+                    openedA.value.addComment(
+                        0x9000, dc::kCommentEol, "orphan note")
+                        .has_value() &&
+                    openedB.value.upsertFunction(
+                        fnRow(0x1000, "alpha2", 0x1040)).ok &&
+                    openedB.value.upsertFunction(
+                        fnRow(0x3000, "gamma", 0x30c0)).ok &&
+                    openedB.value.upsertFunction(
+                        fnRow(0x4000, "delta", 0x4080)).ok &&
+                    openedB.value.retype("0x1000", "void alpha2(void)")
+                        .has_value() &&
+                    openedB.value.addComment(
+                        0x1000, dc::kCommentEol, "note B").has_value() &&
+                    openedB.value.addComment(
+                        0x9000, dc::kCommentEol, "orphan note")
+                        .has_value();
+                openedA.value.close();
+                openedB.value.close();
+            }
+        }
+
+        // Synchronous field check via the controller API.
+        QString diffErr;
+        const auto rows = ctl->projectDiff(diffA, diffB, &diffErr);
+        int nRenamed = 0, nRetyped = 0, nRemoved = 0, nAdded = 0,
+            nComments = 0;
+        bool fieldsOk = rows.size() == 5 && diffErr.isEmpty();
+        for (const auto& r : rows) {
+            using Kind = WorkspaceController::ProjectDiffRow::Kind;
+            switch (r.kind) {
+                case Kind::Renamed:
+                    ++nRenamed;
+                    fieldsOk = fieldsOk && r.addr == 0x1000 &&
+                               r.nameA == QLatin1String("alpha") &&
+                               r.nameB == QLatin1String("alpha2");
+                    break;
+                case Kind::Retyped:
+                    ++nRetyped;
+                    fieldsOk = fieldsOk && r.addr == 0x1000 &&
+                               r.sigA.contains(
+                                   QLatin1String("int alpha")) &&
+                               r.sigB.contains(
+                                   QLatin1String("void alpha2"));
+                    break;
+                case Kind::Removed:
+                    ++nRemoved;
+                    fieldsOk = fieldsOk && r.addr == 0x2000 &&
+                               r.nameA == QLatin1String("beta") &&
+                               r.nameB.isEmpty();
+                    break;
+                case Kind::Added:
+                    ++nAdded;
+                    fieldsOk = fieldsOk && r.addr == 0x4000 &&
+                               r.nameB == QLatin1String("delta");
+                    break;
+                case Kind::Comments:
+                    ++nComments;
+                    fieldsOk = fieldsOk && r.addr == 0x1000 &&
+                               r.commentsA.contains(
+                                   QLatin1String("note A")) &&
+                               r.commentsB.contains(
+                                   QLatin1String("note B"));
+                    break;
+                case Kind::Resized:
+                    fieldsOk = false;
+                    break;
+            }
+        }
+        fieldsOk = fieldsOk && nRenamed == 1 && nRetyped == 1 &&
+                   nRemoved == 1 && nAdded == 1 && nComments == 1;
+
+        // Async path: dock fills when projectDiffFinished lands.
+        const bool launched = window.projectDiffCompare(diffA, diffB);
+        const bool dockOk =
+            launched &&
+            waitFor([&] {
+                return window.projectDiffRowCount() ==
+                       static_cast<int>(rows.size());
+            }, 30000) &&
+            window.projectDiffRowCount() ==
+                static_cast<int>(rows.size());
+        std::printf("selftest-gui: project-diff db-ok=%d rows=%lld "
+                    "dock=%d fields-ok=%d\n",
+                    dbOk ? 1 : 0,
+                    static_cast<long long>(rows.size()),
+                    dockOk ? 1 : 0, fieldsOk ? 1 : 0);
+        if (!dbOk || !launched || !dockOk || !fieldsOk) ++failures;
+        for (const QString& p : {diffA, diffB})
+            for (const QString& suffix :
+                 {QString(), QStringLiteral("-wal"),
+                  QStringLiteral("-shm")})
+                QFile::remove(p + suffix);
+    }
+
     // ---- filter boxes ----
     funcsDock->setFilterText(QStringLiteral("zzz_no_such_function_zzz"));
     if (funcsDock->visibleCount() != 0) ++failures;

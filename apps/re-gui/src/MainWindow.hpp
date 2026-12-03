@@ -29,6 +29,7 @@ class EntropyDock;
 class SigDock;
 class DiffDock;
 class FindingsDock;
+class ProjectDiffDock;
 class DebugDock;
 class AiAssistDock;
 class CollabDock;
@@ -134,6 +135,17 @@ public:
     // loads).
     bool loadFindingsDatabase(const QString& path);
     int findingCount() const;
+
+    // Prompt-less Project Diff drives for --selftest-gui: file-vs-file
+    // diff of two .reproj databases (no history exists inside a
+    // .reproj, so the honest compare is always between two project
+    // files). projectDiffCompare() is the same path the dock's Compare
+    // button runs minus the file dialogs; it queues
+    // WorkspaceController::requestProjectDiff() and the dock fills
+    // when projectDiffFinished lands (async — poll
+    // projectDiffRowCount()). Returns false when either path is empty.
+    bool projectDiffCompare(const QString& pathA, const QString& pathB);
+    int projectDiffRowCount() const;
 
     // Prompt-less batch export — the same code path as Decompile →
     // Export All Decompilation… minus the QFileDialog. Queues
@@ -300,6 +312,7 @@ private:
     SigDock* sigDock_;
     DiffDock* diffDock_;
     FindingsDock* findingsDock_ = nullptr;
+    ProjectDiffDock* projectDiffDock_ = nullptr;
     DebugDock* debugDock_ = nullptr;
     AiAssistDock* aiDock_ = nullptr;
     CollabDock* collabDock_ = nullptr;

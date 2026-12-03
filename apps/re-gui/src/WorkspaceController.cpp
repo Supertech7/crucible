@@ -2371,3 +2371,325 @@ quint64 WorkspaceController::requestFindings(const QString& dbPath) {
         }));
     return id;
 }
+
+
+// ---- project (.reproj) version diff ---------------------------------------
+//
+// A .reproj stores only latest analyst state (functions/symbols/
+// comments/types — no history), so the honest diff is between TWO
+// project files. loadProjectSnapshot() reduces each database to an
+// addr -> ProjectFnSnap map; diffProjectSnapshots() compares the maps.
+// Both helpers are file-local: they touch no controller state, so the
+// synchronous projectDiff() and its async requestProjectDiff() wrapper
+// need no queryLock_.
+
+namespace {
+
+// Canonical typestr rendering of a db-persisted SigOverride — the
+// inverse of the setType grammar ("void" | TYPE | TYPE(p0,...[, ...]))
+// . Port of src/script.cpp's renderSigOverride(), which is not linked
+// into this target.
+QString renderSigOverrideText(const dc::SigOverride& o) {
+    QString s;
+    if (o.returnsValue) {
+        s = (o.hasRetType && !o.retType.empty())
+                ? QString::fromStdString(o.retType)
+                : QStringLiteral("auto");
+    } else {
+        s = QStringLiteral("void");
+    }
+    if (o.hasParams) {
+        s += QLatin1Char('(');
+        for (size_t i = 0; i < o.params.size(); ++i) {
+            if (i != 0) s += QStringLiteral(", ");
+            s += QString::fromStdString(o.params[i]);
+        }
+        if (o.variadic) {
+            if (!o.params.empty()) s += QStringLiteral(", ");
+            s += QStringLiteral("...");
+        }
+        s += QLatin1Char(')');
+    }
+    return s;
+}
+
+// One function's analyst-visible state inside a .reproj snapshot.
+struct ProjectFnSnap {
+    dc::Addr addr = 0;
+    QString name;          // display name ("(comments)" for orphans)
+    dc::Addr end = 0;      // exclusive end, 0 = unknown
+    QByteArray proto;      // functions.proto extras blob (opaque)
+    QString sig;           // recorded signature typestr ("" = inferred)
+    QStringList comments;  // sorted "kind: text" lines in extent
+    bool commentGroup = false;  // orphan-comment pseudo-entry
+};
+
+using ProjectSnapMap = std::map<dc::Addr, ProjectFnSnap>;
+
+// Recorded signature for one function, mirroring
+// ScriptContext::signatureOf()'s db-side precedence: the retype()
+// channel (meta "fn_type_0x<hex>" -> types.id -> raw spec blob) wins;
+// the functions.proto SigOverride extras channel is the fallback.
+QString projectFnSig(dc::ReprojDb& db, dc::Addr addr) {
+    char key[40];
+    std::snprintf(key, sizeof(key), "fn_type_0x%llx",
+                  static_cast<unsigned long long>(addr));
+    if (auto tid = db.getMeta(key)) {
+        // tid: Result<optional<string>> — *tid engages the optional,
+        // **tid reaches the string (same dance as script.cpp).
+        if (tid && *tid && !(*tid)->empty()) {
+            try {
+                const uint64_t id = std::stoull(**tid);
+                if (auto blob = db.getType(id)) {
+                    if (blob && *blob && !(*blob)->empty()) {
+                        const std::vector<uint8_t>& bytes = *(*blob);
+                        return QString::fromUtf8(
+                            reinterpret_cast<const char*>(bytes.data()),
+                            static_cast<qsizetype>(bytes.size()));
+                    }
+                }
+            } catch (...) {
+                // Malformed meta value: fall through to extras.
+            }
+        }
+    }
+    if (auto ex = db.functionExtras(addr)) {
+        if (ex && *ex && (*ex)->sig)
+            return renderSigOverrideText(*(*ex)->sig);
+    }
+    return QString();
+}
+
+// Loads one .reproj into an addr -> snap map. Fails (error filled)
+// on missing file, open failure, or an unreadable functions table.
+bool loadProjectSnapshot(const QString& path, ProjectSnapMap& out,
+                         QString* error) {
+    if (!QFileInfo::exists(path)) {
+        if (error) *error = QStringLiteral("no such file: %1").arg(path);
+        return false;
+    }
+    auto opened = dc::ReprojDb::open(path.toUtf8().toStdString());
+    if (!opened) {
+        if (error)
+            *error = QString::fromUtf8(opened.error.c_str());
+        return false;
+    }
+    dc::ReprojDb db = std::move(opened.value);
+
+    auto fns = db.functions();
+    if (!fns) {
+        if (error)
+            *error = QString::fromUtf8(fns.error.c_str());
+        return false;
+    }
+    // Symbol-name fallback: functions.name may be empty on databases
+    // that never ran analysis; the strongest symbol at the entry is
+    // the next-best display name. symbols() rows carry a priority
+    // enum (User < Debug < Sig < Auto) — lowest value wins.
+    std::map<dc::Addr, std::pair<int, QString>> symNames;
+    if (auto syms = db.symbols(); syms) {
+        for (const dc::Symbol& s : *syms) {
+            const int prio = static_cast<int>(s.priority);
+            const QString nm = QString::fromUtf8(s.name.c_str());
+            if (nm.isEmpty()) continue;
+            auto it = symNames.find(s.addr);
+            if (it == symNames.end() || prio < it->second.first)
+                symNames[s.addr] = {prio, nm};
+        }
+    }
+
+    std::vector<dc::Addr> entries;  // sorted for comment containment
+    entries.reserve(fns->size());
+    for (const dc::FunctionRow& fr : *fns) {
+        ProjectFnSnap snap;
+        snap.addr = fr.addr;
+        snap.end = fr.end;
+        snap.proto = QByteArray(
+            reinterpret_cast<const char*>(fr.proto.data()),
+            static_cast<qsizetype>(fr.proto.size()));
+        snap.name = QString::fromUtf8(fr.name.c_str());
+        if (snap.name.isEmpty()) {
+            if (auto it = symNames.find(fr.addr); it != symNames.end())
+                snap.name = it->second.second;
+        }
+        if (snap.name.isEmpty())
+            snap.name = QStringLiteral("sub_0x%1").arg(fr.addr, 0, 16);
+        snap.sig = projectFnSig(db, fr.addr);
+        out[fr.addr] = std::move(snap);
+        entries.push_back(fr.addr);
+    }
+    std::sort(entries.begin(), entries.end());
+
+    // Comments: assign each to the function whose extent contains it
+    // (same containment rule dbemit.cpp uses — [addr, end), or just
+    // the entry when end is unknown). Comments inside no function
+    // extent group into "(comments)" pseudo-entries keyed by their
+    // own address so orphan analyst notes still diff.
+    auto comments = db.commentsInRange(
+        0, static_cast<dc::Addr>(std::numeric_limits<int64_t>::max()));
+    if (!comments) {
+        if (error)
+            *error = QString::fromUtf8(comments.error.c_str());
+        return false;
+    }
+    for (const dc::Comment& c : *comments) {
+        // Last function entry <= c.addr is the only containment
+        // candidate (function extents cannot overlap).
+        auto it = std::upper_bound(entries.begin(), entries.end(), c.addr);
+        ProjectFnSnap* snap = nullptr;
+        if (it != entries.begin()) {
+            const dc::Addr entry = *std::prev(it);
+            auto fit = out.find(entry);
+            if (fit != out.end()) {
+                const dc::Addr end = fit->second.end > fit->second.addr
+                                          ? fit->second.end
+                                          : fit->second.addr + 1;
+                if (c.addr >= entry && c.addr < end) snap = &fit->second;
+            }
+        }
+        const QString line =
+            QString::fromLatin1(commentKindName(c.kind)) +
+            QStringLiteral(": ") + QString::fromUtf8(c.text.c_str());
+        if (snap) {
+            snap->comments.append(line);
+        } else {
+            ProjectFnSnap& g = out[c.addr];
+            if (g.name.isEmpty()) {
+                g.addr = c.addr;
+                g.name = QStringLiteral("(comments)");
+                g.commentGroup = true;
+            }
+            g.comments.append(line);
+        }
+    }
+    // Deterministic comment order for multiset comparison.
+    for (auto& kv : out) kv.second.comments.sort();
+    return true;
+}
+
+QString projectSizeText(dc::Addr addr, dc::Addr end) {
+    if (end <= addr) return QString();
+    return QStringLiteral("0x%1").arg(end - addr, 0, 16);
+}
+
+QString projectCommentsText(const QStringList& lines) {
+    return lines.join(QLatin1Char('\n'));
+}
+
+QList<WorkspaceController::ProjectDiffRow>
+diffProjectSnapshots(const ProjectSnapMap& a, const ProjectSnapMap& b) {
+    QList<WorkspaceController::ProjectDiffRow> rows;
+    std::set<dc::Addr> addrs;
+    for (const auto& kv : a) addrs.insert(kv.first);
+    for (const auto& kv : b) addrs.insert(kv.first);
+
+    for (dc::Addr addr : addrs) {
+        const auto ia = a.find(addr);
+        const auto ib = b.find(addr);
+        const bool inA = ia != a.end();
+        const bool inB = ib != b.end();
+        using Kind = WorkspaceController::ProjectDiffRow::Kind;
+        auto base = [&]() {
+            WorkspaceController::ProjectDiffRow r;
+            r.addr = addr;
+            if (inA) {
+                r.nameA = ia->second.name;
+                r.sigA = ia->second.sig;
+                r.sizeA = projectSizeText(addr, ia->second.end);
+                r.commentsA = projectCommentsText(ia->second.comments);
+            }
+            if (inB) {
+                r.nameB = ib->second.name;
+                r.sigB = ib->second.sig;
+                r.sizeB = projectSizeText(addr, ib->second.end);
+                r.commentsB =
+                    projectCommentsText(ib->second.comments);
+            }
+            return r;
+        };
+
+        if (!inB) {  // only in A
+            auto r = base();
+            r.kind = Kind::Removed;
+            rows.append(r);
+            continue;
+        }
+        if (!inA) {  // only in B
+            auto r = base();
+            r.kind = Kind::Added;
+            rows.append(r);
+            continue;
+        }
+        const ProjectFnSnap& sa = ia->second;
+        const ProjectFnSnap& sb = ib->second;
+        // One row per change kind — a renamed+retyped function shows
+        // both so each row stays single-cause.
+        if (sa.name != sb.name) {
+            auto r = base();
+            r.kind = Kind::Renamed;
+            rows.append(r);
+        }
+        if (sa.sig != sb.sig || sa.proto != sb.proto) {
+            auto r = base();
+            r.kind = Kind::Retyped;
+            r.note = sa.sig != sb.sig
+                         ? QStringLiteral("signature changed")
+                         : QStringLiteral("type metadata changed");
+            rows.append(r);
+        }
+        if (sa.end != sb.end &&
+            (sa.end > sa.addr || sb.end > sb.addr)) {
+            auto r = base();
+            r.kind = Kind::Resized;
+            rows.append(r);
+        }
+        if (sa.comments != sb.comments) {
+            auto r = base();
+            r.kind = Kind::Comments;
+            r.note = QStringLiteral("%1 -> %2 comment(s)")
+                         .arg(sa.comments.size())
+                         .arg(sb.comments.size());
+            rows.append(r);
+        }
+    }
+    return rows;
+}
+
+}  // namespace
+
+QList<WorkspaceController::ProjectDiffRow>
+WorkspaceController::projectDiff(const QString& pathA,
+                                 const QString& pathB,
+                                 QString* error) const {
+    ProjectSnapMap a, b;
+    if (!loadProjectSnapshot(pathA, a, error)) return {};
+    QString errB;
+    if (!loadProjectSnapshot(pathB, b, &errB)) {
+        if (error)
+            *error = QStringLiteral("%1: %2").arg(
+                QFileInfo(pathB).fileName(), errB);
+        return {};
+    }
+    return diffProjectSnapshots(a, b);
+}
+
+quint64 WorkspaceController::requestProjectDiff(const QString& pathA,
+                                                const QString& pathB) {
+    if (pathA.isEmpty() || pathB.isEmpty()) return 0;
+    const quint64 id = ++nextQueryId_;
+    lastProjectDiffReq_ = id;
+    queryPool_.start(new QueryJob(
+        [this, pathA, pathB, id]() {
+            QString err;
+            QList<ProjectDiffRow> rows = projectDiff(pathA, pathB, &err);
+            QMetaObject::invokeMethod(
+                this,
+                [this, pathA, pathB, id, rows = std::move(rows),
+                 err = std::move(err)]() mutable {
+                    if (id != lastProjectDiffReq_) return;
+                    emit projectDiffFinished(pathA, pathB, rows, err);
+                },
+                Qt::QueuedConnection);
+        }));
+    return id;
+}

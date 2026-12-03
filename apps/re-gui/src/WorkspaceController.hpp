@@ -452,6 +452,50 @@ public:
     // emptier without one). Returns 0 only for an empty path.
     quint64 requestFindings(const QString& dbPath);
 
+    // ---- project (.reproj) version diff ----
+    // .reproj files store only latest state (no history), so the diff
+    // is always BETWEEN two project files: functions matched by entry
+    // address, compared on analyst-visible state — name (functions
+    // table + symbol fallback), recorded signature (retype fn_type_
+    // meta -> types blob, else functions.proto SigOverride extras),
+    // extent size, and the comment multiset inside each function's
+    // extent. Comments anchored outside every function extent diff as
+    // "(comments)" pseudo-entries keyed by their own address.
+    //
+    // One output row per detected change — a function that was both
+    // renamed and retyped produces two rows. `nameA`/`nameB`, `sigA`/
+    // `sigB`, `commentsA`/`commentsB` carry the per-side values ("")
+    // for the absent side; `sizeA`/`sizeB` are hex extent sizes (""
+    // when unknown); `note` is a short human detail (e.g. "3 -> 5
+    // comment(s)", "type metadata changed").
+    struct ProjectDiffRow {
+        enum class Kind { Added, Removed, Renamed, Retyped, Resized,
+                          Comments };
+        Kind kind = Kind::Added;
+        dc::Addr addr = 0;
+        QString nameA, nameB;
+        QString sigA, sigB;
+        QString sizeA, sizeB;
+        QString commentsA, commentsB;  // joined "kind: text" lines
+        QString note;
+    };
+
+    // Synchronous file-vs-file diff (safe on any thread — touches no
+    // image state). `error` receives the first load failure (missing
+    // file, not a database, unreadable). Returns rows sorted by
+    // address; identical projects produce an empty list.
+    QList<ProjectDiffRow> projectDiff(const QString& pathA,
+                                      const QString& pathB,
+                                      QString* error = nullptr) const;
+
+    // Async wrapper over projectDiff() for the Project Diff dock: both
+    // paths are snapshotted on the calling thread; the scan runs on
+    // queryPool_ (no queryLock_ — pure file I/O, no view_/db_ access).
+    // Supersede-on-new-request like the other tagged kinds. Returns 0
+    // when either path is empty.
+    quint64 requestProjectDiff(const QString& pathA,
+                               const QString& pathB);
+
     // Batch export ("decompile everything"): walks the function
     // inventory and runs decompileFunction() — honoring decompileOptions()
     // — for every entry on ONE worker job. The inventory is snapshotted
@@ -609,6 +653,14 @@ signals:
     void findingsFinished(const QString& dbPath,
                           const QList<FindingInfo>& rows,
                           const QString& error);
+    // Project-diff completion (see requestProjectDiff). Emitted on the
+    // GUI thread for the newest request only; `error` carries the
+    // first .reproj load failure (rows is empty then). Both paths are
+    // echoed so receivers can drop stale deliveries.
+    void projectDiffFinished(const QString& pathA,
+                             const QString& pathB,
+                             const QList<ProjectDiffRow>& rows,
+                             const QString& error);
     // Emitted after a successful renameFunction(), on the GUI thread.
     // `addr` is the resolved function entry.
     void functionRenamed(dc::Addr addr, const QString& name);
@@ -698,6 +750,7 @@ private:
     quint64 lastMetaExportReq_ = 0;
     quint64 lastBsimReq_ = 0;
     quint64 lastFindingsReq_ = 0;
+    quint64 lastProjectDiffReq_ = 0;
 
     // Packed DecompileOptions bitmask (see the anonymous-namespace flag
     // constants in WorkspaceController.cpp). Atomic because query workers

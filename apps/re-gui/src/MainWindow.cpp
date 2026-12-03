@@ -12,6 +12,7 @@
 #include "FunctionListDock.hpp"
 #include "HexView.hpp"
 #include "LinearDisasmView.hpp"
+#include "ProjectDiffDock.hpp"
 #include "SigDock.hpp"
 #include "StringsDock.hpp"
 #include "WorkspaceController.hpp"
@@ -215,6 +216,20 @@ void MainWindow::buildUi() {
     connect(findingsDock_, &FindingsDock::findingActivated,
             this, &MainWindow::onFindingActivated);
 
+    // Project Diff dock (right column, tabbed with the report docks):
+    // file-vs-file diff of two .reproj databases — functions matched
+    // by entry address, compared on name/signature/extent/comments.
+    // Image-independent like the Findings dock; row activation jumps
+    // like xref rows when the address exists in the loaded image.
+    projectDiffDock_ = new ProjectDiffDock(this);
+    projectDiffDock_->setController(controller_);
+    addDockWidget(Qt::RightDockWidgetArea, projectDiffDock_);
+    connect(projectDiffDock_, &ProjectDiffDock::functionActivated,
+            this, &MainWindow::onFunctionActivated);
+    connect(projectDiffDock_, &ProjectDiffDock::statusMessage,
+            this, &MainWindow::onDiffStatus);
+    tabifyDockWidget(findingsDock_, projectDiffDock_);
+
     // AI Assist dock (Phase 7): LLM chat about the active function's
     // decompilation. Disabled until the user configures a provider in
     // the dock's settings block; sends only happen on explicit Send.
@@ -358,6 +373,15 @@ void MainWindow::buildUi() {
     findingsAct->setObjectName(QStringLiteral("loadFindingsDatabase"));
     connect(findingsAct, &QAction::triggered, this,
             &MainWindow::onLoadFindingsDatabase);
+    // .reproj files carry no history, so the project diff is always
+    // between two project files — the dock owns the pickers.
+    QAction* projDiffAct = viewMenu->addAction(
+        QStringLiteral("Compare Project Files (.reproj)…"));
+    projDiffAct->setObjectName(QStringLiteral("compareProjects"));
+    connect(projDiffAct, &QAction::triggered, this, [this] {
+        projectDiffDock_->show();
+        projectDiffDock_->raise();
+    });
     viewMenu->addSeparator();
     // Collaboration session/conflict dock (Phase 7).
     QAction* collabAct =
@@ -1627,6 +1651,23 @@ void MainWindow::onFindingsFinished(
 
 int MainWindow::findingCount() const {
     return findingsDock_ ? findingsDock_->rowCount() : 0;
+}
+
+bool MainWindow::projectDiffCompare(const QString& pathA,
+                                    const QString& pathB) {
+    if (pathA.isEmpty() || pathB.isEmpty()) {
+        statusBar()->showMessage(
+            QStringLiteral("Project diff needs two .reproj paths"), 5000);
+        return false;
+    }
+    // The dock owns the request + delivery (it holds the controller
+    // and connects projectDiffFinished itself); this is the same path
+    // its Compare button runs minus the file dialogs.
+    return projectDiffDock_->compareProjects(pathA, pathB);
+}
+
+int MainWindow::projectDiffRowCount() const {
+    return projectDiffDock_ ? projectDiffDock_->rowCount() : 0;
 }
 
 void MainWindow::onFindingActivated(dc::Addr addr) {

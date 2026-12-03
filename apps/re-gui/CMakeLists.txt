@@ -85,6 +85,11 @@ target_sources(re-gui PRIVATE src/MetaDb.cpp)
 # --sarif-in import is the writer).
 target_sources(re-gui PRIVATE src/FindingsDock.cpp)
 
+# Project-diff dock: file-vs-file diff of two .reproj databases
+# (WorkspaceController::requestProjectDiff/projectDiff — functions
+# matched by entry address, compared on name/signature/extent/comments).
+target_sources(re-gui PRIVATE src/ProjectDiffDock.cpp)
+
 # Debug dock: live emu/native debugging via a `riscv-decomp --rpc`
 # QProcess child speaking the newline-JSON emu* verbs (JSON value type
 # from dc/rpcproto.hpp — already in libdc).
