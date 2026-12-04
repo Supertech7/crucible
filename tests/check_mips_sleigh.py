@@ -13,7 +13,11 @@ verifies disassembly/decompile output.  Covers:
   * conditional branches (beq/bne) -> real CondJump edges via the `pc`
     pseudo-varnode: a forward beq folds to a ternary return, a backward
     bne produces a do-while loop.
-  * uncovered encoding (add.s / COP1 space) -> decode halts loudly.
+  * COP1 single-precision FP (fmt=16): add.s/sub.s/mul.s/div.s, sqrt/
+    abs/neg/mov, lwc1/swc1, mfc1/mtc1, c.*.s compares + bc1t/bc1f
+    (incl. likely variants) — FP regs are 32-bit varnodes viewed
+    through float/double casts.
+  * uncovered encoding (COP1 fmt=20 / .d space) -> decode halts loudly.
   * mips.ldefs language selection (default=BE, littleendian=LE).
   * delay slots (v11): `define delay_slot = 4` — the insn after every
     control-flow insn is merged into the branch's lift: `delay always`
@@ -74,14 +78,33 @@ FN2_WORDS = [
     0x03E00008, 0x00000000,
 ]
 
-# fnj.bin: j -> direct Jump edge; jal -> indirect CALL; add.s is an
-# uncovered encoding that must halt decode loudly.
+# fnj.bin: j -> direct Jump edge; jal -> indirect CALL; 0x46800020 is
+# an uncovered COP1 encoding (fmt=20 conversion space) that must halt
+# decode loudly.
 FNJ_WORDS = [
     0x08004004, 0x00000000,          # j 0x10010
     0x0C004006, 0x00000000,          # jal 0x10018
     0x24020007, 0x03E00008, 0x00000000,   # @0x10010: addiu v0,7; jr ra; nop
-    0x46000000,                            # @0x1001c: add.s (unsupported)
+    0x46800020,                            # @0x1001c: COP1 fmt=20 (unsupported)
     0x24020009, 0x03E00008, 0x00000000,   # @0x10020: addiu v0,9; jr ra; nop
+]
+
+# fnfp.bin: COP1 single-precision core (fmt=16). Exercises:
+#   lwc1 f0,0(a0) ; lwc1 f2,4(a0) ; add.s f4,f0,f2 ; mul.s f6,f4,f2
+#   swc1 f6,8(a0) ; mfc1 t0,f4 ; mtc1 f0,t1 ; c.eq.s f0,f2 (fcc0)
+#   bc1t fcc0,+1 ; nop (delay) ; jr ra ; nop
+FNFP_WORDS = [
+    0xC4800000, 0xC4820004, 0x46020100, 0x46022182, 0xE4860008,
+    0x44082000, 0x44890000, 0x46020032, 0x45010001, 0x00000000,
+    0x03E00008, 0x00000000,
+]
+
+# fpd.bin: FP insn inside a branch delay slot (`delay always`):
+#   beq a0,a1,+4 -> 0x10014 ; add.s f0,f0,f2 (delay: runs on BOTH paths)
+#   mfc1 v0,f0 ; jr ra ; nop ; addiu v0,zero,9 ; jr ra ; nop
+FPD_WORDS = [
+    0x10850004, 0x46020000, 0x44020000, 0x03E00008, 0x00000000,
+    0x24020009, 0x03E00008, 0x00000000,
 ]
 
 # fnb.bin: forward beq -> constant-folded CondJump -> ternary return.
@@ -213,6 +236,8 @@ def main() -> int:
         fnlh = os.path.join(td, "fnlh.bin")
         fnlbu = os.path.join(td, "fnlbu.bin")
         fnneg = os.path.join(td, "fnneg.bin")
+        fnfp = os.path.join(td, "fnfp.bin")
+        fpd = os.path.join(td, "fpd.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -230,6 +255,8 @@ def main() -> int:
         open(fnlh, "wb").write(be32(FNLH_WORDS))
         open(fnlbu, "wb").write(be32(FNLBU_WORDS))
         open(fnneg, "wb").write(be32(FNNEG_WORDS))
+        open(fnfp, "wb").write(be32(FNFP_WORDS))
+        open(fpd, "wb").write(be32(FPD_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -294,7 +321,7 @@ def main() -> int:
         check("return sub_10010()" in out,
               "fnj: j did not become a direct tail call:\n" + out)
         check("decode halted" in out,
-              "fnj: unsupported add.s did not halt decode:\n" + out)
+              "fnj: unsupported COP1 encoding did not halt decode:\n" + out)
 
         # 6. Forward beq -> constant-folded ternary; backward bne ->
         #    do-while loop (real backward CFG edge).
@@ -446,6 +473,44 @@ def main() -> int:
               "fnneg: reserved encodings were not skipped:\n" + out)
         check("sub_10000" not in out,
               "fnneg: bogus function at 0x10000:\n" + out)
+
+        # 6h. COP1 single-precision FP core (fmt=16): lwc1/swc1,
+        # mfc1/mtc1, add.s/mul.s, c.eq.s + bc1t. FP regs are modeled as
+        # raw 32-bit varnodes, so the decompiler wraps them in
+        # dc_u32f/dc_f2u32 bit-cast helpers.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnfp)
+        check(d.returncode == 0, f"fnfp --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("sub_10000" in out, "fnfp: function missing:\n" + out)
+        check("f2 = *(uint32_t *)(a0 + 1)" in out,
+              "fnfp: lwc1 f2,4(a0) missing:\n" + out)
+        check("a0[2] = dc_f2u32" in out,
+              "fnfp: add.s/mul.s -> swc1 chain missing:\n" + out)
+        check("dc_u32f" in out,
+              "fnfp: FP bit-cast helper missing:\n" + out)
+        check("if (!(" in out,
+              "fnfp: c.eq.s + bc1t did not produce a conditional:\n" + out)
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--dump-disasm", "--func", "sub_10000",
+                fnfp)
+        check(d.returncode == 0,
+              f"fnfp --dump-disasm failed: {d.stderr.decode()}")
+        dis = d.stdout.decode()
+        for mnem in ("lwc1", "add.s", "mul.s", "swc1", "mfc1", "mtc1",
+                     "c.eq.s", "bc1t"):
+            check(mnem in dis, f"fnfp disasm missing '{mnem}':\n" + dis)
+
+        # 6i. FP insn inside a branch delay slot: add.s f0,f0,f2 must be
+        # merged BEFORE the beq so both paths see its result.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fpd)
+        check(d.returncode == 0, f"fpd --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("f0 = dc_f2u32" in out,
+              "fpd: add.s delay slot not lifted:\n" + out)
+        check("a0 == a1 ? zero + 9 : f0" in out,
+              "fpd: beq + FP delay slot not merged:\n" + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",

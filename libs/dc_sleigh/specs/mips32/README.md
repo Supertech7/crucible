@@ -38,13 +38,21 @@ riscv-decomp --image --raw 0x10000 --sleigh mips32be.slaspec --dump-disasm fw.bi
 `xori` `lui` `lb` `lbu` `lh` `lhu` `lw` `sb` `sh` `sw` `j` `jal`
 `beq` `bne` `blez` `bgtz` `bltz` `bgez`
 `beql` `bnel` `blezl` `bgtzl` `bltzl` `bgezl` (branch-likely)
+COP1 single-precision (`fmt=16`): `add.s` `sub.s` `mul.s` `div.s`
+`sqrt.s` `abs.s` `mov.s` `neg.s` `lwc1` `swc1` `mfc1` `mtc1`
+`c.f.s` `c.un.s` `c.eq.s` `c.ueq.s` `c.olt.s` `c.ult.s` `c.ole.s`
+`c.ule.s` `c.sf.s` `c.ngle.s` `c.seq.s` `c.ngl.s` `c.lt.s` `c.nge.s`
+`c.le.s` `c.ngt.s` `bc1t` `bc1f` `bc1tl` `bc1fl`
 
 **Decode-only, no constructor (same loud marker at lift):**
 `sync` `syscall` `break` `teq` `tge` `tgeu` `tlt` `tltu` `tne`
 `teqi` `tgei` `tgeiu` `tlti` `tltiu` `synci` `rdhwr`
 
 **Not covered — fail to decode entirely:**
-MIPS16/micromips, all FP/COP1/COP2/CP0 (`add.s`, `mfc0`, ...),
+MIPS16/micromips, all COP1 non-`.s` encodings (double `.d`, word
+`.w`, 64-bit `.l`, paired-single `.ps`, COP1X, `cvt`/`round`/`trunc`/
+`rint`/`movf`/`movt`/`rsqrt`/`madd`/`msub` FP forms, `bc1any*`),
+all COP2/CP0 (`mfc0`, `add.d`, ...),
 `lwl`/`lwr`/`swl`/`swr`, `ll`/`sc`, `madd`/`maddu`/`msub`/`msubu`
 (needs a 64-bit HI:LO accumulate the p-code subset cannot express),
 the REGIMM link variants
@@ -117,11 +125,30 @@ mis-decode.
   code).
 * **`sync`** now accepts any `stype` (sa field) value — all variants
   are barriers and stay decode-only.
+* **FP registers are raw bit patterns.** The dc-sleigh subset has no
+  typed varnodes, so `f0..f31` (space `cop1`) are ordinary 32-bit
+  registers holding IEEE-754 single-precision BITS. Every `FLOAT_*`
+  operand is wrapped in `FMV_WX` (bits -> float value, the
+  dc-sleigh extension op -> IR `FMvWX`) and every result in `FMV_XW`
+  (`FMvXW`). `lwc1`/`swc1`/`mfc1`/`mtc1`/`mov.s` are plain 32-bit
+  accesses — already bit-exact. Emitted code therefore shows
+  `dc_u32f`/`dc_f2u32` reinterpret helpers around every FP op.
+* **FP condition codes.** `fcc0..fcc7` (space `fcsr`) are 32-bit flag
+  registers written by `c.cond.*` (the `cc` field value selects the
+  flag through `attach variables`) and tested by `bc1t`/`bc1f`/
+  `bc1tl`/`bc1fl` (`bc1f` negates via `BOOL_NEGATE`). The 16
+  conditions map onto ordered IR compares + `FLOAT_NAN`; the
+  signaling spellings (`c.sf`, `c.seq`, `c.ngl`, `c.lt`, `c.le`,
+  `c.nge`, `c.ngt`, `c.ngle`) produce the same VALUE — the
+  invalid-operation flag they would raise is not modeled.
 
 ## Registers
 
 `zero at v0 v1 a0..a3 t0..t9 s0..s7 k0 k1 gp sp fp ra` ($0..$31, ABI
-names) plus `hi`/`lo`. `rs`/`rt`/`rd` operand fields are bound to the
-GPR table via `attach variables`. The `.cspec` declares the o32-ish
+names) plus `hi`/`lo`, the COP1 file `f0..f31` (space `cop1`), and
+the condition flags `fcc0..fcc7` (space `fcsr`). `rs`/`rt`/`rd`
+operand fields are bound to the GPR table, `fs`/`ft`/`fd` to the FP
+table, and `cc` to the FCC table via `attach variables`. The `.cspec`
+declares the o32-ish
 ABI: args `a0..a3`, return `v0`/`v1`, stack pointer `sp`, link `ra`,
 callee-saved `s0..s7 fp gp sp`.

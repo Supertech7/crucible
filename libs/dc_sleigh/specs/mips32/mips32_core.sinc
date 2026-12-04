@@ -16,12 +16,19 @@
 #            beql bnel blezl bgtzl bltzl bgezl  (branch-likely)
 #            synci (REGIMM rt=31, decode-only)
 #   J-type : j jal
+#   COP1 .s (op=0x11, fmt=16): add.s sub.s mul.s div.s sqrt.s abs.s
+#            neg.s mov.s   c.f/un/eq/ueq/olt/ult/ole/ule/sf/ngle/seq/
+#            ngl/lt/nge/le/ngt .s   mfc1 mtc1   bc1t bc1f bc1tl bc1fl
+#            lwc1 (op=49) swc1 (op=57)
 #   Decode-only (match + disassemble, unsupported marker at lift):
 #            sync syscall break teq tge tgeu tlt tltu tne
 #            teqi tgei tgeiu tlti tltiu (REGIMM rt=8..12)
 #            rdhwr synci (REGIMM rt=31)
-#   Deliberately NOT covered: MIPS16/micromips, all FP/COP1/COP2/CP0
-#   encodings, unaligned load/store (lwl/lwr/swl/swr), ll/sc,
+#   Deliberately NOT covered: MIPS16/micromips, all COP1 .d/.w/.l/.ps
+#   and COP1X encodings (double/paired-single/word/int formats,
+#   MIPS32r2 .d arith, cvt/round/trunc/rint/movf/movt/rsqrt/madd/msub
+#   FP forms, bc1any*), all COP2/CP0 encodings, unaligned load/store
+#   (lwl/lwr/swl/swr), ll/sc,
 #   madd/msub/msubu/maddu (64-bit HI:LO accumulate — no p-code mulh),
 #   branch-likely link variants (bltzal/bgezal/bltzall/bgezall —
 #   taken-only ra write), MIPS32r6 ins/ext-replacement forms
@@ -96,6 +103,43 @@ attach variables [ rs rt rd ] [
 ];
 
 # ---------------------------------------------------------------------------
+# COP1 single-precision register file (fmt=16 encodings only).  The
+# dc-sleigh subset has no typed varnodes, so f0..f31 are ordinary
+# 32-bit registers holding raw IEEE-754 single-precision BIT PATTERNS.
+# FP arithmetic reinterprets them through the FMV_WX/FMV_XW bit-move
+# ops (see the FLOAT_* note in sleigh.hpp); loads/stores/register moves
+# are plain 32-bit accesses and need no conversion.
+define space cop1 type=register_space size=4;
+define cop1 offset=0 size=4 [
+    f0 f1 f2 f3 f4 f5 f6 f7
+    f8 f9 f10 f11 f12 f13 f14 f15
+    f16 f17 f18 f19 f20 f21 f22 f23
+    f24 f25 f26 f27 f28 f29 f30 f31
+];
+
+# FP condition codes FCC0..FCC7 (FCSR): modeled as 32-bit flag
+# registers holding 0/1.  c.cond.* writes the flag selected by its cc
+# field; bc1t/bc1f/bc1tl/bc1fl test it.  size=4 so FLOAT_* comparisons
+# assigned to them resolve to single precision.
+define space fcsr type=register_space size=4;
+define fcsr offset=0 size=4 [
+    fcc0 fcc1 fcc2 fcc3 fcc4 fcc5 fcc6 fcc7
+];
+
+# COP1 operand fields: fs/ft/fd index the shared 32-entry FP table;
+# cc indexes the 8-entry FCC table (the field's decoded value 0..7
+# selects fcc0..fcc7 at lift time).
+attach variables [ fs ft fd ] [
+    f0 f1 f2 f3 f4 f5 f6 f7
+    f8 f9 f10 f11 f12 f13 f14 f15
+    f16 f17 f18 f19 f20 f21 f22 f23
+    f24 f25 f26 f27 f28 f29 f30 f31
+];
+attach variables [ cc ] [
+    fcc0 fcc1 fcc2 fcc3 fcc4 fcc5 fcc6 fcc7
+];
+
+# ---------------------------------------------------------------------------
 # Tokens
 # ---------------------------------------------------------------------------
 
@@ -131,6 +175,66 @@ define token stype offset=0 size=4 {
   msb   : 5
   lsb   : 5
   funct : 6
+}
+
+# COP1 arithmetic/compare layout (fmt=16 selects single precision):
+#   op[31:26] fmt[25:21] ft[20:16] fs[15:11] fd[10:6] funct[5:0]
+# fs/ft/fd are FP register fields (bound to the f0..f31 table); fmt and
+# funct select the operation.  Unary ops (sqrt/abs/mov/neg) fix ft=0.
+define token ftype offset=0 size=4 {
+  op    : 6
+  fmt   : 5
+  ft    : 5
+  fs    : 5
+  fd    : 5
+  funct : 6
+}
+
+# c.cond.s: op[31:26] fmt[25:21] ft[20:16] fs[15:11] cc[10:8]
+# rsvd[7:6]=0 fc[5:4]=11 cond[3:0].  cc selects the FCC written;
+# cond is the 4-bit condition code (fixed per pattern).
+define token ctype offset=0 size=4 {
+  op   : 6
+  fmt  : 5
+  ft   : 5
+  fs   : 5
+  cc   : 3
+  rsvd : 2
+  fc   : 2
+  cond : 4
+}
+
+# mfc1/mtc1: op[31:26] subop[25:21] rt[20:16] fs[15:11] zero[10:0].
+# subop=0 -> mfc1 (GPR rt <- FP fs), subop=4 -> mtc1 (FP fs <- GPR rt).
+# rt keeps the GPR attach binding; fs binds to the FP table.
+define token movc1 offset=0 size=4 {
+  op : 6
+  rs : 5
+  rt : 5
+  fs : 5
+  z  : 11
+}
+
+# bc1f/bc1t family: op[31:26] rs=01000[25:21] cc[20:18] likely[17]
+# tf[16] imm[15:0].  cc selects the FCC tested; tf=1 branches when the
+# flag is set (bc1t), tf=0 when clear (bc1f); likely=1 marks the
+# branch-likely (annulled) forms.
+define token bctype offset=0 size=4 {
+  op     : 6
+  rs     : 5
+  cc     : 3
+  likely : 1
+  tf     : 1
+  imm    : 16
+}
+
+# lwc1/swc1: itype layout with the FP register in the rt slot — named
+# ft so it binds to the FP table (rt would bind to the GPR table).
+define token ltype offset=0 size=4 {
+  op  : 6
+  rs  : 5
+  ft  : 5
+  imm : 16
 }
 
 # ---------------------------------------------------------------------------
@@ -1393,4 +1497,600 @@ define pattern jal {
 define constructor jal {
   ra = INT_ADD(pc, 8);
   CALL(INT_LEFT(index, 2));
+}
+
+# ---------------------------------------------------------------------------
+# COP1 single-precision (op=0x11, fmt=16).  The f-registers hold raw
+# IEEE-754 single-precision BIT PATTERNS (see the register-model note
+# above), so every FLOAT_* operand is wrapped in FMV_WX (bits -> float
+# value) and every result in FMV_XW (float value -> bits).  Loads,
+# stores, and f<->GPR moves are plain 32-bit accesses — already
+# bit-exact, no conversion needed.  Double (.d, fmt=17), word (.w),
+# paired-single (.ps) and every other fmt/funct combination fails to
+# decode rather than mis-decode.
+# ---------------------------------------------------------------------------
+
+# ---- FP arithmetic: fd = fs OP ft -------------------------------------
+define pattern add.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix funct = 0
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor add.s {
+  fd = FMV_XW(FLOAT_ADD(FMV_WX(fs), FMV_WX(ft)));
+}
+define pattern sub.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix funct = 1
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor sub.s {
+  fd = FMV_XW(FLOAT_SUB(FMV_WX(fs), FMV_WX(ft)));
+}
+define pattern mul.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix funct = 2
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor mul.s {
+  fd = FMV_XW(FLOAT_MULT(FMV_WX(fs), FMV_WX(ft)));
+}
+define pattern div.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix funct = 3
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor div.s {
+  fd = FMV_XW(FLOAT_DIV(FMV_WX(fs), FMV_WX(ft)));
+}
+
+# ---- FP unary: fd = OP(fs); the ft field is the unused zero field ---
+define pattern sqrt.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix ft = 0
+  fix funct = 4
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor sqrt.s {
+  fd = FMV_XW(FLOAT_SQRT(FMV_WX(fs)));
+}
+define pattern abs.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix ft = 0
+  fix funct = 5
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor abs.s {
+  fd = FMV_XW(FLOAT_ABS(FMV_WX(fs)));
+}
+# mov.s is a bit-pattern copy — a plain register move is exact.
+define pattern mov.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix ft = 0
+  fix funct = 6
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor mov.s {
+  fd = fs;
+}
+define pattern neg.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix ft = 0
+  fix funct = 7
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor neg.s {
+  fd = FMV_XW(FLOAT_NEG(FMV_WX(fs)));
+}
+
+# ---- c.cond.s: write FCC[cc] with the fp comparison fs REL ft ------
+# The IR FP compares are ORDERED (false on NaN), matching the O*/U*
+# quiet conditions; the signaling variants (sf/seq/ngl*/lt/le/eq)
+# produce the same VALUE — the invalid-operation flag they would set
+# is not modeled (documented).  FLOAT_* ops must sit at statement top
+# level for the width rule, so unordered/equality combinations stage
+# their FLOAT_NAN/FLOAT_* pieces in locals before BOOL_OR'ing them.
+# Operand order: fs is the FIRST source (bits[15:11]), ft the second
+# (bits[20:16]); relations read "fs REL ft".
+
+# c.f.s / c.sf.s: always false (sf is the signaling form — same value).
+define pattern c.f.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 0
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.f.s {
+  cc = 0;
+}
+define pattern c.sf.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 8
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.sf.s {
+  cc = 0;
+}
+
+# c.un.s / c.ngle.s: unordered (either operand NaN).  ngle is the
+# signaling spelling of the same predicate.
+define pattern c.un.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 1
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.un.s {
+  local n1 : 4
+  local n2 : 4
+  n1 = FLOAT_NAN(FMV_WX(fs));
+  n2 = FLOAT_NAN(FMV_WX(ft));
+  cc = BOOL_OR(n1, n2);
+}
+define pattern c.ngle.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 9
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.ngle.s {
+  local n1 : 4
+  local n2 : 4
+  n1 = FLOAT_NAN(FMV_WX(fs));
+  n2 = FLOAT_NAN(FMV_WX(ft));
+  cc = BOOL_OR(n1, n2);
+}
+
+# c.eq.s / c.seq.s: equal (seq is the signaling spelling).
+define pattern c.eq.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 2
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.eq.s {
+  cc = FLOAT_EQUAL(FMV_WX(fs), FMV_WX(ft));
+}
+define pattern c.seq.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 10
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.seq.s {
+  cc = FLOAT_EQUAL(FMV_WX(fs), FMV_WX(ft));
+}
+
+# c.ueq.s / c.ngl.s: unordered or equal.  ngl = !(fs>ft || fs<ft)
+# reduces to the same predicate.
+define pattern c.ueq.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 3
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.ueq.s {
+  local n1 : 4
+  local n2 : 4
+  local r : 4
+  n1 = FLOAT_NAN(FMV_WX(fs));
+  n2 = FLOAT_NAN(FMV_WX(ft));
+  r = FLOAT_EQUAL(FMV_WX(fs), FMV_WX(ft));
+  cc = BOOL_OR(BOOL_OR(n1, n2), r);
+}
+define pattern c.ngl.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 11
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.ngl.s {
+  local n1 : 4
+  local n2 : 4
+  local r : 4
+  n1 = FLOAT_NAN(FMV_WX(fs));
+  n2 = FLOAT_NAN(FMV_WX(ft));
+  r = FLOAT_EQUAL(FMV_WX(fs), FMV_WX(ft));
+  cc = BOOL_OR(BOOL_OR(n1, n2), r);
+}
+
+# c.olt.s / c.lt.s: ordered less-than (lt is the signaling spelling).
+define pattern c.olt.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 4
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.olt.s {
+  cc = FLOAT_LESS(FMV_WX(fs), FMV_WX(ft));
+}
+define pattern c.lt.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 12
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.lt.s {
+  cc = FLOAT_LESS(FMV_WX(fs), FMV_WX(ft));
+}
+
+# c.ult.s / c.nge.s: unordered or less-than.  nge = !(fs>=ft)
+# reduces to the same predicate.
+define pattern c.ult.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 5
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.ult.s {
+  local n1 : 4
+  local n2 : 4
+  local r : 4
+  n1 = FLOAT_NAN(FMV_WX(fs));
+  n2 = FLOAT_NAN(FMV_WX(ft));
+  r = FLOAT_LESS(FMV_WX(fs), FMV_WX(ft));
+  cc = BOOL_OR(BOOL_OR(n1, n2), r);
+}
+define pattern c.nge.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 13
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.nge.s {
+  local n1 : 4
+  local n2 : 4
+  local r : 4
+  n1 = FLOAT_NAN(FMV_WX(fs));
+  n2 = FLOAT_NAN(FMV_WX(ft));
+  r = FLOAT_LESS(FMV_WX(fs), FMV_WX(ft));
+  cc = BOOL_OR(BOOL_OR(n1, n2), r);
+}
+
+# c.ole.s / c.le.s: ordered less-or-equal (le is the signaling
+# spelling).
+define pattern c.ole.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 6
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.ole.s {
+  cc = FLOAT_LESSEQUAL(FMV_WX(fs), FMV_WX(ft));
+}
+define pattern c.le.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 14
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.le.s {
+  cc = FLOAT_LESSEQUAL(FMV_WX(fs), FMV_WX(ft));
+}
+
+# c.ule.s / c.ngt.s: unordered or less-or-equal.  ngt = !(fs>ft)
+# reduces to the same predicate.
+define pattern c.ule.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 7
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.ule.s {
+  local n1 : 4
+  local n2 : 4
+  local r : 4
+  n1 = FLOAT_NAN(FMV_WX(fs));
+  n2 = FLOAT_NAN(FMV_WX(ft));
+  r = FLOAT_LESSEQUAL(FMV_WX(fs), FMV_WX(ft));
+  cc = BOOL_OR(BOOL_OR(n1, n2), r);
+}
+define pattern c.ngt.s {
+  token = ctype
+  fix op = 17
+  fix fmt = 16
+  fix rsvd = 0
+  fix fc = 3
+  fix cond = 15
+  field ft
+  field fs
+  field cc
+  reg ft
+  reg fs
+  reg cc
+}
+define constructor c.ngt.s {
+  local n1 : 4
+  local n2 : 4
+  local r : 4
+  n1 = FLOAT_NAN(FMV_WX(fs));
+  n2 = FLOAT_NAN(FMV_WX(ft));
+  r = FLOAT_LESSEQUAL(FMV_WX(fs), FMV_WX(ft));
+  cc = BOOL_OR(BOOL_OR(n1, n2), r);
+}
+
+# ---- FP<->GPR moves: raw bit copies (both sides are 32-bit) -------
+define pattern mfc1 {
+  token = movc1
+  fix op = 17
+  fix rs = 0
+  fix z = 0
+  field rt
+  field fs
+  reg rt
+  reg fs
+}
+define constructor mfc1 {
+  rt = fs;
+}
+define pattern mtc1 {
+  token = movc1
+  fix op = 17
+  fix rs = 4
+  fix z = 0
+  field rt
+  field fs
+  reg rt
+  reg fs
+}
+define constructor mtc1 {
+  fs = rt;
+}
+
+# ---- FP load/store: 32-bit accesses on the raw bit patterns --------
+define pattern lwc1 {
+  token = ltype
+  fix op = 49
+  field rs
+  field ft
+  field imm
+  reg rs
+  reg ft
+}
+define constructor lwc1 {
+  local simm : 4
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  ft = LOAD(INT_ADD(rs, simm));
+}
+define pattern swc1 {
+  token = ltype
+  fix op = 57
+  field rs
+  field ft
+  field imm
+  reg rs
+  reg ft
+}
+define constructor swc1 {
+  local simm : 4
+  simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
+  STORE(INT_ADD(rs, simm), ft);
+}
+
+# ---- FP conditional branches: test FCC[cc], pc-relative ------------
+# Same target folding as the integer branches: (PC+4) + sext16(imm)<<2.
+# bc1f negates the flag with BOOL_NEGATE; the likely forms annul the
+# delay slot via `delay likely` like the integer branch-likely family.
+define pattern bc1t {
+  token = bctype
+  fix op = 17
+  fix rs = 8
+  fix likely = 0
+  fix tf = 1
+  field cc
+  field imm
+  reg cc
+}
+define constructor bc1t {
+  CBRANCH(cc, INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
+}
+define pattern bc1f {
+  token = bctype
+  fix op = 17
+  fix rs = 8
+  fix likely = 0
+  fix tf = 0
+  field cc
+  field imm
+  reg cc
+}
+define constructor bc1f {
+  CBRANCH(BOOL_NEGATE(cc), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
+}
+define pattern bc1tl {
+  token = bctype
+  fix op = 17
+  fix rs = 8
+  fix likely = 1
+  fix tf = 1
+  field cc
+  field imm
+  reg cc
+  delay likely
+}
+define constructor bc1tl {
+  CBRANCH(cc, INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
+}
+define pattern bc1fl {
+  token = bctype
+  fix op = 17
+  fix rs = 8
+  fix likely = 1
+  fix tf = 0
+  field cc
+  field imm
+  reg cc
+  delay likely
+}
+define constructor bc1fl {
+  CBRANCH(BOOL_NEGATE(cc), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
 }

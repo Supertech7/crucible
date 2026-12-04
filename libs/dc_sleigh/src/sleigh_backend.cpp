@@ -656,6 +656,19 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
             return Expr::makeBin(BinOp::Ne, std::move(masked),
                                  Expr::makeImm(0));
         }
+        // dc-sleigh subset extensions: raw IEEE-754 bit-reinterpret
+        // moves (see the POp note in sleigh.hpp). Unary, no width rule —
+        // the operand's own varnode width carries through unchanged.
+        case POp::FmvXW:
+        case POp::FmvWX: {
+            if (!checkArity(cx, st, ex, 1, ex.opName.c_str()))
+                return nullptr;
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            return Expr::makeUn(ex.op == POp::FmvXW ? UnOp::FMvXW
+                                                  : UnOp::FMvWX,
+                                std::move(a));
+        }
         case POp::FloatSqrt:
             return fpUnOp(cx, st, ex, UnOp::FSqrtS, UnOp::FSqrtD,
                           dstSizeBytes);

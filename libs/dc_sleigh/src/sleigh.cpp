@@ -664,6 +664,9 @@ POp pOpFromName(const std::string& name) {
         {"FLOAT_LESS", POp::FloatLess},
         {"FLOAT_LESSEQUAL", POp::FloatLessEqual},
         {"FLOAT_NAN", POp::FloatNan},
+        // dc-sleigh subset extensions (NOT real p-code ops): raw
+        // IEEE-754 bit-reinterpret moves — see the POp note in sleigh.hpp.
+        {"FMV_XW", POp::FmvXW},      {"FMV_WX", POp::FmvWX},
         {"BOOL_AND", POp::BoolAnd},    {"BOOL_OR", POp::BoolOr},
         {"BOOL_XOR", POp::BoolXor},    {"BOOL_NEGATE", POp::BoolNegate},
         {"BRANCH", POp::Branch},       {"CALL", POp::Call},

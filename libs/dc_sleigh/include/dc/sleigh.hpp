@@ -127,6 +127,7 @@
 //   FLOAT_ADD FLOAT_SUB FLOAT_MULT FLOAT_DIV FLOAT_NEG FLOAT_ABS
 //   FLOAT_SQRT FLOAT_EQUAL FLOAT_NOTEQUAL FLOAT_LESS FLOAT_LESSEQUAL
 //   FLOAT_NAN
+//   FMV_XW FMV_WX   (dc-sleigh subset extensions — see POp note)
 //   BOOL_AND BOOL_OR BOOL_XOR BOOL_NEGATE
 //   BRANCH BRANCHIND CBRANCH CALL CALLIND CCALL CCALLIND RETURN
 // Everything else parses into POp::Unknown and fails at lift time with a
@@ -360,6 +361,17 @@
 //       - FLOAT_NAN -> Ne(And(FClass(x), 0x300), 0): the IR FClass
 //         RISC-V-style bitmask sets bits 8/9 for sNaN/qNaN.
 //       - FLOAT_CEIL/FLOOR/ROUND have NO dc IR op and stay Unknown.
+//       - BIT-MODEL FP REGS (v13): SLEIGH varnodes are untyped, so a
+//         spec that keeps IEEE-754 BIT PATTERNS in ordinary registers
+//         (e.g. MIPS32 $f0..$f31) must reinterpret them around every
+//         FLOAT_* op: FLOAT_*(FMV_WX(fa), FMV_WX(fb)) yields a
+//         float-valued result that FMV_XW(...) turns back into bits.
+//         FMV_WX/FMV_XW are dc-sleigh extensions (POp::FmvWX/FmvXW),
+//         NOT real p-code ops. FLOAT_* width is still taken from the
+//         destination varnode (4 for a single-precision f-reg), so the
+//         FMV_WX-wrapped args fall back to dstSizeBytes correctly.
+//         Loads/stores and register<->register moves need NO wrapper:
+//         a 32-bit LOAD/STORE/COPY on raw IEEE bits is already exact.
 //   * INT2FLOAT(d, s): signed int -> float. dst size 4 -> FCvtSW
 //     (int32->f32), 8 -> FCvtDW (int32->f64). The integer side is
 //     assumed 32-bit: a Var operand wider than 4 bytes is a lift
@@ -686,6 +698,16 @@ enum class POp : uint32_t {
     FloatAdd, FloatSub, FloatMult, FloatDiv,
     FloatNeg, FloatAbs, FloatSqrt,
     FloatEqual, FloatNotEqual, FloatLess, FloatLessEqual, FloatNan,
+    // dc-sleigh SUBSET EXTENSIONS (not real p-code ops): raw IEEE-754
+    // bit-reinterpret moves between the integer and floating-point
+    // "views" of a 32/64-bit value. Real SLEIGH expresses these as a
+    // plain COPY between differently-typed varnodes/spaces; this
+    // subset's varnodes carry no type, so specs spell them explicitly:
+    //   FMV_XW(x) -> UnOp::FMvXW  (float bits -> int32/64 bits)
+    //   FMV_WX(x) -> UnOp::FMvWX  (int32/64 bits -> float)
+    // Used to feed bit-pattern FP registers into FLOAT_* ops (whose
+    // operands are float-VALUED) and back. Unary, no width rule.
+    FmvXW, FmvWX,
     BoolAnd, BoolOr, BoolXor, BoolNegate,
     Branch, Call, CallInd, Return,
     UserOp,
