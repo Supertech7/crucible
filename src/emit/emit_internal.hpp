@@ -2138,7 +2138,11 @@ void annotateIndirectCallTargets(Function& fn, const ProgramView& elf,
 // Imm vptr constant or image-read vptr word (read-only bytes = proven,
 // writable bytes = candidate); (b) this-param vptr — `*(*this + off)`
 // where this function is itself a decoded vtable method target, always
-// candidate tier (dynamic type may override the slot). Register
+// candidate tier (dynamic type may override the slot); secondary
+// vptrs at `this + K` match sibling vtables whose offset-to-top equals
+// -K, also candidate; and a proven vptr Store reaching the vptr load
+// upgrades the site to proven (vptr-store promotion). This-adjustment
+// thunk slot targets resolve through to the real method. Register
 // resolution is same-block reaching defs plus certified cross-block
 // single definitions on a clean CFG (PathEmu::certifyReg analogue).
 // Must run after every IR transform, next to

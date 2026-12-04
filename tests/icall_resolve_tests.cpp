@@ -20,6 +20,15 @@
 #include <utility>
 #include <vector>
 
+namespace dc {
+// Defined in src/emit/emit_recover.cpp (emit-internal, not public API).
+// Declared here so the v3 tests can inspect Stmt::vcallTargets directly
+// instead of only the emitted `/* vcall: */` spelling.
+void annotateVtableCalls(Function& fn, const ProgramView& elf,
+                         const std::vector<VtableInfo>& vtables,
+                         const ArchInfo& arch);
+}
+
 namespace {
 
 int failures = 0;
@@ -975,6 +984,564 @@ void testThisParamHoistedVptrConservative() {
     CHECK(out.find("vcall?:") == std::string::npos);
 }
 
+// ---------------------------------------------------------------------------
+// v3 devirtualization: secondary vptrs (this + K), this-adjustment thunk
+// resolution, and vptr-store promotion. The promotion tests call
+// annotateVtableCalls directly so Stmt::vcallTargets' proven flag and
+// resolved target/name are inspectable without emit-pass interference.
+// ---------------------------------------------------------------------------
+
+// The single VcallTarget a Call stmt carries, or nullptr when the count
+// is not exactly one (also fails the test via the caller's CHECK).
+const VcallTarget* onlyVcall(const Function& fn) {
+    const VcallTarget* found = nullptr;
+    size_t n = 0;
+    for (const auto& b : fn.blocks)
+        for (const auto& s : b.stmts)
+            if (s.kind == StmtKind::Call)
+                for (const auto& t : s.vcallTargets) {
+                    found = &t;
+                    ++n;
+                }
+    return n == 1 ? found : nullptr;
+}
+
+void annotate(Function& fn, const ProgramView& view,
+              const std::vector<VtableInfo>& vts) {
+    annotateVtableCalls(fn, view, vts, rv32Arch());
+}
+
+// Same segment layout as makeVcallImage plus a SECONDARY vtable group
+// for class D at 0x8060: offset-to-top -8 @ 0x8058, typeinfo 0x7000 @
+// 0x805C, slot0 -> 0x1050 @ 0x8060 (.text is executable through 0x1100).
+BinaryImage makeSecondaryImage() {
+    BinaryImage img;
+    img.setArch(ArchId::RV32);
+    img.setImageBase(0x1000);
+    img.entryPoints.push_back(0x1000);
+    const auto addSeg = [&](Addr va, Perm perms,
+                            const std::vector<uint8_t>& bytes,
+                            const char* name) {
+        ImageSegment seg;
+        seg.vaddr = va;
+        seg.memsz = bytes.size();
+        seg.filesz = bytes.size();
+        seg.perms = perms;
+        seg.space = AddrSpace::Ram;
+        img.addSegment(seg, std::span<const uint8_t>(bytes.data(),
+                                                   bytes.size()));
+        ImageSection sec;
+        sec.name = name;
+        sec.addr = va;
+        sec.size = bytes.size();
+        sec.perms = perms;
+        sec.fileBacked = true;
+        img.sections.push_back(sec);
+    };
+    std::vector<uint8_t> text(0x100, 0);
+    std::vector<uint8_t> ro(0x100, 0);
+    std::vector<uint8_t> data(0x100, 0);
+    put32(ro, 0x000, 0x8040);              // object @ 0x8000: vptr -> 0x8040
+    put32(ro, 0x040, 0x1030);              // primary slot0 @ 0x8040
+    put32(ro, 0x044, 0x1040);              // primary slot1 @ 0x8044
+    put32(ro, 0x058, 0xFFFFFFF8u);         // secondary ott = -8 @ 0x8058
+    put32(ro, 0x05C, 0x7000);              // secondary typeinfo @ 0x805C
+    put32(ro, 0x060, 0x1050);              // secondary slot0 @ 0x8060
+    put32(data, 0x000, 0x8040);            // .data decoy @ 0x9000
+    addSeg(0x1000, Perm::Read | Perm::Exec, text, ".text");
+    addSeg(0x8000, Perm::Read, ro, ".rodata");
+    addSeg(0x9000, Perm::Read | Perm::Write, data, ".data");
+    return img;
+}
+
+// Class D's vtable group: primary at 0x8040 (methods -> 0x1030/0x1040)
+// and secondary at 0x8060 (slot0 -> 0x1050), both naming typeinfo 0x7000.
+std::vector<VtableInfo> makeDGroupVtables() {
+    VtableInfo p;
+    p.addressPoint = 0x8040;
+    p.typeInfoAddr = 0x7000;
+    p.className = "D";
+    VtableInfo::Method m0;
+    m0.slotAddr = 0x8040;
+    m0.slot = 0;
+    m0.target = 0x1030;
+    m0.heuristic = true;
+    VtableInfo::Method m1;
+    m1.slotAddr = 0x8044;
+    m1.slot = 1;
+    m1.target = 0x1040;
+    m1.heuristic = true;
+    p.methods = {m0, m1};
+    VtableInfo s;
+    s.addressPoint = 0x8060;
+    s.typeInfoAddr = 0x7000;
+    s.className = "D";
+    VtableInfo::Method s0;
+    s0.slotAddr = 0x8060;
+    s0.slot = 0;
+    s0.target = 0x1050;
+    s0.heuristic = true;
+    s.methods = {s0};
+    return {p, s};
+}
+
+// `t0 = *(this + vptrOff); t1 = *(t0); call t1` — slot-0 dispatch through
+// a secondary (or primary, when vptrOff == 0) vptr. fn.address is a
+// primary-vtable method target so `this` is class-attributed.
+Function secondaryVcallFunction(int64_t vptrOff) {
+    Function fn;
+    fn.name = "secvcall";
+    fn.address = 0x1030;  // primary slot0 target -> fnVts = {primary}
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {loadTo(rv::T0,
+               Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A0),
+                             Expr::makeImm(vptrOff))),
+         loadTo(rv::T1, Expr::makeReg(rv::T0)),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    return fn;
+}
+
+void testSecondaryVptrThisParamCandidate() {
+    BinaryImage img = makeSecondaryImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeDGroupVtables();
+
+    // vptr at this+8: the secondary vtable's offset-to-top (-8) proves
+    // the subobject layout; slot 0 of the secondary group is D's method
+    // at 0x1050. Candidate tier — a subclass may override.
+    Function fn = secondaryVcallFunction(8);
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == false);
+        CHECK(t->target == 0x1050);
+        CHECK(t->name == "D::vfunc0");
+    }
+    // End-to-end spelling check as well.
+    Function fn2 = secondaryVcallFunction(8);
+    const std::string out = emitWithVtables(fn2, view, vts);
+    CHECK(out.find("vcall?:") != std::string::npos);
+    CHECK(out.find("D__vfunc0?") != std::string::npos);
+    if (out.find("vcall?:") == std::string::npos) {
+        std::fprintf(stderr, "--- emitted ---\n%s\n--------------\n",
+                     out.c_str());
+    }
+}
+
+void testSecondaryVptrOffsetMismatchUnproven() {
+    BinaryImage img = makeSecondaryImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeDGroupVtables();
+
+    // this+4 does not match the secondary group's offset-to-top (-8):
+    // no sibling vtable proves the layout, so nothing may annotate.
+    Function fn = secondaryVcallFunction(4);
+    annotate(fn, view, vts);
+    CHECK(onlyVcall(fn) == nullptr);
+    Function fn2 = secondaryVcallFunction(4);
+    const std::string out = emitWithVtables(fn2, view, vts);
+    CHECK(out.find("vcall:") == std::string::npos);
+    CHECK(out.find("vcall?:") == std::string::npos);
+}
+
+void testSecondaryVptrForeignGroupUnproven() {
+    BinaryImage img = makeSecondaryImage();
+    ImageProgramView view(img);
+    std::vector<VtableInfo> vts = makeDGroupVtables();
+    // Break the group link: different typeinfo AND different class.
+    vts[1].typeInfoAddr = 0x9999;
+    vts[1].className = "E";
+
+    Function fn = secondaryVcallFunction(8);
+    annotate(fn, view, vts);
+    CHECK(onlyVcall(fn) == nullptr);
+}
+
+// RV32 thunk machine code. thunkA @0x1050: `addi a0,a0,-8` then
+// `jal x0 -> 0x1100`; wrapA @0x1060: `addi a1,a1,4` then
+// `jal x0 -> 0x1100`; the real method @0x1100 is `_ZN1A3fooEv`.
+//   addi a0,a0,-8 = 0xFF850513        jal @0x1054 -> 0x1100 = 0x0AC0006F
+//   addi a1,a1,4  = 0x00458593        jal @0x1064 -> 0x1100 = 0x09C0006F
+BinaryImage makeThunkImage() {
+    BinaryImage img;
+    img.setArch(ArchId::RV32);
+    img.setImageBase(0x1000);
+    img.entryPoints.push_back(0x1000);
+    const auto addSeg = [&](Addr va, Perm perms,
+                            const std::vector<uint8_t>& bytes,
+                            const char* name) {
+        ImageSegment seg;
+        seg.vaddr = va;
+        seg.memsz = bytes.size();
+        seg.filesz = bytes.size();
+        seg.perms = perms;
+        seg.space = AddrSpace::Ram;
+        img.addSegment(seg, std::span<const uint8_t>(bytes.data(),
+                                                   bytes.size()));
+        ImageSection sec;
+        sec.name = name;
+        sec.addr = va;
+        sec.size = bytes.size();
+        sec.perms = perms;
+        sec.fileBacked = true;
+        img.sections.push_back(sec);
+    };
+    std::vector<uint8_t> text(0x200, 0);
+    put32(text, 0x050, 0xFF850513u);   // 0x1050 thunkA: addi a0,a0,-8
+    put32(text, 0x054, 0x0AC0006Fu);   // 0x1054: jal x0 -> 0x1100
+    put32(text, 0x060, 0x00458593u);   // 0x1060 wrapA: addi a1,a1,4
+    put32(text, 0x064, 0x09C0006Fu);   // 0x1064: jal x0 -> 0x1100
+    put32(text, 0x100, 0x00000073u);   // 0x1100: ecall (never decoded)
+    std::vector<uint8_t> ro(0x100, 0);
+    std::vector<uint8_t> data(0x100, 0);
+    put32(ro, 0x000, 0x8040);          // object @ 0x8000: vptr -> 0x8040
+    put32(ro, 0x040, 0x1050);          // vtable slot0 bytes (unused)
+    put32(data, 0x000, 0x8040);
+    addSeg(0x1000, Perm::Read | Perm::Exec, text, ".text");
+    addSeg(0x8000, Perm::Read, ro, ".rodata");
+    addSeg(0x9000, Perm::Read | Perm::Write, data, ".data");
+    const auto fnSym = [](const char* n, Addr v, Addr sz) {
+        ImageSymbol s;
+        s.kind = SymbolKind::Function;
+        s.name = n;
+        s.value = v;
+        s.size = sz;
+        return s;
+    };
+    img.symbols.push_back(fnSym("thunkA", 0x1050, 8));
+    img.symbols.push_back(fnSym("wrapA", 0x1060, 8));
+    img.symbols.push_back(fnSym("_ZN1A3fooEv", 0x1100, 4));
+    return img;
+}
+
+// Vtable whose slot0 target is `slotTarget` (a thunk or plain function).
+std::vector<VtableInfo> makeThunkVtables(Addr slotTarget) {
+    VtableInfo vt;
+    vt.addressPoint = 0x8040;
+    vt.className = "A";
+    VtableInfo::Method m0;
+    m0.slotAddr = 0x8040;
+    m0.slot = 0;
+    m0.target = slotTarget;
+    m0.heuristic = true;  // no symbol name on the slot record itself
+    vt.methods = {m0};
+    return {vt};
+}
+
+// `t0 = *(0x8000); t1 = *(t0); call t1` — read-only object, slot 0.
+Function thunkVcallFunction() {
+    Function fn;
+    fn.name = "thunkvcall";
+    fn.address = 0x1000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {loadTo(rv::T0, Expr::makeImm(0x8000)),
+         loadTo(rv::T1, Expr::makeReg(rv::T0)),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    return fn;
+}
+
+void testThisAdjustmentThunkResolves() {
+    BinaryImage img = makeThunkImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeThunkVtables(0x1050);
+
+    // Slot target 0x1050 is `addi a0,a0,-8; jal 0x1100` — a this-
+    // adjustment thunk. The annotation must name/target the REAL method
+    // `_ZN1A3fooEv` @ 0x1100 ("A::foo"), not the positional vfunc0.
+    Function fn = thunkVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1100);
+        CHECK(t->name == "A::foo");
+    }
+    Function fn2 = thunkVcallFunction();
+    const std::string out = emitWithVtables(fn2, view, vts);
+    CHECK(out.find("vcall:") != std::string::npos);
+    CHECK(out.find("A__foo") != std::string::npos);
+    CHECK(out.find("vfunc0") == std::string::npos);
+    if (out.find("A__foo") == std::string::npos) {
+        std::fprintf(stderr, "--- emitted ---\n%s\n--------------\n",
+                     out.c_str());
+    }
+}
+
+void testNonThisThunkWriteRejected() {
+    BinaryImage img = makeThunkImage();
+    ImageProgramView view(img);
+    // wrapA @0x1060 writes a1 (an argument register other than this)
+    // before tail-jumping — NOT a this-adjustment thunk, so the slot
+    // spelling must remain the positional fallback and the target must
+    // stay the slot's own address.
+    const std::vector<VtableInfo> vts = makeThunkVtables(0x1060);
+    Function fn = thunkVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1060);
+        CHECK(t->name == "A::vfunc0");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vptr-store promotion: `*(this) = &vtable` (or `*(obj) = &vtable`)
+// proven to execute before the vptr LOAD upgrades the site to proven.
+// ---------------------------------------------------------------------------
+
+// `*(a0) = 0x8040; t0 = *(a0); t1 = *(t0 + 4); call t1` — constructor-
+// style vptr store then dispatch, all in one block.
+Function thisStoreVcallFunction() {
+    Function fn;
+    fn.name = "ctorvcall";
+    fn.address = 0x2000;  // not a vtable method: no this-param proof
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(0x8040), 4),
+         loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    return fn;
+}
+
+void testVptrStorePromotionThisProven() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    Function fn = thisStoreVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1040);
+        CHECK(t->name == "A::vfunc1");
+    }
+}
+
+// `*(0x9000) = 0x8040; t0 = *(0x9000); t1 = *(t0 + 4); call t1` — the
+// object lives in writable .data, so the static image-byte proof is
+// only a candidate; the dominating store upgrades it to proven.
+Function immStoreVcallFunction() {
+    Function fn;
+    fn.name = "ctorvcallabs";
+    fn.address = 0x2000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeStore(Expr::makeImm(0x9000), Expr::makeImm(0x8040), 4),
+         loadTo(rv::T0, Expr::makeImm(0x9000)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    return fn;
+}
+
+void testVptrStorePromotionImmObjUpgrades() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    Function fn = immStoreVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        // Exactly one hit and it is PROVEN — the candidate from the
+        // writable-object image-byte proof must be superseded.
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1040);
+        CHECK(t->name == "A::vfunc1");
+    }
+}
+
+void testVptrStorePromotionClobberBetween() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // A call between the vptr store and the vptr load could write
+    // through an escaped pointer — the window is not clean.
+    Function fn;
+    fn.name = "ctorvcallclob";
+    fn.address = 0x2000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(0x8040), 4),
+         Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A1)}),
+         loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    annotate(fn, view, vts);
+    CHECK(onlyVcall(fn) == nullptr);
+}
+
+void testVptrStorePromotionStoreAfterLoad() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // The store executes AFTER the vptr word is read — it cannot be
+    // the value the load observed.
+    Function fn;
+    fn.name = "ctorvcalllate";
+    fn.address = 0x2000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(0x8040), 4),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    annotate(fn, view, vts);
+    CHECK(onlyVcall(fn) == nullptr);
+}
+
+void testVptrStorePromotionAmbiguousStores() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // Two stores to the same vptr word: the reaching value is
+    // ambiguous, so no promotion.
+    Function fn;
+    fn.name = "ctorvcallamb";
+    fn.address = 0x2000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(0x8040), 4),
+         Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(0x8040), 4),
+         loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    annotate(fn, view, vts);
+    CHECK(onlyVcall(fn) == nullptr);
+}
+
+void testVptrStorePromotionNonVtableValue() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // The stored word is not a discovered vtable address point.
+    Function fn;
+    fn.name = "ctorvcallbad";
+    fn.address = 0x2000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(0x9999), 4),
+         loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    annotate(fn, view, vts);
+    CHECK(onlyVcall(fn) == nullptr);
+}
+
+void testVptrStorePromotionCrossBlock() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // Store in dominating block0; vptr load + dispatch in block1.
+    Function fn;
+    fn.name = "ctorvcallxb";
+    fn.address = 0x2000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(0x8040), 4)},
+        jumpTerm(0x1010), {1}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1040);
+        CHECK(t->name == "A::vfunc1");
+    }
+}
+
+void testVptrStorePromotionCrossBlockClobber() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // block0 stores, block1 makes a call (may write through an escaped
+    // pointer), block2 loads + dispatches — window not clean.
+    Function fn;
+    fn.name = "ctorvcallxbclob";
+    fn.address = 0x2000;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(0x8040), 4)},
+        jumpTerm(0x1010), {1}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A1)})},
+        jumpTerm(0x1020), {2}));
+    fn.blocks.push_back(mkBlock(
+        2, 0x1020,
+        {loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    annotate(fn, view, vts);
+    CHECK(onlyVcall(fn) == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -1000,6 +1567,19 @@ int main() {
     testCrossBlockClobberedDefUnproven();
     testCrossBlockAmbiguousDefUnproven();
     testThisParamHoistedVptrConservative();
+    testSecondaryVptrThisParamCandidate();
+    testSecondaryVptrOffsetMismatchUnproven();
+    testSecondaryVptrForeignGroupUnproven();
+    testThisAdjustmentThunkResolves();
+    testNonThisThunkWriteRejected();
+    testVptrStorePromotionThisProven();
+    testVptrStorePromotionImmObjUpgrades();
+    testVptrStorePromotionClobberBetween();
+    testVptrStorePromotionStoreAfterLoad();
+    testVptrStorePromotionAmbiguousStores();
+    testVptrStorePromotionNonVtableValue();
+    testVptrStorePromotionCrossBlock();
+    testVptrStorePromotionCrossBlockClobber();
     if (failures == 0) {
         std::printf("icall_resolve_tests: all checks passed\n");
         return 0;

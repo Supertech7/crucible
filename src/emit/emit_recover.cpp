@@ -1,5 +1,6 @@
 #include "emit_internal.hpp"
 
+#include "dc/demangle.hpp"
 #include "dc/ir_path_emu.hpp"
 #include "dc/vtable.hpp"
 
@@ -119,8 +120,9 @@ const CalleeTypes::Info* CalleeTypes::info(const ProgramView& elf, Addr addr) {
         }
     }
     if (overrides) {
-        if (const auto it = overrides->find(addr); it != overrides->end()) {
-            const SigOverride& o = it->second;
+        if (const auto oit = overrides->find(addr);
+            oit != overrides->end()) {
+            const SigOverride& o = oit->second;
             result.ok = true;
             result.returnsValue = o.returnsValue;
             if (o.hasRetType) result.retType = scalarType(o.retType);
@@ -129,7 +131,8 @@ const CalleeTypes::Info* CalleeTypes::info(const ProgramView& elf, Addr addr) {
                 result.regTypes.clear();
                 for (size_t i = 0; i < o.params.size() && i < 8; ++i) {
                     result.params.push_back(o.params[i]);
-                    result.regTypes[ai.conv.intArgRegAt(i)] = o.params[i];
+                    result.regTypes[ai.conv.intArgRegAt(static_cast<int>(i))] =
+                        o.params[i];
                 }
                 // An authoritative parameter list replaces inference —
                 // including the variadic marker.
@@ -284,12 +287,16 @@ namespace {
 // Splits a slot-load address into its vptr expression and constant byte
 // offset. Exactly one Imm operand is required — a both-Imm Add is left
 // for constant folding and rejected here rather than mis-split. A bare
-// Reg or Imm address is its own base at offset 0 (Reg support is what
-// lets the this-param proof see `lw vptr, 0(this)`).
+// Reg, Imm, or Load address is its own base at offset 0 (Reg support is
+// what lets the this-param proof see `lw vptr, 0(this)`; Load support
+// lets slot-0 calls `call *(vptr)` — vptr + 0 folds to the bare vptr
+// load — reach the proofs instead of being rejected for lacking an
+// Add).
 bool splitBaseOffset(const ExprPtr& addr, ExprPtr& base, int64_t& off) {
     off = 0;
     if (!addr) return false;
-    if (addr->kind == Expr::Kind::Imm || addr->kind == Expr::Kind::Reg) {
+    if (addr->kind == Expr::Kind::Imm || addr->kind == Expr::Kind::Reg ||
+        addr->kind == Expr::Kind::Load) {
         base = addr;
         return true;
     }
@@ -368,6 +375,11 @@ Addr proveVtablePtr(const ExprPtr& e, const ProgramView& elf,
     return it != apToVt.end() ? v : 0;
 }
 
+struct ThunkResolver;
+void vcallMethodHit(const VtableInfo& vt, const VtableInfo::Method& m,
+                    const ProgramView& elf, ThunkResolver& thunks,
+                    bool proven, VcallTarget& out);
+
 // Attempts the constant-object vtable-slot proof for one Call under the
 // register-resolved callee expression `resolved` (same-block reaching
 // defs and certified cross-block defs already substituted by the
@@ -376,7 +388,8 @@ bool tryVcallProof(const ExprPtr& resolved,
                    const ProgramView& elf,
                    const std::unordered_map<Addr, size_t>& apToVt,
                    const std::vector<VtableInfo>& vtables,
-                   const ArchInfo& arch, VcallTarget& out) {
+                   const ArchInfo& arch, ThunkResolver& thunks,
+                   VcallTarget& out) {
     const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
     if (!resolved || resolved->kind != Expr::Kind::Load ||
         resolved->width != wb || resolved->fpSize != 0)
@@ -400,9 +413,7 @@ bool tryVcallProof(const ExprPtr& resolved,
         // inventory read the same image bytes).
         if (m.slotAddr == slotAddr && m.target != 0 &&
             elf.isExecutableAddress(m.target)) {
-            out.target = m.target;
-            out.name = vtableSlotDisplayName(vt, m);
-            out.proven = proven;
+            vcallMethodHit(vt, m, elf, thunks, proven, out);
             return true;
         }
     }
@@ -562,10 +573,22 @@ struct VcallFlow {
         return false;
     }
 
+    // A certified definition plus WHERE it sits, for callers that need
+    // the def's program point (vptr-store promotion orders the vptr
+    // load against the store, not just the call).
+    struct CertDef {
+        ExprPtr expr;
+        int block = -1;
+        int stmt = -1;
+    };
+
     // Certifies that reg r has a single reaching definition dominating
-    // the use point — PathEmu::certifyReg verbatim semantics.
+    // the use point — PathEmu::certifyReg verbatim semantics. When
+    // defBlockOut/defIdxOut are non-null they receive the definition's
+    // position (block index, statement index).
     bool certifyReg(uint32_t r, int useBlock, int prefixEnd,
-                    ExprPtr& defOut) {
+                    ExprPtr& defOut, int* defBlockOut = nullptr,
+                    size_t* defIdxOut = nullptr) {
         if (!usable || r == arch.conv.zeroReg || useBlock < 0 ||
             useBlock >= n)
             return false;
@@ -634,6 +657,22 @@ struct VcallFlow {
                 if (stmtKillsReg(s, r)) return false;
         }
         defOut = defVal;
+        if (defBlockOut) *defBlockOut = defBlock;
+        if (defIdxOut) *defIdxOut = defIdx;
+        return true;
+    }
+
+    // certifyReg plus the definition's position, for vptr-store
+    // promotion's load-position proof.
+    bool certifyRegPos(uint32_t r, int useBlock, int prefixEnd,
+                       CertDef& out) {
+        ExprPtr e;
+        int b = -1;
+        size_t i = 0;
+        if (!certifyReg(r, useBlock, prefixEnd, e, &b, &i)) return false;
+        out.expr = std::move(e);
+        out.block = b;
+        out.stmt = static_cast<int>(i);
         return true;
     }
 
@@ -682,41 +721,623 @@ struct VcallFlow {
     }
 };
 
-// True when `e` is exactly `thisReg` or `thisReg + 0` (either operand
-// order) — the address of the vptr slot for an Itanium-style `this`.
-// Mirrors attributeThisType's isThisVptrAddr (src/rtti.cpp).
-bool isThisVptrAddr(const ExprPtr& e, uint32_t thisReg) {
-    if (!e) return false;
-    if (e->kind == Expr::Kind::Reg) return e->reg == thisReg;
-    if (e->kind != Expr::Kind::Bin || e->binOp != BinOp::Add) return false;
-    const auto isReg = [&](const ExprPtr& x) {
-        return x && x->kind == Expr::Kind::Reg && x->reg == thisReg;
+// `e` is a compile-time integer constant (Imm, or Add/Sub of
+// constants) -> its value, else false. Used for this-adjustment deltas.
+bool immConst(const ExprPtr& e, int64_t& v, int depth = 0) {
+    if (!e || depth > 8) return false;
+    if (e->kind == Expr::Kind::Imm) {
+        v = e->imm;
+        return true;
+    }
+    if (e->kind == Expr::Kind::Bin &&
+        (e->binOp == BinOp::Add || e->binOp == BinOp::Sub)) {
+        int64_t a = 0, b = 0;
+        if (!immConst(e->lhs, a, depth + 1) ||
+            !immConst(e->rhs, b, depth + 1))
+            return false;
+        v = e->binOp == BinOp::Add ? a + b : a - b;
+        return true;
+    }
+    return false;
+}
+
+// `e` denotes `thisReg + K` for a compile-time constant K (K may be
+// negative; nested Add/Sub of constants folds). Bare `thisReg` gives
+// K == 0. Anything else — a different base, a non-constant offset, a
+// non-this register — returns false. The caller guarantees thisReg is
+// the unredefined entry this-pointer.
+bool thisVptrOffset(const ExprPtr& e, uint32_t thisReg, int64_t& k,
+                    int depth = 0) {
+    if (!e || depth > 8) return false;
+    if (e->kind == Expr::Kind::Reg) {
+        if (e->reg != thisReg) return false;
+        k = 0;
+        return true;
+    }
+    if (e->kind != Expr::Kind::Bin) return false;
+    int64_t a = 0, b = 0;
+    if (e->binOp == BinOp::Add) {
+        if (thisVptrOffset(e->lhs, thisReg, a, depth + 1) &&
+            immConst(e->rhs, b)) {
+            k = a + b;
+            return true;
+        }
+        if (thisVptrOffset(e->rhs, thisReg, b, depth + 1) &&
+            immConst(e->lhs, a)) {
+            k = a + b;
+            return true;
+        }
+        return false;
+    }
+    if (e->binOp == BinOp::Sub &&
+        thisVptrOffset(e->lhs, thisReg, a, depth + 1) &&
+        immConst(e->rhs, b)) {
+        k = a - b;
+        return true;
+    }
+    return false;
+}
+
+// Compile-time constant address evaluation (Imm plus Add/Sub of
+// constants), masked to the address width. Used to key absolute-object
+// vptr stores and loads.
+bool constAddrEval(const ExprPtr& e, const ArchInfo& arch, uint64_t& out,
+                   int depth = 0) {
+    if (!e || depth > 8) return false;
+    if (e->kind == Expr::Kind::Imm) {
+        out = maskAddr(static_cast<Addr>(e->imm), arch);
+        return true;
+    }
+    if (e->kind == Expr::Kind::Bin &&
+        (e->binOp == BinOp::Add || e->binOp == BinOp::Sub)) {
+        uint64_t a = 0, b = 0;
+        if (!constAddrEval(e->lhs, arch, a, depth + 1) ||
+            !constAddrEval(e->rhs, arch, b, depth + 1))
+            return false;
+        out = maskAddr(static_cast<Addr>(e->binOp == BinOp::Add ? a + b
+                                                                 : a - b),
+                       arch);
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// v3: secondary vptrs, this-adjustment thunks, vptr-store promotion.
+// ---------------------------------------------------------------------------
+
+// Signed offset-to-top word of an Itanium-layout vtable: the
+// pointer-sized value at addressPoint - 2*ptrBytes (primary vtables
+// carry 0; secondary-vtable groups carry the negated subobject offset).
+// nullopt when the word is unreadable or the layout does not fit.
+std::optional<int64_t> vtableOffsetToTop(const ProgramView& elf,
+                                         const VtableInfo& vt,
+                                         const ArchInfo& arch) {
+    const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
+    if (vt.addressPoint < 2 * static_cast<Addr>(wb)) return std::nullopt;
+    uint64_t raw = 0;
+    if (!readAddrWord(elf, vt.addressPoint - 2 * static_cast<Addr>(wb),
+                      wb, raw))
+        return std::nullopt;
+    if (wb == 4) return static_cast<int64_t>(static_cast<int32_t>(raw));
+    return static_cast<int64_t>(raw);
+}
+
+// True when two located vtables plausibly belong to the same class's
+// vtable group (Itanium emits one group per base subobject; every group
+// of a class shares its typeinfo object — and thus typeInfoAddr — and
+// class spelling). Used to find a class's SECONDARY vtables from a
+// primary-vtable attribution.
+bool sameVtableGroup(const VtableInfo& a, const VtableInfo& b) {
+    if (a.typeInfoAddr != 0 && a.typeInfoAddr == b.typeInfoAddr)
+        return true;
+    return !a.className.empty() && a.className == b.className;
+}
+
+// This-adjustment thunk resolution. Secondary-vtable slots (and some
+// primary ones) point at tiny trampolines that adjust the this-pointer
+// by a constant and tail-jump to the real method. Decoding the slot
+// target and recognizing that shape lets the annotation name the REAL
+// method instead of the positional slot spelling. Per-call cache: a
+// thunk is decoded once per annotateVtableCalls run.
+struct ThunkResolver {
+    const ProgramView& elf;
+    const ArchInfo& arch;
+    std::unordered_map<Addr, Addr> cache;  // slot target -> real target
+                                           // (0 = not a thunk)
+
+    // Returns the real method address `a` tail-jumps to through any
+    // chain of thunks, or 0 when `a` is not a recognized thunk.
+    Addr resolve(Addr a) {
+        const auto it = cache.find(a);
+        if (it != cache.end()) return it->second;
+        Addr r = decodeChain(a);
+        cache.emplace(a, r);
+        return r;
+    }
+
+private:
+    // One thunk step: returns the TailCall target when `a` decodes to
+    // "optional this-adjust assigns; unconditional tail jump", else 0.
+    // Kept deliberately strict so ordinary functions never qualify:
+    // every statement must be an Assign, no argument register other
+    // than the this-register may be written (the tail call forwards
+    // the argument registers unchanged), and a this-register write must
+    // be `this +/- const`.
+    Addr thunkStep(Addr a) {
+        if (a == 0) return 0;
+        const ElfSymbol* sym = elf.functionAt(a);
+        if (!sym || sym->value != a) return 0;
+        // Thunks are a handful of instructions; a large extent means a
+        // real function body — skip the decode entirely.
+        if (functionEnd(elf, *sym) - a > 2048) return 0;
+        auto fn = buildFunction(elf, *sym);
+        if (!fn || fn->blocks.size() != 1) return 0;
+        const BasicBlock& blk = fn->blocks[0];
+        if (blk.term.kind != TermKind::TailCall || blk.term.target == 0 ||
+            !elf.isExecutableAddress(blk.term.target))
+            return 0;
+        const uint32_t thisReg = arch.conv.intArgRegAt(0);
+        if (thisReg == 0 || thisReg == arch.conv.zeroReg) return 0;
+        for (const Stmt& s : blk.stmts) {
+            if (s.kind != StmtKind::Assign) return 0;
+            if (s.dst == thisReg) {
+                int64_t d = 0;
+                if (!thisAdjustDelta(s.value, thisReg, d)) return 0;
+            } else if (arch.conv.isArgReg(s.dst)) {
+                return 0;
+            }
+        }
+        return blk.term.target;
+    }
+
+    // `thisReg +/- const` as a Bin(Add|Sub) — validates (but does not
+    // use) the adjustment amount.
+    static bool thisAdjustDelta(const ExprPtr& e, uint32_t thisReg,
+                                int64_t& delta) {
+        if (!e || e->kind != Expr::Kind::Bin) return false;
+        int64_t k = 0;
+        if (!thisVptrOffset(e, thisReg, k)) return false;
+        delta = k;
+        return true;
+    }
+
+    Addr decodeChain(Addr a) {
+        Addr cur = a;
+        bool any = false;
+        for (int depth = 0; depth < 8; ++depth) {
+            const Addr next = thunkStep(cur);
+            if (next == 0) break;
+            if (next == cur) return 0;  // self-loop: not a thunk
+            any = true;
+            cur = next;
+        }
+        return any ? cur : 0;
+    }
+};
+
+// Display name for a thunk-resolved real target: a cleanly demangling
+// Itanium _Z method symbol wins ("A::foo"), mirroring
+// vtable.cpp::symbolMethodName. Anything else yields "" so the caller
+// falls back to the slot's own display spelling.
+std::string thunkMethodName(const ProgramView& elf, Addr real) {
+    const ElfSymbol* sym = elf.functionAt(real);
+    if (!sym) return {};
+    const std::string& s = sym->name;
+    if (s.size() < 3 || s.rfind("_Z", 0) != 0) return {};
+    std::string d = demangle(s);
+    if (d == s || d.empty()) return {};
+    const size_t paren = d.find('(');
+    if (paren != std::string::npos) d.resize(paren);
+    return d;
+}
+
+// Fills a VcallTarget for one decoded vtable method slot, resolving
+// this-adjustment thunks through to the real method: `target` becomes
+// the through-thunk address (what the slot semantically dispatches
+// to) and `name` prefers the real method's demangled symbol over the
+// slot's positional spelling.
+void vcallMethodHit(const VtableInfo& vt, const VtableInfo::Method& m,
+                    const ProgramView& elf, ThunkResolver& thunks,
+                    bool proven, VcallTarget& out) {
+    const Addr real = thunks.resolve(m.target);
+    out.target = real != 0 ? real : m.target;
+    out.proven = proven;
+    std::string name;
+    if (real != 0) name = thunkMethodName(elf, real);
+    if (name.empty()) name = vtableSlotDisplayName(vt, m);
+    out.name = std::move(name);
+}
+
+// The vptr slot a vcall loads through, in the two shapes the proofs
+// recognize: `*(this + thisOff)` (dynamic this-pointer; requires the
+// entry this-register to be stable) or `*(immObj)` (absolute object
+// address).
+struct VptrVa {
+    bool isThis = false;
+    int64_t thisOff = 0;    // byte offset of the vptr word from `this`
+    uint64_t immObj = 0;    // absolute address of the vptr word
+    int64_t slotOff = 0;    // byte offset of the method slot from the vptr
+};
+
+// Parses `resolved` (a register-resolved Call callee) as
+// `Load( Load(vptrAddr) + slotOff )` where vptrAddr is `this + K`
+// (thisStable required) or a constant object address. Returns nullopt
+// for every other shape.
+std::optional<VptrVa> parseVcallShape(const ExprPtr& resolved,
+                                      bool thisStable, uint32_t thisReg,
+                                      const ArchInfo& arch) {
+    const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
+    if (!resolved || resolved->kind != Expr::Kind::Load ||
+        resolved->width != wb || resolved->fpSize != 0)
+        return std::nullopt;
+    ExprPtr slotBase;
+    int64_t slotOff = 0;
+    if (!splitBaseOffset(resolved->lhs, slotBase, slotOff) || slotOff < 0 ||
+        !slotBase)
+        return std::nullopt;
+    if (slotBase->kind != Expr::Kind::Load || slotBase->width != wb ||
+        slotBase->fpSize != 0)
+        return std::nullopt;
+    VptrVa va;
+    va.slotOff = slotOff;
+    int64_t k = 0;
+    if (thisStable &&
+        thisVptrOffset(slotBase->lhs, thisReg, k)) {
+        va.isThis = true;
+        va.thisOff = k;
+        return va;
+    }
+    uint64_t obj = 0;
+    if (constAddrEval(slotBase->lhs, arch, obj)) {
+        va.isThis = false;
+        va.immObj = obj;
+        return va;
+    }
+    return std::nullopt;
+}
+
+// One Store statement classified by a provable vptr-slot address:
+// `this + K` (thisStores) or an absolute constant address (immStores).
+struct VptrStoreEnt {
+    int block = -1;
+    int stmt = -1;
+    uint32_t width = 0;   // bytes
+    ExprPtr value;
+};
+
+struct VptrStoreIdx {
+    bool built = false;
+    std::unordered_map<int64_t, std::vector<VptrStoreEnt>> thisStores;
+    std::unordered_map<uint64_t, std::vector<VptrStoreEnt>> immStores;
+};
+
+// Indexes every Store in `fn` by provable vptr-slot address. Stores
+// whose address is neither `this + const` nor a constant are not
+// indexed — they can still veto a promotion through the window scan.
+void buildVptrStoreIdx(const Function& fn, const ArchInfo& arch,
+                       bool thisStable, uint32_t thisReg,
+                       VptrStoreIdx& idx) {
+    idx.built = true;
+    for (int b = 0; b < static_cast<int>(fn.blocks.size()); ++b) {
+        const auto& stmts = fn.blocks[b].stmts;
+        for (int i = 0; i < static_cast<int>(stmts.size()); ++i) {
+            const Stmt& s = stmts[i];
+            if (s.kind != StmtKind::Store || !s.addr) continue;
+            VptrStoreEnt ent;
+            ent.block = b;
+            ent.stmt = i;
+            ent.width = s.width;
+            ent.value = s.value;
+            int64_t k = 0;
+            if (thisStable && thisVptrOffset(s.addr, thisReg, k)) {
+                idx.thisStores[k].push_back(ent);
+                continue;
+            }
+            uint64_t obj = 0;
+            if (constAddrEval(s.addr, arch, obj))
+                idx.immStores[obj].push_back(ent);
+        }
+    }
+}
+
+// True when store `s` (width `sw` bytes at address `addr` described by
+// `va`) can write the vptr slot [va, va+wb). Anything not provably
+// disjoint counts as overlapping — the conservative direction.
+bool storeOverlapsVa(const Stmt& s, const VptrVa& va, unsigned wb,
+                     uint32_t thisReg, const ArchInfo& arch) {
+    if (s.width == 0) return true;
+    const uint64_t sw = s.width;
+    if (va.isThis) {
+        int64_t c = 0;
+        if (!thisVptrOffset(s.addr, thisReg, c)) return true;
+        // [c, c+sw) vs [thisOff, thisOff+wb), all int64 — no overflow.
+        return c < va.thisOff + static_cast<int64_t>(wb) &&
+               va.thisOff < c + static_cast<int64_t>(sw);
+    }
+    uint64_t v = 0;
+    if (!constAddrEval(s.addr, arch, v)) return true;
+    // [v, v+sw) vs [immObj, immObj+wb) as unsigned distances (no wrap).
+    if (sw >= (uint64_t{1} << 40) || wb >= (uint64_t{1} << 40)) return true;
+    if (v <= va.immObj)
+        return va.immObj - v < wb;
+    return v - va.immObj < sw;
+}
+
+// Memory-clobber window check for vptr-store promotion: between the
+// fact store at (fromB, fromI) and the vptr load at (toB, toI) no Call
+// or Syscall may execute (a callee could write through an escaped
+// pointer) and no Store may touch the vptr slot. Mirrors
+// VcallFlow::certifyReg's between-region construction.
+bool vptrWindowClean(const Function& fn, VcallFlow& flow, int fromB,
+                     int fromI, int toB, int toI, const VptrVa& va,
+                     unsigned wb, uint32_t thisReg, const ArchInfo& arch) {
+    const auto badStmt = [&](const Stmt& s) -> bool {
+        if (s.kind == StmtKind::Call || s.kind == StmtKind::Syscall)
+            return true;
+        if (s.kind != StmtKind::Store) return false;
+        return storeOverlapsVa(s, va, wb, thisReg, arch);
     };
-    const auto isZero = [&](const ExprPtr& x) {
-        return x && x->kind == Expr::Kind::Imm && x->imm == 0;
-    };
-    return (isReg(e->lhs) && isZero(e->rhs)) ||
-           (isReg(e->rhs) && isZero(e->lhs));
+    if (fromB == toB) {
+        if (fromI < 0 || toI < 0 || fromI >= toI) return false;
+        const auto& stmts = fn.blocks[fromB].stmts;
+        const int pe = std::min<int>(toI,
+                                     static_cast<int>(stmts.size()));
+        for (int i = fromI + 1; i < pe; ++i)
+            if (badStmt(stmts[i])) return false;
+        return true;
+    }
+    // Suffix of the store's own block after the store.
+    {
+        const auto& stmts = fn.blocks[fromB].stmts;
+        for (size_t i = static_cast<size_t>(fromI) + 1; i < stmts.size();
+             ++i)
+            if (badStmt(stmts[i])) return false;
+    }
+    // Blocks strictly between store and load (reachable from the store,
+    // able to reach the load block). Re-entering fromB re-executes the
+    // store, and toB's prefix is checked separately — both excluded.
+    const std::vector<char>& reach = flow.reachTo(toB);
+    std::unordered_set<int> between;
+    std::vector<int> wl;
+    for (int s : flow.succs[fromB]) {
+        if (s == fromB || s == toB || !reach[s]) continue;
+        if (between.insert(s).second) wl.push_back(s);
+    }
+    for (size_t h = 0; h < wl.size() &&
+                     between.size() <= VcallFlow::kMaxRegion;
+         ++h) {
+        for (int s : flow.succs[wl[h]]) {
+            if (s == fromB || s == toB || between.count(s) || !reach[s])
+                continue;
+            between.insert(s);
+            wl.push_back(s);
+        }
+    }
+    if (between.size() > VcallFlow::kMaxRegion) return false;
+    for (int b : between)
+        for (const auto& s : fn.blocks[b].stmts)
+            if (badStmt(s)) return false;
+    // Prefix of the load's block before the load statement.
+    {
+        const auto& stmts = fn.blocks[toB].stmts;
+        const int pe = std::min<int>(toI,
+                                     static_cast<int>(stmts.size()));
+        for (int i = 0; i < pe; ++i)
+            if (badStmt(stmts[i])) return false;
+    }
+    return true;
+}
+
+// Position of the statement that evaluates the vptr-slot load feeding
+// `callee` — the program point the vptr word is actually READ, which
+// is what the store must precede (not the call itself: the loaded
+// value is consumed later). Walks the register-def chain with the same
+// same-block + certified-cross-block resolution the callee proofs use.
+// Returns nullopt when no unique VA-load position can be proven.
+struct VcallLoadPos {
+    const Function& fn;
+    VcallFlow& flow;
+    const ArchInfo& arch;
+    int useB, useI;                 // call site (position, stmt index)
+    const std::unordered_map<uint32_t, ExprPtr>& defs;
+    const std::unordered_map<uint32_t, int>& defPos;
+    const VptrVa& va;
+    unsigned wb;
+    uint32_t thisReg;
+    std::vector<std::pair<int, int>> found;
+
+    bool isTargetLoad(const ExprPtr& e) const {
+        if (!e || e->kind != Expr::Kind::Load || e->width != wb ||
+            e->fpSize != 0)
+            return false;
+        if (va.isThis) {
+            int64_t k = 0;
+            return thisVptrOffset(e->lhs, thisReg, k) && k == va.thisOff;
+        }
+        uint64_t obj = 0;
+        return constAddrEval(e->lhs, arch, obj) && obj == va.immObj;
+    }
+
+    // Looks up the reaching definition of `reg` valid at program point
+    // (b, i): same-block defs only when b == useB (the scan's snapshot
+    // is for that block alone), certified cross-block defs otherwise.
+    bool lookupDef(uint32_t reg, int b, int i, VcallFlow::CertDef& out,
+                   int depth) {
+        if (b == useB) {
+            const auto it = defPos.find(reg);
+            if (it != defPos.end() && it->second < i) {
+                const auto di = defs.find(reg);
+                if (di != defs.end()) {
+                    out.expr = di->second;
+                    out.block = b;
+                    out.stmt = it->second;
+                    return true;
+                }
+            }
+        }
+        if (depth > 24) return false;
+        return flow.certifyRegPos(reg, b, i, out);
+    }
+
+    void search(const ExprPtr& e, int inlineB, int inlineI, int depth) {
+        if (!e || depth > 24) return;
+        if (e->kind == Expr::Kind::Reg) {
+            VcallFlow::CertDef d;
+            if (lookupDef(e->reg, inlineB, inlineI, d, depth))
+                search(d.expr, d.block, d.stmt, depth + 1);
+            return;
+        }
+        if (isTargetLoad(e)) {
+            found.emplace_back(inlineB, inlineI);
+            // The load's address may itself nest another target load;
+            // keep searching its children too.
+        }
+        if (e->lhs) search(e->lhs, inlineB, inlineI, depth + 1);
+        if (e->rhs) search(e->rhs, inlineB, inlineI, depth + 1);
+        if (e->selElse) search(e->selElse, inlineB, inlineI, depth + 1);
+        for (const ExprPtr& a : e->args)
+            search(a, inlineB, inlineI, depth + 1);
+    }
+
+    // Unique (block, stmt) position of the vptr load, or nullopt.
+    std::optional<std::pair<int, int>> run(const ExprPtr& callee) {
+        found.clear();
+        search(callee, useB, useI, 0);
+        std::sort(found.begin(), found.end());
+        found.erase(std::unique(found.begin(), found.end()),
+                    found.end());
+        if (found.size() != 1) return std::nullopt;
+        return found.front();
+    }
+};
+
+// Resolves a store's value expression at its own program point
+// (same-block reaching defs plus certified cross-block defs) and
+// returns the Imm it proves, or nullopt.
+std::optional<uint64_t> resolveStoreImm(const Function& fn,
+                                        VcallFlow& flow,
+                                        const ArchInfo& arch, int b,
+                                        int i, const ExprPtr& value) {
+    std::unordered_map<uint32_t, ExprPtr> defs;
+    const auto& stmts = fn.blocks[b].stmts;
+    const int pe = std::min<int>(i, static_cast<int>(stmts.size()));
+    for (int k = 0; k < pe; ++k) {
+        const Stmt& s = stmts[k];
+        if (s.kind == StmtKind::Assign) {
+            if (s.dst != arch.conv.zeroReg) defs[s.dst] = s.value;
+        } else if (s.kind == StmtKind::Call) {
+            for (uint32_t r : arch.regs.intIds())
+                if (isCallerSaved(r, arch)) defs.erase(r);
+        } else if (s.kind == StmtKind::Syscall) {
+            for (uint32_t r : arch.conv.intArgRegs) defs.erase(r);
+            for (uint32_t r : arch.conv.scratchRegs) defs.erase(r);
+        }
+    }
+    ExprPtr v = resolveRegExprs(value, defs);
+    v = flow.substituteCertified(v, b, i);
+    v = resolveRegExprs(v, defs);
+    if (!v || v->kind != Expr::Kind::Imm) return std::nullopt;
+    return maskAddr(static_cast<Addr>(v->imm), arch);
+}
+
+// vptr-store promotion: proves `*(*(this+K)+slot)` or
+// `*(*(obj)+slot)` by exhibiting a Store that writes the vptr word a
+// discovered vtable address point, ordered before the vptr LOAD (not
+// just the call) with a clean clobber window. On success fills `out`
+// with a PROVEN hit and returns true; the caller then supersedes any
+// candidate-tier hits (the store fact is stronger than the static
+// image-byte guess a writable-object candidate rests on).
+bool tryVptrStorePromotion(const ExprPtr& resolved, const Stmt& call,
+                           int bi, int si, const Function& fn,
+                           VcallFlow& flow, bool thisStable,
+                           uint32_t thisReg,
+                           const std::unordered_map<Addr, size_t>& apToVt,
+                           const std::vector<VtableInfo>& vtables,
+                           const ProgramView& elf, const ArchInfo& arch,
+                           VptrStoreIdx& storeIdx, ThunkResolver& thunks,
+                           const std::unordered_map<uint32_t, ExprPtr>& defs,
+                           const std::unordered_map<uint32_t, int>& defPos,
+                           VcallTarget& out) {
+    if (!flow.usable) return false;
+    std::optional<VptrVa> shape =
+        parseVcallShape(resolved, thisStable, thisReg, arch);
+    if (!shape) return false;
+    const VptrVa& va = *shape;
+    if (!storeIdx.built)
+        buildVptrStoreIdx(fn, arch, thisStable, thisReg, storeIdx);
+    const auto& ents = va.isThis ? storeIdx.thisStores[va.thisOff]
+                                 : storeIdx.immStores[va.immObj];
+    // Exactly one store may write the vptr word in the whole function —
+    // a second writer makes the reaching value ambiguous.
+    if (ents.size() != 1) return false;
+    const VptrStoreEnt& ent = ents.front();
+    const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
+    if (ent.width != wb) return false;
+    const auto ap = resolveStoreImm(fn, flow, arch, ent.block, ent.stmt,
+                                     ent.value);
+    if (!ap || !apToVt.count(*ap)) return false;
+    // The vptr word must be read AFTER the store: locate the load's
+    // program point through the callee's def chain.
+    VcallLoadPos pos{fn,   flow, arch, bi, si, defs,  defPos,
+                     va,   wb,   thisReg, {}};
+    const auto loadPos = pos.run(call.callee);
+    if (!loadPos) return false;
+    const int lb = loadPos->first, li = loadPos->second;
+    // Ordering: same block -> store index before load index; otherwise
+    // the store's block must dominate the load's block.
+    if (ent.block == lb) {
+        if (ent.stmt >= li) return false;
+    } else if (!flow.dominates(ent.block, lb)) {
+        return false;
+    }
+    if (!vptrWindowClean(fn, flow, ent.block, ent.stmt, lb, li, va, wb,
+                         thisReg, arch))
+        return false;
+    // Slot lookup on the proven vtable, identical to tryVcallProof's
+    // tail: slotOff bytes past the address point must land on a
+    // decoded method slot.
+    const VtableInfo& vt = vtables[apToVt.at(*ap)];
+    const uint64_t slot = static_cast<uint64_t>(*ap) +
+                          static_cast<uint64_t>(va.slotOff);
+    if (arch.addrBits < 64 && (slot >> arch.addrBits)) return false;
+    const Addr slotAddr = maskAddr(static_cast<Addr>(slot), arch);
+    for (const VtableInfo::Method& m : vt.methods) {
+        if (m.slotAddr == slotAddr && m.target != 0 &&
+            elf.isExecutableAddress(m.target)) {
+            vcallMethodHit(vt, m, elf, thunks, true, out);
+            return true;
+        }
+    }
+    return false;
 }
 
 // Attempts the this-param vtable-slot proof for one Call under the
 // register-resolved callee expression `resolved`. Matches the dominant
-// C++ shape
-//     call * ( *this + slotOff )
-// — the callee is a word load at a constant byte offset from a word
-// load at offset 0 of the entry this-pointer register. `fnVts` lists
-// the vtable indices whose decoded method slots target this very
-// function: the class(es) `this` provably belongs to. Every matching
-// slot yields a CANDIDATE VcallTarget (proven=false, appended to `out`):
-// the object's dynamic type may be a subclass overriding the slot (or a
-// secondary-vtable layout), so the stored target word is never a
-// must-fact. The caller is responsible for the this-register safety
-// proof (unredefined entry param, no clobbering call/syscall on any
-// path to the use).
+// C++ shapes
+//     call * ( *this + slotOff )        -- primary vptr at this+0
+//     call * ( *(this + K) + slotOff )  -- secondary vptr at this+K
+// `fnVts` lists the vtable indices whose decoded method slots target
+// this very function: the class(es) `this` provably belongs to. Every
+// matching slot yields a CANDIDATE VcallTarget (proven=false, appended
+// to `out`): the object's dynamic type may be a subclass overriding the
+// slot, so the stored target word is never a must-fact.
+//
+// The K == 0 case matches slots of the fnVts vtables directly (a
+// secondary vtable that lists this function — e.g. through a thunk —
+// is itself in fnVts, so subobject `this` is covered too). The K != 0
+// case is a secondary-vptr dispatch: the vtable at this+K must be a
+// SIBLING of an fnVts class (same vtable group — shared typeinfo or
+// class spelling) whose Itanium offset-to-top word equals -K, proving
+// the subobject layout. Still candidate tier: a subclass may override.
+// The caller is responsible for the this-register safety proof
+// (unredefined entry param, no clobbering call/syscall on any path to
+// the use).
 void tryThisVcallProof(const ExprPtr& resolved, uint32_t thisReg,
                        const std::vector<int>& fnVts,
                        const std::vector<VtableInfo>& vtables,
                        const ProgramView& elf, const ArchInfo& arch,
+                       ThunkResolver& thunks,
                        std::vector<VcallTarget>& out) {
     const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
     if (!resolved || resolved->kind != Expr::Kind::Load ||
@@ -727,32 +1348,66 @@ void tryThisVcallProof(const ExprPtr& resolved, uint32_t thisReg,
     if (!splitBaseOffset(resolved->lhs, slotBase, slotOff) || slotOff < 0 ||
         !slotBase)
         return;
-    // The vptr producer must itself be a word load through `this`+0.
+    // The vptr producer must itself be a word load through `this`+K.
     if (slotBase->kind != Expr::Kind::Load ||
-        slotBase->width != wb || slotBase->fpSize != 0 ||
-        !isThisVptrAddr(slotBase->lhs, thisReg))
+        slotBase->width != wb || slotBase->fpSize != 0)
         return;
+    int64_t vptrOff = 0;
+    if (!thisVptrOffset(slotBase->lhs, thisReg, vptrOff)) return;
+
+    const auto pushHit = [&](const VtableInfo& vt,
+                             const VtableInfo::Method& m) {
+        VcallTarget hit;
+        vcallMethodHit(vt, m, elf, thunks, false, hit);
+        for (const VcallTarget& h : out)
+            if (h.target == hit.target && h.name == hit.name &&
+                h.proven == hit.proven)
+                return;
+        out.push_back(std::move(hit));
+    };
+    const auto slotMatch = [&](const VtableInfo& vt,
+                               const VtableInfo::Method& m) {
+        const int64_t delta =
+            static_cast<int64_t>(m.slotAddr) -
+            static_cast<int64_t>(vt.addressPoint);
+        return delta == slotOff && m.target != 0 &&
+               elf.isExecutableAddress(m.target);
+    };
+
+    if (vptrOff == 0) {
+        for (int vi : fnVts) {
+            const VtableInfo& vt = vtables[static_cast<size_t>(vi)];
+            for (const VtableInfo::Method& m : vt.methods)
+                if (slotMatch(vt, m)) pushHit(vt, m);
+        }
+        return;
+    }
+
+    // Secondary vptr: find sibling vtables of the attributed classes
+    // whose offset-to-top proves the this+K subobject layout.
     for (int vi : fnVts) {
-        const VtableInfo& vt = vtables[static_cast<size_t>(vi)];
-        for (const VtableInfo::Method& m : vt.methods) {
-            const int64_t delta =
-                static_cast<int64_t>(m.slotAddr) -
-                static_cast<int64_t>(vt.addressPoint);
-            if (delta != slotOff || m.target == 0 ||
-                !elf.isExecutableAddress(m.target))
+        const VtableInfo& prim = vtables[static_cast<size_t>(vi)];
+        for (size_t wi = 0; wi < vtables.size(); ++wi) {
+            const VtableInfo& sec = vtables[wi];
+            if (sec.addressPoint == 0 ||
+                sec.addressPoint == prim.addressPoint ||
+                !sameVtableGroup(prim, sec))
                 continue;
-            VcallTarget hit;
-            hit.target = m.target;
-            hit.name = vtableSlotDisplayName(vt, m);
-            hit.proven = false;
-            bool dup = false;
-            for (const VcallTarget& h : out)
-                if (h.target == hit.target && h.name == hit.name &&
-                    h.proven == hit.proven) {
-                    dup = true;
-                    break;
-                }
-            if (!dup) out.push_back(std::move(hit));
+            const auto ott = vtableOffsetToTop(elf, sec, arch);
+            if (!ott || *ott != -vptrOff) continue;
+            // Consistency: the slot before the address point must still
+            // name the same typeinfo object (Itanium layout).
+            if (sec.typeInfoAddr != 0) {
+                uint64_t tiw = 0;
+                if (!readAddrWord(elf,
+                                  sec.addressPoint - static_cast<Addr>(wb),
+                                  wb, tiw) ||
+                    maskAddr(static_cast<Addr>(tiw), arch) !=
+                        sec.typeInfoAddr)
+                    continue;
+            }
+            for (const VtableInfo::Method& m : sec.methods)
+                if (slotMatch(sec, m)) pushHit(sec, m);
         }
     }
 }
@@ -788,7 +1443,7 @@ const std::unordered_map<Addr, std::vector<int>>& vtableTargetIndex(
 
 }  // namespace
 
-// Vtable devirtualization annotation (see emit_internal.hpp). Two
+// Vtable devirtualization annotation (see emit_internal.hpp). Three
 // proofs run per indirect Call, in order:
 //
 //   1. Constant-object vtable slot (tryVcallProof): the callee register
@@ -808,7 +1463,19 @@ const std::unordered_map<Addr, std::vector<int>>& vtableTargetIndex(
 //      subclass overriding the slot. Enabled only on a clean CFG with
 //      the this register never redefined and no clobbering
 //      call/syscall able to reach the use — see the safety argument at
-//      the thisOk computation below.
+//      the thisOk computation below. Secondary vptrs (`*(this + K)`)
+//      match sibling vtables of the attributed classes whose
+//      offset-to-top equals -K — still candidate tier.
+//
+//   3. Vptr-store promotion (tryVptrStorePromotion): a Store writing a
+//      discovered vtable address point into the vptr word, proven to
+//      execute before the vptr LOAD with a clean clobber window,
+//      upgrades the site to PROVEN and supersedes candidates. Covers
+//      both `this + K` and absolute-object vptr words.
+//
+// Slot targets that are this-adjustment thunks (add/sub const on the
+// this-register, then tail-jump) are resolved THROUGH to the real
+// method for target/name display (ThunkResolver).
 //
 // Register resolution combines the same-block reaching-def scan
 // (PathEmu's transfer model) with certified cross-block single
@@ -835,19 +1502,19 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
 
     VcallFlow flow(fn, arch);
     flow.build();
+    ThunkResolver thunks{elf, arch};
+    VptrStoreIdx storeIdx;
 
     // ---- this-param attribution setup ---------------------------------
     // The entry this-pointer is intArgRegAt(0) (a0 on the RISC-V psABI).
-    // It may be used for the `*(*this + off)` proof only when:
-    //   * it is never the destination of an Assign anywhere in fn —
-    //     a redefined a0 is no longer provably the entry argument;
-    //   * the CFG is clean enough for clobber reachability (flow.usable);
-    //   * this function is a decoded vtable method target, giving the
-    //     class attribution fnVts.
+    // `thisStable` requires it to be never redefined by an Assign and
+    // the CFG clean enough for clobber/dominance reasoning; it gates
+    // both the this-param candidate proof (which additionally needs the
+    // class attribution fnVts) and the vptr-store promotion's
+    // `this + K` address matching.
     uint32_t thisReg = 0;
     if (!arch.conv.intArgRegs.empty()) thisReg = arch.conv.intArgRegAt(0);
-    std::vector<int> fnVts;
-    bool thisParamEnabled = false;
+    bool thisStable = false;
     if (thisReg != 0 && thisReg != arch.conv.zeroReg && flow.usable) {
         bool redefined = false;
         for (const auto& b : fn.blocks) {
@@ -859,16 +1526,18 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
             }
             if (redefined) break;
         }
-        if (!redefined) {
-            // vtable method target -> vtable indices claiming fn.address.
-            const auto& targetToVts = vtableTargetIndex(vtables);
-            const auto it = targetToVts.find(fn.address);
-            if (it != targetToVts.end()) fnVts = it->second;
-            std::sort(fnVts.begin(), fnVts.end());
-            fnVts.erase(std::unique(fnVts.begin(), fnVts.end()),
-                        fnVts.end());
-            thisParamEnabled = !fnVts.empty();
-        }
+        thisStable = !redefined;
+    }
+    std::vector<int> fnVts;
+    bool thisParamEnabled = false;
+    if (thisStable) {
+        // vtable method target -> vtable indices claiming fn.address.
+        const auto& targetToVts = vtableTargetIndex(vtables);
+        const auto it = targetToVts.find(fn.address);
+        if (it != targetToVts.end()) fnVts = it->second;
+        std::sort(fnVts.begin(), fnVts.end());
+        fnVts.erase(std::unique(fnVts.begin(), fnVts.end()), fnVts.end());
+        thisParamEnabled = !fnVts.empty();
     }
     // Clobber predicate for the this register: Call kills it when it is
     // caller-saved; Syscall kills the argument+scratch set (the IR's
@@ -903,6 +1572,10 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
         // Assign records its value, Call/Syscall drop clobbered
         // registers.
         std::unordered_map<uint32_t, ExprPtr> defs;
+        // Same-block def positions for the vptr-store promotion's
+        // load-position proof (defs[] alone loses WHERE a reg was
+        // defined).
+        std::unordered_map<uint32_t, int> defPos;
         // True while no this-clobbering statement has been seen earlier
         // in THIS block. Cross-block clobbers are covered by postClobber.
         bool thisLivePrefix = true;
@@ -914,7 +1587,7 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
                 std::vector<VcallTarget> hits;
                 VcallTarget hit;
                 if (tryVcallProof(resolved, elf, apToVt, vtables, arch,
-                                  hit))
+                                  thunks, hit))
                     hits.push_back(std::move(hit));
                 // thisOk: the entry this-pointer must still hold `this`
                 // at every point the `*this` vptr load could execute.
@@ -932,20 +1605,47 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
                     (postClobber.empty() || !postClobber[bi]);
                 if (thisOk)
                     tryThisVcallProof(resolved, thisReg, fnVts, vtables,
-                                      elf, arch, hits);
+                                      elf, arch, thunks, hits);
                 // Cross-block certified defs: only when the same-block
                 // proofs found nothing (keeps the common case cheap).
+                ExprPtr cx;
                 if (hits.empty() && flow.usable) {
-                    const ExprPtr cx =
-                        flow.substituteCertified(resolved, bi, si);
+                    cx = flow.substituteCertified(resolved, bi, si);
                     if (cx.get() != resolved.get()) {
                         VcallTarget hit2;
                         if (tryVcallProof(cx, elf, apToVt, vtables, arch,
-                                          hit2))
+                                          thunks, hit2))
                             hits.push_back(std::move(hit2));
                         if (thisOk)
                             tryThisVcallProof(cx, thisReg, fnVts,
-                                              vtables, elf, arch, hits);
+                                              vtables, elf, arch, thunks,
+                                              hits);
+                    }
+                }
+                // vptr-store promotion: a Store proving the vptr word
+                // reaches the vptr LOAD upgrades the site to the proven
+                // tier and supersedes candidates — the store fact is
+                // stronger than the static image-byte guess a
+                // writable-object candidate rests on. Skipped when a
+                // proven hit already exists (read-only object bytes
+                // cannot be overwritten, so nothing can improve it).
+                bool haveProven = false;
+                for (const VcallTarget& h : hits) haveProven |= h.proven;
+                if (!haveProven) {
+                    VcallTarget promo;
+                    if (tryVptrStorePromotion(
+                            resolved, s, bi, si, fn, flow, thisStable,
+                            thisReg, apToVt, vtables, elf, arch, storeIdx,
+                            thunks, defs, defPos, promo)) {
+                        hits.clear();
+                        hits.push_back(std::move(promo));
+                    } else if (cx && cx.get() != resolved.get() &&
+                               tryVptrStorePromotion(
+                                   cx, s, bi, si, fn, flow, thisStable,
+                                   thisReg, apToVt, vtables, elf, arch,
+                                   storeIdx, thunks, defs, defPos, promo)) {
+                        hits.clear();
+                        hits.push_back(std::move(promo));
                     }
                 }
                 for (VcallTarget& h : hits) {
@@ -962,15 +1662,27 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
             }
             switch (s.kind) {
                 case StmtKind::Assign:
-                    if (s.dst != arch.conv.zeroReg) defs[s.dst] = s.value;
+                    if (s.dst != arch.conv.zeroReg) {
+                        defs[s.dst] = s.value;
+                        defPos[s.dst] = si;
+                    }
                     break;
                 case StmtKind::Call:
                     for (uint32_t r : arch.regs.intIds())
-                        if (isCallerSaved(r, arch)) defs.erase(r);
+                        if (isCallerSaved(r, arch)) {
+                            defs.erase(r);
+                            defPos.erase(r);
+                        }
                     break;
                 case StmtKind::Syscall:
-                    for (uint32_t r : arch.conv.intArgRegs) defs.erase(r);
-                    for (uint32_t r : arch.conv.scratchRegs) defs.erase(r);
+                    for (uint32_t r : arch.conv.intArgRegs) {
+                        defs.erase(r);
+                        defPos.erase(r);
+                    }
+                    for (uint32_t r : arch.conv.scratchRegs) {
+                        defs.erase(r);
+                        defPos.erase(r);
+                    }
                     break;
                 case StmtKind::Store:
                     break;
