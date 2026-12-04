@@ -9,6 +9,9 @@ set(DC_RV64_ELF "${CMAKE_CURRENT_BINARY_DIR}/rv64.elf64")
 # function corpus consumed by tests/ir_difftest_rv64.cpp.
 set(DC_RV64_DIFFTEST_ELF "${CMAKE_CURRENT_BINARY_DIR}/rv64_difftest.elf64")
 set(DC_A64_ELF "${CMAKE_CURRENT_BINARY_DIR}/aarch64.elf64")
+# AArch64 IR-vs-emulator difftest fixture (own generator): the integer
+# function corpus consumed by tests/ir_difftest_arm64.cpp.
+set(DC_A64_DIFFTEST_ELF "${CMAKE_CURRENT_BINARY_DIR}/aarch64_difftest.elf64")
 set(DC_X64_ELF "${CMAKE_CURRENT_BINARY_DIR}/x86_64.elf64")
 set(DC_PE_EXE "${CMAKE_CURRENT_BINARY_DIR}/pe_pdata.exe")
 set(DC_PE_CFG "${CMAKE_CURRENT_BINARY_DIR}/pe_loadcfg.exe")
@@ -29,6 +32,13 @@ add_test(NAME make_aarch64_elf
             "${DC_A64_ELF}")
 set_tests_properties(make_aarch64_elf PROPERTIES
     FIXTURES_SETUP aarch64_elf)
+
+add_test(NAME make_aarch64_difftest
+    COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_aarch64_difftest.py"
+            "${DC_A64_DIFFTEST_ELF}")
+set_tests_properties(make_aarch64_difftest PROPERTIES
+    FIXTURES_SETUP aarch64_difftest)
 
 add_test(NAME make_x64_elf
     COMMAND ${Python3_EXECUTABLE}

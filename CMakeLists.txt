@@ -71,6 +71,7 @@ add_library(dc
     src/vtable.cpp
     src/retypes.cpp
     src/sig.cpp
+    src/search.cpp
     src/entropy.cpp
     src/resig.cpp
     src/gdbrsp.cpp
@@ -1278,6 +1279,28 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     add_test(NAME ir_difftest_rv64 COMMAND dc_ir_difftest_rv64 ${DC_RV64_DIFFTEST_ELF} --cases 300)
     set_tests_properties(ir_difftest_rv64 PROPERTIES
         FIXTURES_REQUIRED rv64_elf
+        TIMEOUT 600)
+
+    # AArch64 sibling of ir_difftest_rv64 (tests/ir_difftest_arm64.cpp):
+    # lifted-IR-vs-Arm64Emu differential over an AArch64 ELF64 fixture —
+    # same harness shape (buildFunction on an ImageProgramView, local
+    # 64-bit evaluator over the integer IR fragment incl. Extract/
+    # Concat/ZeroExt/SignExt nodes and Call/Return through the AAPCS64
+    # x30 link register), machine side stepped via dc::Arm64Emu.
+    # Fixture is the aarch64_difftest.elf64 output of
+    # tests/make_aarch64_difftest.py (aarch64_difftest fixture).
+    add_executable(dc_ir_difftest_arm64 tests/ir_difftest_arm64.cpp)
+    target_link_libraries(dc_ir_difftest_arm64 PRIVATE dc_arm_emu)
+    if(MINGW)
+        target_link_options(dc_ir_difftest_arm64 PRIVATE -static-libgcc -static-libstdc++)
+        get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        add_custom_command(TARGET dc_ir_difftest_arm64 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_ir_difftest_arm64>")
+    endif()
+    add_test(NAME ir_difftest_arm64 COMMAND dc_ir_difftest_arm64 ${DC_A64_DIFFTEST_ELF} --cases 300)
+    set_tests_properties(ir_difftest_arm64 PROPERTIES
+        FIXTURES_REQUIRED aarch64_difftest
         TIMEOUT 600)
 endif()
 
