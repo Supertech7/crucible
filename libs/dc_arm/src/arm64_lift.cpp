@@ -2354,9 +2354,16 @@ LiftedInsn liftInsn(const Insn& in) {
             ExprPtr newM = subw
                 ? Expr::makeBin(BinOp::And, nw, imm(static_cast<int64_t>(mask)))
                 : nw;
-            ExprPtr stored = Expr::makeSelect(
-                Expr::makeBin(BinOp::Eq, oldM, expM),
-                std::move(newM), std::move(oldM));
+            // Build the compare BEFORE the makeSelect call: oldM is an
+            // argument to BOTH the Eq and the else arm, and hoisting it
+            // out of the call's argument list removes the dependence on
+            // unspecified argument evaluation order (a sibling std::move
+            // could otherwise null oldM before makeBin reads it,
+            // collapsing the condition to Opaque).
+            ExprPtr casEq = Expr::makeBin(BinOp::Eq, oldM, expM);
+            ExprPtr stored = Expr::makeSelect(std::move(casEq),
+                                              std::move(newM),
+                                              std::move(oldM));
             if (subw)
                 stored = Expr::makeBin(BinOp::And, std::move(stored),
                                        imm(static_cast<int64_t>(mask)));
