@@ -49,6 +49,31 @@ rejects FP/intrinsics/syscalls):
     Terminator::decodeHalt (synthetic Return -> IR fault at
     decodeHaltPc == machine decode-fault pc) and the real-ret
     discrimination case.
+  * String ops (f_str_*): movs/stos/lods/scas/cmps at 1/2/4/8-byte
+    widths plus cld/std and rep/repne/repe self-loop forms — plain
+    Load/Store + GPR assigns + flag assigns in the int fragment.
+  * f_bitscan: bsf/bsr/tzcnt/lzcnt/popcnt (Ctz/Clz/CPop UnOps).
+  * f_bitops: bt/bts/btr/btc imm + register-index forms on reg and
+    mem dsts (CF assign + Extract/Shr/Shl/Or RMW).
+  * f_xlat/f_flagbyte/f_flagops/f_pushf_popf: xlat table load,
+    sahf/lahf flag<->AH, clc/stc/cmc/cld/std flag-pseudo assigns,
+    pushfq/popfq.
+  * f_jrcxz/f_loop_insn/f_loope: rel8-only branches on rcx==0 /
+    rcx!=0 / ZF (bounded counts so loops terminate).
+  * f_rotate/f_rcl_rcr_cl/f_shld_shrd: rotates, carry rotates with
+    CL counts, double shifts.
+  * f_cwde/f_imul3/f_farload/f_movbe_diri/f_adcx/f_cmpxchg8b:
+    sign-extension chains, 3-operand imul, movsxd, far-pointer
+    loads, movbe/movdiri, ADX carry, cmpxchg8b.
+  * f_bmi: BMI1/BMI2 (andn/bzhi/bextr/shlx/shrx/sarx/blsr/blsmsk/
+    blsi/mulx/pdep/pext/rorx) — encodings verified against the
+    backend-test vectors; pdep/pext/mulx land on integer intrinsics.
+  * f_hints: endbr64/pause/nop/prefetch/lfence — zero-stmt insns
+    (empty InsnGroup ranges).
+  * f_decode_halt_{bound,arpl,salc}: more 64-bit-undecodable bytes.
+  * f_cpuid/f_rdtsc/f_rdrand/f_maskmovdqu: EXPECTED unsupported —
+    opaque-value assigns and a >8-byte masked store, documented as
+    outside the int fragment.
 """
 
 import struct
@@ -196,7 +221,8 @@ class Asm:
         self.base = base
         self.buf = bytearray()
         self.labels = {}
-        self.fixups = []   # (pos, name) rel32 patched at finish()
+        self.fixups = []    # (pos, name) rel32 patched at finish()
+        self.fixups8 = []   # (pos, name) rel8 patched at finish()
         # ext: optional name -> absolute address map for cross-function
         # call/jmp targets (populated with earlier functions' addrs).
         self.ext = ext if ext is not None else {}
@@ -225,14 +251,31 @@ class Asm:
         self.emit(b'\xe8\x00\x00\x00\x00')
         self.fixups.append((self.pos() - 4, name))
 
+    def jcxz8(self, name):
+        # JRCXZ/JECXZ/JCXZ — E3 cb (rel8 only; no near form exists).
+        self.emit(b'\xe3\x00')
+        self.fixups8.append((self.pos() - 1, name))
+
+    def loop8(self, op, name):
+        # LOOP/LOOPE/LOOPNE — E0/E1/E2 cb (rel8 only).
+        assert op in (0xE0, 0xE1, 0xE2)
+        self.emit(bytes([op, 0x00]))
+        self.fixups8.append((self.pos() - 1, name))
+
+    def _target(self, name):
+        if name in self.labels:
+            return self.base + self.labels[name]
+        return self.ext[name]
+
     def finish(self):
         for pos, name in self.fixups:
-            if name in self.labels:
-                target = self.base + self.labels[name]
-            else:
-                target = self.ext[name]
-            rel = target - (self.base + pos + 4)
+            rel = self._target(name) - (self.base + pos + 4)
             self.buf[pos:pos + 4] = struct.pack('<i', rel)
+        for pos, name in self.fixups8:
+            rel = self._target(name) - (self.base + pos + 1)
+            assert -128 <= rel <= 127, \
+                f"rel8 out of range for {name}: {rel}"
+            self.buf[pos] = rel & 0xFF
         return bytes(self.buf)
 
 
@@ -805,6 +848,355 @@ def f_lock_alu(a):
     a.emit(RET)
 
 
+# ---------------------------------------------------------------------------
+# String ops (A4-A7, AA-AF): the lifter emits plain Load/Store exprs plus
+# rsi/rdi/rcx/rax assigns and flag assigns (DF via Select for scas/cmps,
+# ZF/CF for the compares). rep forms emit the body once + rcx-- + a
+# CondJump back to the insn pc — a self-loop block the walker already
+# handles. Encodings verified against X64Emu in x64_interp_tests.cpp.
+# ---------------------------------------------------------------------------
+def f_str_movs(a):
+    # movsb / movsw / movsd / movsq — all four element widths.
+    a.emit(b'\xa4')                         # movsb
+    a.emit(b'\x66\xa5')                     # movsw
+    a.emit(b'\xa5')                         # movsd
+    a.emit(b'\x48\xa5')                     # movsq
+    a.emit(RET)
+
+
+def f_str_stos_lods(a):
+    # stosb / stosq + lodsb / lodsq — store/load through [rdi]/[rsi].
+    a.emit(b'\xaa')                         # stosb
+    a.emit(b'\x48\xab')                     # stosq
+    a.emit(b'\xac')                         # lodsb
+    a.emit(b'\x48\xad')                     # lodsq
+    a.emit(RET)
+
+
+def f_str_scas_cmps(a):
+    # scasb / scasq + cmpsb / cmpsw / cmpsq — flag-writing compares.
+    a.emit(b'\xae')                         # scasb
+    a.emit(b'\x48\xaf')                     # scasq
+    a.emit(b'\xa6')                         # cmpsb
+    a.emit(b'\x66\xa7')                     # cmpsw
+    a.emit(b'\x48\xa7')                     # cmpsq
+    a.emit(RET)
+
+
+def f_str_rep(a):
+    # cld + rep movsb / rep movsq + repne scasb + repe cmpsb —
+    # body + rcx-- + CondJump(pc) self-loop blocks.
+    a.emit(b'\xfc')                         # cld (DF=0)
+    a.emit(b'\xf3\xa4')                     # rep movsb
+    a.emit(b'\xf3\x48\xa5')                 # rep movsq
+    a.emit(b'\xf2\xae')                     # repne scasb
+    a.emit(b'\xf3\xa6')                     # repe cmpsb
+    a.emit(RET)
+
+
+def f_str_std(a):
+    # std -> backward movsb/movsq (DF=1 Select path) -> cld.
+    a.emit(b'\xfd')                         # std
+    a.emit(b'\xa4')                         # movsb (backward)
+    a.emit(b'\x48\xa5')                     # movsq (backward)
+    a.emit(b'\xfc')                         # cld
+    a.emit(RET)
+
+
+# ---------------------------------------------------------------------------
+# Bit scans: bsf/bsr/tzcnt/lzcnt/popcnt — UnOp nodes (Ctz/Clz/CPop) plus
+# the undefined-result flag selects the lifter emits.
+# ---------------------------------------------------------------------------
+def f_bitscan(a):
+    a.emit(enc_rm(b'', b'\x0f\xbc', R(RDI), RAX, w=64))       # bsf rax, rdi
+    a.emit(enc_rm(b'', b'\x0f\xbd', R(RSI), RCX, w=64))       # bsr rcx, rsi
+    a.emit(enc_rm(b'\xf3', b'\x0f\xbc', R(RDX), RBX, w=64))   # tzcnt rbx, rdx
+    a.emit(enc_rm(b'\xf3', b'\x0f\xbd', R(RCX), RDX, w=32))   # lzcnt edx, ecx
+    a.emit(enc_rm(b'\xf3', b'\x0f\xb8', R(RSI), R8, w=64))    # popcnt r8, rsi
+    a.emit(enc_rm(b'', b'\x0f\xbc', M(base=RDI, disp=8), RBX, w=16))
+    # bsf bx, word [rdi+8] — 16-bit mem form (0x66 prefix via w=16)
+    a.emit(RET)
+
+
+# ---------------------------------------------------------------------------
+# bt/bts/btr/btc — CF assign + (for the *s variants) Extract/Shr/Shl/Or
+# read-modify-write on reg or mem dst, imm and register index forms.
+# ---------------------------------------------------------------------------
+def f_bitops(a):
+    a.emit(mov_rr(RAX, RDI, 64))
+    a.emit(enc_rm(b'', b'\x0f\xba', R(RAX), 4, _u8(7), w=64))  # bt rax, 7
+    a.emit(enc_rm(b'', b'\x0f\xba', R(RCX), 5, _u8(40), w=64)) # bts rcx, 40
+    a.emit(enc_rm(b'', b'\x0f\xba', M(base=RDI), 6, _u8(9), w=64))
+    # btr qword [rdi], 9 — imm index on mem dst
+    a.emit(enc_rm(b'', b'\x0f\xa3', R(RBX), RAX, w=64))       # bt rax, rbx
+    a.emit(enc_rm(b'', b'\x0f\xab', M(base=RSI), RCX, w=64))  # bts [rsi], rcx
+    a.emit(enc_rm(b'', b'\x0f\xbb', R(RDX), RCX, w=64))       # btc rdx, rcx
+    a.emit(RET)
+
+
+# ---------------------------------------------------------------------------
+# xlat / sahf / lahf / clc-stc-cmc / pushf-popf / flag byte consumers.
+# ---------------------------------------------------------------------------
+def f_xlat(a):
+    # xlat: al = [rbx + al] — rbx table base, al zero-extended index.
+    a.emit(mov_rr(RBX, RDI, 64))
+    a.emit(mov_rm_r(R(RAX), RSI, 32))          # mov eax, esi -> al = index
+    a.emit(b'\xd7')                            # xlat
+    a.emit(RET)
+
+
+def f_flagbyte(a):
+    # sahf (ah -> SF/ZF/PF/CF) + setnp al (reads PF) + lahf (flags -> ah).
+    a.emit(enc_rm(b'', b'\x89', R(RAX), RDI, w=32))   # mov eax, edi
+    a.emit(b'\x9e')                                    # sahf
+    a.emit(enc_rm(b'', b'\x0f\x9b', R(RAX), 0, w=8))   # setnp al
+    a.emit(b'\x9f')                                    # lahf
+    a.emit(RET)
+
+
+def f_flagops(a):
+    # clc/stc/cmc + cld/std flag-pseudo assigns after a flag-setting op.
+    a.emit(mov_rr(RAX, RDI, 64))
+    a.emit(alu_rm_r(0x01, R(RAX), RSI, 64))    # add rax, rsi
+    a.emit(b'\xf8')                            # clc
+    a.emit(b'\xf9')                            # stc
+    a.emit(b'\xf5')                            # cmc
+    a.emit(b'\xfd')                            # std
+    a.emit(b'\xfc')                            # cld
+    a.emit(RET)
+
+
+def f_pushf_popf(a):
+    # pushfq/popfq — 8-byte flag image store/load + rsp adjust.
+    a.emit(mov_rr(RAX, RDI, 64))
+    a.emit(alu_rm_r(0x01, R(RAX), RSI, 64))
+    a.emit(b'\x9c')                            # pushfq
+    a.emit(b'\x9d')                            # popfq
+    a.emit(RET)
+
+
+# ---------------------------------------------------------------------------
+# jrcxz / loop / loope — rel8-only branches on rcx==0 / rcx!=0 / ZF.
+# rcx is bounded (<=8) so loops terminate quickly; ZF path needs a cmp.
+# ---------------------------------------------------------------------------
+def f_jrcxz(a):
+    # rcx = edi & 3; jrcxz -> rcx==0 selects eax=2 else eax=1.
+    a.emit(enc_rm(b'', b'\x81', R(RCX), 4, _u32(3), w=32))  # and ecx, 3
+    a.jcxz8('zero')
+    a.emit(mov_ri_imm(RAX, 1, 32))
+    a.jmp('end')
+    a.label('zero')
+    a.emit(mov_ri_imm(RAX, 2, 32))
+    a.label('end')
+    a.emit(RET)
+
+
+def f_loop_insn(a):
+    # rcx = (edi & 7) + 1 (1..8); loop { eax += edx } while rcx-- != 0.
+    a.emit(mov_rm_r(R(RCX), RDI, 32))          # mov ecx, edi
+    a.emit(enc_rm(b'', b'\x81', R(RCX), 4, _u32(7), w=32))  # and ecx, 7
+    a.emit(ff_unary(0, R(RCX), 32))            # inc ecx
+    a.emit(b'\x31\xc0')                        # xor eax, eax
+    a.label('top')
+    a.emit(enc_rm(b'', b'\x01', R(RAX), RDX, w=32))  # add eax, edx
+    a.loop8(0xE2, 'top')                       # loop top
+    a.emit(RET)
+
+
+def f_loope(a):
+    # ZF = (edi == esi); rcx = (edi & 3) + 1; loope { r8d = eax } while
+    # rcx-- != 0 && ZF==1. mov doesn't touch flags so ZF persists.
+    a.emit(mov_rm_r(R(RCX), RDI, 32))          # mov ecx, edi
+    a.emit(enc_rm(b'', b'\x81', R(RCX), 4, _u32(3), w=32))  # and ecx, 3
+    a.emit(ff_unary(0, R(RCX), 32))            # inc ecx
+    a.emit(mov_rr(RAX, RDI, 32))               # mov eax, edi
+    a.emit(enc_rm(b'', b'\x39', R(RAX), RSI, w=32))  # cmp eax, esi
+    a.label('top')
+    a.emit(mov_rm_r(R(R8), RAX, 32))           # mov r8d, eax (no flags)
+    a.loop8(0xE1, 'top')                       # loope top
+    a.emit(RET)
+
+
+# ---------------------------------------------------------------------------
+# Rotates / shifts-through-carry / double shifts.
+# ---------------------------------------------------------------------------
+def f_rotate(a):
+    # rol/ror/rcl/rcr imm+1+cl counts across widths.
+    a.emit(mov_rr(RAX, RDI, 64))
+    a.emit(enc_rm(b'', b'\xc1', R(RAX), 0, _u8(3), w=64))   # rol rax, 3
+    a.emit(enc_rm(b'', b'\xd3', R(RCX), 1, w=64))           # ror rcx, cl
+    a.emit(enc_rm(b'', b'\xd1', R(RDX), 2, w=64))           # rcl rdx, 1
+    a.emit(enc_rm(b'', b'\xc1', R(RBX), 3, _u8(5), w=64))   # rcr rbx, 5
+    a.emit(enc_rm(b'', b'\xc1', R(RSI), 0, _u8(17), w=32))  # rol esi, 17
+    a.emit(RET)
+
+
+def f_rcl_rcr_cl(a):
+    # rcl/rcr with CL count — exercises the (w+1)-bit rotate path.
+    a.emit(enc_rm(b'', b'\xd3', R(RSI), 2, w=64))           # rcl rsi, cl
+    a.emit(enc_rm(b'', b'\xd3', R(RDI), 3, w=64))           # rcr rdi, cl
+    a.emit(RET)
+
+
+def f_shld_shrd(a):
+    # shld/shrd imm + cl forms, reg + mem dsts, 32/64-bit.
+    a.emit(mov_rr(RAX, RDI, 64))
+    a.emit(mov_rr(RBX, RSI, 64))
+    a.emit(enc_rm(b'', b'\x0f\xa4', R(RAX), RBX, _u8(5), w=64))  # shld rax,rbx,5
+    a.emit(enc_rm(b'', b'\x0f\xad', R(RCX), RDX, w=64))         # shrd rcx,rdx,cl
+    a.emit(enc_rm(b'', b'\x0f\xa4', M(base=RDI), RSI, _u8(11), w=64))
+    # shld qword [rdi], rsi, 11 — mem dst
+    a.emit(enc_rm(b'', b'\x0f\xac', R(R8), R9, _u8(3), w=32))   # shrd r8d,r9d,3
+    a.emit(RET)
+
+
+# ---------------------------------------------------------------------------
+# misc single-insn classes: cwde family, imul 3-op, movsxd, far loads,
+# movbe/movdiri, adcx, cmpxchg8b, BMI1/2, nop/prefetch/fence hints,
+# and the undecodable-in-64-bit bytes (bound/arpl/salc).
+# ---------------------------------------------------------------------------
+def f_cwde(a):
+    # cbw / cwde / cdqe + cdq / cqo / cwd — sign-extension chains.
+    a.emit(b'\x98')                            # cbw
+    a.emit(b'\x66\x98')                        # cwde
+    a.emit(b'\x48\x98')                        # cdqe
+    a.emit(b'\x99')                            # cdq
+    a.emit(b'\x48\x99')                        # cqo
+    a.emit(b'\x66\x99')                        # cwd
+    a.emit(RET)
+
+
+def f_imul3(a):
+    # imul r, r/m, imm8/imm32 + movsxd reg/mem forms.
+    a.emit(enc_rm(b'', b'\x6b', R(RDI), RAX, _i8(7), w=64))    # imul rax,rdi,7
+    a.emit(enc_rm(b'', b'\x69', R(RSI), RCX, _i32(0x12345), w=64))
+    # imul rcx, rsi, 0x12345
+    a.emit(enc_rm(b'', b'\x6b', R(RBX), RAX, _i8(-5), w=32))   # imul eax,ebx,-5
+    a.emit(enc_rm(b'', b'\x63', R(RDX), RCX, w=64))            # movsxd rcx, edx
+    a.emit(enc_rm(b'', b'\x63', M(base=RDI), RAX, w=64))       # movsxd rax,[rdi]
+    a.emit(RET)
+
+
+def f_farload(a):
+    # lfs/lgs/lss — far-pointer loads; only the offset reaches the GPR.
+    a.emit(enc_rm(b'', b'\x0f\xb4', M(base=RDI), RAX, w=32))   # lfs eax, [rdi]
+    a.emit(enc_rm(b'', b'\x0f\xb5', M(base=RSI), RDX, w=64))   # lgs rdx, [rsi]
+    a.emit(enc_rm(b'', b'\x0f\xb2', M(base=RCX), RBX, w=32))   # lss ebx, [rcx]
+    a.emit(RET)
+
+
+def f_movbe_diri(a):
+    # movbe load/store (byte-swapped) + movdiri (non-temporal store).
+    a.emit(enc_rm(b'', b'\x0f\x38\xf0', M(base=RDI), RAX, w=32))  # movbe eax,[rdi]
+    a.emit(enc_rm(b'', b'\x0f\x38\xf1', M(base=RSI), RCX, w=32))  # movbe [rsi],ecx
+    a.emit(enc_rm(b'', b'\x0f\x38\xf0', M(base=RDX), RBX, w=64))  # movbe rbx,[rdx]
+    a.emit(enc_rm(b'', b'\x0f\x38\xf8', M(base=RCX), RDX, w=64))  # movdiri [rcx],rdx
+    a.emit(RET)
+
+
+def f_adcx(a):
+    # adcx r64,r64 / r32,r32 / mem — ADX carry flag (ADOX not decoded by
+    # this Zydis build — see x64_backend_tests.cpp note).
+    a.emit(mov_rr(RAX, RDI, 64))
+    a.emit(mov_rr(RBX, RSI, 64))
+    a.emit(b'\x66\x48\x0f\x38\xf6\xc3')                 # adcx rax, rbx
+    a.emit(enc_rm(b'\x66', b'\x0f\x38\xf6', M(base=RDI), RDX, w=64))
+    # adcx rdx, [rdi]
+    a.emit(enc_rm(b'\x66', b'\x0f\x38\xf6', R(RCX), R8, w=32))
+    # adcx r8d, ecx
+    a.emit(RET)
+
+
+def f_cmpxchg8b(a):
+    # cmpxchg8b [r8] — edx:eax vs m64, ecx:ebx store-back on equal.
+    a.emit(mov_rr(RAX, RDI, 64))
+    a.emit(mov_rr(RDX, RSI, 64))
+    a.emit(enc_rm(b'', b'\x0f\xc7', M(base=R8), 1, w=32))   # cmpxchg8b [r8]
+    a.emit(RET)
+
+
+# BMI1/BMI2 — byte encodings verified against the backend-test vectors
+# (x64_backend_tests.cpp lines ~455-475). All forms land in the int
+# fragment: andn/bzhi/bextr/shlx/shrx/sarx -> Bin/Un/Select/maskTo;
+# blsr/blsmsk/blsi -> And/Sub/Neg/Xor; mulx -> Mul + mulh64 intrinsic;
+# pdep/pext -> intrinsics 15/16; rorx -> rotate-by-imm path.
+def f_bmi(a):
+    a.emit(b'\xc4\xe2\xf0\xf2\xc8')                 # andn rcx, rcx, rax
+    a.emit(b'\xc4\xe2\x70\xf2\xc8')                 # andn ecx, ecx, eax
+    a.emit(b'\xc4\xe2\xfb\xf5\xc1')                 # pdep rax, rax, rcx
+    a.emit(b'\xc4\xe2\xfa\xf5\xc1')                 # pext rax, rax, rcx
+    a.emit(b'\xc4\xe2\xf8\xf5\xc1')                 # bzhi rax, rcx, rax
+    a.emit(b'\xc4\xe2\x78\xf7\xc1')                 # bextr eax, ecx, eax
+    a.emit(b'\xc4\xe2\x7b\xf7\xc1')                 # shrx eax, ecx, eax
+    a.emit(b'\xc4\xe2\x7a\xf7\xc1')                 # sarx eax, ecx, eax
+    a.emit(b'\xc4\xe2\x79\xf7\xc1')                 # shlx eax, ecx, eax
+    a.emit(b'\xc4\xe2\xfb\xf7\xc1')                 # shrx rax, rcx, rax
+    a.emit(b'\xc4\xe2\x78\xf3\xc9')                 # blsr eax, ecx
+    a.emit(b'\xc4\xe2\x78\xf3\xd1')                 # blsmsk eax, ecx
+    a.emit(b'\xc4\xe2\x78\xf3\xd9')                 # blsi eax, ecx
+    a.emit(b'\xc4\xe2\xfb\xf6\xc1')                 # mulx rax, rax, rcx
+    a.emit(b'\xc4\xe3\x7b\xf0\xc3\x05')             # rorx eax, ebx, 5
+    a.emit(b'\xc4\xe3\xfb\xf0\xc3\x05')             # rorx rax, rbx, 5
+    a.emit(RET)
+
+
+def f_hints(a):
+    # endbr64 / pause / nop / multi-byte nop / prefetch / lfence — all
+    # lift to zero stmts + Fall (exercises empty InsnGroup ranges).
+    a.emit(b'\xf3\x0f\x1e\xfa')                     # endbr64
+    a.emit(b'\xf3\x90')                             # pause
+    a.emit(b'\x90')                                 # nop
+    a.emit(b'\x0f\x1f\x00')                         # nop dword [rax]
+    a.emit(b'\x0f\x18\x07')                         # prefetchnta [rdi]
+    a.emit(b'\x0f\xae\xe8')                         # lfence
+    a.emit(RET)
+
+
+def _trap_badbyte(a, bad):
+    _trap_prelude(a)
+    a.emit(bad)
+    a.emit(RET)                                     # unreachable
+
+
+def f_decode_halt_bound(a):
+    _trap_badbyte(a, b'\x62\xc0')                   # bound eax, eax (UD in 64-bit)
+
+
+def f_decode_halt_arpl(a):
+    _trap_badbyte(a, b'\x63\xc0')                   # arpl eax, eax (UD in 64-bit)
+
+
+def f_decode_halt_salc(a):
+    _trap_badbyte(a, b'\xd6')                       # salc (undocumented/UD)
+
+
+# Representative unsupported-class probes — these MUST report
+# "unsupported" in the difftest (documented gaps, not silent passes):
+# opaque-value producers and >8-byte / xmm stores.
+def f_cpuid(a):
+    _trap_prelude(a)
+    a.emit(b'\x0f\xa2')                             # cpuid -> opaque assigns
+    a.emit(RET)
+
+
+def f_rdtsc(a):
+    _trap_prelude(a)
+    a.emit(b'\x0f\x31')                             # rdtsc -> opaque assigns
+    a.emit(RET)
+
+
+def f_rdrand(a):
+    _trap_prelude(a)
+    a.emit(b'\x48\x0f\xc7\xf0')                     # rdrand rax -> opaque
+    a.emit(RET)
+
+
+def f_maskmovdqu(a):
+    _trap_prelude(a)
+    a.emit(b'\x66\x0f\xf7\xc1')                     # maskmovdqu xmm0, xmm1
+    a.emit(RET)
+
+
 # Ordered corpus: (name, builder, needs_imm64_patch?) — f_dyncall and
 # f_indirect_jmp embed the ABSOLUTE address of f_helper as an imm64;
 # f_mem_abs embeds g_val's absolute address. Patches are applied after
@@ -862,6 +1254,38 @@ FUNCS = [
     ('f_xadd32', f_xadd32),
     ('f_cmpxchg', f_cmpxchg),
     ('f_lock_alu', f_lock_alu),
+    ('f_str_movs', f_str_movs),
+    ('f_str_stos_lods', f_str_stos_lods),
+    ('f_str_scas_cmps', f_str_scas_cmps),
+    ('f_str_rep', f_str_rep),
+    ('f_str_std', f_str_std),
+    ('f_bitscan', f_bitscan),
+    ('f_bitops', f_bitops),
+    ('f_xlat', f_xlat),
+    ('f_flagbyte', f_flagbyte),
+    ('f_flagops', f_flagops),
+    ('f_pushf_popf', f_pushf_popf),
+    ('f_jrcxz', f_jrcxz),
+    ('f_loop_insn', f_loop_insn),
+    ('f_loope', f_loope),
+    ('f_rotate', f_rotate),
+    ('f_rcl_rcr_cl', f_rcl_rcr_cl),
+    ('f_shld_shrd', f_shld_shrd),
+    ('f_cwde', f_cwde),
+    ('f_imul3', f_imul3),
+    ('f_farload', f_farload),
+    ('f_movbe_diri', f_movbe_diri),
+    ('f_adcx', f_adcx),
+    ('f_cmpxchg8b', f_cmpxchg8b),
+    ('f_bmi', f_bmi),
+    ('f_hints', f_hints),
+    ('f_decode_halt_bound', f_decode_halt_bound),
+    ('f_decode_halt_arpl', f_decode_halt_arpl),
+    ('f_decode_halt_salc', f_decode_halt_salc),
+    ('f_cpuid', f_cpuid),
+    ('f_rdtsc', f_rdtsc),
+    ('f_rdrand', f_rdrand),
+    ('f_maskmovdqu', f_maskmovdqu),
 ]
 
 # Symbols that embed an absolute imm64 needing a post-layout patch:
