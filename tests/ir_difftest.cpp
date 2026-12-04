@@ -180,8 +180,13 @@ bool unOpSupported(UnOp op) {
         case UnOp::FCvtDW: case UnOp::FCvtDWU:
         case UnOp::FCvtSD: case UnOp::FCvtDS:
             return true;
+        // Zicsr: CSR reads (CsrRead) and the CSR-write address marker
+        // (CsrAddr, Store addr only). Their operand is always an Imm
+        // carrying the 12-bit CSR number — enforced in exprSupported.
+        case UnOp::CsrRead: case UnOp::CsrAddr:
+            return true;
         default:
-            return false;  // NEON half/bf16 cvt unops, Csr*
+            return false;  // NEON half/bf16 cvt unops
     }
 }
 
@@ -209,6 +214,22 @@ bool exprSupported(const ExprPtr& e) {
             return binOpSupported(e->binOp) && exprSupported(e->lhs) &&
                    exprSupported(e->rhs);
         case Expr::Kind::Un:
+            // CsrRead is the only CSR unop the fragment admits; its
+            // operand must be an Imm csr id outside the step-counter
+            // read set (those read s.steps — machine step count the IR
+            // cannot reproduce; the high halves read constant 0 and
+            // stay supported).
+            if (e->unOp == UnOp::CsrRead) {
+                if (e->lhs && e->lhs->kind == Expr::Kind::Imm) {
+                    const uint32_t id =
+                        static_cast<uint32_t>(e->lhs->imm) & 0xfffu;
+                    const bool stepCounter =
+                        id == 0xc00 || id == 0xc01 || id == 0xc02 ||
+                        id == 0xb00 || id == 0xb02;
+                    return !stepCounter;
+                }
+                return false;
+            }
             return unOpSupported(e->unOp) && exprSupported(e->lhs);
         case Expr::Kind::Select:
             return exprSupported(e->lhs) && exprSupported(e->rhs) &&
@@ -264,6 +285,15 @@ bool exprHasFp(const ExprPtr& e, int depth = 0) {
            exprHasFp(e->selElse, depth + 1);
 }
 
+// True when the expr tree contains a CsrRead node — resolveLoads must
+// not take its no-Load early-out for such exprs.
+bool exprHasCsr(const ExprPtr& e, int depth = 0) {
+    if (!e || depth > 64) return false;
+    if (e->kind == Expr::Kind::Un && e->unOp == UnOp::CsrRead) return true;
+    return exprHasCsr(e->lhs, depth + 1) || exprHasCsr(e->rhs, depth + 1) ||
+           exprHasCsr(e->selElse, depth + 1);
+}
+
 // Why a function is outside the fragment (for reporting).
 const char* stmtKindName(const Stmt& s) {
     switch (s.kind) {
@@ -305,17 +335,52 @@ const char* scanSupported(const Function& fn, bool& usesMemory,
     for (const auto& b : fn.blocks) {
         for (const auto& s : b.stmts) {
             if (s.kind == StmtKind::Store) {
-                // Non-atomic, unmasked stores only. Integer form: width
-                // 1/2/4, fpSize == 0. FP form (fsw/fsd): fpSize 4/8 with
-                // width == fpSize; the value is an FP-typed expr.
+                // Zicsr CSR write: the address is Un(CsrAddr, Imm) —
+                // the CSR file, not FlatMem. The value expr may embed
+                // CsrRead nodes (csrrs/csrrc read-modify-write); the
+                // machine reads before writing, and stmt order already
+                // ran the rd-result assign, so evaluating here sees the
+                // pre-write file on both sides.
+                if (s.addr && s.addr->kind == Expr::Kind::Un &&
+                    s.addr->unOp == UnOp::CsrAddr) {
+                    if (s.atomic || s.mask || s.fpSize != 0 ||
+                        s.width != 4 || !s.addr->lhs ||
+                        s.addr->lhs->kind != Expr::Kind::Imm ||
+                        !s.value || !exprSupported(s.value)) {
+                        why = "stmt Store(CsrAddr) with unsupported form";
+                        return why.c_str();
+                    }
+                    continue;  // CSR file is not FlatMem; no usesMemory
+                }
+                // RV32A .w atomic RMW marker: width 4, fpSize 0,
+                // unmasked; lr.w carries a null operand. The IR walker
+                // tracks the LR/SC reservation exactly like stepInsn.
                 if (s.atomic) {
-                    why = "stmt Store(atomic)";
-                    return why.c_str();
+                    // lr.w has no rs2 operand; every other op does.
+                    const bool badOperand =
+                        (s.atomicOp == dc::AtomicOp::Lr)
+                            ? (s.value != nullptr)
+                            : (s.value == nullptr);
+                    if (s.mask || s.fpSize != 0 || s.width != 4 ||
+                        !s.addr || badOperand) {
+                        why = "stmt Store(atomic) with unsupported form";
+                        return why.c_str();
+                    }
+                    if (!exprSupported(s.addr) ||
+                        (s.value && !exprSupported(s.value))) {
+                        why = "stmt Store(atomic) with unsupported expr";
+                        return why.c_str();
+                    }
+                    usesMemory = true;
+                    continue;
                 }
                 if (s.mask) {
                     why = "stmt Store(masked)";
                     return why.c_str();
                 }
+                // Non-atomic, unmasked stores only. Integer form: width
+                // 1/2/4, fpSize == 0. FP form (fsw/fsd): fpSize 4/8 with
+                // width == fpSize; the value is an FP-typed expr.
                 const bool intForm = s.fpSize == 0 &&
                     (s.width == 1 || s.width == 2 || s.width == 4);
                 const bool fpForm = (s.fpSize == 4 || s.fpSize == 8) &&
@@ -366,6 +431,27 @@ const char* scanSupported(const Function& fn, bool& usesMemory,
                 } else if (hasDynCall) {
                     *hasDynCall = true;
                 }
+                continue;
+            }
+            if (s.kind == StmtKind::Syscall) {
+                // SYSTEM/exception markers. ecall(0)/ebreak(1) halt the
+                // machine run (-3) -> IrOutcome::Syscall; wfi(5),
+                // sfence.vma(6) and fence.i(7) are nops in stepInsn.
+                // mret/sret/uret (2/3/4) EXECUTE privilege state (jump to
+                // *epc CSRs, update mstatus) that the IR cannot model —
+                // they stay unsupported.
+                if (s.syscallNum == 0 || s.syscallNum == 1 ||
+                    s.syscallNum == 5 || s.syscallNum == 6 ||
+                    s.syscallNum == 7)
+                    continue;
+                why = "stmt Syscall";
+                return why.c_str();
+            }
+            if (s.kind == StmtKind::Assign && s.value &&
+                s.value->kind == Expr::Kind::Opaque) {
+                // sc.w 0/1-result placeholder — the paired atomic Sc
+                // store (next stmt) writes the real result; runIr
+                // verifies the pairing and tracks pendingOpaque.
                 continue;
             }
             if (s.kind != StmtKind::Assign || !s.value ||
@@ -548,11 +634,54 @@ bool memoriesEqual(const FlatMem& a, const FlatMem& b) {
 }
 
 // ---------------------------------------------------------------------------
+// Zicsr CSR file for the in-flight runIr — a test-side replica of
+// Sim::csr plus the csrRead/csrWrite rules from src/interp.cpp
+// (sstatus <-> mstatus masked view, counter CSRs). The step-counter
+// CSRs that read s.steps are rejected at scan time; their writes are
+// ignored exactly like the machine. Single-threaded harness: runIr
+// resets the file at entry.
+// ---------------------------------------------------------------------------
+
+// Mirror of interp.cpp's kSstatusMask (sstatus-visible mstatus fields).
+constexpr uint32_t kSstatusMaskI =
+    (1u << 1) | (1u << 5) | (1u << 8) |      // SIE, SPIE, SPP
+    (3u << 13) | (3u << 15) |                // FS, XS
+    (1u << 18) | (1u << 19);                 // SUM, MXR
+
+struct CsrFile {
+    uint32_t v[4096] = {};
+};
+CsrFile g_csr;
+
+// csrRead minus the step-counter reads (scan-rejected; reaching one
+// here is an IR bug — callers treat the result as Uneval upstream).
+uint32_t csrReadVal(uint32_t id) {
+    if (id == 0x100) return g_csr.v[0x300] & kSstatusMaskI;
+    if (id == 0xc80 || id == 0xc81 || id == 0xc82 ||
+        id == 0xb80 || id == 0xb82)
+        return 0;
+    return g_csr.v[id];
+}
+
+void csrWriteVal(uint32_t id, uint32_t v) {
+    if (id == 0x100) {
+        g_csr.v[0x300] =
+            (g_csr.v[0x300] & ~kSstatusMaskI) | (v & kSstatusMaskI);
+        return;
+    }
+    if ((id >= 0xc00 && id <= 0xc02) || (id >= 0xc80 && id <= 0xc82) ||
+        id == 0xb00 || id == 0xb02 || id == 0xb80 || id == 0xb82)
+        return;
+    g_csr.v[id] = v;
+}
+
+// ---------------------------------------------------------------------------
 // IR interpreter (supported fragment only)
 // ---------------------------------------------------------------------------
 
 enum class IrOutcome {
-    Returned, Budget, Unevaluable, NavError, Fault, ForeignTarget
+    Returned, Budget, Unevaluable, NavError, Fault, ForeignTarget,
+    Syscall   // stopped at ecall/ebreak (-3 on the machine side)
 };
 
 struct IrResult {
@@ -587,7 +716,7 @@ ExprPtr resolveLoads(const ExprPtr& e, const Env& env, dc::MemAccess* mem,
         st = EvalR::Uneval;
         return nullptr;
     }
-    if (!exprHasLoad(e)) return e;
+    if (!exprHasLoad(e) && !exprHasCsr(e)) return e;
     switch (e->kind) {
         case Expr::Kind::Load: {
             // Integer loads only — the fragment scan already rejected
@@ -635,6 +764,23 @@ ExprPtr resolveLoads(const ExprPtr& e, const Env& env, dc::MemAccess* mem,
             if (!l) {
                 st = EvalR::Uneval;
                 return nullptr;
+            }
+            if (e->unOp == UnOp::CsrRead) {
+                // Zicsr read — resolve against the run's CSR file.
+                // The operand is an Imm id (scan-checked); step-counter
+                // reads never reach here.
+                if (l->kind != Expr::Kind::Imm) {
+                    st = EvalR::Uneval;
+                    return nullptr;
+                }
+                const uint32_t id =
+                    static_cast<uint32_t>(l->imm) & 0xfffu;
+                if (id == 0xc00 || id == 0xc01 || id == 0xc02 ||
+                    id == 0xb00 || id == 0xb02) {
+                    st = EvalR::Uneval;   // s.steps — not reproducible
+                    return nullptr;
+                }
+                return Expr::makeImm(csrReadVal(id));
             }
             return Expr::makeUn(e->unOp, l);
         }
@@ -1066,6 +1212,20 @@ IrResult runIr(const IrFuncTab& tab, int fi,
     int cur = fn->entry;
     size_t si = 0;  // next stmt index inside the current block
     uint64_t steps = 0;
+    // Fresh CSR file + LR/SC reservation per case — mirrors
+    // Emulator::reset()/dc::Sim{} (both zero csr[] and set
+    // reservationAddr = kNoReservation).
+    g_csr = CsrFile{};
+    uint64_t reservation = ~0ull;   // Sim::kNoReservation
+    int pendingOpaque = -1;         // sc.w result register (or -1)
+    // Interval-intersection reservation invalidation — same test
+    // stepInsn applies after every plain/FP store and every AMO write.
+    const auto clearResOnWrite = [&](uint32_t addr, uint32_t size) {
+        if (reservation != ~0ull &&
+            static_cast<uint64_t>(addr) < reservation + 4 &&
+            static_cast<uint64_t>(addr) + size > reservation)
+            reservation = ~0ull;
+    };
     // Records which lifted node faulted so the driver can compare the
     // fault point against the machine's fault pc.
     const auto faultAt = [&](Addr a) {
@@ -1109,7 +1269,129 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 return r;
             }
             if (s.kind == StmtKind::Store) {
-                // Fragment scan guarantees: non-atomic, unmasked; int form
+                // Zicsr CSR write — the addr is Un(CsrAddr, Imm).
+                // stepInsn order: old = csrRead(csr) [already consumed
+                // by the earlier rd-assign stmt], then csrWrite(csr,
+                // written). The written expr may embed CsrRead nodes —
+                // resolved against g_csr pre-write, matching the
+                // machine's read-modify-write.
+                if (s.addr && s.addr->kind == Expr::Kind::Un &&
+                    s.addr->unOp == UnOp::CsrAddr) {
+                    WideVal cv;
+                    const EvalR cr =
+                        evalWide(s.value, env, fenv, mem, cv, arch);
+                    if (cr == EvalR::Fault) return faultAt(s.insnAddr);
+                    if (cr == EvalR::Uneval || cv.isFp) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    const uint32_t id =
+                        static_cast<uint32_t>(s.addr->lhs->imm) & 0xfffu;
+                    csrWriteVal(id, static_cast<uint32_t>(cv.bits));
+                    continue;  // CSR file is not FlatMem
+                }
+                if (s.atomic) {
+                    // RV32A .w atomic — mirror stepInsn case 0x2f.
+                    // NO alignment check: FlatMem/MemAccess are
+                    // byte-granular and stepInsn does not test addr&3.
+                    WideVal av;
+                    const EvalR ra =
+                        evalWide(s.addr, env, fenv, mem, av, arch);
+                    if (ra == EvalR::Fault) return faultAt(s.insnAddr);
+                    if (ra == EvalR::Uneval || av.isFp) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    const uint32_t addr =
+                        static_cast<uint32_t>(av.bits);
+                    uint32_t operand = 0;
+                    if (s.value) {
+                        WideVal ov;
+                        const EvalR ro =
+                            evalWide(s.value, env, fenv, mem, ov, arch);
+                        if (ro == EvalR::Fault)
+                            return faultAt(s.insnAddr);
+                        if (ro == EvalR::Uneval || ov.isFp) {
+                            r.outcome = IrOutcome::Unevaluable;
+                            return r;
+                        }
+                        operand = static_cast<uint32_t>(ov.bits);
+                    }
+                    switch (s.atomicOp) {
+                        case dc::AtomicOp::Lr: {
+                            // lr.w: rd was already set by the sibling
+                            // Assign(Load); here record the reservation.
+                            uint32_t probe = 0;
+                            if (!mem->read(addr, 4, probe))
+                                return faultAt(s.insnAddr);
+                            reservation = addr;
+                            break;
+                        }
+                        case dc::AtomicOp::Sc: {
+                            // sc.w: always clears the reservation;
+                            // writes only on an exact-address match —
+                            // a failing sc.w performs no memory access
+                            // at all. The paired Opaque assign receives
+                            // 0 on success / 1 on failure.
+                            const bool had = reservation == addr;
+                            reservation = ~0ull;
+                            if (had &&
+                                !mem->write(addr, 4, operand))
+                                return faultAt(s.insnAddr);
+                            if (pendingOpaque >= 0) {
+                                if (pendingOpaque != 0)
+                                    env[pendingOpaque] = had ? 0u : 1u;
+                                pendingOpaque = -1;
+                            }
+                            break;
+                        }
+                        default: {
+                            // AMOs: read old, compute nw, write, then
+                            // invalidate any intersecting reservation.
+                            // rd already holds `old` via the sibling
+                            // Assign(Load) — identical value.
+                            uint32_t old = 0;
+                            if (!mem->read(addr, 4, old))
+                                return faultAt(s.insnAddr);
+                            const int32_t so =
+                                static_cast<int32_t>(old);
+                            const int32_t sb =
+                                static_cast<int32_t>(operand);
+                            uint32_t nw = 0;
+                            switch (s.atomicOp) {
+                                case dc::AtomicOp::Add:
+                                    nw = old + operand; break;
+                                case dc::AtomicOp::Swap:
+                                    nw = operand; break;
+                                case dc::AtomicOp::Xor:
+                                    nw = old ^ operand; break;
+                                case dc::AtomicOp::And:
+                                    nw = old & operand; break;
+                                case dc::AtomicOp::Or:
+                                    nw = old | operand; break;
+                                case dc::AtomicOp::Min:
+                                    nw = so < sb ? old : operand; break;
+                                case dc::AtomicOp::Max:
+                                    nw = so < sb ? operand : old; break;
+                                case dc::AtomicOp::MinU:
+                                    nw = old < operand ? old : operand;
+                                    break;
+                                case dc::AtomicOp::MaxU:
+                                    nw = old < operand ? operand : old;
+                                    break;
+                                default:
+                                    r.outcome = IrOutcome::Unevaluable;
+                                    return r;
+                            }
+                            if (!mem->write(addr, 4, nw))
+                                return faultAt(s.insnAddr);
+                            clearResOnWrite(addr, 4);
+                            break;
+                        }
+                    }
+                    continue;  // atomic stores define no register here
+                }
+                // Non-atomic, unmasked stores only. Integer form:
                 // fpSize == 0 width in {1,2,4}, FP form fpSize 4/8 with
                 // width == fpSize; addr/value supported.
                 WideVal a;
@@ -1135,6 +1417,7 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                     if (!mem->write(addr, s.width,
                                     static_cast<uint32_t>(v.bits)))
                         return faultAt(s.insnAddr);
+                    clearResOnWrite(addr, s.width);
                 } else if (s.fpSize == 4) {
                     // fsw: low 32 bits of the stored FP pattern.
                     if (!v.isFp) {
@@ -1144,6 +1427,7 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                     if (!mem->write(addr, 4,
                                     static_cast<uint32_t>(v.bits)))
                         return faultAt(s.insnAddr);
+                    clearResOnWrite(addr, 4);
                 } else {
                     // fsd: full 64 bits, mirroring stepInsn's write64 —
                     // probe both halves readable before committing either.
@@ -1162,6 +1446,7 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                         !mem->write(addr + 4, 4,
                                     static_cast<uint32_t>(v.bits >> 32)))
                         return faultAt(s.insnAddr);
+                    clearResOnWrite(addr, 8);
                 }
                 continue;  // stores define no register
             }
@@ -1257,6 +1542,36 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 si = 0;
                 switchedFn = true;
                 break;
+            }
+            if (s.kind == StmtKind::Syscall) {
+                // Scan admitted only ecall(0)/ebreak(1) — both halt the
+                // machine run (-3) — and the nop markers wfi(5),
+                // sfence.vma(6), fence.i(7). mret/sret/uret were
+                // rejected (the machine executes privilege state the IR
+                // cannot model).
+                if (s.syscallNum == 0 || s.syscallNum == 1) {
+                    const auto it = env.find(dc::rv::A0);
+                    r.a0 = it == env.end() ? 0u : it->second;
+                    r.outcome = IrOutcome::Syscall;
+                    return r;
+                }
+                continue;  // nop markers
+            }
+            if (s.value->kind == Expr::Kind::Opaque) {
+                // sc.w result placeholder: the paired atomic Sc store
+                // (the next stmt — verified here) writes the real 0/1
+                // into this register, mirroring stepInsn's R[rd] write.
+                const bool paired =
+                    si + 1 < b.stmts.size() &&
+                    b.stmts[si + 1].kind == StmtKind::Store &&
+                    b.stmts[si + 1].atomic &&
+                    b.stmts[si + 1].atomicOp == dc::AtomicOp::Sc;
+                if (!paired) {
+                    r.outcome = IrOutcome::Unevaluable;
+                    return r;
+                }
+                pendingOpaque = static_cast<int>(s.dst);
+                continue;
             }
             WideVal v;
             const EvalR er = evalWide(s.value, env, fenv, mem, v, arch);
@@ -1642,7 +1957,8 @@ int runFunction(const ElfSymbol& sym, Emulator& emu,
         if (mo.budgetOut &&
             (ir.outcome == IrOutcome::Returned ||
              ir.outcome == IrOutcome::Budget ||
-             ir.outcome == IrOutcome::Fault)) {
+             ir.outcome == IrOutcome::Fault ||
+             ir.outcome == IrOutcome::Syscall)) {
             if (usesMemory) {
                 machMem = *memTempl;
                 mo = runMachineFlat(sym.value, args, kEmuBudgetRetry,
@@ -1750,6 +2066,47 @@ int runFunction(const ElfSymbol& sym, Emulator& emu,
             } else {
                 bad = true;
                 why = "IR faulted but emulator hit syscall";
+            }
+        } else if (ir.outcome == IrOutcome::Syscall) {
+            // Both sides stopped at ecall/ebreak: the register file,
+            // fregs, a0 and memory at the stop must all agree — same
+            // comparison as a clean return.
+            if (emuSyscall2) {
+                for (uint32_t r = 0; r < 32 && !bad; ++r) {
+                    const auto it = env.find(r);
+                    const uint32_t irv = it == env.end() ? 0u : it->second;
+                    if (irv != mo.regs[r]) {
+                        bad = true;
+                        why = "register mismatch";
+                    }
+                }
+                if (!bad && ir.a0 != mo.a0) {
+                    bad = true;
+                    why = "a0 mismatch";
+                }
+                if (!bad && mo.fregs) {
+                    for (uint32_t i = 0; i < 32 && !bad; ++i) {
+                        const auto it = fenv.find(dc::rv::F0 + i);
+                        const uint64_t irv =
+                            it == fenv.end() ? 0ull : it->second.bits;
+                        if (irv != mo.fregs[i]) {
+                            bad = true;
+                            why = "fp register mismatch";
+                        }
+                    }
+                }
+                if (!bad && irMemPtr && machMemPtr &&
+                    !memoriesEqual(*irMemPtr, *machMemPtr)) {
+                    bad = true;
+                    why = "memory mismatch";
+                }
+            } else {
+                bad = true;
+                why = emuHalted2 ? "IR syscall-stop but emulator returned"
+                     : emuFault2 ? "IR syscall-stop but emulator faulted"
+                     : emuBudgetOut2
+                         ? "IR syscall-stop but emulator exhausted budget"
+                         : "IR syscall-stop but emulator unsupported";
             }
         } else if (ir.outcome == IrOutcome::ForeignTarget) {
             // Indirect jump left the function onto code the IR cannot

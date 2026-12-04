@@ -95,7 +95,8 @@ inline constexpr size_t kMaxCallDepth = 16;
 enum class EvalR { Ok, Uneval, Fault };
 
 enum class IrOutcome {
-    Returned, Budget, Unevaluable, NavError, Fault, ForeignTarget
+    Returned, Budget, Unevaluable, NavError, Fault, ForeignTarget,
+    Syscall   // stopped at a machine exception/system/trap marker
 };
 
 struct IrResult {
@@ -459,6 +460,18 @@ inline const char* termKindName(const Terminator& t) {
 struct ScanHooksBase {
     static const char* assignDstWhy(uint32_t) { return nullptr; }
     static constexpr bool kCallArgsMem = true;
+    // Opt-in stmt kinds. Default: reject (the pre-atomic/syscall
+    // behaviour). A port overrides the hooks its machine emulator can
+    // actually execute:
+    //   storeAtomicOk  — s.atomic Store markers (RV64 .w AMOs)
+    //   storeMaskedOk  — s.mask per-lane predicated stores
+    //   syscallOk      — StmtKind::Syscall markers
+    //   assignOpaqueOk — Assign stmts whose value is Expr::Opaque
+    //                    (the sc.w 0/1-result placeholder)
+    static bool storeAtomicOk(const Stmt&) { return false; }
+    static bool storeMaskedOk(const Stmt&) { return false; }
+    static bool syscallOk(const Stmt&) { return false; }
+    static bool assignOpaqueOk(const Stmt&) { return false; }
 };
 
 // Returns nullptr when supported, else a short reason string. Sets
@@ -478,16 +491,43 @@ const char* scanSupportedImpl(const Function& fn, bool& usesMemory,
     for (const auto& b : fn.blocks) {
         for (const auto& s : b.stmts) {
             if (s.kind == StmtKind::Store) {
-                // Non-atomic, unmasked stores only, width 1/2/4/8,
-                // fpSize == 0.
                 if (s.atomic) {
-                    why = "stmt Store(atomic)";
-                    return why.c_str();
+                    // Atomic RMW marker — per-arch opt-in. The hook
+                    // validates the arch-specific form (width/opcode
+                    // set); the shared checks below cover the exprs.
+                    if (!Scan::storeAtomicOk(s)) {
+                        why = "stmt Store(atomic)";
+                        return why.c_str();
+                    }
+                    if (s.mask || s.fpSize != 0 || !s.addr ||
+                        !Scan::exprOk(s.addr) ||
+                        (s.value && !Scan::exprOk(s.value))) {
+                        why = "stmt Store(atomic) with unsupported form";
+                        return why.c_str();
+                    }
+                    usesMemory = true;
+                    continue;
                 }
                 if (s.mask) {
-                    why = "stmt Store(masked)";
-                    return why.c_str();
+                    // Per-lane predicated store — per-arch opt-in.
+                    if (!Scan::storeMaskedOk(s)) {
+                        why = "stmt Store(masked)";
+                        return why.c_str();
+                    }
+                    if (s.fpSize != 0 || !s.addr || !s.value || !s.mask ||
+                        s.maskElemBytes == 0 ||
+                        s.width % s.maskElemBytes != 0 ||
+                        !Scan::exprOk(s.addr) ||
+                        !Scan::exprOk(s.value) ||
+                        !Scan::exprOk(s.mask)) {
+                        why = "stmt Store(masked) with unsupported form";
+                        return why.c_str();
+                    }
+                    usesMemory = true;
+                    continue;
                 }
+                // Non-atomic, unmasked stores only, width 1/2/4/8,
+                // fpSize == 0.
                 if (s.fpSize != 0 ||
                     (s.width != 1 && s.width != 2 && s.width != 4 &&
                      s.width != 8) ||
@@ -537,6 +577,30 @@ const char* scanSupportedImpl(const Function& fn, bool& usesMemory,
                             static_cast<Addr>(s.callee->imm));
                 } else if (hasDynCall) {
                     *hasDynCall = true;
+                }
+                continue;
+            }
+            if (s.kind == StmtKind::Syscall) {
+                // Exception/system/trap marker — per-arch opt-in (the
+                // port's machine emulator decides which pseudo-numbers
+                // are nops vs run-stoppers).
+                if (!Scan::syscallOk(s)) {
+                    why = "stmt Syscall";
+                    return why.c_str();
+                }
+                continue;
+            }
+            if (s.kind == StmtKind::Assign && s.value &&
+                s.value->kind == Expr::Kind::Opaque) {
+                // Opaque placeholder assign (the sc.w 0/1-result
+                // carrier) — per-arch opt-in; defines no memory.
+                if (!Scan::assignOpaqueOk(s)) {
+                    why = "stmt Assign(Opaque)";
+                    return why.c_str();
+                }
+                if (const char* dw = Scan::assignDstWhy(s.dst)) {
+                    why = dw;
+                    return why.c_str();
                 }
                 continue;
             }
@@ -1001,6 +1065,32 @@ void judgeCase(const ElfSymbol& sym, const std::vector<uint64_t>& args,
             bad = true;
             why = emuFault ? "IR returned but emulator faulted"
                            : "IR returned but emulator stopped";
+        }
+    } else if (ir.outcome == IrOutcome::Syscall) {
+        // Both sides stopped at the same exception/system/trap
+        // boundary: the register file at the stop, the return
+        // register, and memory must all agree.
+        if (!mo.syscall) {
+            bad = true;
+            why = emuHalted ? "IR syscall-stop but emulator returned"
+                 : emuFault ? "IR syscall-stop but emulator faulted"
+                 : emuBudgetOut
+                     ? "IR syscall-stop but emulator exhausted budget"
+                     : "IR syscall-stop but emulator unsupported";
+        } else {
+            if (!Cfg::regsMatch(env, regsEmu)) {
+                bad = true;
+                why = "register mismatch";
+            }
+            if (!bad && ir.retval != mo.retval) {
+                bad = true;
+                why = Cfg::kRetWhy;
+            }
+            if (!bad && memEmu &&
+                !memoriesEqual(*irMem, memEmu->regions())) {
+                bad = true;
+                why = "memory mismatch";
+            }
         }
     } else if (ir.outcome == IrOutcome::Budget) {
         if (emuHalted) {

@@ -15,7 +15,8 @@
 //      for partial-register writeback (Extract/Concat/ZeroExt/SignExt),
 //      Expr::Kind::Flag (the four FlagOps the 64-bit ALU flag model
 //      uses for CF/OF), Select, Load exprs of width 1/2/4/8 bytes with
-//      fpSize == 0, non-atomic unmasked Store stmts of width 1/2/4/8,
+//      fpSize == 0, unmasked Store stmts of width 1/2/4/8 plus
+//      s.mask per-lane stores in the single-word domain,
 //      and Jump/CondJump/Return/Fall/IndirectJump/TailCall terminators
 //      plus Call stmts,
 //   3. interprets that IR directly on random/edge inputs with a tiny
@@ -88,9 +89,19 @@
 //     3-6, crc32 14, pdep/pext 15/16, narrow div/idiv 19/20 — the
 //     #DE cases fault like the machine). Still outside: FP/x87
 //     intrinsics (7-12, 17, 18), rdpid (13), and FP everything
-//     (xmm regs, FImm/Fma, FP binops/unops, fpSize loads/stores,
-//     masked/atomic stores, Syscall markers for
-//     syscall/sysenter/int3/hlt/ud2 and every opaque encoding).
+//     (xmm regs, FImm/Fma, FP binops/unops, fpSize loads/stores).
+//   * ATOMICS: the x86-64 lifter never emits s.atomic — LOCK
+//     prefixes, xadd and cmpxchg all lower to plain Assign/Store/
+//     Select stmts (single-hart model; the prefix is a hint), so the
+//     fragment covers them for free (f_xadd/f_xadd32/f_cmpxchg/
+//     f_lock_alu in the fixture). Every Stmt::Syscall marker —
+//     syscall/sysenter/int/int1/int3/hlt/ud1/ud2 and every opaque
+//     (unsupported) encoding — IS supported: X64Emu halts the run
+//     (-3) at any Syscall stmt and the walker mirrors that as
+//     IrOutcome::Syscall with a full state diff at the stop.
+//   * s.mask per-lane predicated stores (AVX-512 scatter forms)
+//     are supported for the single-word Val domain — the walker
+//     replicates X64Emu::execStmt's masked path.
 //   * IndirectJump/Call targets that are neither a block start of the
 //     current function nor the entry of another supported function
 //     cannot be followed; those cases are counted "skipped (foreign
@@ -386,17 +397,33 @@ const char* scanSupported(const Function& fn, bool& usesMemory,
     for (const auto& b : fn.blocks) {
         for (const auto& s : b.stmts) {
             if (s.kind == StmtKind::Store) {
-                // Non-atomic, unmasked stores only, width 1/2/4/8
-                // bytes, fpSize == 0 (SSE/masked/atomic forms are
-                // outside the int fragment).
                 if (s.atomic) {
                     why = "stmt Store(atomic)";
                     return why.c_str();
                 }
                 if (s.mask) {
-                    why = "stmt Store(masked)";
-                    return why.c_str();
+                    // Per-lane predicated store (EVEX {k} / AVX-512
+                    // scatter): supported for the single-word Val
+                    // domain — access width <= 8 bytes and a sane
+                    // lane geometry; X64Emu::execStmt's masked path
+                    // is replicated in runIr.
+                    const uint32_t eb = s.maskElemBytes;
+                    if (s.fpSize != 0 || eb == 0 ||
+                        s.width < 1 || s.width > 8 ||
+                        s.width % eb != 0 || !s.addr || !s.value ||
+                        !s.mask ||
+                        !exprSupported(s.addr) ||
+                        !exprSupported(s.value) ||
+                        !exprSupported(s.mask)) {
+                        why = "stmt Store(masked) with unsupported form";
+                        return why.c_str();
+                    }
+                    usesMemory = true;
+                    continue;
                 }
+                // Non-atomic, unmasked stores only, width 1/2/4/8
+                // bytes, fpSize == 0 (SSE forms are outside the int
+                // fragment).
                 if (s.fpSize != 0 ||
                     (s.width != 1 && s.width != 2 && s.width != 4 &&
                      s.width != 8) ||
@@ -445,9 +472,11 @@ const char* scanSupported(const Function& fn, bool& usesMemory,
             }
             if (s.kind == StmtKind::Syscall) {
                 // syscall/sysenter/int3/hlt/ud2 markers and every
-                // opaque (unsupported) encoding land here.
-                why = "stmt Syscall";
-                return why.c_str();
+                // opaque (unsupported) encoding land here. The machine
+                // halts the run at ANY Syscall stmt (-3) — the IR side
+                // mirrors that as IrOutcome::Syscall, so every marker
+                // is supported.
+                continue;
             }
             if (s.kind != StmtKind::Assign || !s.value ||
                 !exprSupported(s.value)) {
@@ -1409,8 +1438,9 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 return r;
             }
             if (s.kind == StmtKind::Store) {
-                // Fragment scan guarantees: non-atomic, unmasked,
-                // fpSize == 0, width in {1,2,4,8} bytes.
+                // Fragment scan guarantees: non-atomic, fpSize == 0;
+                // unmasked width in {1,2,4,8}, masked width <= 8 with
+                // a sane lane geometry.
                 Val av, vv;
                 EvalR er = evalExprX64(s.addr, env, curShadow, mem, av);
                 if (er == EvalR::Fault) return faultAt(curGroupAddr);
@@ -1423,6 +1453,31 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 if (er == EvalR::Uneval) {
                     r.outcome = IrOutcome::Unevaluable;
                     return r;
+                }
+                if (s.mask) {
+                    // Per-lane predicate — mirror X64Emu::execStmt:
+                    // bit i of the mask gates lane i (bytes
+                    // [i*eb,(i+1)*eb) of the access); masked-off lanes
+                    // leave memory unchanged and cannot fault.
+                    Val mv;
+                    er = evalExprX64(s.mask, env, curShadow, mem, mv);
+                    if (er == EvalR::Fault) return faultAt(curGroupAddr);
+                    if (er == EvalR::Uneval) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    const uint32_t eb =
+                        s.maskElemBytes ? s.maskElemBytes : s.width;
+                    const uint32_t nlanes = s.width / eb;
+                    for (uint32_t i = 0; i < nlanes; ++i) {
+                        if (((mv.w >> i) & 1) == 0) continue;
+                        const uint64_t lane =
+                            (vv.w >> (i * eb * 8)) & maskBits(eb * 8);
+                        if (!mem ||
+                            !mem->write(av.w + i * eb, eb, lane))
+                            return faultAt(curGroupAddr);
+                    }
+                    continue;  // stores define no register
                 }
                 if (!mem || !mem->write(av.w, s.width, vv.w))
                     return faultAt(curGroupAddr);
@@ -1502,9 +1557,14 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 break;
             }
             if (s.kind == StmtKind::Syscall) {
-                // The scan rejects these; reaching here means the
-                // table was built inconsistently.
-                r.outcome = IrOutcome::Unevaluable;
+                // Any Syscall marker halts the machine run (-3) —
+                // X64Emu::execStmt returns the stop before touching
+                // architectural state beyond what earlier stmts of the
+                // same insn already wrote. Mirror as a syscall-stop
+                // outcome; retval is rax at the stop.
+                const auto it = env.find(1);   // kRax
+                r.retval = it == env.end() ? 0ull : it->second;
+                r.outcome = IrOutcome::Syscall;
                 return r;
             }
             Val v;

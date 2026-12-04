@@ -191,6 +191,28 @@ def jalr(rd, rs1, imm=0):
     return i_type(0x67, rd, 0, rs1, imm)
 
 
+def xor(rd, rs1, rs2):
+    return r_type(0x33, rd, 4, rs1, rs2)
+
+
+# RV32A .w atomic (opcode 0x2f, funct3 = 2). funct5 selects the op:
+# lr=0x02 sc=0x03 add=0x00 swap=0x01 xor=0x04 or=0x08 and=0x0c
+# min=0x10 max=0x14 minu=0x18 maxu=0x1c; aq/rl are ordering hints.
+def amo(funct5, rs2, rs1, rd, aq=0, rl=0):
+    return r_type(0x2f, rd, 2, rs1, rs2, (funct5 << 2) | (aq << 1) | rl)
+
+
+# SYSTEM (opcode 0x73): Zicsr register forms (funct3 1/2/3, rs1 = reg)
+# and immediate forms (funct3 5/6/7, rs1 field = uimm), plus the
+# funct3 == 0 privileged/system encodings where imm12 is a funct12.
+def sysreg(funct3, rd, imm12, rs1):
+    return i_type(0x73, rd, funct3, rs1, imm12)
+
+
+def csr_rd(rd, csr):  # csrr rd, csr  ==  csrrs rd, csr, x0
+    return sysreg(2, rd, csr, ZERO)
+
+
 # --- RV32C compressed encoders (independent of the decompiler's expander) ---
 
 def c_addi(rd, imm):
@@ -2546,6 +2568,109 @@ swdupnb_words = [
 text += b"".join(word.to_bytes(4, "little") for word in swdupnb_words)
 assert len(text) == SWDUPNB_ADDR - TEXT_ADDR + 0x64
 
+# ---------------------------------------------------------------------------
+# RV32A / Zicsr / SYSTEM functions for the IR difftest
+# (tests/ir_difftest.cpp). All memory operands are sp-relative so cases stay
+# inside the mapped stack; CSR traffic uses mscratch (0x340, plain storage)
+# and the sstatus view of mstatus (0x100 -> 0x300). ecall is placed last so
+# its (architecturally unreachable) fallthrough runs off the end of .text.
+# ---------------------------------------------------------------------------
+
+# int atomicok(int a) { lr.w t0,(sp); sc.w t1,a,(sp); return t0 + t1; }
+# Reservation held across the pair -> sc.w succeeds (t1 = 0).
+ATOMIC_OK_ADDR = 0x2134
+atomicok_words = [
+    amo(0x02, ZERO, SP, T0),   # 0x2134  lr.w   t0, (sp)
+    amo(0x03, A0, SP, T1),     # 0x2138  sc.w   t1, a0, (sp)
+    add(A0, T0, T1),           # 0x213c  a0 = old + status
+    ret(),                     # 0x2140
+]
+text += b"".join(word.to_bytes(4, "little") for word in atomicok_words)
+assert len(text) == ATOMIC_OK_ADDR - TEXT_ADDR + 16
+
+# int atomicfail(int a) { lr.w t0,(sp); sw a0,0(sp); sc.w t1,a0,(sp);
+#                          return t0 + t1; }
+# The intervening sw overlaps the reserved word and clears the
+# reservation -> sc.w fails (t1 = 1, no store).
+ATOMIC_FAIL_ADDR = ATOMIC_OK_ADDR + 16
+atomicfail_words = [
+    amo(0x02, ZERO, SP, T0),   # 0x2144  lr.w   t0, (sp)
+    sw(A0, 0, SP),             # 0x2148  sw     a0, 0(sp)  clears resv
+    amo(0x03, A0, SP, T1),     # 0x214c  sc.w   t1, a0, (sp) -> t1 = 1
+    add(A0, T0, T1),           # 0x2150
+    ret(),                     # 0x2154
+]
+text += b"".join(word.to_bytes(4, "little") for word in atomicfail_words)
+assert len(text) == ATOMIC_FAIL_ADDR - TEXT_ADDR + 20
+
+# int atomicamo(int a) { AMO chain over sp+0/4/8; return folded old
+# values. amoadd.w a0,a0,(sp) has rd == rs2 -> exercises the lifter's
+# kCsrTmp staging path.
+ATOMIC_AMO_ADDR = ATOMIC_FAIL_ADDR + 20
+atomicamo_words = [
+    amo(0x00, A0, SP, A0),     # 0x2158  amoadd.w a0, a0, (sp)
+    addi(T1, SP, 4),           # 0x215c
+    amo(0x01, A0, T1, T0),     # 0x2160  amoswap.w t0, a0, 4(sp)
+    addi(T1, SP, 8),           # 0x2164
+    amo(0x04, A0, T1, T0),     # 0x2168  amoxor.w  t0, a0, 8(sp)
+    amo(0x18, A0, T1, T2),     # 0x216c  amominu.w t2, a0, 8(sp)
+    add(A0, A0, T0),           # 0x2170
+    xor(A0, A0, T2),           # 0x2174
+    ret(),                     # 0x2178
+]
+text += b"".join(word.to_bytes(4, "little") for word in atomicamo_words)
+assert len(text) == ATOMIC_AMO_ADDR - TEXT_ADDR + 36
+
+# int csrrw(int a) { CSR read-modify-write checksum over mscratch
+# (0x340) and the sstatus view (0x100). Covers csrrw/csrrwi/csrrs/csrr/
+# csrrc, the zero-source no-write rule, and the rd == rs1 staging path.
+CSR_RW_ADDR = ATOMIC_AMO_ADDR + 36
+csrrw_words = [
+    sysreg(1, T0, 0x340, A0),  # 0x217c  csrrw  t0, mscratch, a0
+    sysreg(5, T1, 0x340, 21),  # 0x2180  csrrwi t1, mscratch, 21
+    sysreg(2, T2, 0x340, A0),  # 0x2184  csrrs  t2, mscratch, a0
+    csr_rd(T3, 0x340),         # 0x2188  csrr   t3, mscratch
+    sysreg(3, S0, 0x340, A1),  # 0x218c  csrrc  s0, mscratch, a1
+    sysreg(2, A2, 0x340, A2),  # 0x2190  csrrs  a2, mscratch, a2 (rd==rs1)
+    sysreg(1, T4, 0x100, A0),  # 0x2194  csrrw  t4, sstatus, a0
+    csr_rd(A0, 0x340),         # 0x2198  csrr   a0, mscratch
+    xor(A0, A0, T0),           # 0x219c
+    xor(A0, A0, T1),           # 0x21a0
+    xor(A0, A0, T2),           # 0x21a4
+    xor(A0, A0, T3),           # 0x21a8
+    xor(A0, A0, S0),           # 0x21ac
+    xor(A0, A0, A2),           # 0x21b0
+    csr_rd(T0, 0x100),         # 0x21b4  csrr   t0, sstatus
+    xor(A0, A0, T0),           # 0x21b8
+    ret(),                     # 0x21bc
+]
+text += b"".join(word.to_bytes(4, "little") for word in csrrw_words)
+assert len(text) == CSR_RW_ADDR - TEXT_ADDR + 68
+
+# int sysnop(int a) { fence; fence.i; sfence.vma x0,x0; wfi; return a; }
+# All four are single-hart nops in the emulator; the IR models them as
+# Syscall markers 5/6/7 (nop) — vs ecall/ebreak which halt the run.
+SYSNOP_ADDR = CSR_RW_ADDR + 68
+sysnop_words = [
+    0x0FF0000F,                # 0x21c0  fence
+    i_type(0x0F, 0, 1, 0, 0),  # 0x21c4  fence.i = 0x0000100F
+    sysreg(0, 0, 0x120, 0),    # 0x21c8  sfence.vma x0, x0
+    sysreg(0, 0, 0x105, 0),    # 0x21cc  wfi
+    ret(),                     # 0x21d0
+]
+text += b"".join(word.to_bytes(4, "little") for word in sysnop_words)
+assert len(text) == SYSNOP_ADDR - TEXT_ADDR + 20
+
+# int ecallfn(int a) { ecall; } — the machine halts (rc -3) and the IR
+# reports IrOutcome::Syscall; the register file at the stop is compared.
+ECALL_ADDR = SYSNOP_ADDR + 20
+ecallfn_words = [
+    sysreg(0, 0, 0, 0),        # 0x21d4  ecall = 0x00000073
+    ret(),                     # 0x21d8  (unreachable)
+]
+text += b"".join(word.to_bytes(4, "little") for word in ecallfn_words)
+assert len(text) == ECALL_ADDR - TEXT_ADDR + 8
+
 # Jump table for switchfn: four case-body addresses, placed in .rodata.
 rodata_words = [SWITCH_CASE0, SWITCH_CASE1, SWITCH_CASE2, SWITCH_CASE3,
                 SWJOIN_CASE0, SWJOIN_CASE1, SWIF_CASE0, SWIF_CASE1]
@@ -2833,6 +2958,18 @@ def build_elf(path):
     strtab += b"swdupna\0"
     name_swdupnb = len(strtab)
     strtab += b"swdupnb\0"
+    name_atomicok = len(strtab)
+    strtab += b"atomicok\0"
+    name_atomicfail = len(strtab)
+    strtab += b"atomicfail\0"
+    name_atomicamo = len(strtab)
+    strtab += b"atomicamo\0"
+    name_csrrw = len(strtab)
+    strtab += b"csrrw\0"
+    name_sysnop = len(strtab)
+    strtab += b"sysnop\0"
+    name_ecallfn = len(strtab)
+    strtab += b"ecallfn\0"
     name_add = 1
     name_max = 5
     name_sum = 9
@@ -3030,6 +3167,12 @@ def build_elf(path):
         (name_swmidn, SWMIDN_ADDR, 0x44, 0x12, 1),
         (name_swdupna, SWDUPNA_ADDR, 0x48, 0x12, 1),
         (name_swdupnb, SWDUPNB_ADDR, 0x64, 0x12, 1),
+        (name_atomicok, ATOMIC_OK_ADDR, 16, 0x12, 1),
+        (name_atomicfail, ATOMIC_FAIL_ADDR, 20, 0x12, 1),
+        (name_atomicamo, ATOMIC_AMO_ADDR, 36, 0x12, 1),
+        (name_csrrw, CSR_RW_ADDR, 68, 0x12, 1),
+        (name_sysnop, SYSNOP_ADDR, 20, 0x12, 1),
+        (name_ecallfn, ECALL_ADDR, 8, 0x12, 1),
         (name_structshare, STRUCTSHARE_ADDR, 24, 0x12, 1),
         (name_structshare2, STRUCTSHARE2_ADDR, 24, 0x12, 1),
     ]

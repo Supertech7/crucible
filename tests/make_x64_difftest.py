@@ -668,6 +668,115 @@ def f_div8(a):
     a.emit(RET)
 
 
+# ---------------------------------------------------------------------------
+# Trap/syscall markers: syscall/sysenter/int/int1/int3/into/hlt/ud1/ud2 all
+# lift to an opaque Stmt::Syscall — X64Emu halts the run (-3) and the IR
+# walker reports IrOutcome::Syscall; register state at the stop is what
+# gets compared. Each function does a little ALU work first so the
+# pre-trap state is non-trivial.
+# ---------------------------------------------------------------------------
+def _trap_prelude(a):
+    a.emit(enc_rm(b'', b'\x89', R(RAX), RDI, w=32))   # mov eax, edi
+    a.emit(enc_rm(b'', b'\x01', R(RAX), RSI, w=32))   # add eax, esi
+    a.emit(enc_rm(b'', b'\x31', R(RDX), RDX, w=32))   # xor edx, edx
+
+
+def f_syscall(a):
+    _trap_prelude(a)
+    a.emit(b'\x0f\x05')                     # syscall
+    a.emit(RET)                             # unreachable
+
+
+def f_sysenter(a):
+    _trap_prelude(a)
+    a.emit(b'\x0f\x34')                     # sysenter
+    a.emit(RET)                             # unreachable
+
+
+def f_int3(a):
+    _trap_prelude(a)
+    a.emit(b'\xcc')                         # int3
+    a.emit(RET)                             # unreachable
+
+
+def f_int_imm(a):
+    _trap_prelude(a)
+    a.emit(b'\xcd\x80')                     # int 0x80
+    a.emit(RET)                             # unreachable
+
+
+def f_int1(a):
+    _trap_prelude(a)
+    a.emit(b'\xf1')                         # int1 (icebp)
+    a.emit(RET)                             # unreachable
+
+
+# NOTE: `into` (0xCE) is deliberately absent — Zydis rejects it as
+# impossible in 64-bit mode, so buildFunction's decode loop halts at
+# decodeHaltPc and rewrites the truncated tail to Return (cfg.cpp
+# Fall-off-extent rule) while X64Emu faults on the bad encoding. That
+# decodeHaltPc-vs-machine-fault divergence is a known cfg.cpp gap, not
+# lifter coverage.
+def f_hlt(a):
+    _trap_prelude(a)
+    a.emit(b'\xf4')                         # hlt
+    a.emit(RET)                             # unreachable
+
+
+def f_ud1(a):
+    _trap_prelude(a)
+    a.emit(b'\x0f\xb9\xc0')                 # ud1 eax (needs a modrm)
+    a.emit(RET)                             # unreachable
+
+
+def f_ud2(a):
+    _trap_prelude(a)
+    a.emit(b'\x0f\x0b')                     # ud2
+    a.emit(RET)                             # unreachable
+
+
+# ---------------------------------------------------------------------------
+# LOCK-prefixed RMW / xadd / cmpxchg. The x86 lifter models all of these
+# as PLAIN stmts (the LOCK prefix is a single-hart hint — no s.atomic
+# marker is ever emitted on x64), so they exercise the same int fragment
+# as ordinary ALU/memory ops. rdi/rsi are mapped arg pointers.
+# ---------------------------------------------------------------------------
+def f_xadd(a):
+    # xadd rbx, rax (reg form) + lock xadd [rsi], rcx (mem form):
+    # dst += src; src <- old dst. 0F C0 /r.
+    a.emit(mov_rr(RAX, RDI, 64))
+    a.emit(enc_rm(b'', b'\x0f\xc0', R(RBX), RAX, w=64))    # xadd rbx, rax
+    a.emit(enc_rm(b'\xf0', b'\x0f\xc0', M(base=RSI), RCX, w=64))
+    a.emit(RET)                             # lock xadd [rsi], rcx
+
+
+def f_xadd32(a):
+    # 32-bit xadd pair — same shape at operand width 32.
+    a.emit(mov_rr(RAX, RDI, 32))
+    a.emit(enc_rm(b'', b'\x0f\xc0', R(RBX), RAX, w=32))    # xadd ebx, eax
+    a.emit(enc_rm(b'\xf0', b'\x0f\xc0', M(base=RSI), RCX, w=32))
+    a.emit(RET)                             # lock xadd [rsi], ecx
+
+
+def f_cmpxchg(a):
+    # cmpxchg rbx, rcx (reg) + lock cmpxchg [rsi], rdx (mem):
+    # rax vs dst; equal -> dst = src, else rax = dst. Select-modeled.
+    a.emit(mov_rr(RAX, RDI, 64))
+    a.emit(enc_rm(b'', b'\x0f\xb1', R(RBX), RCX, w=64))    # cmpxchg rbx, rcx
+    a.emit(enc_rm(b'\xf0', b'\x0f\xb1', M(base=RSI), RDX, w=64))
+    a.emit(RET)                             # lock cmpxchg [rsi], rdx
+
+
+def f_lock_alu(a):
+    # LOCK on plain read-modify-write memory ops: add/xor/and/inc/dec.
+    a.emit(mov_rr(RAX, RDI, 64))
+    a.emit(enc_rm(b'\xf0', b'\x01', M(base=RDI), RAX, w=64))  # lock add [rdi], rax
+    a.emit(enc_rm(b'\xf0', b'\x31', M(base=RSI), RCX, w=64))  # lock xor [rsi], rcx
+    a.emit(enc_rm(b'\xf0', b'\xff', M(base=RDI), 0, w=64))    # lock inc [rdi]  (FF /0)
+    a.emit(enc_rm(b'\xf0', b'\xff', M(base=RSI), 1, w=64))    # lock dec [rsi]  (FF /1)
+    a.emit(RET)
+
+
 # Ordered corpus: (name, builder, needs_imm64_patch?) — f_dyncall and
 # f_indirect_jmp embed the ABSOLUTE address of f_helper as an imm64;
 # f_mem_abs embeds g_val's absolute address. Patches are applied after
@@ -711,6 +820,18 @@ FUNCS = [
     ('f_div32', f_div32),
     ('f_idiv32', f_idiv32),
     ('f_div8', f_div8),
+    ('f_syscall', f_syscall),
+    ('f_sysenter', f_sysenter),
+    ('f_int3', f_int3),
+    ('f_int_imm', f_int_imm),
+    ('f_int1', f_int1),
+    ('f_hlt', f_hlt),
+    ('f_ud1', f_ud1),
+    ('f_ud2', f_ud2),
+    ('f_xadd', f_xadd),
+    ('f_xadd32', f_xadd32),
+    ('f_cmpxchg', f_cmpxchg),
+    ('f_lock_alu', f_lock_alu),
 ]
 
 # Symbols that embed an absolute imm64 needing a post-layout patch:

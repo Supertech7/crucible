@@ -206,6 +206,67 @@ BR_BASE = 0xD61F0000      # br xN  = base | rn<<5
 BLR_BASE = 0xD63F0000     # blr xN
 RETX_BASE = 0xD65F0000    # ret xN = base | rn<<5 (rn==30 -> RET above)
 
+
+# ---- load/store exclusive + CAS + LSE atomics (IR difftest coverage) ----
+# All share the `size 001000` / `size 111000` spaces decoded by
+# arm64_decode.cpp; the IR difftest (tests/ir_difftest_arm64.cpp)
+# compares against Arm64Emu which lowers them to plain load/store
+# stmts + an opaque Syscall marker.
+def excl_ldst(size, opc3, o0, rs, rt2, rn, rt):
+    # Exclusive space: size 001000 opc3 Rs(bit20:16) o0(bit15)
+    # Rt2(bit14:10) Rn Rt. opc3: 0=stxr/stlxr 1=stxp/stlxp 2=ldxr/ldaxr
+    # 3=ldxp/ldaxp 4=stlr/stllr 5=cas 6=ldar/ldlar 7=casa/casal;
+    # o0 selects the acquire/release (1) form.
+    return (size << 30) | (0b001000 << 24) | (opc3 << 21) | \
+        ((rs & 31) << 16) | ((o0 & 1) << 15) | ((rt2 & 31) << 10) | \
+        ((rn & 31) << 5) | (rt & 31)
+
+
+def ldxr(size, rt, rn, o0=0):
+    # ldxr/ldaxr wt, [xn] — Rs/Rt2 fields are 11111.
+    return excl_ldst(size, 2, o0, 0x1F, 0x1F, rn, rt)
+
+
+def stxr(size, ws, wt, rn, o0=0):
+    # stxr/stlxr ws, wt, [xn] — Rs is the status register.
+    return excl_ldst(size, 0, o0, ws, 0x1F, rn, wt)
+
+
+def ldxp(size, rt, rt2, rn, o0=0):
+    # ldxp/ldaxp wt, wt2, [xn]
+    return excl_ldst(size, 3, o0, 0x1F, rt2, rn, rt)
+
+
+def stxp(size, ws, wt, wt2, rn, o0=0):
+    # stxp/stlxp ws, wt, wt2, [xn]
+    return excl_ldst(size, 1, o0, ws, wt2, rn, wt)
+
+
+def ldar(size, rt, rn, o0=0):
+    # ldar/ldlar — plain acquire loads (aux 6/7), exempt from the
+    # exclusive-pair alignment rule.
+    return excl_ldst(size, 6, o0, 0x1F, 0x1F, rn, rt)
+
+
+def stlr(size, rt, rn, o0=0):
+    # stlr/stllr — plain release stores.
+    return excl_ldst(size, 4, o0, 0x1F, 0x1F, rn, rt)
+
+
+def cas(size, ws, wt, rn, o0=0, opc3=5):
+    # cas/casl (opc3=5) and casa/casal (opc3=7) ws, wt, [xn]:
+    # Ws is compare operand + old-value dest, Wt the new value.
+    return excl_ldst(size, opc3, o0, ws, 0x1F, rn, wt)
+
+
+def lse(size, opc, rs, rt, rn, a=0, r=0):
+    # LSE atomic RMW: size 111000 a r 1 Rs opc 00 Rn Rt.
+    # opc: 0=ldadd 1=ldclr 2=ldeor 3=ldset 4=ldsmax 5=ldsmin
+    # 6=ldumax 7=ldumin 8=swp; Rs receives the old value, Rt the operand.
+    return (size << 30) | (0b111000 << 24) | ((a & 1) << 23) | \
+        ((r & 1) << 22) | (1 << 21) | ((rs & 31) << 16) | \
+        ((opc & 15) << 12) | ((rn & 31) << 5) | (rt & 31)
+
 # ---- base encodings (kept from make_aarch64_elf.py) ----
 # add x0, x0, x1 — ADD (shifted register), 64-bit: sf=1 op=0 S=0 01011
 # shift=00 imm6=0 Rn=0 Rd=0 Rm=1 -> 0x8B010000
@@ -627,6 +688,117 @@ FUNCS = [
         ('w', addsub_shift(1, 0, 1, 0, 0, 10, 11, 12)), # adds x12,x11,x10
         ('w', addsub_imm(1, 0, 0, 1, 3, 12, 31)),   # add sp,sp,#0xc00? sh=1
         ('w', RET),
+    ]),
+    # ------------------------------------------------------------------
+    # Load/store exclusive + CAS + LSE atomics + system markers for the
+    # IR difftest. Arm64Emu lowers these to plain load/store stmts plus
+    # an opaque Syscall marker (single-hart NOP); the IR walker mirrors
+    # the machine's alignment precheck per instruction group.
+    # ------------------------------------------------------------------
+    # int excl64(void): the exclusive load/store family on sp —
+    # ldxr/ldaxr/ldxp/ldaxp loads, stxr/stlxr/stxp/stlxp stores with
+    # status regs, and the plain ldar/stlr acquire/release forms.
+    ("excl64", [
+        ('w', ldxr(3, 0, 31)),                 # ldxr  x0, [sp]
+        ('w', stxr(3, 9, 0, 31)),              # stxr  w9, x0, [sp]
+        ('w', ldxr(3, 1, 31, 1)),              # ldaxr x1, [sp]
+        ('w', stxr(3, 9, 1, 31, 1)),           # stlxr w9, x1, [sp]
+        ('w', ldxp(3, 2, 3, 31)),              # ldxp  x2, x3, [sp]
+        ('w', stxp(3, 9, 2, 3, 31)),           # stxp  w9, x2, x3, [sp]
+        ('w', ldxr(2, 4, 31)),                 # ldxr  w4, [sp]
+        ('w', stxr(2, 9, 4, 31)),              # stxr  w9, w4, [sp]
+        ('w', ldar(3, 5, 31)),                 # ldar  x5, [sp]
+        ('w', stlr(3, 5, 31)),                 # stlr  x5, [sp]
+        ('w', RET),
+    ]),
+    # int cas64(int a0..a7): cas/casl/casa/casal + 64-bit cas on g_val
+    # (0x20000). Ws receives the old value; the store happens only on a
+    # compare match — both sides run the same lifted select-store.
+    ("cas64", [
+        ('w', movewide(1, 2, 1, 2, 8)),              # movz x8,#2,lsl#16
+        ('w', cas(2, 0, 1, 8)),                      # cas  w0,w1,[x8]
+        ('w', cas(2, 2, 3, 8, 1)),                   # casl w2,w3,[x8]
+        ('w', cas(2, 4, 5, 8, 0, 7)),                # casa w4,w5,[x8]
+        ('w', cas(2, 6, 7, 8, 1, 7)),                # casal w6,w7,[x8]
+        ('w', cas(3, 0, 1, 8)),                      # cas  x0,x1,[x8]
+        ('w', RET),
+    ]),
+    # int lse64(void): LSE read-modify-write ops on g_val — ldadd,
+    # ldclr, ldeor, ldset, swp, ldsmax/ldsmin/ldumax/ldumin, a W-form
+    # (sub-word masking), and an acquire/release ordered variant.
+    ("lse64", [
+        ('w', movewide(1, 2, 1, 2, 8)),              # movz x8,#2,lsl#16
+        ('w', lse(3, 0, 0, 1, 8)),                   # ldadd x0,x1,[x8]
+        ('w', lse(3, 1, 2, 3, 8)),                   # ldclr x2,x3,[x8]
+        ('w', lse(3, 2, 4, 5, 8)),                   # ldeor x4,x5,[x8]
+        ('w', lse(3, 3, 6, 7, 8)),                   # ldset x6,x7,[x8]
+        ('w', lse(3, 8, 0, 1, 8)),                   # swp   x0,x1,[x8]
+        ('w', lse(3, 4, 2, 3, 8)),                   # ldsmax x2,x3,[x8]
+        ('w', lse(3, 5, 4, 5, 8)),                   # ldsmin x4,x5,[x8]
+        ('w', lse(3, 6, 6, 7, 8)),                   # ldumax x6,x7,[x8]
+        ('w', lse(3, 7, 0, 1, 8)),                   # ldumin x0,x1,[x8]
+        ('w', lse(2, 0, 2, 3, 8)),                   # ldadd w2,w3,[x8]
+        ('w', lse(3, 0, 4, 5, 8, 1, 1)),             # ldaddal x4,x5,[x8]
+        ('w', RET),
+    ]),
+    # int exmis(void): misaligned exclusive/CAS/LSE accesses — every
+    # case faults at the SAME instruction on both engines (the machine
+    # pre-checks alignment before any stmt runs; the IR replicates it
+    # via stmtAlignMode). sp+4 is mapped but not 8/16-aligned.
+    ("exmis", [
+        ('w', addsub_imm(1, 0, 0, 0, 4, 31, 8)),    # add x8,sp,#4
+        ('w', ldxr(3, 0, 8)),                       # ldxr x0,[x8] -> fault
+        ('w', RET),                                 # unreachable
+    ]),
+    # int casmis(int): misaligned CAS -> data fault before any stmt.
+    ("casmis", [
+        ('w', movewide(1, 2, 1, 2, 8)),             # movz x8,#2,lsl#16
+        ('w', addsub_imm(1, 0, 0, 0, 4, 8, 8)),     # add x8,x8,#4
+        ('w', cas(3, 0, 1, 8)),                     # cas x0,x1,[x8]
+        ('w', RET),                                 # unreachable
+    ]),
+    # int lsemis(void): misaligned LSE atomic -> data fault.
+    ("lsemis", [
+        ('w', movewide(1, 2, 1, 2, 8)),             # movz x8,#2,lsl#16
+        ('w', addsub_imm(1, 0, 0, 0, 4, 8, 8)),     # add x8,x8,#4
+        ('w', lse(3, 0, 0, 1, 8)),                  # ldadd x0,x1,[x8]
+        ('w', RET),                                 # unreachable
+    ]),
+    # int hints(void): architectural NOP-space hints execute as nops
+    # (Op::Hint — no Syscall marker), unlike the barrier/syscall
+    # insns below which all halt the run.
+    ("hints", [
+        ('w', NOP),                                 # nop
+        ('w', 0xD503203F),                          # yield
+        ('w', 0xD503205F),                          # wfe
+        ('w', 0xD503207F),                          # wfi
+        ('w', 0xD503209F),                          # sev
+        ('w', 0xD50320BF),                          # sevl
+        ('w', RET),
+    ]),
+    # int svcfn(void): svc #0 is an exception marker — the machine
+    # halts (-3) and the IR reports IrOutcome::Syscall; regs at the
+    # stop are compared.
+    ("svcfn", [
+        ('w', 0xD4000001),                          # svc #0
+        ('w', RET),                                 # unreachable
+    ]),
+    # int brkfn(void): brk #0 — same exception boundary.
+    ("brkfn", [
+        ('w', 0xD4200000),                          # brk #0
+        ('w', RET),                                 # unreachable
+    ]),
+    # int hltfn(void): hlt #0 — same exception boundary.
+    ("hltfn", [
+        ('w', 0xD4400000),                          # hlt #0
+        ('w', RET),                                 # unreachable
+    ]),
+    # int dsbfn(void): dsb sy is a system/barrier marker — the machine
+    # halts (-3); regs at the stop are compared. (dmb/isb/clrex/mrs/
+    # msr take the same marker path.)
+    ("dsbfn", [
+        ('w', 0xD5033F9F),                          # dsb sy
+        ('w', RET),                                 # unreachable
     ]),
 ]
 

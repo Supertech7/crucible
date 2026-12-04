@@ -376,6 +376,76 @@ FUNCS = [
         ('w', I(0, 0, S0, RA, 0x13)),          # addi ra,s0,0 (restore)
         ('w', RET),
     ]),
+    # ------------------------------------------------------------------
+    # RV64A .w atomics + SYSTEM markers for the IR difftest. Memory
+    # operands are sp-relative (mapped stack); the IR walker mirrors
+    # Rv64Emu::execAtomicStore incl. the LR/SC reservation and the
+    # sc.w Opaque-result pairing.
+    # ------------------------------------------------------------------
+    # int atomicok(int a): lr.w/sc.w pair, reservation held -> sc.w
+    # succeeds (t1 = 0).
+    ("atomicok", [
+        ('w', R(0x08, 2, X0, SP, T0, 0x2F)),   # lr.w   t0, (sp)
+        ('w', R(0x0C, 2, A0, SP, T1, 0x2F)),   # sc.w   t1, a0, (sp)
+        ('w', R(0, 0, T1, T0, A0, 0x33)),      # add    a0, t0, t1
+        ('w', RET),
+    ]),
+    # int atomicfail(int a): the intervening sw overlaps the reserved
+    # word -> sc.w fails (t1 = 1, no store).
+    ("atomicfail", [
+        ('w', R(0x08, 2, X0, SP, T0, 0x2F)),   # lr.w   t0, (sp)
+        ('w', S(0, 2, A0, SP, 0x23)),          # sw     a0, 0(sp)
+        ('w', R(0x0C, 2, A0, SP, T1, 0x2F)),   # sc.w   t1, a0, (sp)
+        ('w', R(0, 0, T1, T0, A0, 0x33)),      # add    a0, t0, t1
+        ('w', RET),
+    ]),
+    # int atomicamo(int a): AMO chain over sp+0/4/8; amoadd.w a0,a0,(sp)
+    # has rd == rs2 -> exercises the lifter's kCsrTmp staging path.
+    ("atomicamo", [
+        ('w', R(0x00, 2, A0, SP, A0, 0x2F)),   # amoadd.w  a0, a0, (sp)
+        ('w', I(4, 0, SP, T1, 0x13)),          # addi      t1, sp, 4
+        ('w', R(0x04, 2, A0, T1, T0, 0x2F)),   # amoswap.w t0, a0, 0(t1)
+        ('w', I(8, 0, SP, T1, 0x13)),          # addi      t1, sp, 8
+        ('w', R(0x10, 2, A0, T1, T0, 0x2F)),   # amoxor.w  t0, a0, 0(t1)
+        ('w', R(0x60, 2, A0, T1, T2, 0x2F)),   # amominu.w t2, a0, 0(t1)
+        ('w', R(0, 0, T0, A0, A0, 0x33)),      # add       a0, a0, t0
+        ('w', R(0, 4, T2, A0, A0, 0x33)),      # xor       a0, a0, t2
+        ('w', RET),
+    ]),
+    # int sysnop(int a): fence/fence.i/sfence.vma/wfi/mret/sret/uret —
+    # all single-hart nops in Rv64Emu (Syscall markers >= 2).
+    ("sysnop", [
+        ('w', 0x0FF0000F),                     # fence
+        ('w', 0x0000100F),                     # fence.i
+        ('w', I(0x120, 0, 0, 0, 0x73)),        # sfence.vma x0, x0
+        ('w', I(0x105, 0, 0, 0, 0x73)),        # wfi
+        ('w', I(0x302, 0, 0, 0, 0x73)),        # mret
+        ('w', I(0x102, 0, 0, 0, 0x73)),        # sret
+        ('w', I(0x002, 0, 0, 0, 0x73)),        # uret
+        ('w', RET),
+    ]),
+    # int ecallfn(int a): ecall halts the machine run (-3) and the IR
+    # reports IrOutcome::Syscall; regs at the stop are compared.
+    ("ecallfn", [
+        ('w', I(0, 0, 0, 0, 0x73)),            # ecall
+        ('w', RET),                            # unreachable
+    ]),
+    # int ebreakfn(int a): ebreak is the same syscall boundary.
+    ("ebreakfn", [
+        ('w', I(1, 0, 0, 0, 0x73)),            # ebreak
+        ('w', RET),                            # unreachable
+    ]),
+    # int csrrw(int a): Zicsr read-modify-write on mscratch (0x340).
+    # DOCUMENTED BOUND: Rv64Emu::evalExpr rejects UnOp::CsrRead (the
+    # machine cannot execute CSR state), so this function is honestly
+    # reported "unsupported" — a coverage gap, not a failure. Kept in
+    # the corpus so the bound stays visible.
+    ("csrrw", [
+        ('w', I(0x340, 1, A0, T0, 0x73)),      # csrrw t0, mscratch, a0
+        ('w', I(0x340, 2, X0, T1, 0x73)),      # csrr  t1, mscratch
+        ('w', R(0, 0, T1, T0, A0, 0x33)),      # add   a0, t0, t1
+        ('w', RET),
+    ]),
 ]
 
 # Patch cross-function JAL targets now that addresses are known: functions

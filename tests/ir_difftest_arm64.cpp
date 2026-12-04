@@ -266,6 +266,13 @@ struct Arm64Scan : dtd64::ScanHooksBase {
                    ? "stmt Assign to v register"
                    : nullptr;
     }
+    // Every Syscall marker is machine-executable: the Exclusive/Cas/
+    // Atomic pseudo-number markers are single-hart NOPs (the real
+    // load/store stmts already ran — Arm64Emu::execInsn), and every
+    // other system/exception marker stops the run (-3 ->
+    // IrOutcome::Syscall). The runIr side distinguishes them by
+    // decoding the pseudo-number back to its Op.
+    static bool syscallOk(const Stmt&) { return true; }
 };
 
 // ---------------------------------------------------------------------------
@@ -384,6 +391,15 @@ struct IrFuncTab : IrFuncTabBase {
     // stmtPc[fn][block][stmt] -> insn pc; 0 = unknown (block failed
     // reconstruction — any Call inside reports Unevaluable).
     std::vector<std::vector<std::vector<Addr>>> stmtPc;
+    // stmtAlignMode[fn][block][stmt]: Arm64Emu::execInsn alignment
+    // precheck class for the producing instruction — 0 = none,
+    // 1 = per-access natural alignment (Cas/Atomic/stxr), 2 =
+    // exclusive-load minimum-address pair check (ldxr/ldxp).
+    // stmtAlignW carries the required width for mode 2 (pair element
+    // count * element bytes; unused for mode 1). Meaningful only at
+    // the first stmt of each instruction group.
+    std::vector<std::vector<std::vector<uint8_t>>> stmtAlignMode;
+    std::vector<std::vector<std::vector<uint32_t>>> stmtAlignW;
 };
 
 // Re-decode one block's instruction stream and stamp every stmt with
@@ -393,12 +409,26 @@ struct IrFuncTab : IrFuncTabBase {
 // the block's vector empty) on any decode/lift inconsistency; such a
 // block can still run — only Call stmts degrade to Unevaluable.
 bool buildStmtPc(const dc::ImageProgramView& view, const Function& fn,
-                 std::vector<std::vector<Addr>>& out) {
+                 std::vector<std::vector<Addr>>& out,
+                 std::vector<std::vector<uint8_t>>* outMode,
+                 std::vector<std::vector<uint32_t>>* outW) {
     out.assign(fn.blocks.size(), {});
+    if (outMode) outMode->assign(fn.blocks.size(), {});
+    if (outW) outW->assign(fn.blocks.size(), {});
     for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
         const BasicBlock& b = fn.blocks[bi];
         auto& dst = out[bi];
         dst.assign(b.stmts.size(), 0);
+        std::vector<uint8_t> dmode;
+        std::vector<uint32_t> dw;
+        if (outMode) {
+            dmode.assign(b.stmts.size(), 0);
+            (*outMode)[bi] = std::move(dmode);
+        }
+        if (outW) {
+            dw.assign(b.stmts.size(), 0);
+            (*outW)[bi] = std::move(dw);
+        }
         Addr pc = b.start;
         size_t si = 0;
         bool ok = true;
@@ -419,8 +449,29 @@ bool buildStmtPc(const dc::ImageProgramView& view, const Function& fn,
                 ok = false;
                 break;
             }
-            for (size_t j = 0; j < li.stmts.size(); ++j)
+            // Alignment precheck class — mirrors Arm64Emu::execInsn's
+            // alignCheck block: Cas/Atomic (and exclusive stores) get
+            // the per-access natural-alignment check; exclusive loads
+            // get the minimum-address check against the pair width.
+            uint8_t amode = 0;
+            uint32_t aw = 0;
+            if (insn.op == dc::arm64::Op::Cas ||
+                insn.op == dc::arm64::Op::Atomic) {
+                amode = 1;
+            } else if (insn.op == dc::arm64::Op::Exclusive) {
+                if (insn.isLoad && insn.aux != 6 && insn.aux != 7) {
+                    amode = 2;
+                    const uint32_t elemW = uint32_t{1} << insn.size;
+                    aw = insn.isPair ? elemW * 2 : elemW;
+                } else {
+                    amode = 1;
+                }
+            }
+            for (size_t j = 0; j < li.stmts.size(); ++j) {
                 dst[si + j] = pc;
+                if (outMode) (*outMode)[bi][si + j] = amode;
+                if (outW) (*outW)[bi][si + j] = aw;
+            }
             si += li.stmts.size();
             if (li.term.kind != TermKind::Fall) {
                 // Terminator instruction: must be the block's last.
@@ -430,7 +481,11 @@ bool buildStmtPc(const dc::ImageProgramView& view, const Function& fn,
             pc += 4;
         }
         if (si != b.stmts.size()) ok = false;
-        if (!ok) dst.clear();   // unknown — Calls here go Unevaluable
+        if (!ok) {
+            dst.clear();   // unknown — Calls here go Unevaluable
+            if (outMode) (*outMode)[bi].clear();
+            if (outW) (*outW)[bi].clear();
+        }
     }
     return true;
 }
@@ -453,10 +508,104 @@ IrResult runIr(const IrFuncTab& tab, int fi,
         const auto& bb = fb[static_cast<size_t>(b)];
         return s < bb.size() ? bb[s] : 0;
     };
+    const auto alignModeOf = [&](int f, int b, size_t s) -> uint8_t {
+        if (f < 0 || f >= static_cast<int>(tab.stmtAlignMode.size()))
+            return 0;
+        const auto& fb = tab.stmtAlignMode[static_cast<size_t>(f)];
+        if (b < 0 || b >= static_cast<int>(fb.size())) return 0;
+        const auto& bb = fb[static_cast<size_t>(b)];
+        return s < bb.size() ? bb[s] : 0;
+    };
+    const auto alignWOf = [&](int f, int b, size_t s) -> uint32_t {
+        if (f < 0 || f >= static_cast<int>(tab.stmtAlignW.size()))
+            return 0;
+        const auto& fb = tab.stmtAlignW[static_cast<size_t>(f)];
+        if (b < 0 || b >= static_cast<int>(fb.size())) return 0;
+        const auto& bb = fb[static_cast<size_t>(b)];
+        return s < bb.size() ? bb[s] : 0;
+    };
     const auto faultAt = [&](Addr a) {
         r.faultAddr = a;
         r.outcome = IrOutcome::Fault;
         return r;
+    };
+    // Arm64Emu::execInsn alignment precheck, replicated for one
+    // instruction's stmt group [si, ge): mode 1 = every Load/Store
+    // node's address must be naturally aligned to its width; mode 2 =
+    // the minimum Load address must be aligned to reqW (exclusive
+    // pair loads). Leading pure Assigns to the lifter scratch regs
+    // are primed first (the machine evaluates them into regs_ before
+    // checking — a failed eval just stops priming). Address eval
+    // failures skip that check, exactly like the machine's
+    // evalExprDepth == false path; real faults surface when the
+    // stmt itself executes. Returns false when r was finalized
+    // (misaligned -> data fault at the insn pc).
+    const auto alignPrecheck = [&](const BasicBlock& blk, size_t lo,
+                                   size_t ge, uint8_t mode,
+                                   uint32_t reqW, Addr pc) -> bool {
+        for (size_t j = lo; j < ge; ++j) {
+            const Stmt& s = blk.stmts[j];
+            if (s.kind == StmtKind::Assign && s.value &&
+                (s.dst == kArmTmp || s.dst == kArmTmp2) &&
+                !dtd64::exprHasLoad(s.value)) {
+                uint64_t v;
+                const EvalR er = evalExpr64(s.value, env, mem, v);
+                if (er != EvalR::Ok) break;
+                env[s.dst] = v;
+            } else {
+                break;
+            }
+        }
+        bool misaligned = false;
+        uint64_t baseAddr = ~0ull;
+        std::vector<ExprPtr> wl;
+        for (size_t j = lo; j < ge && !misaligned; ++j) {
+            const Stmt& s = blk.stmts[j];
+            if (s.kind == StmtKind::Assign && s.value) {
+                wl.push_back(s.value);
+            } else if (s.kind == StmtKind::Store) {
+                wl.push_back(s.addr);
+                if (s.value) wl.push_back(s.value);
+                uint64_t a = 0;
+                const uint32_t w = s.width ? s.width : 8;
+                if (w >= 1 && w <= 8) {
+                    const EvalR er = evalExpr64(s.addr, env, mem, a);
+                    if (er == EvalR::Ok && (a % w) != 0)
+                        misaligned = true;
+                }
+            }
+            while (!wl.empty() && !misaligned) {
+                const ExprPtr e = std::move(wl.back());
+                wl.pop_back();
+                if (!e) continue;
+                if (e->kind == Expr::Kind::Load) {
+                    uint64_t a = 0;
+                    const uint32_t w = e->width ? e->width : 8;
+                    if (w >= 1 && w <= 8) {
+                        const EvalR er = evalExpr64(e->lhs, env, mem, a);
+                        if (er == EvalR::Ok) {
+                            if (mode == 2) {
+                                if (a < baseAddr) baseAddr = a;
+                            } else if ((a % w) != 0) {
+                                misaligned = true;
+                            }
+                        }
+                    }
+                }
+                wl.push_back(e->lhs);
+                wl.push_back(e->rhs);
+                wl.push_back(e->selElse);
+                for (const auto& arg : e->args) wl.push_back(arg);
+            }
+        }
+        if (!misaligned && mode == 2 && baseAddr != ~0ull &&
+            (baseAddr % reqW) != 0)
+            misaligned = true;
+        if (misaligned) {
+            faultAt(pc);
+            return false;
+        }
+        return true;
     };
     // Execute one stmt. Returns true to keep iterating the block;
     // false means `r` was finalized OR a Call switched to a callee
@@ -564,6 +713,26 @@ IrResult runIr(const IrFuncTab& tab, int fi,
             switchedFn = true;
             return false;  // caller suspended; callee runs next
         }
+        if (s.kind == StmtKind::Syscall) {
+            // Exclusive/CAS/LSE-atomic markers encode
+            // kScArmBase + op*0x10000 + imm16 — single-hart NOPs on
+            // the machine (the real load/store stmts already ran).
+            // Every other marker is an exception/system/trap: the
+            // machine stops the run (-3) with state at the marker.
+            const uint32_t op =
+                s.syscallNum >= 0x8000
+                    ? (s.syscallNum - 0x8000) >> 16
+                    : 0;
+            const bool atomicMark =
+                op == static_cast<uint32_t>(dc::arm64::Op::Exclusive) ||
+                op == static_cast<uint32_t>(dc::arm64::Op::Cas) ||
+                op == static_cast<uint32_t>(dc::arm64::Op::Atomic);
+            if (atomicMark) return true;
+            const auto it = env.find(kX0);
+            r.retval = it == env.end() ? 0ull : it->second;
+            r.outcome = IrOutcome::Syscall;
+            return false;
+        }
         {
             uint64_t v;
             const EvalR er = evalExpr64(s.value, env, mem, v);
@@ -588,6 +757,27 @@ IrResult runIr(const IrFuncTab& tab, int fi,
             if (steps++ > budget) {
                 r.outcome = IrOutcome::Budget;
                 return r;
+            }
+            // Instruction-group boundary: the arm64 lifter emits all
+            // of an insn's stmts contiguously under one stmtPc. At the
+            // first stmt of a group whose insn needs the machine's
+            // alignment precheck (Exclusive/Cas/Atomic), run the
+            // equivalent check before any of the group's stmts.
+            const Addr curPc = stmtPcOf(curFn, cur, si);
+            const bool grpStart =
+                si == 0 || stmtPcOf(curFn, cur, si - 1) != curPc;
+            if (grpStart) {
+                const uint8_t am = alignModeOf(curFn, cur, si);
+                if (am != 0) {
+                    size_t ge = si + 1;
+                    while (ge < b.stmts.size() &&
+                           stmtPcOf(curFn, cur, ge) == curPc)
+                        ++ge;
+                    if (!alignPrecheck(b, si, ge, am,
+                                       alignWOf(curFn, cur, si),
+                                       curPc))
+                        return r;
+                }
             }
             if (!execOne(b.stmts[si], si, switchedFn)) {
                 if (!switchedFn) return r;
@@ -967,7 +1157,10 @@ struct Arm64Cfg {
     static void tabAddPost(dtd64::LiftedFn& lf, Tab& tab,
                            const dc::ImageProgramView& view) {
         tab.stmtPc.emplace_back();
-        buildStmtPc(view, lf.fn, tab.stmtPc.back());
+        tab.stmtAlignMode.emplace_back();
+        tab.stmtAlignW.emplace_back();
+        buildStmtPc(view, lf.fn, tab.stmtPc.back(),
+                    &tab.stmtAlignMode.back(), &tab.stmtAlignW.back());
     }
 
     static const char* phase4Skip(const dtd64::LiftedFn& lf,

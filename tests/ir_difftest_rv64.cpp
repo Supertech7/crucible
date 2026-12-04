@@ -238,6 +238,20 @@ bool exprSupported(const ExprPtr& e) {
 // do feed usesMemory.
 struct Rv64Scan : dtd64::ScanHooksBase {
     static bool exprOk(const ExprPtr& e) { return exprSupported(e); }
+    // RV64A .w atomics only: the lifter hardwires width 4 and
+    // Rv64Emu::execAtomicStore implements the same op set; lr.w
+    // carries a null operand (no rs2).
+    static bool storeAtomicOk(const Stmt& s) {
+        return s.width == 4 && s.fpSize == 0 && !s.mask && s.addr &&
+               (s.atomicOp == dc::AtomicOp::Lr || s.value != nullptr);
+    }
+    // Every Syscall marker is machine-executable: ecall/ebreak halt
+    // the run (num < 2 -> IrOutcome::Syscall), the privileged-return
+    // markers (kSc* >= 2) are nops in Rv64Emu::execInsn.
+    static bool syscallOk(const Stmt&) { return true; }
+    // sc.w result placeholder — paired with the following atomic
+    // store, verified at run time (pendingOpaque_).
+    static bool assignOpaqueOk(const Stmt&) { return true; }
 };
 
 // ---------------------------------------------------------------------------
@@ -316,6 +330,15 @@ IrResult runIr(const IrFuncTab& tab, int fi,
     int cur = fn->entry;
     size_t si = 0;  // next stmt index inside the current block
     uint64_t steps = 0;
+    // LR/SC reservation + sc.w result pairing — mirrors
+    // Rv64Emu::reservationAddr_/pendingOpaque_. ~0ull = no reservation.
+    uint64_t reservation = ~0ull;
+    int pendingOpaque = -1;
+    const auto clearResOnWrite = [&](uint64_t addr, uint64_t size) {
+        if (reservation != ~0ull &&
+            addr < reservation + 4 && addr + size > reservation)
+            reservation = ~0ull;
+    };
     const auto faultAt = [&](Addr a) {
         r.faultAddr = a;
         r.outcome = IrOutcome::Fault;
@@ -353,8 +376,6 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 return r;
             }
             if (s.kind == StmtKind::Store) {
-                // Fragment scan guarantees: non-atomic, unmasked,
-                // fpSize == 0, width in {1,2,4,8}.
                 uint64_t addr;
                 const EvalR ra = evalExpr64(s.addr, env, mem, addr);
                 if (ra == EvalR::Fault) return faultAt(s.insnAddr);
@@ -362,6 +383,88 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                     r.outcome = IrOutcome::Unevaluable;
                     return r;
                 }
+                if (s.atomic) {
+                    // Atomic RMW marker — mirror Rv64Emu::
+                    // execAtomicStore (RV64A .w only, per the scan).
+                    uint64_t operand = 0;
+                    if (s.value) {
+                        const EvalR ro =
+                            evalExpr64(s.value, env, mem, operand);
+                        if (ro == EvalR::Fault)
+                            return faultAt(s.insnAddr);
+                        if (ro == EvalR::Uneval) {
+                            r.outcome = IrOutcome::Unevaluable;
+                            return r;
+                        }
+                    }
+                    const auto op = s.atomicOp;
+                    if (op == dc::AtomicOp::Sc) {
+                        // sc.w: always clears the reservation; writes
+                        // only on a match — a failing sc.w performs no
+                        // memory access at all (even misaligned or
+                        // unmapped); the paired Opaque assign receives
+                        // 0 on success / 1 on failure.
+                        const bool had = reservation == addr;
+                        reservation = ~0ull;
+                        if (had &&
+                            ((addr & 3) != 0 || !mem ||
+                             !mem->write(addr, 4,
+                                         operand & 0xffffffffull)))
+                            return faultAt(s.insnAddr);
+                        if (pendingOpaque >= 0) {
+                            if (pendingOpaque != 0)
+                                env[pendingOpaque] = had ? 0 : 1;
+                            pendingOpaque = -1;
+                        }
+                        continue;
+                    }
+                    // lr.w + AMOs: natural word alignment is a data
+                    // fault. The machine checks it per-insn before its
+                    // stmts run; evaluating here yields the same fault
+                    // verdict and insn pc.
+                    if ((addr & 3) != 0) return faultAt(s.insnAddr);
+                    uint64_t old = 0;
+                    if (!mem || !mem->read(addr, 4, old))
+                        return faultAt(s.insnAddr);
+                    if (op == dc::AtomicOp::Lr) {
+                        reservation = addr;
+                        continue;
+                    }
+                    const uint32_t o = static_cast<uint32_t>(old);
+                    const uint32_t b32 =
+                        static_cast<uint32_t>(operand);
+                    const int32_t so = static_cast<int32_t>(o);
+                    const int32_t sb = static_cast<int32_t>(b32);
+                    uint32_t nw = 0;
+                    switch (op) {
+                        case dc::AtomicOp::Add: nw = o + b32; break;
+                        case dc::AtomicOp::Swap: nw = b32; break;
+                        case dc::AtomicOp::Xor: nw = o ^ b32; break;
+                        case dc::AtomicOp::And: nw = o & b32; break;
+                        case dc::AtomicOp::Or: nw = o | b32; break;
+                        case dc::AtomicOp::Min:
+                            nw = so < sb ? o : b32;
+                            break;
+                        case dc::AtomicOp::Max:
+                            nw = so < sb ? b32 : o;
+                            break;
+                        case dc::AtomicOp::MinU:
+                            nw = o < b32 ? o : b32;
+                            break;
+                        case dc::AtomicOp::MaxU:
+                            nw = o < b32 ? b32 : o;
+                            break;
+                        default:
+                            r.outcome = IrOutcome::Unevaluable;
+                            return r;
+                    }
+                    if (!mem->write(addr, 4, nw))
+                        return faultAt(s.insnAddr);
+                    clearResOnWrite(addr, 4);
+                    continue;
+                }
+                // Non-atomic store: fragment scan guarantees unmasked,
+                // fpSize == 0, width in {1,2,4,8}, non-null value.
                 uint64_t v;
                 const EvalR rv = evalExpr64(s.value, env, mem, v);
                 if (rv == EvalR::Fault) return faultAt(s.insnAddr);
@@ -371,6 +474,7 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 }
                 if (!mem || !mem->write(addr, s.width, v))
                     return faultAt(s.insnAddr);
+                clearResOnWrite(addr, s.width);
                 continue;  // stores define no register
             }
             if (s.kind == StmtKind::Call) {
@@ -448,6 +552,35 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 si = 0;
                 switchedFn = true;
                 break;
+            }
+            if (s.kind == StmtKind::Syscall) {
+                // ecall(0)/ebreak(1) halt the machine run; the
+                // privileged-return markers (kSc* >= 2) are nops —
+                // Rv64Emu::execInsn.
+                if (s.syscallNum < 2) {
+                    const auto it = env.find(dc::rv::A0);
+                    r.retval = it == env.end() ? 0ull : it->second;
+                    r.outcome = IrOutcome::Syscall;
+                    return r;
+                }
+                continue;
+            }
+            if (s.value->kind == Expr::Kind::Opaque) {
+                // sc.w result placeholder: the paired atomic store
+                // (the next stmt — verified here) writes the real
+                // 0/1 into this register, mirroring
+                // Rv64Emu::pendingOpaque_.
+                const bool paired =
+                    si + 1 < b.stmts.size() &&
+                    b.stmts[si + 1].kind == StmtKind::Store &&
+                    b.stmts[si + 1].atomic &&
+                    b.stmts[si + 1].atomicOp == dc::AtomicOp::Sc;
+                if (!paired) {
+                    r.outcome = IrOutcome::Unevaluable;
+                    return r;
+                }
+                pendingOpaque = static_cast<int>(s.dst);
+                continue;
             }
             uint64_t v;
             const EvalR er = evalExpr64(s.value, env, mem, v);
