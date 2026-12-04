@@ -16,10 +16,12 @@
 #include <QMetaObject>
 #include <QReadWriteLock>
 #include <QRunnable>
+#include <QSet>
 #include <QStringList>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -166,12 +168,18 @@ bool WorkspaceController::openImage(const QString& path, QString* error) {
         imageView_ = std::move(newImageView);
         view_ = newView;
         imagePath_ = path;
-        // Session rename overrides and signature overrides are
-        // per-image.
+        // Session rename overrides, signature overrides and the collab
+        // structural-op overlays are per-image.
         {
             QWriteLocker nlocker(&namesLock_);
             nameOverrides_.clear();
             sigOverrides_.clear();
+            collabFunctions_.clear();
+            functionEndOverrides_.clear();
+        }
+        {
+            QWriteLocker plocker(&patchesLock_);
+            bytePatches_.clear();
         }
     }
 
@@ -281,11 +289,42 @@ QList<WorkspaceController::FunctionInfo> WorkspaceController::functions() const 
             fi.name = QStringLiteral("sub_0x%1").arg(fi.addr, 0, 16);
         }
         fi.size = s.size;
+        // Collab SetFunctionEnd replay: the analyst-chosen exclusive
+        // end overrides the symbol-derived size (session-scoped).
+        if (auto it = functionEndOverrides_.find(fi.addr);
+            it != functionEndOverrides_.end() && it->second > fi.addr)
+            fi.size = it->second - fi.addr;
         out.append(fi);
     };
 
     for (const dc::ElfSymbol* s : view_->functions()) add(*s);
     for (const dc::ElfSymbol& s : view_->discoveredSymbols()) add(s);
+
+    // Collab CreateFunction replay: session-created entries the image
+    // has no symbol for (peers' create-function ops). Skipped when the
+    // address is already inventoried — the symbol row wins and only
+    // its end override applies (handled in `add` above).
+    {
+        QSet<dc::Addr> present;
+        present.reserve(out.size());
+        for (const FunctionInfo& f : out) present.insert(f.addr);
+        for (const dc::Addr entry : collabFunctions_) {
+            if (present.contains(entry)) continue;
+            FunctionInfo fi;
+            fi.addr = entry;
+            // namesLock_ read side is already held above — look the
+            // override up directly (overrideName() would re-lock).
+            if (auto it = nameOverrides_.find(entry);
+                it != nameOverrides_.end())
+                fi.name = QString::fromUtf8(it->second.c_str());
+            if (fi.name.isEmpty())
+                fi.name = QStringLiteral("sub_0x%1").arg(entry, 0, 16);
+            if (auto it = functionEndOverrides_.find(entry);
+                it != functionEndOverrides_.end() && it->second > entry)
+                fi.size = it->second - entry;
+            out.append(fi);
+        }
+    }
     std::sort(out.begin(), out.end(),
               [](const FunctionInfo& a, const FunctionInfo& b) { return a.addr < b.addr; });
     return out;
@@ -489,6 +528,173 @@ bool WorkspaceController::setCommentAt(dc::Addr addr,
     return ok;
 }
 
+// ---- collab structural ops (remote peer replay) -------------------------
+//
+// The session overlays below mirror what SyncEngine::applyToDb writes
+// into a real .reproj — except the workspace views the image through a
+// read-only ProgramView, so byte patches live in a query-time overlay
+// and function ops in session maps rather than db rows. Everything is
+// session-scoped: lost when the image closes, exactly like renames on
+// non-ElfFile views.
+
+QVector<WorkspaceController::BytePatch>
+WorkspaceController::bytePatchSnapshot() const {
+    QReadLocker locker(&patchesLock_);
+    return bytePatches_;
+}
+
+bool WorkspaceController::patchSnapshotOverlaps(
+    const QVector<BytePatch>& patches, dc::Addr addr, size_t len) {
+    if (len == 0) return false;
+    const dc::Addr end = addr + static_cast<dc::Addr>(len);
+    for (const BytePatch& p : patches) {
+        if (p.bytes.isEmpty()) continue;
+        const dc::Addr pend =
+            p.addr + static_cast<dc::Addr>(p.bytes.size());
+        if (p.addr < end && addr < pend) return true;
+    }
+    return false;
+}
+
+void WorkspaceController::applyPatchSnapshot(
+    const QVector<BytePatch>& patches, dc::Addr addr, char* data,
+    size_t len) {
+    const dc::Addr end = addr + static_cast<dc::Addr>(len);
+    for (const BytePatch& p : patches) {
+        if (p.bytes.isEmpty()) continue;
+        const dc::Addr pend =
+            p.addr + static_cast<dc::Addr>(p.bytes.size());
+        if (p.addr >= end || addr >= pend) continue;  // no overlap
+        const dc::Addr lo = std::max(addr, p.addr);
+        const dc::Addr hi = std::min(end, pend);
+        const size_t off = static_cast<size_t>(lo - addr);
+        const size_t poff = static_cast<size_t>(lo - p.addr);
+        const size_t n = static_cast<size_t>(hi - lo);
+        std::memcpy(data + off, p.bytes.constData() + poff, n);
+    }
+}
+
+bool WorkspaceController::applyBytePatch(dc::Addr addr,
+                                         const QByteArray& bytes,
+                                         QString* error) {
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return false;
+    }
+    if (bytes.isEmpty()) {
+        if (error) *error = QStringLiteral("empty patch");
+        return false;
+    }
+    constexpr qsizetype kMaxPatch = 1 << 20;  // 1 MiB per op
+    if (bytes.size() > kMaxPatch) {
+        if (error)
+            *error = QStringLiteral("patch too large (%1 bytes)")
+                         .arg(bytes.size());
+        return false;
+    }
+    // The overlay can only show what the image backs — reject patches
+    // over unmapped space up front (mirrors ReprojDb::patchBytes'
+    // coverage requirement).
+    if (!view_->view(addr, static_cast<size_t>(bytes.size()))) {
+        if (error)
+            *error = QStringLiteral(
+                "0x%1..0x%2 is not fully backed by the image")
+                         .arg(addr, 0, 16)
+                         .arg(addr + static_cast<dc::Addr>(bytes.size()),
+                              0, 16);
+        return false;
+    }
+    QWriteLocker locker(&patchesLock_);
+    bytePatches_.append({addr, bytes});
+    // Bound the overlay: collab sessions are long-lived and a hostile
+    // peer could otherwise grow it without limit. 4096 patches cover
+    // any realistic session; oldest entries drop first.
+    constexpr int kMaxPatches = 4096;
+    while (bytePatches_.size() > kMaxPatches) bytePatches_.removeFirst();
+    return true;
+}
+
+bool WorkspaceController::applyXref(dc::Addr from, dc::Addr to, int kind,
+                                    bool add, QString* error) {
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return false;
+    }
+    if (kind < 0 || kind > dc::kXrefTailCall) {
+        if (error)
+            *error = QStringLiteral("bad xref kind %1").arg(kind);
+        return false;
+    }
+    // Write side of queryLock_: db_ readers (xrefsFor et al.) hold the
+    // read lock, and the Analyzer owns db_ until analysisReady_ — same
+    // gate as setCommentAt.
+    QWriteLocker locker(&queryLock_);
+    if (!db_ || !analysisReady_) {
+        if (error)
+            *error = QStringLiteral(
+                "no session database (image analysis not ready)");
+        return false;
+    }
+    if (add) {
+        auto r = db_->addManualXref(from, to, static_cast<uint8_t>(kind));
+        if (!r) {
+            if (error) *error = QString::fromUtf8(r.error.c_str());
+            return false;
+        }
+    } else {
+        auto r = db_->removeXref(from, to, static_cast<uint8_t>(kind));
+        if (!r) {
+            if (error) *error = QString::fromUtf8(r.error.c_str());
+            return false;
+        }
+        // r->value()==false just means no matching row existed — the
+        // desired end state (no such xref) already holds.
+    }
+    return true;
+}
+
+bool WorkspaceController::applyFunctionCreate(dc::Addr addr,
+                                              QString* error) {
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return false;
+    }
+    if (!view_->isExecutableAddress(addr)) {
+        if (error)
+            *error = QStringLiteral("0x%1 is not an executable address")
+                         .arg(addr, 0, 16);
+        return false;
+    }
+    QWriteLocker nlocker(&namesLock_);
+    collabFunctions_.insert(addr);
+    return true;
+}
+
+bool WorkspaceController::applyFunctionEnd(dc::Addr addr, dc::Addr end,
+                                           QString* error) {
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return false;
+    }
+    // Resolve interior addresses to the function entry — the override
+    // map is keyed by entry, same as nameOverrides_.
+    dc::Addr entry = addr;
+    dc::ElfSymbol sym;
+    QString seedErr;
+    if (functionSeed(addr, &sym, &seedErr)) entry = sym.value;
+    if (entry == 0 || end <= entry) {
+        if (error)
+            *error = QStringLiteral(
+                "bad function end 0x%1 for 0x%2")
+                         .arg(end, 0, 16)
+                         .arg(entry, 0, 16);
+        return false;
+    }
+    QWriteLocker nlocker(&namesLock_);
+    functionEndOverrides_[entry] = end;
+    return true;
+}
+
 QList<WorkspaceController::EntropyRegionInfo>
 WorkspaceController::entropyRegions() const {
     QList<EntropyRegionInfo> out;
@@ -514,24 +720,41 @@ WorkspaceController::entropyRegions() const {
 // Shared linear-decode loop for disassembleFunction/disassembleRange.
 // Decodes [start, end) with the view's IArchBackend; undecodable bytes
 // resync by minInsnBytes and print as .byte lines. `guard` caps total
-// lines so a hostile extent cannot spin the UI.
-static QVector<WorkspaceController::DisasmLine> decodeRange(
-    const dc::ProgramView* view, const dc::ArchInfo& arch,
-    dc::Addr start, dc::Addr end, size_t maxLines) {
-    QVector<WorkspaceController::DisasmLine> lines;
-    const dc::IArchBackend* backend = dc::backendFor(view->arch());
+// lines so a hostile extent cannot spin the UI. The session byte-patch
+// overlay (collab PatchBytes replay) is consulted per fetch window —
+// patched windows decode from a copied buffer, pristine windows keep
+// the zero-copy view span.
+QVector<WorkspaceController::DisasmLine> WorkspaceController::decodeRange(
+    dc::Addr start, dc::Addr end, size_t maxLines) const {
+    QVector<DisasmLine> lines;
+    const dc::IArchBackend* backend = dc::backendFor(view_->arch());
     if (!backend || end <= start) return lines;
+    const QVector<BytePatch> patches = bytePatchSnapshot();
 
     const size_t fetch = std::max<size_t>(backend->maxInsnBytes(), 1);
     dc::Addr pc = start;
     size_t guard = 0;
     while (pc < end && guard++ < maxLines) {
-        auto bytes = view->view(pc, fetch);
+        auto bytes = view_->view(pc, fetch);
         if (!bytes || bytes->empty()) break;
         const size_t avail =
             std::min<size_t>(bytes->size(), static_cast<size_t>(end - pc));
-        auto dec = backend->decode(
-            std::span<const uint8_t>(bytes->data(), avail), pc);
+        // Fetch window -> decode input: pristine span, or a patched
+        // copy when the overlay covers any of [pc, pc+avail).
+        QByteArray patched;
+        std::span<const uint8_t> in;
+        if (patchSnapshotOverlaps(patches, pc, avail)) {
+            patched = QByteArray(
+                reinterpret_cast<const char*>(bytes->data()),
+                static_cast<int>(avail));
+            applyPatchSnapshot(patches, pc, patched.data(), avail);
+            in = std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(patched.constData()),
+                avail);
+        } else {
+            in = std::span<const uint8_t>(bytes->data(), avail);
+        }
+        auto dec = backend->decode(in, pc);
 
         WorkspaceController::DisasmLine line;
         line.addr = pc;
@@ -551,7 +774,8 @@ static QVector<WorkspaceController::DisasmLine> decodeRange(
                 backend->formatDecoded(*dec));
             const size_t step = std::max<size_t>(dec->bytes.size(),
                                                  backend->minInsnBytes());
-            pc = dc::maskAddr(pc + static_cast<dc::Addr>(step), arch);
+            pc = dc::maskAddr(pc + static_cast<dc::Addr>(step),
+                              archInfo());
         } else {
             // Undecodable byte: show it as data and resync.
             line.bytes = QStringLiteral("(bad)");
@@ -559,7 +783,8 @@ static QVector<WorkspaceController::DisasmLine> decodeRange(
                             .arg(pc, 0, 16)
                             .arg(QString::fromUtf8(dec.error.c_str()));
             pc = dc::maskAddr(
-                pc + static_cast<dc::Addr>(backend->minInsnBytes()), arch);
+                pc + static_cast<dc::Addr>(backend->minInsnBytes()),
+                archInfo());
         }
         lines.append(line);
     }
@@ -579,15 +804,23 @@ QVector<WorkspaceController::DisasmLine> WorkspaceController::disassembleFunctio
         if (sym->size != 0) end = start + sym->size;
     }
     if (end == 0 || end <= start) end = view_->sectionEnd(start);
+    // Collab SetFunctionEnd replay: the analyst-chosen exclusive end
+    // overrides the symbol/section bound (session-scoped).
+    {
+        QReadLocker nlocker(&namesLock_);
+        if (auto it = functionEndOverrides_.find(start);
+            it != functionEndOverrides_.end() && it->second > start)
+            end = it->second;
+    }
     if (end <= start) return {};
 
-    return decodeRange(view_, archInfo(), start, end, 200000);
+    return decodeRange(start, end, 200000);
 }
 
 QVector<WorkspaceController::DisasmLine> WorkspaceController::disassembleRange(
     dc::Addr start, dc::Addr end, size_t maxLines) const {
     if (!view_ || end <= start) return {};
-    return decodeRange(view_, archInfo(), start, end, maxLines);
+    return decodeRange(start, end, maxLines);
 }
 
 // ---- decompile -----------------------------------------------------------
@@ -1515,7 +1748,9 @@ QByteArray WorkspaceController::readBytes(dc::Addr addr,
 
     // Chunked accumulation: ProgramView::view requires the whole range
     // to be backed, so a window straddling an unmapped gap returns the
-    // backed prefix instead of nothing.
+    // backed prefix instead of nothing. The session byte-patch overlay
+    // (collab PatchBytes replay) applies per chunk.
+    const QVector<BytePatch> patches = bytePatchSnapshot();
     dc::Addr cur = addr;
     quint64 left = length;
     while (left != 0) {
@@ -1523,8 +1758,15 @@ QByteArray WorkspaceController::readBytes(dc::Addr addr,
         auto span = view_->view(cur, chunk);
         if (!span || span->empty()) break;
         const size_t n = std::min<size_t>(span->size(), chunk);
-        out.append(reinterpret_cast<const char*>(span->data()),
-                   static_cast<int>(n));
+        if (patchSnapshotOverlaps(patches, cur, n)) {
+            QByteArray buf(reinterpret_cast<const char*>(span->data()),
+                           static_cast<int>(n));
+            applyPatchSnapshot(patches, cur, buf.data(), n);
+            out.append(buf);
+        } else {
+            out.append(reinterpret_cast<const char*>(span->data()),
+                       static_cast<int>(n));
+        }
         cur = dc::maskAddr(cur + static_cast<dc::Addr>(n), archInfo());
         left -= n;
         if (n < chunk) break;  // partial backing at a boundary

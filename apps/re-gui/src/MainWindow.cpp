@@ -1166,6 +1166,12 @@ void MainWindow::onCollabRemoteEdits(
     if (!controller_->hasImage() || edits.isEmpty()) return;
     int applied = 0;
     int skipped = 0;
+    bool bytesPatched = false;
+    bool xrefsChanged = false;
+    bool funcStructChanged = false;
+    // Applied patch ranges, for deciding whether the hex window shows
+    // stale bytes (it only reloads when the cursor sits inside one).
+    QVector<QPair<dc::Addr, dc::Addr>> patchedRanges;
     for (const auto& e : edits) {
         const dc::Addr addr = static_cast<dc::Addr>(e.addr);
         QString err;
@@ -1225,8 +1231,100 @@ void MainWindow::onCollabRemoteEdits(
                 ++applied;
                 break;
             }
+            case dc::OpKind::PatchBytes: {
+                // Session byte-patch overlay: disassembly + hex views
+                // decode through it (decompile/CFG still read pristine
+                // image bytes — documented gap).
+                if (e.bytes.isEmpty() ||
+                    !controller_->applyBytePatch(addr, e.bytes, &err)) {
+                    ++skipped;
+                    break;
+                }
+                patchedRanges.append(
+                    {addr, addr + static_cast<dc::Addr>(e.bytes.size())});
+                bytesPatched = true;
+                ++applied;
+                break;
+            }
+            case dc::OpKind::AddXref:
+            case dc::OpKind::RemoveXref: {
+                if (!controller_->applyXref(
+                        static_cast<dc::Addr>(e.from),
+                        static_cast<dc::Addr>(e.to), e.xrefKind,
+                        e.kind ==
+                            static_cast<int>(dc::OpKind::AddXref),
+                        &err)) {
+                    ++skipped;
+                    break;
+                }
+                xrefsChanged = true;
+                ++applied;
+                break;
+            }
+            case dc::OpKind::CreateFunction: {
+                if (!controller_->applyFunctionCreate(addr, &err)) {
+                    ++skipped;
+                    break;
+                }
+                funcStructChanged = true;
+                ++applied;
+                break;
+            }
+            case dc::OpKind::SetFunctionEnd: {
+                if (!controller_->applyFunctionEnd(
+                        addr, static_cast<dc::Addr>(e.end), &err)) {
+                    ++skipped;
+                    break;
+                }
+                funcStructChanged = true;
+                ++applied;
+                break;
+            }
             default:
-                break;  // session only surfaces the three kinds above
+                break;  // item-claim ops stay log-only (see
+                         // CollabSession::viewSyncKind)
+        }
+    }
+
+    // View refreshes for the structural kinds (the text kinds refresh
+    // themselves through commentChanged/functionRenamed signals).
+    if (bytesPatched) {
+        // Re-decode the active function's listing through the patch
+        // overlay; reload the hex window only when the cursor sits
+        // inside a patched range (otherwise the fetched buffer is
+        // still accurate and a reload would just lose scroll position).
+        if (activeAddr_ != 0)
+            controller_->requestDisasmFunction(activeAddr_);
+        const dc::Addr cur = hexCursorAddr_ != 0 ? hexCursorAddr_
+                                                  : cursorAddr_;
+        if (cur != 0) {
+            for (const auto& r : patchedRanges) {
+                if (cur >= r.first && cur < r.second) {
+                    hexView_->clearView();
+                    hexView_->followAddress(cur);
+                    break;
+                }
+            }
+        }
+    }
+    if (xrefsChanged && lastXrefAddr_ != 0) refreshXrefs(lastXrefAddr_);
+    if (funcStructChanged) {
+        populateFunctionList();
+        // A SetFunctionEnd on the displayed function changes its
+        // disassembly extent — re-issue the listing.
+        if (activeAddr_ != 0) {
+            const dc::Addr activeEntry =
+                controller_->functionEntryFor(activeAddr_);
+            for (const auto& e : edits) {
+                if (static_cast<dc::OpKind>(e.kind) !=
+                        dc::OpKind::SetFunctionEnd)
+                    continue;
+                if (controller_->functionEntryFor(
+                        static_cast<dc::Addr>(e.addr)) == activeEntry) {
+                    controller_->requestDisasmFunction(activeAddr_);
+                    break;
+                }
+            }
         }
     }
     if (applied > 0) {

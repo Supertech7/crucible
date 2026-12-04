@@ -472,6 +472,54 @@ void testClearTypeOp() {
     CHECK(dbB.close());
 }
 
+void testItemOpsAndRemoveXref() {
+    TempDir td("itemops");
+    const std::string dbPath = td.file("i.reproj");
+    ReprojDb dbA = openSeededDb(dbPath);
+    ReprojDb dbB = openSeededDb(dbPath);
+    SyncEngine engA("olivia", &dbA);
+    SyncEngine engB("peter", &dbB);
+
+    // Item-claim ops (MakeCode/MakeData/Undefine) share conflict group
+    // 4 keyed by start address — distinct addrs coexist.
+    CHECK(engA.submit(Operation::makeCode(0x1000, 0x10)));
+    CHECK(engA.submit(Operation::makeData(0x1010, 8, /*typeId=*/-1,
+                                          /*count=*/4)));
+    CHECK(engA.submit(Operation::undefine(0x1020, 4)));
+
+    // Xref add on B, removed by A after seeing it — exercises both
+    // apply directions for the xref ops.
+    CHECK(engB.submit(Operation::addXref(0x1000, 0x2000, kXrefCall)));
+    const std::string dB = td.file("b.reops");
+    CHECK(engB.exportDelta(dB));
+    auto impA = engA.importDelta(dB);
+    // B's log holds only its own xref op — one new op for A.
+    CHECK(impA && *impA == 1);
+
+    // A removes the xref it just learned about.
+    CHECK(engA.submit(Operation::removeXref(0x1000, 0x2000, kXrefCall)));
+
+    // Push everything to B: item ops + xref add + xref remove.
+    const std::string dA = td.file("a.reops");
+    CHECK(engA.exportDelta(dA));
+    auto imp = engB.importDelta(dA);
+    CHECK(imp && *imp >= 4);
+
+    // B's db reflects the item surgery and the net-removed xref.
+    auto code = dbB.getItem(0x1000);
+    CHECK(code && code->has_value() && code->value().kind == kItemCode &&
+          code->value().length == 0x10);
+    auto data = dbB.getItem(0x1010);
+    CHECK(data && data->has_value() && data->value().kind == kItemData &&
+          data->value().count == 4);
+    auto un = dbB.getItem(0x1020);
+    CHECK(un && un->has_value() && un->value().kind == kItemUnexplored);
+    auto xf = dbB.xrefsFrom(0x1000);
+    CHECK(xf && xf->empty());
+    CHECK(dbA.close());
+    CHECK(dbB.close());
+}
+
 }  // namespace
 
 int main() {
@@ -484,6 +532,7 @@ int main() {
     testSidecarRoundTrip();
     testCreateFunctionAndEndOps();
     testClearTypeOp();
+    testItemOpsAndRemoveXref();
 
     if (failures == 0) {
         std::printf("collab tests: all checks passed\n");

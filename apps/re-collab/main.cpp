@@ -19,6 +19,10 @@
 //           .reproj until Ctrl+C.
 //   sync    connect to a re-server as a CollabClient: full catch-up,
 //           push local sidecar ops, pull the merged log back, save it.
+//   watch   like sync but stays connected: every op the server merges
+//           (and applies to DB through the client engine) is printed
+//           as it arrives, until Ctrl+C. The merged log is saved to
+//           the sidecar on exit.
 //
 // Persistence is entirely the existing ReprojDb (.reproj SQLite) plus
 // the SyncEngine .reops JSON-lines sidecar — no new storage format.
@@ -39,6 +43,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -98,6 +103,12 @@ void usage() {
         << "      --tls speaks TLS to the server (Schannel/OpenSSL);\n"
         << "      --tls-insecure skips server-cert validation (self-\n"
         << "      signed dev certs — channel stays encrypted).\n"
+        << "  watch DB --host H --port P [--author ID] [--tls]\n"
+        << "      [--tls-insecure] [--interval-ms N]\n"
+        << "      connect like sync (catch-up + local push), then print\n"
+        << "      each newly merged op until Ctrl+C; ops apply to DB\n"
+        << "      through the same merge path as sync. The merged log\n"
+        << "      is saved to the sidecar on exit.\n"
         << "\n"
         << "addresses accept 0x-hex or decimal; authors default to\n"
         << "'re-collab'. Sidecar path is derived from the db path\n"
@@ -744,6 +755,193 @@ int cmdSync(const Args& a) {
     return 0;
 }
 
+// ---------------------------------- watch ----------------------------------
+
+// One-line rendering of an op for watch output: seq, author, kind and
+// the kind-relevant payload, plus a "(conflicted)" marker for ops that
+// lost their conflict key.
+std::string fmtOp(const Operation& op) {
+    std::string s;
+    s += "seq=" + std::to_string(op.seq);
+    s += " author=" + op.authorId;
+    s += " kind=" +
+         std::string(dc::opKindName(op.kind) != nullptr
+                         ? dc::opKindName(op.kind)
+                         : "?");
+    char buf[32];
+    auto hex = [&](const char* tag, Addr v) {
+        std::snprintf(buf, sizeof(buf), " %s=0x%llx", tag,
+                      static_cast<unsigned long long>(v));
+        s += buf;
+    };
+    switch (op.kind) {
+        case OpKind::AddXref:
+        case OpKind::RemoveXref:
+            hex("from", op.from);
+            hex("to", op.to);
+            s += " xrefKind=" + std::to_string(op.xrefKind);
+            break;
+        case OpKind::SetFunctionEnd:
+            hex("addr", op.addr);
+            hex("end", op.end);
+            break;
+        case OpKind::PatchBytes:
+            hex("addr", op.addr);
+            s += " bytes=" + std::to_string(op.bytes.size()) + "B";
+            break;
+        case OpKind::MakeCode:
+        case OpKind::MakeData:
+        case OpKind::Undefine:
+            hex("addr", op.addr);
+            s += " len=" + std::to_string(op.len);
+            break;
+        case OpKind::SetType:
+        case OpKind::ClearType:
+            if (!op.target.empty()) s += " target=" + op.target;
+            hex("addr", op.addr);
+            if (!op.str.empty()) s += " sig=" + op.str;
+            break;
+        default:
+            hex("addr", op.addr);
+            if (!op.str.empty()) s += " str=" + op.str;
+            if (op.commentKind != dc::kCommentEol)
+                s += " commentKind=" + std::to_string(op.commentKind);
+            break;
+    }
+    if (op.conflicted) s += " (conflicted)";
+    return s;
+}
+
+int cmdWatch(const Args& a) {
+    if (a.pos.size() != 1 || !a.has("host") || !a.has("port")) {
+        usage();
+        return 2;
+    }
+    const std::string dbPath = a.pos[0];
+    const std::string author = a.get("author", "re-collab");
+    uint64_t port = 0;
+    if (!parseU64(a.get("port"), port) || port == 0 || port > 0xFFFF) {
+        std::cerr << "error: bad --port\n";
+        return 2;
+    }
+    uint64_t intervalMs = 500;
+    if (a.has("interval-ms") &&
+        (!parseU64(a.get("interval-ms"), intervalMs) || intervalMs == 0 ||
+         intervalMs > 60000)) {
+        std::cerr << "error: bad --interval-ms\n";
+        return 2;
+    }
+
+    auto opened = openDb(dbPath);
+    if (!opened) {
+        std::cerr << "error: " << opened.error << "\n";
+        return 1;
+    }
+    ReprojDb db = std::move(opened.value);
+    const std::string sidecar = SyncEngine::sidecarPathFor(dbPath);
+
+    // Same local-op push as sync. The client engine is bound to `db`,
+    // so every op the server merges (catch-up AND live broadcasts)
+    // applies to the local .reproj through SyncEngine::applyToDb.
+    std::vector<Operation> localOps;
+    {
+        SyncEngine snap(author);  // db == nullptr: pure log view
+        snap.setSidecar(sidecar);
+        std::ifstream probe(sidecar, std::ios::binary);
+        if (probe.good() && snap.loadSidecar())
+            localOps = snap.opsSince(0);
+    }
+
+    std::string connectHost = a.get("host");
+    uint64_t connectPort = port;
+    std::unique_ptr<re_tls::TlsClientRelay> tlsRelay;
+    if (a.has("tls")) {
+        auto relay = re_tls::TlsClientRelay::start(
+            a.get("host"), static_cast<uint16_t>(port),
+            a.has("tls-insecure"));
+        if (!relay) {
+            std::cerr << "error: " << relay.error << "\n";
+            (void)db.close();
+            return 1;
+        }
+        tlsRelay = std::move(relay.value);
+        connectHost = "127.0.0.1";
+        connectPort = tlsRelay->port();
+    }
+
+    auto client = dc::CollabClient::connect(author, connectHost,
+                                            static_cast<uint16_t>(
+                                                connectPort),
+                                            &db, 0);
+    if (!client) {
+        std::cerr << "error: " << client.error << "\n";
+        (void)db.close();
+        return 1;
+    }
+    (*client)->engine().setSidecar(sidecar);
+
+    if (!localOps.empty()) {
+        auto pushed = (*client)->push(localOps);
+        if (!pushed) {
+            std::cerr << "error: push: " << pushed.error << "\n";
+            (*client)->disconnect();
+            (void)db.close();
+            return 1;
+        }
+        std::cout << "pushed " << localOps.size() << " local op(s)\n";
+    }
+
+    // Catch-up baseline: ops already in the log (welcome delta + push
+    // acks) are not re-printed — watch surfaces NEW merges only.
+    uint64_t seen = 0;
+    {
+        std::lock_guard<std::mutex> lk((*client)->mutex());
+        seen = (*client)->engine().log().maxSeq();
+    }
+    std::cout << "watching " << dbPath << " (log "
+              << (*client)->engine().log().size() << " ops, author="
+              << author << ") — Ctrl+C to stop\n"
+              << std::flush;
+
+    g_stop.store(false);
+    std::signal(SIGINT, onSigint);
+    std::signal(SIGTERM, onSigint);
+    while (!g_stop.load()) {
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(intervalMs));
+        std::vector<Operation> fresh;
+        {
+            std::lock_guard<std::mutex> lk((*client)->mutex());
+            fresh = (*client)->engine().opsSince(seen);
+            if (!fresh.empty()) seen = fresh.back().seq;
+        }
+        for (const Operation& op : fresh) {
+            std::cout << "  " << fmtOp(op) << "\n";
+        }
+        if (!fresh.empty()) std::cout << std::flush;
+        if (!(*client)->connected()) {
+            std::cerr << "watch: server connection lost ("
+                      << (*client)->lastError() << ")\n";
+            break;
+        }
+    }
+
+    (*client)->disconnect();
+    // Persist the merged log like sync does — ops already applied to
+    // the db stay applied; the sidecar records them for the next run.
+    {
+        std::lock_guard<std::mutex> lk((*client)->mutex());
+        auto saved = (*client)->engine().saveSidecar();
+        if (!saved) std::cerr << "error: " << saved.error << "\n";
+    }
+    if (auto c = db.close(); !c) {
+        std::cerr << "error: " << c.error << "\n";
+        return 1;
+    }
+    std::cout << "watch stopped\n";
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -759,6 +957,7 @@ int main(int argc, char** argv) {
     if (cmd == "info") return cmdInfo(a);
     if (cmd == "serve") return cmdServe(a);
     if (cmd == "sync") return cmdSync(a);
+    if (cmd == "watch") return cmdWatch(a);
     if (cmd == "--help" || cmd == "-h" || cmd == "help") {
         usage();
         return 0;

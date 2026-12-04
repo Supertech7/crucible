@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <unordered_map>
 
 class WorkspaceController : public QObject {
@@ -145,6 +146,43 @@ public:
     // addComment (takes the queryLock_ write side internally).
     bool setCommentAt(dc::Addr addr, const QString& kind,
                       const QString& text, QString* error = nullptr);
+
+    // ---- collab structural ops (remote peer replay, session-scoped) ----
+    // The Collaboration dock replays peer ops through these entry
+    // points. Everything here is session-scoped like renames — the
+    // workspace views the image bytes directly (ProgramView is
+    // read-only), so structural state lives in session overlays/db
+    // rows, not in the file.
+    //
+    // applyBytePatch records a peer PatchBytes op into the session
+    // byte-patch overlay consulted by disassembleFunction/
+    // disassembleRange/readBytes (later patches win on overlap). The
+    // decompile/CFG pipeline still reads pristine image bytes — a
+    // ProgramView-level patch layer is the documented follow-up.
+    // Fails when no image is loaded, the patch is empty/oversized, or
+    // [addr, addr+len) is not fully backed by the image.
+    bool applyBytePatch(dc::Addr addr, const QByteArray& bytes,
+                        QString* error = nullptr);
+    // applyXref records a peer AddXref/RemoveXref op into the session
+    // analysis db via ReprojDb::addManualXref/removeXref — the same
+    // write SyncEngine::applyToDb performs — so xrefsFor() reflects
+    // the edge. `kind` is a dc::kXref* constant; `add` selects add vs
+    // remove. Requires db_ && analysisReady_ (same gate as
+    // setCommentAt: the Analyzer owns db_ until the pass finishes).
+    bool applyXref(dc::Addr from, dc::Addr to, int kind, bool add,
+                   QString* error = nullptr);
+    // applyFunctionCreate records a peer CreateFunction op: `addr`
+    // joins the session function set so functions() lists it (display
+    // name falls back to sub_0x<hex>; a later rename still wins via
+    // nameOverrides_). Requires an executable address.
+    bool applyFunctionCreate(dc::Addr addr, QString* error = nullptr);
+    // applyFunctionEnd records a peer SetFunctionEnd op: the
+    // analyst-chosen exclusive end overrides the symbol/section bound
+    // in disassembleFunction() and the `size` functions() reports.
+    // The decompile pipeline keeps the symbol-derived extent
+    // (documented gap — buildFunction reads the view's symbols).
+    bool applyFunctionEnd(dc::Addr addr, dc::Addr end,
+                          QString* error = nullptr);
 
     // Exposes the query read-write lock so off-GUI-thread callers (the
     // GuiBridge worker thread) can hold the read side across the
@@ -699,6 +737,33 @@ private:
     // else "0x<hex>". Session rename overrides win over symbol tables.
     QString labelFor(dc::Addr addr) const;
 
+    // Shared linear-decode loop for disassembleFunction/
+    // disassembleRange (member so it can consult the byte-patch
+    // overlay). Decodes [start, end) with the view's IArchBackend;
+    // undecodable bytes resync by minInsnBytes and print as .byte
+    // lines.
+    QVector<DisasmLine> decodeRange(dc::Addr start, dc::Addr end,
+                                    size_t maxLines) const;
+
+    // ---- session byte-patch overlay (collab PatchBytes replay) ----
+    struct BytePatch {
+        dc::Addr addr = 0;
+        QByteArray bytes;
+    };
+    // Entries apply in arrival order — a later patch wins on overlap.
+    mutable QReadWriteLock patchesLock_;
+    QVector<BytePatch> bytePatches_;
+    // Read-locked copy of the overlay for one query.
+    QVector<BytePatch> bytePatchSnapshot() const;
+    // True when [addr, addr+len) intersects a snapshot patch.
+    static bool patchSnapshotOverlaps(const QVector<BytePatch>& patches,
+                                      dc::Addr addr, size_t len);
+    // Applies snapshot patches to `data` (len bytes at `addr`) in
+    // place, in order. Callers must have verified overlap first.
+    static void applyPatchSnapshot(const QVector<BytePatch>& patches,
+                                   dc::Addr addr, char* data,
+                                   size_t len);
+
     // ---- session rename overrides ----
     // Only populated for views with no mutation API (non-ElfFile
     // images); ElfFile renames go straight into the symbol tables.
@@ -709,6 +774,13 @@ private:
     QString overrideName(dc::Addr addr) const;
     mutable QReadWriteLock namesLock_;
     std::unordered_map<dc::Addr, std::string> nameOverrides_;
+    // Remote function ops (collab CreateFunction/SetFunctionEnd
+    // replay): function entries the image has no symbol for, plus
+    // analyst-chosen exclusive ends keyed by entry. Guarded by
+    // namesLock_ — same per-image lifetime as nameOverrides_ (cleared
+    // in openImage alongside it).
+    std::set<dc::Addr> collabFunctions_;
+    std::unordered_map<dc::Addr, dc::Addr> functionEndOverrides_;
     // Session signature overrides keyed by function entry (see
     // setSignatureOverride). Same namesLock_ guard; readers copy the
     // (tiny) map under the read side rather than holding the lock

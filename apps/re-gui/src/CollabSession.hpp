@@ -58,6 +58,7 @@
 #include "dc/collab.hpp"  // Operation (RowData holds it by value)
 #include "dc/result.hpp"  // Result
 
+#include <QByteArray>
 #include <QList>
 #include <QObject>
 #include <QSet>
@@ -101,10 +102,10 @@ public:
     };
 
     // One op surfaced for local view application. The 1.5 s log scan
-    // emits remoteEdits() for every live RenameFunction/SetType/
-    // ClearType/Comment op NOT authored by this session that has not
-    // been surfaced before — including ops already live in the log when
-    // the session opened (the view then converges to the shared
+    // emits remoteEdits() for every live peer-authored op of a
+    // view-applicable kind NOT authored by this session that has not
+    // been surfaced before — including ops already live in the log
+    // when the session opened (the view then converges to the shared
     // state once). Conflict resolutions that flip the winner to OUR
     // resubmitted op (UseMine/KeepBoth) emit it explicitly, since
     // own-authored ops never pass the author filter. `kind` is the
@@ -112,12 +113,32 @@ public:
     // constant for Comment ops (0 otherwise). `target` is the SetType/
     // ClearType name target ("" = the op is address-keyed); `text` is
     // the new name / signature / comment body ("" for ClearType).
+    //
+    // The structural kinds carry their payload in the trailing fields:
+    // PatchBytes -> `bytes` (+`len`); AddXref/RemoveXref ->
+    // `from`/`to`/`xrefKind`; CreateFunction -> `addr`;
+    // SetFunctionEnd -> `addr`/`end`. `len`/`typeId`/`count` are kept
+    // for completeness (the view does not branch on them today).
+    // MakeCode/MakeData/Undefine are deliberately NOT surfaced: they
+    // claim intervals in the reproj item map and the GUI's
+    // disassembly/decompile read image bytes + symbol tables, so there
+    // is no view state to refresh — they still apply to real .reproj
+    // databases through re-collab edit/import/sync, re-server, and
+    // CollabSession file mode (see viewSyncKind).
     struct RemoteEdit {
         int kind = 0;
         quint64 addr = 0;
         QString target;
         QString text;
         int commentKind = 0;
+        quint64 len = 0;
+        qint64 typeId = -1;
+        quint64 count = 0;
+        quint64 end = 0;
+        quint64 from = 0;
+        quint64 to = 0;
+        int xrefKind = 0;
+        QByteArray bytes;  // PatchBytes payload
     };
 
     // One conflicted op (the loser) plus its live winner, flattened
@@ -219,9 +240,9 @@ signals:
     // Informational one-liner for the dock's status label (presence
     // send failures, etc.).
     void sessionNote(const QString& text);
-    // rename/setType/clearType/comment ops that should be reflected in the
-    // local view (peer ops from the watermark scan, plus own ops that
-    // won a conflict resolution). Emitted on the session thread;
+    // View-applicable ops that should be reflected in the local view
+    // (peer ops from the watermark scan, plus own ops that won a
+    // conflict resolution). Emitted on the session thread;
     // receivers apply them WITHOUT re-submitting (applying an op
     // locally must not broadcast it back — it is already in the
     // shared log). Each scanned op is emitted at most once per
@@ -255,8 +276,13 @@ private:
     // Inverse of commentKindName for submitComment: ""/"eol" ->
     // kCommentEol, etc. Returns -1 for unknown kinds.
     static int commentKindValue(const QString& kind);
-    // True for the OpKinds the view-sync channel carries
-    // (RenameFunction/SetType/ClearType/Comment).
+    // True for the OpKinds the view-sync channel carries — the kinds
+    // MainWindow::onCollabRemoteEdits can reflect in the workspace:
+    // RenameFunction/SetType/ClearType/Comment plus the structural ops
+    // PatchBytes (byte overlay), AddXref/RemoveXref (session xref db)
+    // and CreateFunction/SetFunctionEnd (session function inventory).
+    // MakeCode/MakeData/Undefine stay log-only for the GUI (item-map
+    // claims with no view counterpart — see RemoteEdit docs).
     static bool viewSyncKind(dc::OpKind kind);
     // Flattens an op into a RemoteEdit (payload fields only).
     static RemoteEdit remoteEditOf(const dc::Operation& op);
@@ -286,8 +312,7 @@ private:
     QString lastPeersFingerprint_;
     // View-sync watermark: highest op seq already surfaced via
     // remoteEdits(). 0 = nothing surfaced yet (first rescan emits
-    // every live peer-authored rename/setType/clearType/comment op —
-    // the log's
+    // every live peer-authored view-applicable op — the log's
     // converged state). Reset by teardown().
     quint64 remoteSeq_ = 0;
 

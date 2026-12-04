@@ -272,8 +272,8 @@ void CollabSession::rescan() {
         if (!dismissedSeqs_.contains(op.seq)) found.push_back(rd);
     }
 
-    // View-sync ops: surface every live peer-authored
-    // rename/setType/comment op newer than the watermark. Conflicted
+    // View-sync ops: surface every live peer-authored op of a
+    // view-applicable kind newer than the watermark. Conflicted
     // losers never revive (OpLog::markConflicted is permanent — a
     // !conflicted op IS its key's live winner) and ops we submitted
     // echo back with authorId == ours, so both are skipped: applying
@@ -646,9 +646,27 @@ QString CollabSession::summarize(const dc::Operation& op) {
 }
 
 bool CollabSession::viewSyncKind(dc::OpKind kind) {
-    return kind == dc::OpKind::RenameFunction ||
-           kind == dc::OpKind::SetType || kind == dc::OpKind::ClearType ||
-           kind == dc::OpKind::Comment;
+    switch (kind) {
+        case dc::OpKind::RenameFunction:
+        case dc::OpKind::SetType:
+        case dc::OpKind::ClearType:
+        case dc::OpKind::Comment:
+        case dc::OpKind::PatchBytes:
+        case dc::OpKind::AddXref:
+        case dc::OpKind::RemoveXref:
+        case dc::OpKind::CreateFunction:
+        case dc::OpKind::SetFunctionEnd:
+            return true;
+        // MakeCode/MakeData/Undefine stay log-only for the GUI: they
+        // claim intervals in the reproj item map, and the workspace's
+        // disassembly/decompile read image bytes + symbol tables (no
+        // item-driven view exists to refresh). They DO apply to real
+        // .reproj databases through re-collab edit/import/sync,
+        // re-server, and file mode — only the in-GUI view replay skips
+        // them.
+        default:
+            return false;
+    }
 }
 
 CollabSession::RemoteEdit
@@ -659,6 +677,17 @@ CollabSession::remoteEditOf(const dc::Operation& op) {
     e.target = QString::fromStdString(op.target);
     e.text = QString::fromStdString(op.str);
     e.commentKind = op.commentKind;
+    e.len = static_cast<quint64>(op.len);
+    e.typeId = static_cast<qint64>(op.typeId);
+    e.count = static_cast<quint64>(op.count);
+    e.end = static_cast<quint64>(op.end);
+    e.from = static_cast<quint64>(op.from);
+    e.to = static_cast<quint64>(op.to);
+    e.xrefKind = op.xrefKind;
+    if (!op.bytes.empty()) {
+        e.bytes = QByteArray(reinterpret_cast<const char*>(op.bytes.data()),
+                             static_cast<int>(op.bytes.size()));
+    }
     return e;
 }
 
