@@ -49,7 +49,10 @@ EA = rA + rB), `fadds` `fsubs` `fdivs` `fmuls` `fsqrts` (primary-59
 single A-form), `fadd` `fsub` `fdiv` `fmul` `fsqrt` (primary-63 double
 A-form), `fmadds` `fmsubs` `fnmadds` `fnmsubs` `fmadd` `fmsub`
 `fnmadd` `fnmsub` (fused multiply-add, single+double — true single-
-rounding FMA via the IR `Fma` node), `fmr` `fneg` `fabs` `frsp`
+rounding FMA via the IR `Fma` node), `fsel` (floating-point select —
+`frt = (0 <= fra) ? frc : frb`, ordered compare so a NaN selector
+takes `frb` and `-0` counts as `>= 0`, exactly the hardware rule),
+`fmr` `fneg` `fabs` `frsp`
 (primary-63 X-form moves — width-generic on the full FPR),
 `fcmpu` `fcmpo` (full-FPR compares writing CR fields), `fcfid`
 (FPR->FPR: raw int64 bits -> double), `fctiw` `fctiwz` `fctid`
@@ -67,17 +70,22 @@ fall-through CFG edge); `mfspr`/`mtspr` to SPRs other than
 lr/ctr/xer, `mulhw`/`mulhwu` (64-bit product-high), `tw`,
 `sync`/`lwsync`/`eieio` (memory barriers), `cntlzw`, `sc` (syscall),
 `frin`/`friz`/`frip`/`frim` (round-to-integral-double — the IR has
-no float->integral-double op; `TRUNC` is the saturating int32
-`FCvtWD`), `fres`/`frsqrtes`/`fre`/`frsqrte` (hardware-defined
-estimates — no exact semantics exist to model),
+no float->integral-double op: `TRUNC` is the saturating int32
+`FCvtWD` yielding an INT result, and there is no FP-domain
+ceil/floor/round UnOp), `fres`/`frsqrtes`/`fre`/`frsqrte` (hardware-
+defined estimates with implementation-dependent accuracy — no exact
+semantics exist to model),
 `mffs`/`mffs.` (FPSCR->FPR raw bits — the double-valued FPR model
-has no raw-bits->FPR op),
+has no raw-bits->FPR op: the IR's only FP<->int bit moves are the
+32-bit `FMvXW`/`FMvWX` pair, with no 64-bit `FMv.X.D`/`FMvd.X` or
+int64->double bitcast),
 and other opcode-19/31 XL-form encodings not listed above.
 
 **Not covered — fail to decode entirely:**
 FP record (`.`) forms (CR1 <- FPSCR[0:3] reflects per-operation
-exception flags the opaque `fpscr` never receives, so modeling them
-would mis-decode), the `mtfsf` L=1/W=1 forms, `mcrfs`'s architected
+exception flags the opaque `fpscr` never receives; lifting only the
+data op would leave CR1 stale and silently mis-decode conditions on
+it, so these stay decode-only), the `mtfsf` L=1/W=1 forms, `mcrfs`'s architected
 clearing of copied FPSCR exception bits, the `fcfids`/`fctiws`-family
 single-precision/64-bit conversion forms and `lfiwax`/`lwbrx`/
 `stwbrx`-class FPR<-GPR bit moves (the `stfiwx` direction IS

@@ -31,9 +31,9 @@ verifies disassembly/decompile output.  Covers:
     as FPR<->double/int casts (fcfid is the exact int64-bits->double
     reassembly), stfiwx stores the FPR low word as an integer, the
     FPSCR moves (mtfsfi/mtfsf/mtfsb0/mtfsb1/mcrfs + "." record
-    variants) lift against the opaque `fpscr` register, and the
-    frin/friz/frip/frim + fres/frsqrte estimate ops and mffs/mffs.
-    stay decode-only (loud ebreak marker).
+    variants) lift against the opaque `fpscr` register, fsel lifts to
+    a SELECT ternary, and the frin/friz/frip/frim + fres/frsqrte
+    estimate ops and mffs/mffs. stay decode-only (loud ebreak marker).
   * b (pc-relative unconditional branch) -> direct Jump/tail-call edge;
     bl -> call statement + lr link write; bc CTR-loop (bdnz-style) ->
     do-while; ba (absolute branch) -> direct Jump edge; sc ->
@@ -677,6 +677,22 @@ FNFPD_WORDS = [
     0x4E800020,                   # blr
 ]
 
+# fnfsel.bin: fsel — floating-point select (primary 63 A-form XO 23).
+#   lfd f1,0(a0)   (selector)
+#   lfd f3,8(a0)   (the >=0 value — FRC field)
+#   lfd f4,16(a0)  (the <0/NaN value — FRB field)
+#   fsel f5,f1,f3,f4  (syntax order frt,fra,frc,frb; encoding puts
+#                      the FRB field before FRC)
+#   stfd f5,24(a0) ; blr
+FNFSEL_WORDS = [
+    fdtype(50, 1, 3, 0),          # lfd f1,0(a0)
+    fdtype(50, 3, 3, 8),          # lfd f3,8(a0)
+    fdtype(50, 4, 3, 16),         # lfd f4,16(a0)
+    fatype(63, 5, 1, 4, 3, 23),   # fsel f5,f1,f3,f4
+    fdtype(54, 5, 3, 24),         # stfd f5,24(a0)
+    0x4E800020,                   # blr
+]
+
 # fnfma.bin: fused multiply-add — all four variants plus the .s form.
 #   lfd f1..f4,0/8/16/24(a0)
 #   fmadd  f5,f1,f2,f3   (f5 = f1*f2 + f3)
@@ -839,6 +855,7 @@ def main() -> int:
         fnfp = os.path.join(td, "fnfp.bin")
         fnfcmp = os.path.join(td, "fnfcmp.bin")
         fnfpd = os.path.join(td, "fnfpd.bin")
+        fnfsel = os.path.join(td, "fnfsel.bin")
         fnfma = os.path.join(td, "fnfma.bin")
         fnfpx = os.path.join(td, "fnfpx.bin")
         fnfpcv = os.path.join(td, "fnfpcv.bin")
@@ -877,6 +894,7 @@ def main() -> int:
         open(fnfp, "wb").write(be32(FNFPS_WORDS))
         open(fnfcmp, "wb").write(be32(FNFCMP_WORDS))
         open(fnfpd, "wb").write(be32(FNFPD_WORDS))
+        open(fnfsel, "wb").write(be32(FNFSEL_WORDS))
         open(fnfma, "wb").write(be32(FNFMA_WORDS))
         open(fnfpx, "wb").write(be32(FNFPX_WORDS))
         open(fnfpcv, "wb").write(be32(FNFPCV_WORDS))
@@ -1290,6 +1308,22 @@ def main() -> int:
               "fnfpd: fneg/fabs did not produce copysign ops:\n" + out)
         check("ebreak" not in out and "unsupported" not in out.lower(),
               "fnfpd: unexpected unsupported marker:\n" + out)
+
+        # 6s2. fsel: floating-point select lifts to the IR Select node
+        #      — a C ternary choosing between the two value registers
+        #      on the ordered `0 <= selector` predicate (NaN selector
+        #      takes the else arm, -0 counts as >= 0).  The FP regs
+        #      may print under inferred member names, so assert on the
+        #      ternary shape + ordered-compare predicate.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnfsel)
+        check(d.returncode == 0,
+              f"fnfsel --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("0.0 <= " in out and " ? " in out and " : " in out,
+              "fnfsel: fsel did not produce a select ternary:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnfsel: unexpected unsupported marker:\n" + out)
 
         # 6t. Fused multiply-add: fmadd/fmsub/fnmsub/fnmadd (double)
         #     plus fmadds (single) lift to the IR Fma node — the C

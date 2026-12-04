@@ -34,6 +34,7 @@
 #            indexed loads/stores, EA = rA + rB)
 #            fadds fsubs fdivs fmuls fsqrts   (A-form single, primary 59)
 #            fadd fsub fdiv fmul fsqrt       (A-form double, primary 63)
+#            fsel                              (A-form select, primary 63 XO 23)
 #            fmadds fmsubs fnmadds fnmsubs   (A-form single fused
 #            multiply-add, primary 59)
 #            fmadd fmsub fnmadd fnmsub       (A-form double fused
@@ -1811,10 +1812,12 @@ define constructor mcrxr {
 # mffs frt / mffs. frt — DECODE-ONLY.  The destination is an FPR
 # (frt[25:21], fxtype layout with frb fixed 0), and hardware places
 # the raw 32-bit FPSCR into the FPR's bit pattern — our FPR model is
-# double-VALUED with no 64-bit bit-reinterpret op, so the write
-# cannot be expressed (a numeric widening would mis-decode every
-# consumer).  fxtype's pad[20:16]+frb[15:11] cover mffs's reserved
-# bits[20:11]=0.
+# double-VALUED and the IR has NO raw-bits->double op: the only FP<->
+# int bit moves are the 32-bit FMvXW/FMvWX pair (no 64-bit
+# FMv.X.D/FMvd.X — those are RV64-only and were never added), and a
+# numeric widening would mis-decode every consumer (stfd would store
+# a different bit pattern).  fxtype's pad[20:16]+frb[15:11] cover
+# mffs's reserved bits[20:11]=0.
 define pattern mffs {
   token = fxtype
   fix op = 63
@@ -2665,8 +2668,10 @@ define constructor cmplwi {
 #     round-to-nearest either way).
 #
 # Still NOT covered: FP record "." forms (CR1 <- FPSCR[0:3] reflects
-# per-operation exception flags the opaque `fpscr` never receives —
-# modeling them would mis-decode), the mtfsf L=1/W=1 forms, mcrfs's
+# per-operation exception flags the opaque `fpscr` never receives;
+# lifting just the data op would leave CR1 stale and silently
+# mis-decode any bc/bclr condition on it, so decode-only is kept),
+# the mtfsf L=1/W=1 forms, mcrfs's
 # FPSCR exception-bit clear, the fcfids/fctiws/fcfid-family
 # single-precision and 64-bit conversion forms, lfiwax/lwbrx/stwbrx
 # (stfiwx IS covered — see above), mffs/mffs. (decode-only — FPR
@@ -2905,7 +2910,8 @@ define constructor fsqrts {
 
 # ---- Double-precision arithmetic: primary 63, same A-form layout -----
 # The FPR already holds a double, so the FLOAT_* ops apply directly
-# (8-byte operands -> *D variants).
+# (8-byte operands -> *D variants).  fsel (XO 23) uses all four FPR
+# fields: fra is the selector, frb the <0/NaN value, frc the >=0 value.
 
 # fdiv frt,fra,frb
 define pattern fdiv {
@@ -2990,6 +2996,39 @@ define pattern fmul {
 }
 define constructor fmul {
   frt = FLOAT_MULT(fra, frc);
+}
+# fsel frt,fra,frc,frb — XO 23, the only remaining primary-63 A-form op.
+# Encoding fields: fra[20:16] is the SELECTOR compared with +0, frb
+# [15:11] the value taken when the selector is < 0 or NaN, frc[10:6]
+# the value taken when it is >= +0 (assembly syntax prints
+# `fsel frt,fra,frc,frb` — FRC precedes FRB there but sits in the LATER
+# encoding field; the `field` bindings below follow the encoding).
+# Hardware ignores the sign of zero (+0 and -0 both count as >= 0) and
+# a NaN selector takes the else value — exactly the ORDERED predicate
+# `0 <= fra`: FLOAT_LESSEQUAL is false on NaN and true for +-0, so the
+# SELECT extension gives frt = (0 <= fra) ? frc : frb with no
+# approximation.  The record form fsel. (rc=1) stays uncovered like
+# every other FP record form (CR1 <- FPSCR exception summary).
+define pattern fsel {
+  token = fatype
+  fix op = 63
+  fix xo = 23
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  field frc
+  reg frt
+  reg fra
+  reg frb
+  reg frc
+}
+define constructor fsel {
+  local z : 8
+  local ge : 4
+  z = INT2FLOAT(0);
+  ge = FLOAT_LESSEQUAL(z, fra);
+  frt = SELECT(ge, frc, frb);
 }
 
 # ---- FP register moves/unary: primary 63 X-form -------------------------
@@ -3313,10 +3352,16 @@ define constructor stfiwx {
 # ---- FP rounding/estimate ops: decode-only ---------------------------------
 # frin/friz/frip/frim (round to integral value per FPSCR RN / toward
 # zero / toward +inf / toward -inf) need a float->integral-DOUBLE op
-# the IR lacks (TRUNC is the saturating int32 FCvtWD; FLOAT_CEIL/
-# FLOOR/ROUND are unimplemented p-code ops), and fres/frsqrtes/fre/
-# frsqrte are hardware-defined ESTIMATES with no exact semantics —
-# all stay decode-only rather than mis-decode.
+# the IR lacks: the only FP<->int conversions are the FCvt* family
+# whose integer side is int32 (TRUNC -> FCvtWD saturates at int32 and
+# yields an INT result, not an FP one), and there is no FP-domain
+# round op (no FCeilD/FFloorD/FTruncD/FRintD UnOp — FLOAT_CEIL/
+# FLOAT_FLOOR/ROUND are unimplemented p-code ops).  An int32
+# TRUNC+INT2FLOAT roundtrip would be exact only inside the int32
+# range and wrong outside it, so these stay decode-only rather than
+# mis-decode.  fres/frsqrtes/fre/frsqrte are hardware-defined
+# ESTIMATES with implementation-dependent accuracy — no exact
+# semantics exist to model.
 define pattern frin {
   token = fxtype
   fix op = 63
