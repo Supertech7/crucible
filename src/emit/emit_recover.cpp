@@ -1531,49 +1531,59 @@ bool tryVptrStorePromotion(const ExprPtr& resolved, const Stmt& call,
     return false;
 }
 
-// Attempts the this-param vtable-slot proof for one Call under the
-// register-resolved callee expression `resolved`. Matches the dominant
-// C++ shapes
-//     call * ( *this + slotOff )        -- primary vptr at this+0
-//     call * ( *(this + K) + slotOff )  -- secondary vptr at this+K
-// `fnVts` lists the vtable indices whose decoded method slots target
-// this very function: the class(es) `this` provably belongs to. Every
-// matching slot yields a CANDIDATE VcallTarget (proven=false, appended
-// to `out`): the object's dynamic type may be a subclass overriding the
-// slot, so the stored target word is never a must-fact.
+// Clobber predicate for a register under the IR's call/syscall model:
+// Call kills caller-saved registers; Syscall kills the argument+scratch
+// set (mirroring syscallClobbers). Shared by annotateVtableCalls'
+// this-pointer tracking and the v5 hoisted-this proof.
+bool stmtClobbersReg(const Stmt& s, uint32_t reg, const ArchInfo& arch) {
+    if (s.kind == StmtKind::Call) return isCallerSaved(reg, arch);
+    if (s.kind == StmtKind::Syscall)
+        return arch.conv.isArgReg(reg) || arch.conv.isScratchReg(reg);
+    return false;
+}
+
+// Parses the this-param vcall shape out of a register-resolved Call
+// callee: `Load( Load(thisReg + vptrOff) + slotOff )` — a word load at
+// a non-negative constant slot offset from a word load through the
+// entry this-pointer at constant offset vptrOff. On success returns
+// the two offsets; every other shape returns false.
+bool parseThisVcallShape(const ExprPtr& resolved, uint32_t thisReg,
+                         const ArchInfo& arch, int64_t& vptrOff,
+                         int64_t& slotOff) {
+    const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
+    if (!resolved || resolved->kind != Expr::Kind::Load ||
+        resolved->width != wb || resolved->fpSize != 0)
+        return false;
+    ExprPtr slotBase;
+    if (!splitBaseOffset(resolved->lhs, slotBase, slotOff) || slotOff < 0 ||
+        !slotBase)
+        return false;
+    // The vptr producer must itself be a word load through `this`+K.
+    if (slotBase->kind != Expr::Kind::Load ||
+        slotBase->width != wb || slotBase->fpSize != 0)
+        return false;
+    return thisVptrOffset(slotBase->lhs, thisReg, vptrOff);
+}
+
+// Slot matching for the this-param proofs, shared by the call-site
+// (v2) and hoisted-this (v5) entries: every decoded method slot at
+// `slotOff` past the vptr yields a CANDIDATE VcallTarget (proven=false
+// — the dynamic type may be a subclass overriding the slot).
 //
-// The K == 0 case matches slots of the fnVts vtables directly (a
-// secondary vtable that lists this function — e.g. through a thunk —
-// is itself in fnVts, so subobject `this` is covered too). The K != 0
-// case is a secondary-vptr dispatch: the vtable at this+K must be a
-// SIBLING of an fnVts class (same vtable group — shared typeinfo or
-// class spelling) whose Itanium offset-to-top word equals -K, proving
-// the subobject layout. Still candidate tier: a subclass may override.
-// The caller is responsible for the this-register safety proof
-// (unredefined entry param, no clobbering call/syscall on any path to
-// the use).
-void tryThisVcallProof(const ExprPtr& resolved, uint32_t thisReg,
+// vptrOff == 0 matches slots of the fnVts vtables directly (a secondary
+// vtable that lists this function — e.g. through a thunk — is itself
+// in fnVts, so subobject `this` is covered too). vptrOff != 0 is a
+// secondary-vptr dispatch: the vtable at this+vptrOff must be a SIBLING
+// of an fnVts class (same vtable group — shared typeinfo or class
+// spelling) whose Itanium offset-to-top word equals -vptrOff, proving
+// the subobject layout.
+void thisVcallSlotHits(int64_t vptrOff, int64_t slotOff,
                        const std::vector<int>& fnVts,
                        const std::vector<VtableInfo>& vtables,
                        const ProgramView& elf, const ArchInfo& arch,
                        ThunkResolver& thunks,
                        std::vector<VcallTarget>& out) {
     const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
-    if (!resolved || resolved->kind != Expr::Kind::Load ||
-        resolved->width != wb || resolved->fpSize != 0 || fnVts.empty())
-        return;
-    ExprPtr slotBase;
-    int64_t slotOff = 0;
-    if (!splitBaseOffset(resolved->lhs, slotBase, slotOff) || slotOff < 0 ||
-        !slotBase)
-        return;
-    // The vptr producer must itself be a word load through `this`+K.
-    if (slotBase->kind != Expr::Kind::Load ||
-        slotBase->width != wb || slotBase->fpSize != 0)
-        return;
-    int64_t vptrOff = 0;
-    if (!thisVptrOffset(slotBase->lhs, thisReg, vptrOff)) return;
-
     const auto pushHit = [&](const VtableInfo& vt,
                              const VtableInfo::Method& m) {
         VcallTarget hit;
@@ -1631,6 +1641,187 @@ void tryThisVcallProof(const ExprPtr& resolved, uint32_t thisReg,
     }
 }
 
+// Attempts the this-param vtable-slot proof for one Call under the
+// register-resolved callee expression `resolved` — the call-site-grain
+// variant (v2). `fnVts` lists the vtable indices whose decoded method
+// slots target this very function: the class(es) `this` provably
+// belongs to. The caller is responsible for the this-register safety
+// proof (unredefined entry param, no clobbering call/syscall on any
+// path to the use). See thisVcallSlotHits for the matching rules.
+void tryThisVcallProof(const ExprPtr& resolved, uint32_t thisReg,
+                       const std::vector<int>& fnVts,
+                       const std::vector<VtableInfo>& vtables,
+                       const ProgramView& elf, const ArchInfo& arch,
+                       ThunkResolver& thunks,
+                       std::vector<VcallTarget>& out) {
+    if (fnVts.empty()) return;
+    int64_t vptrOff = 0, slotOff = 0;
+    if (!parseThisVcallShape(resolved, thisReg, arch, vptrOff, slotOff))
+        return;
+    thisVcallSlotHits(vptrOff, slotOff, fnVts, vtables, elf, arch, thunks,
+                      out);
+}
+
+// ---------------------------------------------------------------------------
+// v5: hoisted-this this-param proof. The call-site thisOk test requires
+// no this-clobbering statement to reach the CALL — but the vptr word is
+// actually READ earlier, at the vptr-load statement. When `this` is
+// spilled to a callee-saved register before an intervening call (the
+// dominant real-world shape for non-leaf methods), the load still saw
+// the entry object and the slot dispatch is provable at candidate tier.
+// ThisPosResolve re-runs the proofs' def resolution with positions
+// attached: same-block defs via the scan's defs/defPos snapshot,
+// certified cross-block single defs via VcallFlow::certifyRegPos — and
+// records every (block, stmt) whose evaluated expression reads thisReg.
+// Those read points are where entry-this must still be live; everything
+// after them (including the call itself) is irrelevant to which vtable
+// the vptr word held.
+// ---------------------------------------------------------------------------
+struct ThisPosResolve {
+    const Function& fn;
+    VcallFlow& flow;
+    const ArchInfo& arch;
+    int useB, useI;   // call-site position (block index, stmt index)
+    const std::unordered_map<uint32_t, ExprPtr>& defs;
+    const std::unordered_map<uint32_t, int>& defPos;
+    uint32_t thisReg;
+    std::vector<std::pair<int, int>> thisReads;
+    int budget = 4096;
+
+    // Same reaching-def lookup as VcallLoadPos::lookupDef: same-block
+    // defs only at the call's own block (the snapshot covers that block
+    // alone), certified cross-block single defs elsewhere.
+    bool lookupDef(uint32_t reg, int b, int i, VcallFlow::CertDef& out,
+                   int depth) const {
+        if (b == useB) {
+            const auto it = defPos.find(reg);
+            if (it != defPos.end() && it->second < i) {
+                const auto di = defs.find(reg);
+                if (di != defs.end()) {
+                    out.expr = di->second;
+                    out.block = b;
+                    out.stmt = it->second;
+                    return true;
+                }
+            }
+        }
+        if (depth > 24) return false;
+        return flow.certifyRegPos(reg, b, i, out);
+    }
+
+    // resolveRegExprs analogue that carries the def's program point:
+    // Reg leaves resolve through lookupDef and the def expression is
+    // re-resolved at the def's own (block, stmt); every other node is
+    // rebuilt with children resolved at the same position. Any node
+    // whose expression reads thisReg records the position — that is a
+    // point where the entry this-pointer value is consumed.
+    ExprPtr resolve(const ExprPtr& e, int b, int i, int depth) {
+        if (!e || depth > 16 || budget <= 0) return e;
+        --budget;
+        if (exprReadsReg(e, thisReg)) thisReads.emplace_back(b, i);
+        switch (e->kind) {
+            case Expr::Kind::Reg: {
+                VcallFlow::CertDef d;
+                if (lookupDef(e->reg, b, i, d, depth))
+                    return resolve(d.expr, d.block, d.stmt, depth + 1);
+                return e;
+            }
+            case Expr::Kind::Bin:
+                return Expr::makeBin(
+                    e->binOp, resolve(e->lhs, b, i, depth + 1),
+                    resolve(e->rhs, b, i, depth + 1));
+            case Expr::Kind::Un:
+                return Expr::makeUn(e->unOp,
+                                    resolve(e->lhs, b, i, depth + 1));
+            case Expr::Kind::Load:
+                return Expr::makeLoad(
+                    resolve(e->lhs, b, i, depth + 1), e->width,
+                    e->signExt, e->fpSize);
+            case Expr::Kind::Fma:
+                return Expr::makeFma(
+                    e->fmaOp, e->width,
+                    resolve(e->lhs, b, i, depth + 1),
+                    resolve(e->rhs, b, i, depth + 1),
+                    resolve(e->selElse, b, i, depth + 1));
+            case Expr::Kind::Select:
+                return Expr::makeSelect(
+                    resolve(e->lhs, b, i, depth + 1),
+                    resolve(e->rhs, b, i, depth + 1),
+                    resolve(e->selElse, b, i, depth + 1));
+            case Expr::Kind::Extract:
+                return Expr::makeExtract(
+                    resolve(e->lhs, b, i, depth + 1), e->loBit, e->bits);
+            case Expr::Kind::Concat:
+                return Expr::makeConcat(
+                    resolve(e->lhs, b, i, depth + 1),
+                    resolve(e->rhs, b, i, depth + 1));
+            case Expr::Kind::ZeroExt:
+                return Expr::makeZeroExt(
+                    resolve(e->lhs, b, i, depth + 1), e->bits);
+            case Expr::Kind::SignExt:
+                return Expr::makeSignExt(
+                    resolve(e->lhs, b, i, depth + 1), e->bits);
+            case Expr::Kind::Flag:
+                return Expr::makeFlag(
+                    static_cast<FlagOp>(e->auxOp),
+                    resolve(e->lhs, b, i, depth + 1),
+                    resolve(e->rhs, b, i, depth + 1));
+            case Expr::Kind::Intrinsic: {
+                std::vector<ExprPtr> args;
+                args.reserve(e->args.size());
+                for (const ExprPtr& a : e->args)
+                    args.push_back(resolve(a, b, i, depth + 1));
+                return Expr::makeIntrinsic(e->auxOp, std::move(args));
+            }
+            default:
+                return e;
+        }
+    }
+};
+
+// v5 entry point: the call-site thisOk test failed (or was not
+// attempted), but the vptr may still have been loaded while `this`
+// was live. Resolves the callee with positions, parses the this-param
+// shape on the result, and requires EVERY thisReg read point to be
+// clobber-free: no clobbering statement in a block that can reach the
+// read's block (postClobber) and none earlier in the read's own block.
+// On success appends candidate-tier hits via thisVcallSlotHits.
+void tryThisVcallProofHoisted(
+    const Stmt& call, int bi, int si, const Function& fn, VcallFlow& flow,
+    uint32_t thisReg, const std::vector<int>& fnVts,
+    const std::vector<VtableInfo>& vtables, const ProgramView& elf,
+    const ArchInfo& arch, ThunkResolver& thunks,
+    const std::vector<char>& postClobber,
+    const std::unordered_map<uint32_t, ExprPtr>& defs,
+    const std::unordered_map<uint32_t, int>& defPos,
+    std::vector<VcallTarget>& out) {
+    if (fnVts.empty() || !call.callee || !flow.usable) return;
+    ThisPosResolve res{fn,   flow, arch, bi, si, defs,
+                       defPos, thisReg};
+    const ExprPtr presolved = res.resolve(call.callee, bi, si, 0);
+    int64_t vptrOff = 0, slotOff = 0;
+    if (!parseThisVcallShape(presolved, thisReg, arch, vptrOff, slotOff))
+        return;
+    if (res.thisReads.empty()) return;
+    std::sort(res.thisReads.begin(), res.thisReads.end());
+    res.thisReads.erase(
+        std::unique(res.thisReads.begin(), res.thisReads.end()),
+        res.thisReads.end());
+    for (const auto& [rb, ri] : res.thisReads) {
+        if (rb < 0 || rb >= flow.n) return;
+        // A clobbering statement able to execute before the read's
+        // block (postClobber) or earlier in the read's own block means
+        // thisReg may no longer hold the entry this-pointer there.
+        if (!postClobber.empty() && postClobber[rb]) return;
+        const auto& stmts = fn.blocks[rb].stmts;
+        const int pe = std::min<int>(ri, static_cast<int>(stmts.size()));
+        for (int k = 0; k < pe; ++k)
+            if (stmtClobbersReg(stmts[k], thisReg, arch)) return;
+    }
+    thisVcallSlotHits(vptrOff, slotOff, fnVts, vtables, elf, arch, thunks,
+                      out);
+}
+
 // Per-thread memo of the vtable method-target -> vtable-index map used
 // for this-param attribution. emitProgram invokes annotateVtableCalls
 // once per function against the same VtableInfo vector; rebuilding the
@@ -1685,6 +1876,12 @@ const std::unordered_map<Addr, std::vector<int>>& vtableTargetIndex(
 //      the thisOk computation below. Secondary vptrs (`*(this + K)`)
 //      match sibling vtables of the attributed classes whose
 //      offset-to-top equals -K — still candidate tier.
+//      v5 (tryThisVcallProofHoisted): when the call-site thisOk test
+//      fails, a position-tracked re-resolution of the callee still
+//      proves the site when EVERY program point that reads the this
+//      register is clobber-free — the vptr word was already captured
+//      while `this` was live (e.g. `this` spilled to a callee-saved
+//      register before an intervening call). Still candidate tier.
 //
 //   3. Vptr-store promotion (tryVptrStorePromotion): a Store writing a
 //      discovered vtable address point into the vptr word — an Imm
@@ -1771,11 +1968,7 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
     // caller-saved; Syscall kills the argument+scratch set (the IR's
     // syscall clobber model, mirroring syscallClobbers).
     const auto clobbersThis = [&](const Stmt& s) -> bool {
-        if (s.kind == StmtKind::Call) return isCallerSaved(thisReg, arch);
-        if (s.kind == StmtKind::Syscall)
-            return arch.conv.isArgReg(thisReg) ||
-                   arch.conv.isScratchReg(thisReg);
-        return false;
+        return stmtClobbersReg(s, thisReg, arch);
     };
     // postClobber[b]: some clobbering statement can execute before
     // block b's statements on a path (a clobber block reaching b via
@@ -1850,6 +2043,17 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
                                               hits);
                     }
                 }
+                // v5 hoisted-this: the call-site thisOk test failed, but
+                // the vptr may have been loaded while `this` was still
+                // live (spilled to a callee-saved register before the
+                // clobbering call). Position-tracked resolution proves
+                // the site when every thisReg read point is
+                // clobber-free. Candidate tier, same as thisOk.
+                if (!thisOk)
+                    tryThisVcallProofHoisted(
+                        s, bi, si, fn, flow, thisReg, fnVts, vtables,
+                        elf, arch, thunks, postClobber, defs, defPos,
+                        hits);
                 // vptr-store promotion: a Store proving the vptr word
                 // reaches the vptr LOAD upgrades the site to the proven
                 // tier and supersedes candidates — the store fact is

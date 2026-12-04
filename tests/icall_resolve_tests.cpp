@@ -44,6 +44,11 @@ int failures = 0;
 
 using namespace dc;
 
+// Defined in the v3 section below; the v5 hoisted-this tests use them.
+const VcallTarget* onlyVcall(const Function& fn);
+void annotate(Function& fn, const ProgramView& view,
+              const std::vector<VtableInfo>& vts);
+
 BasicBlock mkBlock(int id, uint32_t start, std::vector<Stmt> stmts,
                    Terminator term, std::vector<int> succ) {
     BasicBlock b;
@@ -949,16 +954,16 @@ void testCrossBlockAmbiguousDefUnproven() {
     CHECK(out.find("vcall?:") == std::string::npos);
 }
 
-void testThisParamHoistedVptrConservative() {
+void testThisParamHoistedVptrLoadCandidate() {
     BinaryImage img = makeVcallImage();
     ImageProgramView view(img);
     const std::vector<VtableInfo> vts = makeVtables();
 
     // The vptr is loaded into callee-saved s0 BEFORE an intervening
-    // call, so the load itself did see `this` — but a clobbering call
-    // sits between the def and the use. The current thisOk test is
-    // call-site granular (sound, deliberately conservative), so this
-    // stays unannotated: documented v2 boundary.
+    // call. v5 hoisted-this: the vptr LOAD executed while `this` was
+    // still live, so the dispatch is a candidate even though a
+    // clobbering call sits between the def and the use — the old
+    // call-site-granular thisOk test could not see this.
     Function fn;
     fn.name = "thisvcallhoist";
     fn.address = 0x1030;
@@ -979,6 +984,237 @@ void testThisParamHoistedVptrConservative() {
                               Expr::makeImm(4))),
          Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
         retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall?:") != std::string::npos);
+    CHECK(out.find("A__vfunc1?") != std::string::npos);
+    CHECK(out.find("vcall:") == std::string::npos);
+    if (out.find("vcall?:") == std::string::npos) {
+        std::fprintf(stderr, "--- emitted ---\n%s\n--------------\n",
+                     out.c_str());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v5 hoisted-this: `this` copied to a callee-saved register before a
+// clobbering call; the vptr load through the copy still proves the
+// this-param candidate because the entry this-pointer was live at the
+// READ points, not the call site.
+// ---------------------------------------------------------------------------
+
+// `s0 = a0; call clobber; t0 = *(s0); t1 = *(t0 + 4); call t1` — all in
+// one block. The call-site thisOk test fails (a0 is caller-saved and a
+// Call precedes the vcall), but s0 sampled a0 before the clobber.
+Function hoistedThisVcallFunction() {
+    Function fn;
+    fn.name = "hoistedthis";
+    fn.address = 0x1030;  // vtable slot0 target -> fnVts = {A}
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeAssign(rv::S0, Expr::makeReg(rv::A0)),
+         Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A1)}),
+         loadTo(rv::T0, Expr::makeReg(rv::S0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    return fn;
+}
+
+void testHoistedThisSameBlockCandidate() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    Function fn = hoistedThisVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == false);
+        CHECK(t->target == 0x1040);
+        CHECK(t->name == "A::vfunc1");
+    }
+    Function fn2 = hoistedThisVcallFunction();
+    const std::string out = emitWithVtables(fn2, view, vts);
+    CHECK(out.find("vcall?:") != std::string::npos);
+    CHECK(out.find("A__vfunc1?") != std::string::npos);
+    if (out.find("vcall?:") == std::string::npos) {
+        std::fprintf(stderr, "--- emitted ---\n%s\n--------------\n",
+                     out.c_str());
+    }
+}
+
+// Cross-block variant: `s0 = a0` in dominating block0; the clobbering
+// call and the whole vptr/slot load chain in block1. The only thisReg
+// read is in block0 — reachable by no clobber — so the candidate
+// annotates even though block1's call can reach the call site.
+void testHoistedThisCrossBlockCandidate() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    Function fn;
+    fn.name = "hoistedthisxb";
+    fn.address = 0x1030;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeAssign(rv::S0, Expr::makeReg(rv::A0))},
+        jumpTerm(0x1010), {1}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A1)}),
+         loadTo(rv::T0, Expr::makeReg(rv::S0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall?:") != std::string::npos);
+    CHECK(out.find("A__vfunc1?") != std::string::npos);
+    CHECK(out.find("vcall:") == std::string::npos);
+    if (out.find("vcall?:") == std::string::npos) {
+        std::fprintf(stderr, "--- emitted ---\n%s\n--------------\n",
+                     out.c_str());
+    }
+}
+
+// Negative: the this-copy happens AFTER the clobbering call, so the
+// thisReg read point has a clobber before it — s0 captured a
+// caller-saved-clobbered a0. Must stay unannotated.
+void testHoistedThisLateCopyUnproven() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    Function fn;
+    fn.name = "hoistedthislate";
+    fn.address = 0x1030;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A1)}),
+         Stmt::makeAssign(rv::S0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T0, Expr::makeReg(rv::S0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    annotate(fn, view, vts);
+    CHECK(onlyVcall(fn) == nullptr);
+    Function fn2;
+    fn2.name = "hoistedthislate";
+    fn2.address = 0x1030;
+    fn2.size = 0x40;
+    fn2.entry = 0;
+    fn2.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A1)}),
+         Stmt::makeAssign(rv::S0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T0, Expr::makeReg(rv::S0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn2, view, vts);
+    CHECK(out.find("vcall:") == std::string::npos);
+    CHECK(out.find("vcall?:") == std::string::npos);
+}
+
+// Merge case: `s0 = a0` in block0 before a branch; one arm makes a
+// clobbering call. The only thisReg read is in block0 — reachable by
+// no clobber — so the candidate still annotates: s0 sampled `this`
+// before the branch, and s0 is callee-saved across the call.
+void testHoistedThisMergeCandidate() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // block0: s0 = a0; cond -> block1 (clobber path) or block2 (clean).
+    // block3 merges; block4 loads vptr through s0 and dispatches. The
+    // clobbering call in block1 can reach block3/block4 — but does it
+    // reach the READ point (block0)? No: the read is in block0, before
+    // the branch. postClobber[0] stays clear, so this still annotates —
+    // s0 was sampled before the branch. This is the POSITIVE merge
+    // case; the negative variant below puts the copy after the merge.
+    Function fn;
+    fn.name = "hoistedthismerge";
+    fn.address = 0x1030;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeAssign(rv::S0, Expr::makeReg(rv::A0))},
+        condTermExpr(Expr::makeBin(BinOp::Eq, Expr::makeReg(rv::A0),
+                                   Expr::makeImm(0)),
+                     0x1010, 0x1020),
+        {1, 2}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A1)})},
+        jumpTerm(0x1030), {3}));
+    fn.blocks.push_back(mkBlock(2, 0x1020, {}, jumpTerm(0x1030), {3}));
+    fn.blocks.push_back(mkBlock(
+        3, 0x1030,
+        {loadTo(rv::T0, Expr::makeReg(rv::S0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    const std::string out = emitWithVtables(fn, view, vts);
+    CHECK(out.find("vcall?:") != std::string::npos);
+    CHECK(out.find("A__vfunc1?") != std::string::npos);
+}
+
+// Negative merge: the this-copy sits AFTER the merge, so a clobbering
+// call on one incoming arm can reach the read point — a0 may already
+// be dead when s0 samples it. Must stay unannotated.
+void testHoistedThisMergeClobberUnproven() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // block0: cond -> block1 (clobber arm) or block2 (clean arm).
+    // block3 merges and copies this; block4 dispatches through s0.
+    Function fn;
+    fn.name = "hoistedthismergeclob";
+    fn.address = 0x1030;
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000, {},
+        condTermExpr(Expr::makeBin(BinOp::Eq, Expr::makeReg(rv::A0),
+                                   Expr::makeImm(0)),
+                     0x1010, 0x1020),
+        {1, 2}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x1010,
+        {Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(rv::A1)})},
+        jumpTerm(0x1030), {3}));
+    fn.blocks.push_back(mkBlock(2, 0x1020, {}, jumpTerm(0x1030), {3}));
+    fn.blocks.push_back(mkBlock(
+        3, 0x1030,
+        {Stmt::makeAssign(rv::S0, Expr::makeReg(rv::A0))},
+        jumpTerm(0x1040), {4}));
+    fn.blocks.push_back(mkBlock(
+        4, 0x1040,
+        {loadTo(rv::T0, Expr::makeReg(rv::S0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    annotate(fn, view, vts);
+    CHECK(onlyVcall(fn) == nullptr);
     const std::string out = emitWithVtables(fn, view, vts);
     CHECK(out.find("vcall:") == std::string::npos);
     CHECK(out.find("vcall?:") == std::string::npos);
@@ -1903,7 +2139,12 @@ int main() {
     testCrossBlockThisParamVcall();
     testCrossBlockClobberedDefUnproven();
     testCrossBlockAmbiguousDefUnproven();
-    testThisParamHoistedVptrConservative();
+    testThisParamHoistedVptrLoadCandidate();
+    testHoistedThisSameBlockCandidate();
+    testHoistedThisCrossBlockCandidate();
+    testHoistedThisLateCopyUnproven();
+    testHoistedThisMergeCandidate();
+    testHoistedThisMergeClobberUnproven();
     testSecondaryVptrThisParamCandidate();
     testSecondaryVptrOffsetMismatchUnproven();
     testSecondaryVptrForeignGroupUnproven();
