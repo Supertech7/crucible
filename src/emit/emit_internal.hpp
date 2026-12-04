@@ -730,7 +730,7 @@ public:
                 const std::string c = print(expr->selElse, 0);
                 switch (expr->fmaOp) {
                     case 0: text = fn + std::string("(") + a + ", " + b + ", " + c + ")"; break;
-                    case 1: text = fn + std::string("(") + a + ", " + b + ", -(" + c + ")"; break;
+                    case 1: text = fn + std::string("(") + a + ", " + b + ", -(" + c + "))"; break;
                     case 2: text = fn + std::string("(-") + a + ", " + b + ", " + c + ")"; break;
                     default: text = std::string("-(") + fn + "(" + a + ", " + b + ", " + c + "))"; break;
                 }
@@ -2141,8 +2141,15 @@ void annotateIndirectCallTargets(Function& fn, const ProgramView& elf,
 // candidate tier (dynamic type may override the slot); secondary
 // vptrs at `this + K` match sibling vtables whose offset-to-top equals
 // -K, also candidate; and a proven vptr Store reaching the vptr load
-// upgrades the site to proven (vptr-store promotion). This-adjustment
-// thunk slot targets resolve through to the real method. Register
+// upgrades the site to proven (vptr-store promotion — the stored word
+// may be an Imm constant or a word loaded from read-only image data).
+// Thunk slot
+// targets resolve through to the real method: single- or
+// multi-block bodies of pure `reg +/- const` argument self-adjustments
+// (this-pointer and other arg registers) ending in a direct tail jump
+// or a jalr whose target is an Imm constant, a constant-address loaded
+// function/vtable-slot word, or a this-relative virtual dispatch
+// resolvable against the owner vtable's group. Register
 // resolution is same-block reaching defs plus certified cross-block
 // single definitions on a clean CFG (PathEmu::certifyReg analogue).
 // Must run after every IR transform, next to

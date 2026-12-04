@@ -7305,6 +7305,26 @@ void testEmitPolish() {
     const auto shrAdd = dc::formatExpr(dc::Expr::makeBin(dc::BinOp::Shr,
         dc::Expr::makeBin(dc::BinOp::Add, a0, a1), dc::Expr::makeImm(3)));
     CHECK(shrAdd.find("(uint32_t)(a0 + a1)") != std::string::npos);
+
+    // Fma printing: all four sign variants must produce balanced parens.
+    // fmaOp 1 (fmsub: a*b-c) regressed by dropping the fma call's closing
+    // paren — `fmaf(v0, v1, -(v2)` — so pin the exact spellings.
+    const auto fa = dc::Expr::makeSsa(0);
+    const auto fb = dc::Expr::makeSsa(1);
+    const auto fc = dc::Expr::makeSsa(2);
+    {
+        CHECK(dc::formatExpr(dc::Expr::makeFma(0, 4, fa, fb, fc)) ==
+              "fmaf(v0, v1, v2)");
+        CHECK(dc::formatExpr(dc::Expr::makeFma(1, 4, fa, fb, fc)) ==
+              "fmaf(v0, v1, -(v2))");
+        CHECK(dc::formatExpr(dc::Expr::makeFma(2, 4, fa, fb, fc)) ==
+              "fmaf(-v0, v1, v2)");
+        CHECK(dc::formatExpr(dc::Expr::makeFma(3, 4, fa, fb, fc)) ==
+              "-(fmaf(v0, v1, v2))");
+        // Double precision drops the f suffix; the paren fix applies there too.
+        CHECK(dc::formatExpr(dc::Expr::makeFma(1, 8, fa, fb, fc)) ==
+              "fma(v0, v1, -(v2))");
+    }
 }
 
 void testFrameRecovery() {
