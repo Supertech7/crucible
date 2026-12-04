@@ -468,16 +468,21 @@ bool constOffsetAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
                      const ArchInfo& arch);
 
 // Per-offset access record: a field is only emitted when every access at
-// that offset agrees on width (and sign for loads).
+// that offset agrees on width (and sign for loads). FP accesses
+// (flw/fld/fsw/fsd) are tracked separately: they can form float/double
+// members, and an offset touched by BOTH integer and FP accesses is a
+// union-shaped conflict that vetoes the field.
 struct OffsetAccess {
-    std::set<std::pair<int, bool>> loadKinds;  // (width, signExt)
-    std::set<int> storeWidths;
+    std::set<std::pair<int, bool>> loadKinds;  // (width, signExt) int loads
+    std::set<int> storeWidths;                 // int stores
+    std::set<int> fpLoadWidths;                // flw/fld widths (bytes)
+    std::set<int> fpStoreWidths;               // fsw/fsd widths (bytes)
 };
 
 using OffsetMap = std::map<int64_t, OffsetAccess>;
 using AccessTable = std::unordered_map<uint32_t, OffsetMap>;
 void noteConstAccess(const ExprPtr& addr, AccessTable& acc, bool isStore,
-                     uint32_t storeWidth = 0,
+                     uint32_t storeWidth = 0, uint32_t fpSize = 0,
                      const ArchInfo& arch = rv32Arch());
 void collectExprAccesses(const ExprPtr& e, AccessTable& acc, int depth = 0,
                          const ArchInfo& arch = rv32Arch());
@@ -740,7 +745,16 @@ public:
             case Expr::Kind::Load: {
                 if (expr->fpSize) {
                     // FP-typed load: flw/fld read a float/double value.
+                    // A recovered aggregate's float/double member prints
+                    // as `->f_<off>`; anything else keeps the raw cast.
                     const std::string ft = expr->fpSize == 4 ? "float" : "double";
+                    if (const std::string sf = structFieldAccess(
+                            expr->lhs, expr->width, false, false,
+                            ft.c_str());
+                        !sf.empty()) {
+                        text = sf;
+                        break;
+                    }
                     const std::string addr =
                         expr->lhs && expr->lhs->kind == Expr::Kind::Imm
                             ? immText(expr->lhs->imm)
@@ -1378,9 +1392,13 @@ public:
 
     // `((struct S_<reg> *)base)->f_<off>` when addr is `base + constoff`
     // and the recovered aggregate has a field at that offset with a
-    // matching access width/type. Returns "" otherwise.
+    // matching access width/type. Returns "" otherwise. `wantCtype`
+    // overrides the integer loadType check for FP accesses (flw/fld
+    // print as float/double members); stores keep the historical
+    // width-only check unless an override is given.
     std::string structFieldAccess(const ExprPtr& addr, uint32_t width,
-                                  bool signExt, bool isStore) const {
+                                  bool signExt, bool isStore,
+                                  const char* wantCtype = nullptr) const {
         if (!structs_ || !addr) return "";
         uint32_t base = 0;
         bool baseSet = false;
@@ -1392,7 +1410,11 @@ public:
         const StructDef& sd = it->second;
         for (const auto& f : sd.fields) {
             if (f.offset != off || f.width != static_cast<int>(width)) continue;
-            if (!isStore && f.ctype != loadType(width, signExt)) return "";
+            if (wantCtype) {
+                if (f.ctype != wantCtype) return "";
+            } else if (!isStore && f.ctype != loadType(width, signExt)) {
+                return "";
+            }
             const std::string bt = typeName(types_, base, arch_);
             const std::string casted =
                 isPtrType(bt)

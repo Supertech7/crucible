@@ -656,10 +656,17 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 return csrLvalue(csrIndex(stmt.addr)) + " = " +
                        printer.print(stmt.value, 0) + ";";
             }
-            // FP store (fsw/fsd): always a raw float/double dereference —
-            // FP stack slots are not promoted to named locals.
+            // FP store (fsw/fsd): a recovered aggregate field at this
+            // offset prints as the member; otherwise a raw
+            // float/double dereference — FP stack slots are not promoted
+            // to named locals.
             if (stmt.fpSize) {
                 const std::string ft = stmt.fpSize == 4 ? "float" : "double";
+                if (const std::string sf = printer.structFieldAccess(
+                        stmt.addr, stmt.width, false, true, ft.c_str());
+                    !sf.empty()) {
+                    return sf + " = " + printer.print(stmt.value, 0) + ";";
+                }
                 return "*(" + ft + " *)(intptr_t)(" + printer.print(stmt.addr, 0) +
                        ") = " + printer.print(stmt.value, 0) + ";";
             }

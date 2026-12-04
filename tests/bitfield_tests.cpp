@@ -1129,6 +1129,84 @@ void testProgramStructDedup() {
           declPos < bodyPos);
 }
 
+// Struct inference v2: FP accesses (flw/fld/fsw/fsd) form float/double
+// members instead of integer fields; integer+FP accesses at one offset
+// are a union-shaped conflict that vetoes the field; and 64-bit integer
+// accesses become int64_t/uint64_t members on 64-bit targets.
+void testStructInferenceV2() {
+    Fixture f;
+    {   // Mixed integer + FP fields through one base: each access kind
+        // types its own member and every access prints as ->f_<off>.
+        auto fn = f.oneBlock(
+            {Stmt::makeAssign(dc::rv::A0, load4Of(addrOf(dc::rv::A1, 0))),
+             Stmt::makeAssign(
+                 dc::rv::A2,
+                 Expr::makeLoad(addrOf(dc::rv::A1, 4), 4, false, 4)),
+             Stmt::makeAssign(
+                 dc::rv::A3,
+                 Expr::makeLoad(addrOf(dc::rv::A1, 8), 8, false, 8)),
+             // Store-only FP field at offset 16 (past the double@8).
+             Stmt::makeStore(addrOf(dc::rv::A1, 16), Expr::makeReg(dc::rv::A2),
+                             4, 4)},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = f.emit(fn);
+        CHECK(out.find("struct __attribute__((packed)) S_a1") !=
+              std::string::npos);
+        CHECK(out.find("float f_4;") != std::string::npos);
+        CHECK(out.find("double f_8;") != std::string::npos);
+        CHECK(out.find("float f_16;") != std::string::npos);
+        CHECK(out.find("->f_0") != std::string::npos);
+        CHECK(out.find("->f_4") != std::string::npos);
+        CHECK(out.find("->f_8") != std::string::npos);
+        CHECK(out.find("->f_16") != std::string::npos);
+    }
+    {   // Integer + FP accesses at the SAME offset: union-shaped, the
+        // field is vetoed and both accesses keep raw casts; the other
+        // offsets still form fields.
+        auto fn = f.oneBlock(
+            {Stmt::makeAssign(dc::rv::A0, load4Of(addrOf(dc::rv::A1, 0))),
+             Stmt::makeAssign(
+                 dc::rv::A2,
+                 Expr::makeLoad(addrOf(dc::rv::A1, 0), 4, false, 4)),
+             Stmt::makeAssign(dc::rv::A3, load4Of(addrOf(dc::rv::A1, 4))),
+             Stmt::makeStore(addrOf(dc::rv::A1, 8), Expr::makeReg(dc::rv::A2),
+                             2)},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out = f.emit(fn);
+        CHECK(out.find("struct __attribute__((packed)) S_a1") !=
+              std::string::npos);
+        CHECK(out.find("->f_0") == std::string::npos);
+        CHECK(out.find("f_0;") == std::string::npos);
+        CHECK(out.find("->f_4") != std::string::npos);
+        CHECK(out.find("*(float *)(intptr_t)") != std::string::npos);
+    }
+    {   // 64-bit integer accesses become int64_t members on RV64 (the
+        // width-8 field was previously dropped, losing the struct).
+        auto fn = f.oneBlock(
+            {Stmt::makeAssign(
+                 dc::rv::A0,
+                 Expr::makeLoad(addrOf(dc::rv::A1, 0), 8, true)),
+             Stmt::makeAssign(
+                 dc::rv::A2,
+                 Expr::makeLoad(addrOf(dc::rv::A1, 8), 8, true)),
+             // Narrow store keeps the layout non-uniform.
+             Stmt::makeStore(addrOf(dc::rv::A1, 16), Expr::makeReg(dc::rv::A2),
+                             4)},
+            Expr::makeReg(dc::rv::A0));
+        const std::string out =
+            dc::emitFunction(fn, f.emptyElf, true, nullptr, nullptr, nullptr,
+                             nullptr, nullptr, nullptr, nullptr, nullptr,
+                             nullptr, dc::rv64Arch())
+                .text;
+        CHECK(out.find("struct __attribute__((packed)) S_a1") !=
+              std::string::npos);
+        CHECK(out.find("int64_t f_0;") != std::string::npos);
+        CHECK(out.find("int64_t f_8;") != std::string::npos);
+        CHECK(out.find("->f_0") != std::string::npos);
+        CHECK(out.find("->f_8") != std::string::npos);
+    }
+}
+
 int main() {
     testChainBasic();
     testPendingExtractVetoes();
@@ -1158,6 +1236,7 @@ int main() {
     testValueTempChainTempWideExtractVetoes();
     testFrameSlotMemberNames();
     testProgramStructDedup();
+    testStructInferenceV2();
     if (failures == 0) {
         std::printf("dc_bitfield_tests: all checks passed\n");
         return 0;

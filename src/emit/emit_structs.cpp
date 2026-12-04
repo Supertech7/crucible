@@ -52,7 +52,8 @@ bool constOffsetAddr(const ExprPtr& e, uint32_t& base, bool& baseSet,
 
 
 void noteConstAccess(const ExprPtr& addr, AccessTable& acc, bool isStore,
-                     uint32_t storeWidth, const ArchInfo& arch) {
+                     uint32_t storeWidth, uint32_t fpSize,
+                     const ArchInfo& arch) {
     uint32_t base = 0;
     bool baseSet = false;
     int64_t off = 0;
@@ -60,8 +61,11 @@ void noteConstAccess(const ExprPtr& addr, AccessTable& acc, bool isStore,
         off > 4096)
         return;
     auto& slot = acc[base][off];
-    if (isStore)
-        slot.storeWidths.insert(static_cast<int>(storeWidth));
+    if (!isStore) return;
+    // FP stores (fsw/fsd) record into the FP lane so they can form
+    // float/double members or veto an integer field at the same offset.
+    if (fpSize) slot.fpStoreWidths.insert(static_cast<int>(storeWidth));
+    else slot.storeWidths.insert(static_cast<int>(storeWidth));
 }
 
 
@@ -74,7 +78,14 @@ void collectExprAccesses(const ExprPtr& e, AccessTable& acc, int depth,
         int64_t off = 0;
         if (constOffsetAddr(e->lhs, base, baseSet, off, 0, arch) && baseSet && off >= 0 &&
             off <= 4096) {
-            acc[base][off].loadKinds.emplace(static_cast<int>(e->width), e->signExt);
+            // FP loads (flw/fld) track their own lane: signExt is an
+            // integer-load concept and must not leak into FP fields.
+            if (e->fpSize)
+                acc[base][off].fpLoadWidths.insert(static_cast<int>(e->width));
+            else {
+                acc[base][off].loadKinds.emplace(static_cast<int>(e->width),
+                                                 e->signExt);
+            }
         }
         collectExprAccesses(e->lhs, acc, depth + 1, arch);
         return;
@@ -101,7 +112,8 @@ void collectStmtAccesses(const Stmt& stmt, AccessTable& acc,
             // lr.w only reads; sc.w/AMOs do write (conditionally for sc.w,
             // which still counts as a potential store access).
             if (!stmt.atomic || stmt.atomicOp != AtomicOp::Lr)
-                noteConstAccess(stmt.addr, acc, true, stmt.width, arch);
+                noteConstAccess(stmt.addr, acc, true, stmt.width, stmt.fpSize,
+                                arch);
             collectExprAccesses(stmt.value, acc, 0, arch);
             collectExprAccesses(stmt.mask, acc, 0, arch);
             break;
@@ -305,9 +317,38 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
         };
         std::vector<Cand> cands;
         for (auto& [off, info] : offs) {
+            const bool hasInt =
+                !info.loadKinds.empty() || !info.storeWidths.empty();
+            const bool hasFp =
+                !info.fpLoadWidths.empty() || !info.fpStoreWidths.empty();
+            // Union-shaped conflict: integer and FP accesses at the same
+            // byte offset cannot share one member — drop the field (the
+            // accesses keep their raw casts) rather than guess.
+            if (hasInt && hasFp) continue;
             int width = 0;
             std::string ctype;
             bool ok = true;
+            if (hasFp) {
+                // FP field: loads of one width (4 = float, 8 = double);
+                // stores, when present, must agree on the same width.
+                if (!info.fpLoadWidths.empty()) {
+                    if (info.fpLoadWidths.size() != 1) continue;
+                    width = *info.fpLoadWidths.begin();
+                    for (int sw : info.fpStoreWidths) {
+                        if (sw != width) { ok = false; break; }
+                    }
+                } else if (info.fpStoreWidths.size() == 1) {
+                    // Store-only FP field: any FP value truncates
+                    // identically, so signedness is irrelevant.
+                    width = *info.fpStoreWidths.begin();
+                } else {
+                    continue;
+                }
+                if (!ok || (width != 4 && width != 8)) continue;
+                ctype = width == 4 ? "float" : "double";
+                cands.push_back({off, width, ctype});
+                continue;
+            }
             if (!info.loadKinds.empty()) {
                 if (info.loadKinds.size() != 1) {
                     ok = false;
@@ -323,7 +364,10 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
             } else {
                 ok = false;
             }
-            if (!ok || (width != 1 && width != 2 && width != 4)) continue;
+            // Byte widths 1/2/4/8 cover every integer load/store the
+            // lifter emits (8-byte only reachable on 64-bit targets).
+            if (!ok || (width != 1 && width != 2 && width != 4 && width != 8))
+                continue;
             for (int sw : info.storeWidths) {
                 if (sw != width) { ok = false; break; }
             }
@@ -419,6 +463,10 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
                                       oa.loadKinds.end());
                 slot.storeWidths.insert(oa.storeWidths.begin(),
                                         oa.storeWidths.end());
+                slot.fpLoadWidths.insert(oa.fpLoadWidths.begin(),
+                                         oa.fpLoadWidths.end());
+                slot.fpStoreWidths.insert(oa.fpStoreWidths.begin(),
+                                          oa.fpStoreWidths.end());
             }
         }
         const StructOverride* rootSov = lookupSov(root, root);
