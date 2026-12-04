@@ -435,15 +435,23 @@ FUNCS = [
         ('w', I(1, 0, 0, 0, 0x73)),            # ebreak
         ('w', RET),                            # unreachable
     ]),
-    # int csrrw(int a): Zicsr read-modify-write on mscratch (0x340).
-    # DOCUMENTED BOUND: Rv64Emu::evalExpr rejects UnOp::CsrRead (the
-    # machine cannot execute CSR state), so this function is honestly
-    # reported "unsupported" — a coverage gap, not a failure. Kept in
-    # the corpus so the bound stays visible.
+    # int csrrw(int a, int b): Zicsr coverage — csrrw/csrr/csrrs/csrrc
+    # plus the immediate forms on mscratch (0x340) and mepc (0x341).
+    # The csrrs with rd == rs1 exercises the lifter's kCsrTmp staging
+    # path (same shape as the atomic .w rd==rs1/rs2 case).
     ("csrrw", [
-        ('w', I(0x340, 1, A0, T0, 0x73)),      # csrrw t0, mscratch, a0
-        ('w', I(0x340, 2, X0, T1, 0x73)),      # csrr  t1, mscratch
-        ('w', R(0, 0, T1, T0, A0, 0x33)),      # add   a0, t0, t1
+        ('w', I(0x340, 1, A0, T0, 0x73)),      # csrrw  t0, mscratch, a0
+        ('w', I(0x340, 2, X0, T1, 0x73)),      # csrr   t1, mscratch
+        ('w', I(5, 0, A1, T2, 0x13)),          # addi   t2, a1, 5
+        ('w', I(0x341, 1, T2, T3, 0x73)),      # csrrw  t3, mepc, t2
+        ('w', I(0x341, 6, 3, T4, 0x73)),       # csrrsi t4, mepc, 3
+        ('w', I(0x340, 2, T2, T2, 0x73)),      # csrrs  t2, mscratch, t2
+        ('w', I(0x340, 7, T1, T5, 0x73)),      # csrrc  t5, mscratch, t1
+        ('w', R(0, 0, T1, T0, A0, 0x33)),      # add    a0, t0, t1
+        ('w', R(0, 4, A0, A0, T3, 0x33)),      # xor    a0, a0, t3
+        ('w', R(0, 0, A0, A0, T4, 0x33)),      # add    a0, a0, t4
+        ('w', R(0, 0, A0, A0, T2, 0x33)),      # add    a0, a0, t2
+        ('w', R(0, 0, A0, A0, T5, 0x33)),      # add    a0, a0, t5
         ('w', RET),
     ]),
 ]

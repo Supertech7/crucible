@@ -158,6 +158,52 @@ constexpr uint32_t kCsrTmp = dc::kRv64CsrTmp;
 constexpr Addr kHaltPc = dc::kRv64HaltPc;
 
 // ---------------------------------------------------------------------------
+// Zicsr CSR file for the in-flight runIr — a test-side replica of
+// Rv64Emu's csr_ file plus its csrRead/csrWrite rules from
+// src/riscv64_interp.cpp (sstatus <-> mstatus masked view, counter
+// CSRs). The step-counter CSRs that read emu.steps() are rejected at
+// scan time; their writes are ignored exactly like the machine.
+// Single-threaded harness: runIr resets the file at entry.
+// ---------------------------------------------------------------------------
+
+// Mirror of riscv64_interp.cpp's kSstatusMask (sstatus-visible
+// mstatus fields — identical bit positions on RV64).
+constexpr uint64_t kSstatusMask64 =
+    (1ull << 1) | (1ull << 5) | (1ull << 8) |      // SIE, SPIE, SPP
+    (3ull << 13) | (3ull << 15) |                // FS, XS
+    (1ull << 18) | (1ull << 19);                 // SUM, MXR
+
+struct CsrFile64 {
+    uint64_t v[4096] = {};
+};
+CsrFile64 g_csr64;
+
+// Counter CSRs (user cycle/time/instret + machine mcycle/minstret):
+// reads yield the machine step count — not reproducible in the IR —
+// so the scan rejects them; writes are ignored on both sides.
+bool isCounterCsr64(uint32_t id) {
+    return id == 0xc00 || id == 0xc01 || id == 0xc02 ||
+           id == 0xb00 || id == 0xb02;
+}
+
+// csrRead minus the step-counter reads (scan-rejected; reaching one
+// here is an IR bug — unOpExtra reports Uneval upstream).
+uint64_t csrReadVal64(uint32_t id) {
+    if (id == 0x100) return g_csr64.v[0x300] & kSstatusMask64;
+    return g_csr64.v[id];
+}
+
+void csrWriteVal64(uint32_t id, uint64_t v) {
+    if (id == 0x100) {
+        g_csr64.v[0x300] =
+            (g_csr64.v[0x300] & ~kSstatusMask64) | (v & kSstatusMask64);
+        return;
+    }
+    if (isCounterCsr64(id)) return;
+    g_csr64.v[id] = v;
+}
+
+// ---------------------------------------------------------------------------
 // Supported-fragment scan
 // ---------------------------------------------------------------------------
 
@@ -185,8 +231,12 @@ bool unOpSupported(UnOp op) {
     switch (op) {
         case UnOp::Neg: case UnOp::LogNot: case UnOp::BitNot:
         case UnOp::Clz: case UnOp::Ctz: case UnOp::CPop:
-            // Same set Rv64Emu::evalExpr implements (Rev8/Csr*/FP are
-            // rejected there, so they stay rejected here).
+        // Zicsr: CSR reads (CsrRead) and the CSR-write address marker
+        // (CsrAddr, Store addr only). Their operand is always an Imm
+        // carrying the 12-bit CSR number — enforced in exprSupported.
+        case UnOp::CsrRead: case UnOp::CsrAddr:
+            // Same set Rv64Emu::evalExpr/execInsn implements (Rev8/FP
+            // are rejected there, so they stay rejected here).
             return true;
         default:
             return false;
@@ -215,6 +265,19 @@ bool exprSupported(const ExprPtr& e) {
             return binOpSupported(e->binOp) && exprSupported(e->lhs) &&
                    exprSupported(e->rhs);
         case Expr::Kind::Un:
+            // CsrRead is the only CSR unop the fragment admits in
+            // value position; its operand must be an Imm csr id
+            // outside the step-counter read set (those read the
+            // machine step count the IR cannot reproduce — writes to
+            // them are ignored on both sides and stay supported).
+            if (e->unOp == UnOp::CsrRead) {
+                if (e->lhs && e->lhs->kind == Expr::Kind::Imm) {
+                    const uint32_t id =
+                        static_cast<uint32_t>(e->lhs->imm) & 0xfffu;
+                    return !isCounterCsr64(id);
+                }
+                return false;
+            }
             return unOpSupported(e->unOp) && exprSupported(e->lhs);
         case Expr::Kind::Select:
             return exprSupported(e->lhs) && exprSupported(e->rhs) &&
@@ -278,7 +341,18 @@ struct Rv64EvalTr {
         return id >= 32 && id != kCsrTmp;
     }
 
-    static bool unOpExtra(UnOp, uint64_t, uint64_t&) { return false; }
+    static bool unOpExtra(UnOp op, uint64_t a, uint64_t& out) {
+        if (op == UnOp::CsrRead) {
+            // Zicsr read — the operand evaluated to the 12-bit CSR
+            // number. Step-counter reads never reach here (scan
+            // rejects them); report Uneval defensively.
+            const uint32_t id = static_cast<uint32_t>(a) & 0xfffu;
+            if (isCounterCsr64(id)) return false;
+            out = csrReadVal64(id);
+            return true;
+        }
+        return false;  // Rev8/FP — unused
+    }
 
     static uint32_t loadWidth(const Expr& e) { return e.width; }
 
@@ -332,6 +406,8 @@ IrResult runIr(const IrFuncTab& tab, int fi,
     uint64_t steps = 0;
     // LR/SC reservation + sc.w result pairing — mirrors
     // Rv64Emu::reservationAddr_/pendingOpaque_. ~0ull = no reservation.
+    // Fresh CSR file per case — mirrors Rv64Emu::reset() zeroing csr_.
+    g_csr64 = CsrFile64{};
     uint64_t reservation = ~0ull;
     int pendingOpaque = -1;
     const auto clearResOnWrite = [&](uint64_t addr, uint64_t size) {
@@ -376,6 +452,32 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 return r;
             }
             if (s.kind == StmtKind::Store) {
+                // Zicsr CSR write — the addr is Un(CsrAddr, Imm(csr)).
+                // Rv64Emu::execInsn order: the value expr (which may
+                // embed CsrRead nodes for csrrs/csrrc
+                // read-modify-write) is evaluated BEFORE the write,
+                // so embedded reads see the pre-write file on both
+                // sides. The CSR file is not FlatMem.
+                if (s.addr && s.addr->kind == Expr::Kind::Un &&
+                    s.addr->unOp == UnOp::CsrAddr) {
+                    uint64_t idv = 0;
+                    const EvalR ri =
+                        evalExpr64(s.addr->lhs, env, mem, idv);
+                    if (ri == EvalR::Fault) return faultAt(s.insnAddr);
+                    if (ri == EvalR::Uneval) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    uint64_t cv = 0;
+                    const EvalR rv = evalExpr64(s.value, env, mem, cv);
+                    if (rv == EvalR::Fault) return faultAt(s.insnAddr);
+                    if (rv == EvalR::Uneval) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    csrWriteVal64(static_cast<uint32_t>(idv) & 0xfffu, cv);
+                    continue;
+                }
                 uint64_t addr;
                 const EvalR ra = evalExpr64(s.addr, env, mem, addr);
                 if (ra == EvalR::Fault) return faultAt(s.insnAddr);

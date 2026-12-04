@@ -22,9 +22,17 @@
 // storing). The only pseudo-register the RV64I/M/C/A lifter emits is
 // kRv64CsrTmp (0x1000), a scratch slot used to stage atomic/sc.w
 // results — exposed through reg()/setReg() like a normal id. FP
-// registers, CSRs, and the A-extension .d/.q atomic forms are NOT
-// modeled (decode rejects the encodings; masked stores and unpaired
-// sc.w placeholders fault).
+// registers and the A-extension .d/.q atomic forms are NOT modeled
+// (decode rejects the encodings; masked stores and unpaired sc.w
+// placeholders fault).
+//
+// Zicsr CSRs ARE modeled as a flat 64-bit register file (XLEN=64),
+// mirroring the RV32 Sim::csr model in src/interp.cpp: sstatus (0x100)
+// is a masked read/write view of mstatus (0x300), cycle/time/instret
+// and mcycle/minstret read the step counter and ignore writes, and
+// every other CSR is a plain read/write slot (unimplemented CSRs
+// read as last-written / 0 — the same permissive model the RV32
+// emulator uses).
 //
 // Stmt::Call semantics: jal/jalr link writes (implicit ra = pc +
 // insnLen) are performed by the Call statement itself — matching how
@@ -36,8 +44,9 @@
 //   -1  fault: instruction fetch/decode or data-memory failure
 //   -2  step budget exceeded
 //   -3  exception instruction (ecall/ebreak)
-//   -4  unsupported IR node or expression (FP/CSR/Intrinsic/Opaque
-//       nodes the I/M/C/A lifter never emits, masked stores)
+//   -4  unsupported IR node or expression (FP/Intrinsic/Opaque
+//       nodes the I/M/C/A lifter never emits, masked stores,
+//       CsrAddr outside a Store address)
 // lastFaultKind() refines -1/-4 for the GDB adapter's signal
 // classification (see the .cpp for the exact mapping).
 
@@ -92,8 +101,9 @@ struct Rv64MemWriteRecord {
 
 // Pre-instruction value of one register written during a traced step.
 // `id` is the IR register id: 0..31 for the regs_ file (x0 never
-// appears — its writes are dropped before noteRegOld) or kRv64CsrTmp
-// (0x1000) for the atomic/sc.w scratch slot.
+// appears — its writes are dropped before noteRegOld), kRv64CsrTmp
+// (0x1000) for the atomic/sc.w scratch slot, or kCsrTraceBase + slot
+// for a CSR write (the .cpp's trace pseudo-id range).
 struct Rv64RegRecord {
     uint32_t id = 0;
     uint64_t old = 0;
@@ -162,6 +172,12 @@ public:
     uint64_t x(uint32_t i) const { return reg(i); }
     void setX(uint32_t i, uint64_t v) { setReg(i, v); }
 
+    // Zicsr CSR file access by 12-bit CSR number (see file header for
+    // the model). Reads apply the sstatus/counter rules; writes go
+    // through the same masking/ignore rules as csrrw execution.
+    uint64_t csr(uint32_t id) const;
+    void setCsr(uint32_t id, uint64_t v);
+
     Addr pc() const { return pc_; }
     void setPc(Addr pc) { pc_ = pc; }
     uint64_t steps() const { return steps_; }
@@ -225,8 +241,10 @@ public:
     // executed at `pc` (or the trace base when `pc` is the startTrace
     // pc and the ring is unwrapped); returns false when unreachable.
     //
-    // Coverage/limits: the x0..x31 file and the kRv64CsrTmp scratch
-    // slot are traced; pc/steps are carried by the record itself.
+    // Coverage/limits: the x0..x31 file, the kRv64CsrTmp scratch
+    // slot, and CSR writes (recorded under kCsrTraceBase + slot pseudo
+    // ids — see the .cpp) are traced; pc/steps are carried by the
+    // record itself.
     // haltPc_/stackTop_/reservationAddr_ are host configuration, not
     // per-step state — setHaltPc()/mapStack() changes mid-trace and the
     // LR reservation are not undone (same caveat class as
@@ -234,8 +252,8 @@ public:
     // while stopped are likewise not trace records.
     // .retrace import/export lives in dc/retrace.hpp + the dc_gdbemu
     // glue (src/retrace64.cpp) — it serializes this delta trace
-    // verbatim, so every traced register id (x0..x31, kRv64CsrTmp)
-    // round-trips exactly.
+    // verbatim, so every traced register id (x0..x31, kRv64CsrTmp,
+    // and the kCsrTraceBase CSR pseudo-ids) round-trips exactly.
     void startTrace(uint64_t capacity = 4096);
     void clearTrace();
     bool tracing() const { return traceOn_; }
@@ -285,6 +303,10 @@ private:
     // Records the pre-write value of `id` once per traced step.
     // Cheap early-out: two branches when tracing is off.
     void noteRegOld(uint32_t id);
+    // Same for a CSR slot: records the pre-write value under the
+    // kCsrTraceBase pseudo-id so undoRecord/retrace round-trip CSR
+    // changes like register writes.
+    void noteCsrOld(uint32_t slot);
     // Captures the post-step deltas into a record and enforces the
     // ring capacity. Called from step() for every rc != 1.
     void recordStep(int rc, Addr pcBefore, uint64_t stepsBefore);
@@ -299,6 +321,7 @@ private:
     Addr stackTop_ = 0;   // sp value primed by reset(); 0 = no stack
     uint64_t regs_[32] = {};
     uint64_t scratch_ = 0;         // kRv64CsrTmp staging slot
+    uint64_t csr_[4096] = {};      // Zicsr CSR file (see file header)
     uint64_t reservationAddr_ = ~0ull;  // LR reservation (kNoReservation)
     int pendingOpaque_ = -1;       // dst reg of an Assign(Opaque) awaiting
                                    // its paired sc.w atomic store (-1 none)

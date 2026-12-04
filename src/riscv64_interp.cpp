@@ -33,6 +33,61 @@ namespace {
 
 constexpr uint64_t kNoReservation = ~0ull;
 
+// CSR slots written during a traced step are recorded in
+// Rv64TraceRecord::regs under this pseudo-id base (plus the physical
+// CSR slot, 0..4095). Chosen to collide with neither x0..x31 nor
+// kRv64CsrTmp (0x1000); retrace serialization carries the id opaquely
+// (ArchRegWrite::id is u32) so the records round-trip unchanged.
+constexpr uint32_t kCsrTraceBase = 0x00200000;
+
+// ---------------------------------------------------------------------------
+// Zicsr CSR file — mirrors src/interp.cpp's RV32 model at XLEN=64.
+// sstatus (0x100) is a masked read/write view of mstatus (0x300) (the
+// sstatus-visible fields occupy the same bit positions on RV64);
+// cycle/time/instret and mcycle/minstret read the step counter and
+// ignore writes; every other CSR is a flat 64-bit slot, so
+// unimplemented CSRs read as last-written / 0 — the same permissive
+// model the RV32 emulator's Sim::csr file uses.
+// ---------------------------------------------------------------------------
+
+// sstatus-visible mstatus fields: SIE(1), SPIE(5), SPP(8), FS(13:14),
+// XS(15:16), SUM(18), MXR(19). (SD, bit 31 on RV32 / bit 63 on RV64,
+// is read-only — derived from FS/XS — so it stays unmasked.)
+constexpr uint64_t kSstatusMask =
+    (1ull << 1) | (1ull << 5) | (1ull << 8) |
+    (3ull << 13) | (3ull << 15) |
+    (1ull << 18) | (1ull << 19);
+
+// Counter CSRs (user: cycle/time/instret 0xc00-0xc02; machine:
+// mcycle/minstret 0xb00/0xb02 — RV64 counters are full XLEN so there
+// are no separate high-half CSRs). Reads yield the step counter;
+// writes are ignored. The IR difftest scan rejects reads of these
+// (the IR cannot reproduce the machine step count) but writes stay
+// consistent on both sides.
+bool isCounterCsr(uint32_t csr) {
+    return csr == 0xc00 || csr == 0xc01 || csr == 0xc02 ||
+           csr == 0xb00 || csr == 0xb02;
+}
+
+// Physical backing slot for trace/undo: sstatus accesses land in
+// mstatus, so recording slot 0x300 restores both views on rewind.
+uint32_t csrSlot(uint32_t csr) { return csr == 0x100 ? 0x300u : csr; }
+
+uint64_t csrRead(const uint64_t* csr, uint64_t steps, uint32_t id) {
+    if (id == 0x100) return csr[0x300] & kSstatusMask;
+    if (isCounterCsr(id)) return steps;
+    return csr[id];
+}
+
+void csrWrite(uint64_t* csr, uint32_t id, uint64_t v) {
+    if (id == 0x100) {
+        csr[0x300] = (csr[0x300] & ~kSstatusMask) | (v & kSstatusMask);
+        return;
+    }
+    if (isCounterCsr(id)) return;   // counters are read-only here
+    csr[id] = v;
+}
+
 // 64x64 -> 128 high-word multiplies for RV64M mulh/mulhsu/mulhu.
 // MSVC has no __int128; use the intrinsic there and __int128 elsewhere.
 #if defined(_MSC_VER)
@@ -252,9 +307,20 @@ void Rv64Emu::setReg(uint32_t id, uint64_t v) {
     // unsupported before this point is reached for lifted code).
 }
 
+uint64_t Rv64Emu::csr(uint32_t id) const {
+    return csrRead(csr_, steps_, id & 0xfffu);
+}
+
+void Rv64Emu::setCsr(uint32_t id, uint64_t v) {
+    const uint32_t slot = id & 0xfffu;
+    if (!isCounterCsr(slot)) noteCsrOld(csrSlot(slot));
+    csrWrite(csr_, slot, v);
+}
+
 void Rv64Emu::reset(Addr entry, const std::vector<uint64_t>& args) {
     for (auto& r : regs_) r = 0;
     scratch_ = 0;
+    std::memset(csr_, 0, sizeof(csr_));
     reservationAddr_ = kNoReservation;
     pendingOpaque_ = -1;
     jumped_ = false;
@@ -339,9 +405,16 @@ bool Rv64Emu::evalExpr(const ExprPtr& e, uint64_t& out, int depth) {
                 case UnOp::CPop:
                     out = static_cast<uint64_t>(std::popcount(a));
                     return true;
+                case UnOp::CsrRead:
+                    // Zicsr read — the operand is Imm(csr number);
+                    // reads see the live file including writes made
+                    // earlier in the same instruction's stmt list.
+                    out = csrRead(csr_, steps_,
+                                  static_cast<uint32_t>(a) & 0xfffu);
+                    return true;
                 default:
                     lastFault_ = Rv64FaultKind::Unsupported;
-                    return false;  // CsrRead/Rev8/FP — unused
+                    return false;  // Rev8/CsrAddr/FP — unused
             }
         }
         case Expr::Kind::Load: {
@@ -544,6 +617,28 @@ int Rv64Emu::execInsn(const DecodedInsn& d) {
                     lastFault_ = Rv64FaultKind::Unsupported;
                     lastError_ = "rv64 emu: masked store unsupported";
                     return -4;
+                }
+                // Zicsr CSR write: the lifter marks the target with
+                // Un(CsrAddr, Imm(csr)) and uses width 8 (XLEN=64).
+                // The value expr may embed CsrRead nodes (csrrs/csrrc
+                // read-modify-write) — it is evaluated BEFORE the
+                // write, so embedded reads see the pre-write file,
+                // matching the machine's old-value semantics.
+                if (s.addr && s.addr->kind == Expr::Kind::Un &&
+                    s.addr->unOp == UnOp::CsrAddr) {
+                    uint64_t idv, cv;
+                    if (!evalExpr(s.addr->lhs, idv) ||
+                        !evalExpr(s.value, cv))
+                        return -1;
+                    const uint32_t csrId =
+                        static_cast<uint32_t>(idv) & 0xfffu;
+                    // Counter writes are ignored (no state change ->
+                    // nothing to trace); sstatus writes land in the
+                    // mstatus slot, which is what gets recorded.
+                    if (!isCounterCsr(csrId))
+                        noteCsrOld(csrSlot(csrId));
+                    csrWrite(csr_, csrId, cv);
+                    break;
                 }
                 uint64_t addr;
                 if (!evalExpr(s.addr, addr)) return -1;
@@ -770,6 +865,16 @@ void Rv64Emu::noteRegOld(uint32_t id) {
     pendingRegs_.push_back(rec);
 }
 
+// Records the pre-write value of CSR `slot` under the
+// kCsrTraceBase pseudo-id (deduped per step like noteRegOld).
+void Rv64Emu::noteCsrOld(uint32_t slot) {
+    if (!inStep_ || !traceOn_) return;
+    const uint32_t id = kCsrTraceBase + slot;
+    for (const auto& r : pendingRegs_)
+        if (r.id == id) return;   // first (oldest) value already staged
+    pendingRegs_.push_back(Rv64RegRecord{id, csr_[slot]});
+}
+
 void Rv64Emu::recordStep(int rc, Addr pcBefore, uint64_t stepsBefore) {
     Rv64TraceRecord r;
     r.result = rc;
@@ -826,6 +931,8 @@ void Rv64Emu::undoRecord(const Rv64TraceRecord& r) {
             regs_[g.id] = g.old;
         else if (g.id == kRv64CsrTmp)
             scratch_ = g.old;
+        else if (g.id >= kCsrTraceBase && g.id < kCsrTraceBase + 4096)
+            csr_[g.id - kCsrTraceBase] = g.old;
         // Unknown ids (never produced by noteRegOld for x0 or other
         // dropped writes) are ignored, matching setReg's drop rule.
     }
