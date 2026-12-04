@@ -1292,23 +1292,45 @@ void MainWindow::onCollabRemoteEdits(
         // Re-decode AND re-lift the active function through the patch-
         // aware view — decompile/CFG read the same patched bytes disasm
         // does now, so a patched jump target re-structures correctly.
-        // Reload the hex window only when the cursor sits inside a
-        // patched range (otherwise the fetched buffer is still accurate
-        // and a reload would just lose scroll position).
+        // Other functions' views are not cached anywhere: navigating
+        // to them issues fresh queries against patchedView_.
         if (activeAddr_ != 0) {
             controller_->requestDisasmFunction(activeAddr_);
             controller_->requestDecompile(activeAddr_);
             cfgView_->setFunction(activeAddr_);
         }
-        const dc::Addr cur = hexCursorAddr_ != 0 ? hexCursorAddr_
-                                                  : cursorAddr_;
-        if (cur != 0) {
-            for (const auto& r : patchedRanges) {
-                if (cur >= r.first && cur < r.second) {
-                    hexView_->clearView();
-                    hexView_->followAddress(cur);
-                    break;
-                }
+        // The xrefs panel may be showing a different function than the
+        // active one (Find References sets lastXrefAddr_ independently)
+        // — refresh it too. Callee rows update immediately (live IR);
+        // caller rows stay stale only until the patch-triggered
+        // re-analysis swaps in the fresh db (analysisFinished then
+        // re-issues this same refresh).
+        if (lastXrefAddr_ != 0) refreshXrefs(lastXrefAddr_);
+        // A populated compare pair embeds two decompilations — re-issue
+        // it (async, supersede-on-new-request). Cross-image pairs have
+        // addrA_/addrB_ == 0 and hasComparison()==false, and the patch
+        // only affects THIS controller's image anyway.
+        if (compareView_ && compareView_->hasComparison()) {
+            compareView_->compare(compareView_->addrA(),
+                                  compareView_->addrB());
+        }
+        // Entropy regions were scanned once at image load over pristine
+        // bytes — rescan (synchronous byte pass, cheap per the dock's
+        // own docs). Strings keep pristine text by design: the
+        // PatchedProgramView decorator deliberately does not patch
+        // stringAt()/strings() (documented limit).
+        entropyDock_->setRegions(controller_->entropyRegions());
+        // Reload the hex window when the FETCHED BUFFER intersects a
+        // patched range — not just when the cursor sits inside one
+        // (the old cursor check left stale bytes visible elsewhere in
+        // the dump). Reload at the intersection's first byte.
+        for (const auto& r : patchedRanges) {
+            const dc::Addr at =
+                hexView_->reloadAddressFor(r.first, r.second);
+            if (at != 0) {
+                hexView_->clearView();
+                hexView_->followAddress(at);
+                break;
             }
         }
     }

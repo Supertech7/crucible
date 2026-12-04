@@ -18,6 +18,7 @@
 #include <QRunnable>
 #include <QSet>
 #include <QStringList>
+#include <QTimer>
 
 #include <algorithm>
 #include <cstdio>
@@ -188,6 +189,13 @@ bool WorkspaceController::openImage(const QString& path, QString* error) {
             bytePatches_.clear();
         }
     }
+    // Per-image re-analysis state: no patches are owed against the new
+    // image, no debounce timer is pending (its context-bound shot is
+    // harmless anyway — startReanalysis() re-checks view_/db_), and
+    // peer xref overrides do not carry across images.
+    analysisDirty_ = false;
+    reanalysisScheduled_ = false;
+    xrefOverrides_.clear();
 
     emit imageLoaded(path);
     startAnalysis();
@@ -215,7 +223,12 @@ void WorkspaceController::startAnalysis() {
     }
 
     analyzer_.reset();
-    const dc::ProgramView* view = view_;
+    // Analyze through the patch-aware decorator, not the pristine
+    // backend: patches that landed between openImage() and this pass
+    // (or mid-pass — the patch set swaps atomically per read) are
+    // already reflected, and analysisDirty_ schedules a follow-up
+    // pass for anything that raced.
+    const dc::ProgramView* view = patchedView_.get();
     dc::ReprojDb* db = db_.get();
     const std::uint64_t gen = ++analysisGen_;
     analysisThread_ = QThread::create([this, view, db, gen]() {
@@ -248,6 +261,11 @@ void WorkspaceController::startAnalysis() {
                         analysisReady_ = true;
                     }
                     emit analysisFinished(true, QString());
+                    // A PatchBytes op landed while this pass ran (or
+                    // before it): the db reflects patchedView_ reads
+                    // but mid-run patch swaps can leave stragglers —
+                    // run the convergence pass.
+                    if (analysisDirty_) scheduleReanalysis();
                 } else {
                     emit analysisFinished(false, err);
                 }
@@ -272,6 +290,171 @@ void WorkspaceController::stopAnalysis() {
         db_.reset();
         analysisReady_ = false;
     }
+}
+
+// ---- patch-triggered re-analysis -----------------------------------------
+//
+// Why a fresh db instead of Analyzer::markFunctionDirty + a second
+// analyze() into db_: ReprojDb is a single unsynchronized sqlite3*
+// handle. The initial analyze() is safe only because db_ is unpublished
+// until analysisReady_ flips; a second pass into the LIVE db_ would
+// race every query worker (xrefsFor/commentsAt) and every GUI-thread
+// mutation (applyXref/addComment/setCommentAt) that holds the read or
+// write side of queryLock_. Building into a private ReprojDb needs no
+// locking at all — patchedView_ is const and its patch snapshots are
+// atomic — and the swap is one short write-lock section. The cost is a
+// FULL rebuild per patch burst (no incremental skip: the fresh db has
+// no functions rows), which is the same cost as image-open analysis —
+// acceptable because collab PatchBytes ops are rare, human-paced
+// events, and the pass runs on the background analysis thread while
+// the old db keeps serving every query.
+//
+// Session state that must survive the swap:
+//   * comments — the session db's comment multiset is copied row-for-
+//     row (addComment preserves duplicates; ids are irrelevant to the
+//     GUI). Mutations landing mid-pass went into the OLD db_ and are
+//     captured by this end-of-pass copy.
+//   * xref overrides — peer AddXref/RemoveXref desired end-states
+//     (xrefOverrides_) are replayed; analyze()'s clearFunctionRows
+//     would otherwise drop manual edges inside rebuilt extents and
+//     resurrect peer-removed auto edges.
+//   * function renames — NOT copied: the GUI never reads db_
+//     functions.name/symbols rows (inventory/labels come from the
+//     view + nameOverrides_), and writeFnRows re-derives names from
+//     the (rename-aware) view anyway.
+//   * CreateFunction/SetFunctionEnd — session overlays
+//     (collabFunctions_/functionEndOverrides_), untouched by the swap.
+//     Known gap (pre-existing): the Analyzer seeds only view symbols,
+//     so collab-created functions never gain caller xref rows — they
+//     show callee rows from the lifted IR only.
+
+void WorkspaceController::scheduleReanalysis() {
+    // GUI thread only (applyBytePatch / analysisFinished deliveries).
+    if (reanalysisScheduled_) return;
+    reanalysisScheduled_ = true;
+    // Debounce: a burst of PatchBytes ops (one remoteEdits batch, or
+    // several poll ticks) coalesces into a single pass. The context-
+    // bound shot is dropped if the controller dies first; openImage
+    // resets the flag and startReanalysis re-validates anyway.
+    QTimer::singleShot(400, this, [this] {
+        reanalysisScheduled_ = false;
+        startReanalysis();
+    });
+}
+
+void WorkspaceController::startReanalysis() {
+    // GUI thread only.
+    if (!view_ || !analysisDirty_) return;
+    // An analysis pass (initial or re-) is already in flight, or there
+    // is no live db to replace (initial analysis failed — nothing to
+    // invalidate into). Either way analysisDirty_ stays set: the
+    // in-flight pass's completion re-schedules via the same flag.
+    if (analysisThread_ || !db_ || !analysisReady_) return;
+    // Consumed: patches landing while this pass runs re-set it.
+    analysisDirty_ = false;
+
+    const dc::ProgramView* pview = patchedView_.get();
+    const std::uint64_t gen = ++analysisGen_;
+    analyzer_.reset();
+    analysisThread_ = QThread::create(
+        [this, pview, gen]() {
+            QString err;
+            bool ok = false;
+            std::unique_ptr<dc::ReprojDb> newDb;
+            auto opened = dc::ReprojDb::open(":memory:");
+            if (opened) {
+                newDb = std::make_unique<dc::ReprojDb>(
+                    std::move(opened.value));
+                dc::AnalysisOptions opt;
+                const unsigned hw = std::thread::hardware_concurrency();
+                opt.jobs = std::min(8u, std::max(1u, hw));
+                auto rep = analyzer_.analyze(*pview, *newDb, opt);
+                // cancelledRun() reports success with rep.cancelled —
+                // treat it as a failure here: the rolled-back db is
+                // empty and must NOT be swapped in. (cancel() only
+                // comes from stopAnalysis, which also bumps
+                // analysisGen_, so this is belt-and-braces.)
+                ok = rep.has_value() && !rep->cancelled;
+                if (!ok) {
+                    err = rep.has_value()
+                              ? QStringLiteral("cancelled")
+                              : QString::fromUtf8(rep.error.c_str());
+                }
+            } else {
+                err = QString::fromUtf8(opened.error.c_str());
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, ok, err, gen,
+                 newDb = std::move(newDb)]() mutable {
+                    if (gen != analysisGen_) return;  // superseded
+                    if (analysisThread_) {
+                        analysisThread_->wait();
+                        analysisThread_->deleteLater();
+                        analysisThread_ = nullptr;
+                    }
+                    if (!ok || !newDb) {
+                        // Keep serving the previous db — stale but a
+                        // consistent snapshot. Re-arm the dirty flag
+                        // so the state stays honest and the next patch
+                        // retries the pass.
+                        analysisDirty_ = true;
+                        emit analysisFinished(false, err);
+                        return;
+                    }
+                    {
+                        // Write side: no query worker or GUI mutation
+                        // may observe the swap mid-copy. The old db_
+                        // stays valid until db_ is replaced below.
+                        QWriteLocker locker(&queryLock_);
+                        if (db_) {
+                            // Comments: copy the whole multiset —
+                            // addComment inserts unconditionally, so
+                            // duplicate (addr,kind) rows survive and
+                            // mid-pass mutations (which landed in the
+                            // old db_) are captured.
+                            auto cs = db_->commentsInRange(
+                                0, static_cast<dc::Addr>(
+                                       std::numeric_limits<
+                                           int64_t>::max()));
+                            if (cs) {
+                                for (const dc::Comment& c : *cs) {
+                                    (void)newDb->addComment(
+                                        c.addr, c.kind, c.text);
+                                }
+                            }
+                        }
+                        // Xref overrides: replay desired end-state —
+                        // adds dedup against analyzer-generated edges,
+                        // removes delete regenerated edges the peer
+                        // had suppressed.
+                        for (const auto& kv : xrefOverrides_) {
+                            const dc::Addr from = std::get<0>(kv.first);
+                            const dc::Addr to = std::get<1>(kv.first);
+                            const int kind = std::get<2>(kv.first);
+                            if (kv.second) {
+                                (void)newDb->addManualXref(
+                                    from, to,
+                                    static_cast<uint8_t>(kind));
+                            } else {
+                                (void)newDb->removeXref(
+                                    from, to,
+                                    static_cast<uint8_t>(kind));
+                            }
+                        }
+                        db_ = std::move(newDb);
+                        analysisReady_ = true;
+                    }
+                    // analysisFinished is also the views' refresh
+                    // trigger (xrefs panel, comment layer, decompile).
+                    emit analysisFinished(true, QString());
+                    // Patches that landed while this pass ran re-set
+                    // analysisDirty_ — schedule the convergence pass.
+                    if (analysisDirty_) scheduleReanalysis();
+                },
+                Qt::QueuedConnection);
+        });
+    analysisThread_->start();
 }
 
 // ---- inventory -----------------------------------------------------------
@@ -604,6 +787,13 @@ bool WorkspaceController::applyBytePatch(dc::Addr addr,
     // Publish the new set to the view decorator (immutable snapshot
     // swap — in-flight queries keep their consistent view).
     syncBytePatchesToView();
+    // The session analysis db's function/item/xref rows were computed
+    // from pre-patch bytes: mark it stale and schedule the background
+    // re-analysis (debounced — a burst of peer patches coalesces).
+    // analysisDirty_ is also set when the pass can't launch yet (no
+    // live db / analysis in flight); the completion path re-checks it.
+    analysisDirty_ = true;
+    scheduleReanalysis();
     return true;
 }
 
@@ -643,6 +833,11 @@ bool WorkspaceController::applyXref(dc::Addr from, dc::Addr to, int kind,
         // r->value()==false just means no matching row existed — the
         // desired end state (no such xref) already holds.
     }
+    // Record the desired end-state for re-analysis replay: analyze()
+    // clears and rewrites xref rows inside rebuilt function extents,
+    // which would drop manual edges and resurrect peer-removed auto
+    // edges. GUI-thread state (see xrefOverrides_ in the header).
+    xrefOverrides_[std::make_tuple(from, to, kind)] = add;
     return true;
 }
 

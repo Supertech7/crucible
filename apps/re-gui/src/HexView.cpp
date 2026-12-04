@@ -321,6 +321,14 @@ dc::Addr HexView::currentAddress() const {
     return winStart_ + static_cast<dc::Addr>(row) * kRowBytes;
 }
 
+dc::Addr HexView::reloadAddressFor(dc::Addr start, dc::Addr end) const {
+    if (bytes_.isEmpty() || end <= start) return 0;
+    const dc::Addr bufEnd =
+        winStart_ + static_cast<dc::Addr>(bytes_.size());
+    if (start >= bufEnd || end <= winStart_) return 0;
+    return start > winStart_ ? start : winStart_;
+}
+
 void HexView::rebuild() {
     table_->setUpdatesEnabled(false);
     const int total = bytes_.size();

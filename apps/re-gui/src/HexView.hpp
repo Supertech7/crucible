@@ -42,6 +42,14 @@ public:
     // the 16-byte row), 0 when the table has no current cell.
     dc::Addr currentAddress() const;
 
+    // Patch-invalidation helper: returns the first address of
+    // [start,end) that lies inside the fetched byte buffer, or 0 when
+    // the buffer does not intersect the range (or is empty). The
+    // caller reloads the window at the returned address — unlike a
+    // cursor-position check this catches patches anywhere in the
+    // visible dump, not just under the cursor.
+    dc::Addr reloadAddressFor(dc::Addr start, dc::Addr end) const;
+
 signals:
     // Double-click on a row: jump target is the row's first byte.
     void addressActivated(dc::Addr addr);

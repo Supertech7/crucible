@@ -39,9 +39,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 
 class WorkspaceController : public QObject {
@@ -158,6 +160,10 @@ public:
     // byte-patch overlay consulted by every byte read — disassemble/
     // readBytes/decompile/CFG/xrefs all see patched bytes through the
     // dc::PatchedProgramView decorator (later patches win on overlap).
+    // It also marks the session analysis db stale (analysisDirty_) and
+    // schedules a background re-analysis into a FRESH ReprojDb (see
+    // startReanalysis): the Analyzer's function/item/xref rows were
+    // computed from pre-patch bytes and cannot be patched in place.
     // Fails when no image is loaded, the patch is empty/oversized, or
     // [addr, addr+len) is not fully backed by the image.
     bool applyBytePatch(dc::Addr addr, const QByteArray& bytes,
@@ -165,9 +171,14 @@ public:
     // applyXref records a peer AddXref/RemoveXref op into the session
     // analysis db via ReprojDb::addManualXref/removeXref — the same
     // write SyncEngine::applyToDb performs — so xrefsFor() reflects
-    // the edge. `kind` is a dc::kXref* constant; `add` selects add vs
-    // remove. Requires db_ && analysisReady_ (same gate as
-    // setCommentAt: the Analyzer owns db_ until the pass finishes).
+    // the edge. The desired end-state is also kept in xrefOverrides_
+    // and replayed into every fresh analysis db (analyze() clears and
+    // rewrites xref rows, which would otherwise resurrect removed
+    // edges and drop manual ones). `kind` is a dc::kXref* constant;
+    // `add` selects add vs remove. Requires db_ && analysisReady_
+    // (same gate as setCommentAt: the Analyzer owns db_ until the
+    // pass finishes — a re-analysis keeps the OLD db_ serving reads
+    // until the new one is ready, so this stays live mid-rebuild).
     bool applyXref(dc::Addr from, dc::Addr to, int kind, bool add,
                    QString* error = nullptr);
     // applyFunctionCreate records a peer CreateFunction op: `addr`
@@ -796,6 +807,21 @@ private:
     void startAnalysis();
     void stopAnalysis();
 
+    // Patch-triggered re-analysis (collab PatchBytes invalidation).
+    // scheduleReanalysis() debounces applyBytePatch calls (~400 ms) so
+    // a burst of peer patches produces ONE pass; startReanalysis()
+    // launches it. The pass rebuilds into a PRIVATE fresh ReprojDb on
+    // the analysis thread — the live db_ keeps serving queries and
+    // GUI-thread mutations until the queued completion swaps it in —
+    // then carries session state over (full comment multiset +
+    // xrefOverrides_) and emits analysisFinished, which is also the
+    // views' refresh trigger. analysisDirty_ stays set while a pass
+    // is pending/running-needed: patches landing mid-run re-set it
+    // and the completion schedules the follow-up pass, so the db
+    // converges to the latest patch set. GUI-thread only.
+    void scheduleReanalysis();
+    void startReanalysis();
+
     // In-memory .reproj database the Analyzer fills on the worker
     // thread; read on the GUI thread only after analysisReady_ is set
     // (which happens in the queued analysisFinished delivery).
@@ -807,6 +833,25 @@ private:
     // carries the generation it belongs to and drops itself when a newer
     // run (or teardown) superseded it.
     std::uint64_t analysisGen_ = 0;
+
+    // ---- patch-triggered re-analysis state (GUI thread only) ----
+    // Set by applyBytePatch: the session db_'s analysis rows
+    // (functions/items/xrefs) reflect pre-patch bytes and a fresh-db
+    // re-analysis is owed. Cleared when a re-analysis launches; any
+    // patch landing while a pass runs re-sets it and the pass's
+    // completion schedules the follow-up. Reset by openImage.
+    bool analysisDirty_ = false;
+    // Debounce flag for scheduleReanalysis()'s single-shot timer.
+    bool reanalysisScheduled_ = false;
+    // Desired end-state of peer AddXref/RemoveXref ops keyed by
+    // (from, to, kind): true = the edge must exist, false = it must be
+    // absent. Replayed into every fresh analysis db on swap —
+    // analyze()'s clearFunctionRows deletes xrefs originating inside
+    // rebuilt extents, which would otherwise silently drop manual
+    // edges and resurrect peer-removed auto edges. GUI-thread only
+    // (applyBytePatch/applyXref are invoked from the collab replay
+    // path on the GUI thread; the swap replay runs there too).
+    std::map<std::tuple<dc::Addr, dc::Addr, int>, bool> xrefOverrides_;
 
     // ---- async query pool ----
     // Read side is taken by worker threads for the duration of each

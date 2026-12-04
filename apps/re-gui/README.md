@@ -1,7 +1,7 @@
 # re-gui — Qt 6 desktop shell
 
 Native Qt 6 Widgets front-end for the decompiler engine (`libdc`). Per
-`Features/BUILD_PLAN.md` §Phase 4 this is the primary interactive UI; it
+`docs/features/BUILD_PLAN.md` §Phase 4 this is the primary interactive UI; it
 consumes the engine in-process through `dc::ProgramView` /
 `dc::buildFunction` / `dc::emitFunction` — it never shells out to the CLI.
 
