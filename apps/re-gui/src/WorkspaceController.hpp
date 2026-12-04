@@ -664,6 +664,13 @@ signals:
     // Emitted after a successful renameFunction(), on the GUI thread.
     // `addr` is the resolved function entry.
     void functionRenamed(dc::Addr addr, const QString& name);
+    // Emitted on the GUI thread after a successful addComment() or
+    // setCommentAt() — `addr` is the comment anchor. Covers every
+    // writer (Edit-menu adds, GuiBridge ops, collab remote-op replay),
+    // so views re-render their comment layer through one path: the
+    // decompile view re-issues its document when the anchor resolves
+    // into the displayed function.
+    void commentChanged(dc::Addr addr);
 
 private:
     QString imagePath_;

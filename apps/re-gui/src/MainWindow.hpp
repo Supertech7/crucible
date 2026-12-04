@@ -72,6 +72,17 @@ public:
     // QInputDialog). Returns false with a status-bar message on
     // invalid spec or when no image is loaded.
     bool setSignatureAt(dc::Addr addr, const QString& spec);
+    // Prompt-less comment add/edit — the same code path as Edit →
+    // Add Comment… minus the dialogs. `kind` is one of
+    // pre|post|eol|repeatable|function (empty = eol). Upserts the
+    // session-db comment at `addr` (WorkspaceController::setCommentAt —
+    // the same write collab Comment ops apply), refreshes the decompile
+    // view via the commentChanged signal when the anchor is inside the
+    // displayed function, and streams the op into the active collab
+    // session. Returns false with a status-bar message on failure.
+    // --selftest-gui drives it directly (no QInputDialog).
+    bool addCommentAt(dc::Addr addr, const QString& kind,
+                      const QString& text);
     // Streams a mutation that happened OUTSIDE the Edit-menu paths
     // (today: GuiBridge ops — MCP-driven rename/type_override/
     // add_comment) into the active collab session as an op, so bridge
@@ -204,6 +215,11 @@ private slots:
     // Functions-dock context-menu variant (explicit row address).
     void onSetSignature();
     void onSetSignatureAt(dc::Addr addr);
+    // Edit → Add Comment… (dialog wrapper over addCommentAt) and the
+    // controller's commentChanged signal (every comment writer:
+    // local adds, GuiBridge ops, collab remote replay).
+    void onAddComment();
+    void onCommentChanged(dc::Addr addr);
     // Decompile → Export All Decompilation… (File dialog, then the
     // prompt-less exportAllDecompilation() path) and the async
     // completions it drives.

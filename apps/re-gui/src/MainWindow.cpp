@@ -87,6 +87,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onMetaExportFinished);
     connect(controller_, &WorkspaceController::findingsFinished,
             this, &MainWindow::onFindingsFinished);
+    connect(controller_, &WorkspaceController::commentChanged,
+            this, &MainWindow::onCommentChanged);
 
     const QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
     restoreGeometry(settings.value(QStringLiteral("geometry")).toByteArray());
@@ -302,6 +304,13 @@ void MainWindow::buildUi() {
     sigAct->setObjectName(QStringLiteral("setFunctionSignature"));
     connect(sigAct, &QAction::triggered, this,
             &MainWindow::onSetSignature);
+    // Analyst comment at an address (default: the disassembly cursor,
+    // else the active function entry). Session-db row + collab op.
+    QAction* commentAct =
+        editMenu->addAction(QStringLiteral("Add &Comment…"));
+    commentAct->setObjectName(QStringLiteral("addComment"));
+    connect(commentAct, &QAction::triggered, this,
+            &MainWindow::onAddComment);
     // Find bar over the central decompile view (Ctrl+F — the view also
     // catches the shortcut itself when it has focus).
     QAction* findAct =
@@ -999,6 +1008,95 @@ bool MainWindow::setSignatureAt(dc::Addr addr, const QString& spec) {
     return true;
 }
 
+void MainWindow::onAddComment() {
+    if (!controller_->hasImage()) {
+        statusBar()->showMessage(
+            QStringLiteral("Add comment needs a loaded image"), 5000);
+        return;
+    }
+    // Anchor at the disassembly cursor when one is selected (eol
+    // comments want instruction granularity), else the active function.
+    const dc::Addr addr =
+        cursorAddr_ != 0 ? cursorAddr_ : activeAddr_;
+    if (addr == 0) {
+        statusBar()->showMessage(
+            QStringLiteral("Add comment: no address selected"), 5000);
+        return;
+    }
+    bool ok = false;
+    const QString kind = QInputDialog::getItem(
+        this, QStringLiteral("Add Comment"),
+        QStringLiteral("Comment kind at 0x%1:").arg(addr, 0, 16),
+        {QStringLiteral("eol"), QStringLiteral("pre"),
+         QStringLiteral("post"), QStringLiteral("repeatable"),
+         QStringLiteral("function")},
+        0, false, &ok);
+    if (!ok) return;
+    const QString text = QInputDialog::getText(
+        this, QStringLiteral("Add Comment"),
+        QStringLiteral("Comment at 0x%1 [%2]:")
+            .arg(addr, 0, 16)
+            .arg(kind),
+        QLineEdit::Normal, QString(), &ok);
+    if (!ok || text.trimmed().isEmpty()) return;
+    addCommentAt(addr, kind, text);
+}
+
+bool MainWindow::addCommentAt(dc::Addr addr, const QString& kind,
+                              const QString& text) {
+    if (!controller_->hasImage() || addr == 0) {
+        statusBar()->showMessage(
+            QStringLiteral("Add comment needs a loaded image"), 5000);
+        return false;
+    }
+    QString error;
+    // setCommentAt (upsert by (addr, kind)) rather than addComment:
+    // re-adding the same kind at the same address edits in place
+    // instead of stacking duplicate rows — and it is the same write
+    // the collab Comment op applies, so local adds and remote replay
+    // converge identically.
+    if (!controller_->setCommentAt(addr, kind, text, &error)) {
+        statusBar()->showMessage(
+            QStringLiteral("Comment rejected: %1").arg(error), 8000);
+        return false;
+    }
+    // View refresh rides the commentChanged signal — the same path
+    // remote collab comment ops and GuiBridge add_comment take (see
+    // onCommentChanged), so every writer refreshes identically.
+    // Op streaming (collab): broadcast through the active session —
+    // server mode pushes to peers, file mode records into the .reops
+    // sidecar. No-op when no session is open.
+    if (collabDock_) {
+        QString k = kind.trimmed().toLower();
+        if (k.isEmpty()) k = QStringLiteral("eol");
+        collabDock_->submitComment(addr, k, text);
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Comment [%1] at 0x%2")
+            .arg(kind.trimmed().isEmpty()
+                     ? QStringLiteral("eol")
+                     : kind.trimmed())
+            .arg(addr, 0, 16),
+        5000);
+    return true;
+}
+
+void MainWindow::onCommentChanged(dc::Addr addr) {
+    // Comment layer refresh: comments render inside the decompiled
+    // document of the function whose extent contains their anchor, so
+    // only the displayed function's document needs re-issuing. The
+    // async result is dropped by the stale-address guard if the user
+    // navigated away while it ran.
+    if (!controller_->hasImage() || activeAddr_ == 0 || addr == 0) return;
+    const dc::Addr activeEntry =
+        controller_->functionEntryFor(activeAddr_);
+    if (activeEntry == 0 ||
+        controller_->functionEntryFor(addr) != activeEntry) {
+        return;
+    }
+    controller_->requestDecompile(activeAddr_);
+}
+
 void MainWindow::refreshSignatureViews(dc::Addr entry) {
     decompileView_->clearDocument();
     const dc::Addr activeEntry = controller_->functionEntryFor(activeAddr_);
@@ -1324,6 +1422,10 @@ void MainWindow::onAnalysisFinished(bool ok, const QString& error) {
         // Caller rows only exist once the db is populated — refresh the
         // panel for whatever function is currently selected.
         if (lastXrefAddr_ != 0) refreshXrefs(lastXrefAddr_);
+        // The session comment db only becomes readable at
+        // analysisReady_; re-issue the displayed function's decompile
+        // so its comment layer (rendered from that db) fills in.
+        if (activeAddr_ != 0) controller_->requestDecompile(activeAddr_);
     } else {
         statusBar()->showMessage(
             QStringLiteral("Auto-analysis failed: %1").arg(error), 10000);

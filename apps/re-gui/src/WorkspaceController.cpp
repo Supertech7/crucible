@@ -421,21 +421,28 @@ bool WorkspaceController::addComment(dc::Addr addr, const QString& kind,
     }
     // Write side of queryLock_: db_ readers (xrefsFor et al.) hold the
     // read side, so the mutation must exclude in-flight queries — same
-    // rule as renameFunction's db_->renameFunction.
-    QWriteLocker locker(&queryLock_);
-    if (!db_ || !analysisReady_) {
-        if (error)
-            *error = QStringLiteral(
-                "no session database (image analysis not ready)");
-        return false;
+    // rule as renameFunction's db_->renameFunction. Scoped so the
+    // commentChanged signal emits AFTER the lock is released (its
+    // receivers re-issue queries).
+    bool ok = false;
+    {
+        QWriteLocker locker(&queryLock_);
+        if (!db_ || !analysisReady_) {
+            if (error)
+                *error = QStringLiteral(
+                    "no session database (image analysis not ready)");
+            return false;
+        }
+        const std::string utf8 = text.toUtf8().toStdString();
+        auto r = db_->addComment(addr, k, utf8);
+        if (!r) {
+            if (error) *error = QString::fromUtf8(r.error.c_str());
+            return false;
+        }
+        ok = true;
     }
-    const std::string utf8 = text.toUtf8().toStdString();
-    auto r = db_->addComment(addr, k, utf8);
-    if (!r) {
-        if (error) *error = QString::fromUtf8(r.error.c_str());
-        return false;
-    }
-    return true;
+    if (ok) emit commentChanged(addr);
+    return ok;
 }
 
 bool WorkspaceController::setCommentAt(dc::Addr addr,
@@ -459,21 +466,27 @@ bool WorkspaceController::setCommentAt(dc::Addr addr,
         return false;
     }
     // Same write-side hold as addComment: db_ mutation must exclude
-    // in-flight query readers.
-    QWriteLocker locker(&queryLock_);
-    if (!db_ || !analysisReady_) {
-        if (error)
-            *error = QStringLiteral(
-                "no session database (image analysis not ready)");
-        return false;
+    // in-flight query readers. Scoped so commentChanged emits after
+    // the lock is released.
+    bool ok = false;
+    {
+        QWriteLocker locker(&queryLock_);
+        if (!db_ || !analysisReady_) {
+            if (error)
+                *error = QStringLiteral(
+                    "no session database (image analysis not ready)");
+            return false;
+        }
+        const std::string utf8 = text.toUtf8().toStdString();
+        auto r = db_->setComment(addr, k, utf8);
+        if (!r) {
+            if (error) *error = QString::fromUtf8(r.error.c_str());
+            return false;
+        }
+        ok = true;
     }
-    const std::string utf8 = text.toUtf8().toStdString();
-    auto r = db_->setComment(addr, k, utf8);
-    if (!r) {
-        if (error) *error = QString::fromUtf8(r.error.c_str());
-        return false;
-    }
-    return true;
+    if (ok) emit commentChanged(addr);
+    return ok;
 }
 
 QList<WorkspaceController::EntropyRegionInfo>
@@ -624,6 +637,169 @@ bool WorkspaceController::functionSeed(dc::Addr addr, dc::ElfSymbol* sym,
     return true;
 }
 
+namespace {
+
+// Session-db comment rendering for decompileFunction(). The emitter's
+// FnComments channel only prints `//` lines above the signature and
+// does not distinguish comment kinds or anchor positions, so the GUI
+// renders the session db's comments itself on top of the finished
+// EmitDocument:
+//
+//   * pre/function comments — and eol/post/repeatable comments whose
+//     anchor address maps to no emitted statement line — become
+//     `// [kind] ...` lines inserted above the `/* name @ 0xADDR */`
+//     header (a uniform line shift keeps every TokenSpan/SourceSpan
+//     valid; each inserted line gets a Comment-kind span).
+//   * eol/post/repeatable comments anchored at an address that IS an
+//     emitted statement's insnAddr are appended to that line's end as
+//     ` // [kind] text` plus a Comment-kind TokenSpan, so they read as
+//     end-of-line annotations and highlight like emitter comments.
+//
+// Kind and (for non-entry anchors) the machine address are tagged into
+// the text — the same attribution --db-decompile gives interior
+// comments. CR/LF inside a comment folds to spaces: one db row always
+// occupies one emitted line (the emitter's FnComments rule).
+void renderSessionComments(dc::ReprojDb& db, const dc::Function& fn,
+                           dc::EmitDocument& doc) {
+    const dc::Addr cend =
+        fn.size != 0 ? fn.address + fn.size : fn.address + 1;
+    auto rows = db.commentsInRange(fn.address, cend);
+    if (!rows || rows->empty()) return;
+
+    // insnAddr -> emitted line (first statement covering it).
+    std::unordered_map<dc::Addr, int> addrToLine;
+    addrToLine.reserve(doc.sources.size());
+    for (const dc::SourceSpan& s : doc.sources) {
+        if (s.insnAddr != 0) addrToLine.emplace(s.insnAddr, s.line);
+    }
+
+    auto tag = [](uint8_t kind) {
+        return std::string("[") + commentKindName(kind) + "]";
+    };
+    auto clean = [](std::string t) {
+        for (char& ch : t) {
+            if (ch == '\n' || ch == '\r') ch = ' ';
+        }
+        return t;
+    };
+    auto hexAddr = [](dc::Addr a) {
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "0x%llx",
+                      static_cast<unsigned long long>(a));
+        return std::string(buf);
+    };
+    // "[kind] text" with an address tag for non-entry anchors.
+    auto headerText = [&](const dc::Comment& c) {
+        std::string t = tag(c.kind) + " ";
+        if (c.addr != fn.address) t += hexAddr(c.addr) + ": ";
+        t += clean(c.text);
+        return t;
+    };
+
+    // line -> eol suffixes (" // [kind] text"), and standalone `//`
+    // header lines for comments with no emitted-line anchor.
+    std::map<int, std::vector<std::string>> eol;
+    std::vector<std::string> header;
+    for (const dc::Comment& c : *rows) {
+        const bool inlineKind =
+            c.kind == dc::kCommentEol || c.kind == dc::kCommentPost ||
+            c.kind == dc::kCommentRepeatable;
+        int line = 0;
+        if (inlineKind) {
+            const auto it = addrToLine.find(c.addr);
+            if (it != addrToLine.end()) line = it->second;
+        }
+        if (line != 0) {
+            eol[line].push_back(" // " + tag(c.kind) + " " + clean(c.text));
+        } else {
+            header.push_back(headerText(c));
+        }
+    }
+
+    // End-of-line pass: rebuild the text appending each line's comment
+    // suffixes at its end. Appending never disturbs existing spans —
+    // they all end inside the original line content — and each suffix
+    // gets its own Comment span starting at the appended byte column.
+    if (!eol.empty()) {
+        std::vector<size_t> starts;
+        starts.push_back(0);
+        for (size_t i = 0; i < doc.text.size(); ++i) {
+            if (doc.text[i] == '\n') starts.push_back(i + 1);
+        }
+        std::string out;
+        out.reserve(doc.text.size() + eol.size() * 48);
+        for (size_t li = 0; li < starts.size(); ++li) {
+            const size_t start = starts[li];
+            const size_t end = (li + 1 < starts.size())
+                                    ? starts[li + 1] - 1
+                                    : doc.text.size();
+            out.append(doc.text, start, end - start);
+            const int lineNo = static_cast<int>(li) + 1;
+            const auto it = eol.find(lineNo);
+            if (it != eol.end()) {
+                size_t col = end - start;  // byte column past content
+                for (const std::string& suf : it->second) {
+                    dc::TokenSpan sp;
+                    sp.line = lineNo;
+                    sp.colStart = static_cast<int>(col);
+                    sp.colEnd = static_cast<int>(col + suf.size());
+                    sp.kind = dc::TokenSpan::Kind::Comment;
+                    doc.spans.push_back(sp);
+                    out += suf;
+                    col += suf.size();
+                }
+            }
+            if (li + 1 < starts.size()) out += '\n';
+        }
+        doc.text = std::move(out);
+    }
+
+    // Header pass: `//` lines above the function header comment. Every
+    // existing span/source line shifts down uniformly.
+    if (!header.empty()) {
+        std::string block;
+        block.reserve(header.size() * 48);
+        std::vector<int> lens;
+        lens.reserve(header.size());
+        for (const std::string& h : header) {
+            const std::string line = "// " + h;
+            lens.push_back(static_cast<int>(line.size()));
+            block += line;
+            block += '\n';
+        }
+        doc.text = block + doc.text;
+        const int shift = static_cast<int>(header.size());
+        for (dc::TokenSpan& sp : doc.spans) sp.line += shift;
+        for (dc::SourceSpan& s : doc.sources) s.line += shift;
+        for (size_t i = 0; i < header.size(); ++i) {
+            dc::TokenSpan sp;
+            sp.line = static_cast<int>(i) + 1;
+            sp.colStart = 0;
+            sp.colEnd = lens[i];
+            sp.kind = dc::TokenSpan::Kind::Comment;
+            doc.spans.push_back(sp);
+        }
+    }
+
+    // SourceSpan::offset is a byte offset into doc.text; the edits
+    // above invalidated it. Re-derive from (line, colStart) — both are
+    // byte-based, so offset = line start + colStart.
+    if (!doc.sources.empty()) {
+        std::vector<size_t> lstarts;
+        lstarts.push_back(0);
+        for (size_t i = 0; i < doc.text.size(); ++i) {
+            if (doc.text[i] == '\n') lstarts.push_back(i + 1);
+        }
+        for (dc::SourceSpan& s : doc.sources) {
+            if (s.line >= 1 && s.line <= static_cast<int>(lstarts.size()))
+                s.offset = lstarts[s.line - 1] +
+                           static_cast<size_t>(s.colStart);
+        }
+    }
+}
+
+}  // namespace
+
 std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
     dc::Addr addr, QString* error) const {
     dc::ElfSymbol sym;
@@ -669,6 +845,12 @@ std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
         /*structOverrides=*/nullptr, /*regNames=*/nullptr,
         /*frameSlots=*/nullptr, /*sourceLocs=*/nullptr,
         /*lineMarks=*/nullptr, arch);
+    // Session-db analyst comments render into the document (see
+    // renderSessionComments). Same `db_ && analysisReady_` gate as
+    // xrefsFor; callers hold the queryLock_ read side.
+    if (db_ && analysisReady_) renderSessionComments(*db_, *fn, doc);
+    // (db_ dereferences to a non-const ReprojDb& even in this const
+    // method — unique_ptr constness does not propagate.)
     return doc;
 }
 
