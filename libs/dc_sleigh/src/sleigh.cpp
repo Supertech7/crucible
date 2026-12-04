@@ -671,6 +671,14 @@ POp pOpFromName(const std::string& name) {
         // dc-sleigh subset extensions (NOT real p-code ops): raw
         // IEEE-754 bit-reinterpret moves — see the POp note in sleigh.hpp.
         {"FMV_XW", POp::FmvXW},      {"FMV_WX", POp::FmvWX},
+        // dc-sleigh subset extension (NOT a real p-code op): 64-bit
+        // int->double bit move — see the POp note in sleigh.hpp.
+        {"FMV_DX", POp::FmvDX},
+        // dc-sleigh subset extensions (NOT real p-code ops):
+        // FP-domain round-to-integral on double operands — see the
+        // POp note in sleigh.hpp.
+        {"FLOAT_RINT", POp::FloatRint},   {"FLOAT_RINTZ", POp::FloatRintZ},
+        {"FLOAT_RINTP", POp::FloatRintP}, {"FLOAT_RINTM", POp::FloatRintM},
         // dc-sleigh subset extensions (NOT real p-code ops): IEEE-754
         // copysign family on float-valued operands — see the POp note.
         {"FLOAT_SGNJ", POp::FloatSgnj},

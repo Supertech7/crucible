@@ -81,6 +81,23 @@ enum class UnOp {
     // Narrow results that are fp16/bf16 have no FImm width, so the
     // constant folder only folds the ops whose result is fp32/fp64.
     FCvtSH, FCvtHS, FCvtSB, FCvtBS, FCvtTO,
+    // 64-bit raw bit-reinterpret move (fmv.d.x): FMvDX takes an integer
+    // operand and reinterprets its low 64 bits as an IEEE-754 double bit
+    // pattern — NO numeric conversion. Result is FP-valued (double).
+    // (The inverse fmv.x.d / FMvXD is deliberately absent: no current
+    // producer needs FP->int64 raw bits; add it when a spec does.)
+    FMvDX,
+    // FP-domain round-to-integral ops (double precision only; operand
+    // and result are both double-VALUED — the integral result stays in
+    // FP format, unlike the FCvt* ops which yield an integer register
+    // value). These model the PPC frin/friz/frip/frim family:
+    //   FTruncD:  round toward zero        (C trunc)
+    //   FCeilD:   round toward +infinity   (C ceil)
+    //   FFloorD:  round toward -infinity   (C floor)
+    //   FRoundD:  round to nearest, ties-to-even (C nearbyint/rint —
+    //             the FPSCR RN default; specs whose rounding mode is
+    //             unmodeled assume RN)
+    FTruncD, FCeilD, FFloorD, FRoundD,
 };
 
 bool isFpUnOp(UnOp op);

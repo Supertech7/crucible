@@ -22,10 +22,10 @@
 #            crnor cror crorc crxor mfcr mtcrf mfxer mtxer mcrf mcrxr
 #            (see CR notes below)
 #   FPSCR   : mtfsfi mtfsfi. mtfsf mtfsf. mtfsb0 mtfsb0.
-#            mtfsb1 mtfsb1. mcrfs  (opaque 32-bit `fpscr` register —
-#            see the register model note; mffs/mffs. are decode-only
-#            — FPR destination needs a raw-bits->FPR op the
-#            double-valued FPR model lacks — and FP record "." forms
+#            mtfsb1 mtfsb1. mcrfs mffs mffs.
+#            (opaque 32-bit `fpscr` register — see the register model
+#            note; mffs/mffs. move FPSCR into the FPR's low word via
+#            the FMV_DX raw bit reinterpret, and FP record "." forms
 #            plus mcrfs's FPSCR exception-bit clear stay uncovered)
 #   stfiwx  : FP store-indexed (FPR low word -> GPR-addressed memory)
 #   FP subset : lfs lfsu stfs stfsu lfd lfdu stfd stfdu (D-form loads/
@@ -40,6 +40,8 @@
 #            fmadd fmsub fnmadd fnmsub       (A-form double fused
 #            multiply-add, primary 63)
 #            fmr fneg fabs frsp               (X-form moves, primary 63)
+#            frin friz frip frim               (round-to-integral,
+#            FP-domain via FLOAT_RINT* — frin assumes FPSCR RN)
 #            fcfid                            (FPR int64 bits -> FPR double)
 #            fctiw fctiwz fctid fctidz       (FPR -> FPR int result —
 #            see the conversion note in the FP section)
@@ -53,10 +55,9 @@
 #   modeled even though the `fpscr` register itself now is), the
 #   fcfids/fctiws/fcfid-family single-precision and 64-bit
 #   (primary-64/59-FP-int) conversion forms, lfiwax-class FPR<-GPR
-#   bit moves and mffs/mffs. (FPSCR->FPR raw bits — both need
-#   raw-bits->FPR which the double-valued FPR model cannot express),
-#   frin/friz/frip/frim
-#   (need a float->integral-double op), fres/frsqrtes/fre/frsqrte
+#   bit moves (mffs/mffs. ARE covered — FPSCR->FPR raw bits via the
+#   FMV_DX bit reinterpret),
+#   fres/frsqrtes/fre/frsqrte
 #   (hardware-defined estimates — decode-only), lwbrx/stwbrx,
 #   lmw/stmw,
 #   lwarx/stwcx, rlwimi/rlwnm, isel,
@@ -1809,15 +1810,16 @@ define constructor mcrxr {
 # carries — documented approximation), and the L=1/W=1 mtfsf forms.
 # ---------------------------------------------------------------------------
 
-# mffs frt / mffs. frt — DECODE-ONLY.  The destination is an FPR
-# (frt[25:21], fxtype layout with frb fixed 0), and hardware places
-# the raw 32-bit FPSCR into the FPR's bit pattern — our FPR model is
-# double-VALUED and the IR has NO raw-bits->double op: the only FP<->
-# int bit moves are the 32-bit FMvXW/FMvWX pair (no 64-bit
-# FMv.X.D/FMvd.X — those are RV64-only and were never added), and a
-# numeric widening would mis-decode every consumer (stfd would store
-# a different bit pattern).  fxtype's pad[20:16]+frb[15:11] cover
-# mffs's reserved bits[20:11]=0.
+# mffs frt / mffs. frt — FPSCR -> FPR raw bits.  Hardware places the
+# 32-bit FPSCR into the FPR's low word (high word architecturally
+# undefined — we produce 0).  Modeled with the dc-sleigh FMV_DX
+# extension (UnOp::FMvDX, the fmv.d.x raw bit reinterpret — NOT a
+# numeric conversion): INT_ZEXT(fpscr) zero-extends the 32-bit
+# `fpscr` to 64 bits so the double's bit pattern is
+# 0x00000000_FPSCR, exactly the hardware low-word placement; the
+# high-word choice of 0 is a documented approximation (undefined).
+# Round-trips exactly through mtfsf/stfiwx/SUBPIECE low-word reads.
+# fxtype's pad[20:16]+frb[15:11] cover mffs's reserved bits[20:11]=0.
 define pattern mffs {
   token = fxtype
   fix op = 63
@@ -1828,6 +1830,9 @@ define pattern mffs {
   field frt
   reg frt
 }
+define constructor mffs {
+  frt = FMV_DX(INT_ZEXT(fpscr));
+}
 define pattern mffs. {
   token = fxtype
   fix op = 63
@@ -1837,6 +1842,12 @@ define pattern mffs. {
   fix rc = 1
   field frt
   reg frt
+}
+define constructor mffs. {
+  frt = FMV_DX(INT_ZEXT(fpscr));
+  # "." record form: CR1 <- FPSCR[0:3] (top nibble), same idiom as
+  # mtfsfi./mtfsf./mtfsb0./mtfsb1.
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 24))), INT_LEFT(INT_AND(INT_RIGHT(fpscr, 28), 15), 24));
 }
 
 # mtfsfi bf,u — FPSCR field bf <- 4-bit immediate u.
@@ -2659,8 +2670,8 @@ define constructor cmplwi {
 #     at int32 in the IR conversion; (b) NaN/out-of-range inputs yield
 #     the IR's saturating int32 rather than the PPC indefinite
 #     0x8000... pattern; (c) the FPR holds the integer's numeric value
-#     as a double, NOT the raw bit pattern — only uncovered consumers
-#     (stfiwx/mffs, or an fcfid round-trip) could observe the
+#     as a double, NOT the raw bit pattern — stfiwx (covered) and an
+#     fcfid round-trip could observe the
 #     difference; (d) rounding: TRUNC is round-toward-zero, so the
 #     "z" forms (fctiwz/fctidz) are exact while fctiw/fctid — which
 #     should round per FPSCR RN — are approximated (the C printer
@@ -2674,10 +2685,11 @@ define constructor cmplwi {
 # the mtfsf L=1/W=1 forms, mcrfs's
 # FPSCR exception-bit clear, the fcfids/fctiws/fcfid-family
 # single-precision and 64-bit conversion forms, lfiwax/lwbrx/stwbrx
-# (stfiwx IS covered — see above), mffs/mffs. (decode-only — FPR
-# destination needs raw-bits->FPR), frin/friz/frip/frim and the
+# (stfiwx IS covered — see above), the
 # fres/frsqrte estimate family (decode-only — see above), and every
-# other encoding not listed above.
+# other encoding not listed above.  (mffs/mffs. and
+# frin/friz/frip/frim ARE covered — see the FPSCR-move and
+# round-to-integral sections.)
 # ---------------------------------------------------------------------------
 
 # ---- FP loads/stores: D-form, EA = RA + sext(D) -------------------------
@@ -3349,17 +3361,19 @@ define constructor stfiwx {
   STORE(INT_ADD(ra, rb), lo);
 }
 
-# ---- FP rounding/estimate ops: decode-only ---------------------------------
+# ---- FP round-to-integral ops ---------------------------------------------
 # frin/friz/frip/frim (round to integral value per FPSCR RN / toward
-# zero / toward +inf / toward -inf) need a float->integral-DOUBLE op
-# the IR lacks: the only FP<->int conversions are the FCvt* family
-# whose integer side is int32 (TRUNC -> FCvtWD saturates at int32 and
-# yields an INT result, not an FP one), and there is no FP-domain
-# round op (no FCeilD/FFloorD/FTruncD/FRintD UnOp — FLOAT_CEIL/
-# FLOAT_FLOOR/ROUND are unimplemented p-code ops).  An int32
-# TRUNC+INT2FLOAT roundtrip would be exact only inside the int32
-# range and wrong outside it, so these stay decode-only rather than
-# mis-decode.  fres/frsqrtes/fre/frsqrte are hardware-defined
+# zero / toward +inf / toward -inf).  These lift through the dc-sleigh
+# FLOAT_RINT* extensions (UnOp::FRoundD/FTruncD/FCeilD/FFloorD): FP-
+# domain round ops whose result stays a double VALUE in the FPR —
+# exactly the hardware semantics, including values outside the int32
+# range that the TRUNC->INT2FLOAT approximation could not express.
+# Documented approximation: the FPSCR rounding-mode field is never
+# modeled, so frin assumes RN = round-to-nearest-ties-to-even
+# (nearbyint), the architected default; the other three modes are
+# explicit and exact.  "." record forms stay decode-only like every
+# other FP record form (CR1 <- FPSCR exception state is unmodeled).
+# fres/frsqrtes/fre/frsqrte remain decode-only: hardware-defined
 # ESTIMATES with implementation-dependent accuracy — no exact
 # semantics exist to model.
 define pattern frin {
@@ -3373,6 +3387,9 @@ define pattern frin {
   reg frt
   reg frb
 }
+define constructor frin {
+  frt = FLOAT_RINT(frb);
+}
 define pattern friz {
   token = fxtype
   fix op = 63
@@ -3383,6 +3400,9 @@ define pattern friz {
   field frb
   reg frt
   reg frb
+}
+define constructor friz {
+  frt = FLOAT_RINTZ(frb);
 }
 define pattern frip {
   token = fxtype
@@ -3395,6 +3415,9 @@ define pattern frip {
   reg frt
   reg frb
 }
+define constructor frip {
+  frt = FLOAT_RINTP(frb);
+}
 define pattern frim {
   token = fxtype
   fix op = 63
@@ -3405,6 +3428,9 @@ define pattern frim {
   field frb
   reg frt
   reg frb
+}
+define constructor frim {
+  frt = FLOAT_RINTM(frb);
 }
 define pattern fres {
   token = fatype

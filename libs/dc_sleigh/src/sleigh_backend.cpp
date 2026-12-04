@@ -895,6 +895,40 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
             return Expr::makeUn(srcW == 4 ? UnOp::FCvtWS : UnOp::FCvtWD,
                                 std::move(a));
         }
+        // dc-sleigh subset extension: FMV_DX(x) -> UnOp::FMvDX — raw
+        // int64->double bit reinterpret (fmv.d.x), NO numeric convert.
+        // Unary, no width rule: the operand's own bits carry through.
+        case POp::FmvDX: {
+            if (!checkArity(cx, st, ex, 1, ex.opName.c_str()))
+                return nullptr;
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            return Expr::makeUn(UnOp::FMvDX, std::move(a));
+        }
+        // dc-sleigh subset extensions: FLOAT_RINT*/FMV-family FP-domain
+        // round-to-integral -> IR *D UnOps. Double only: the IR has no
+        // single-precision round variants, so a 4-byte operand is a
+        // diagnostic rather than a silent wrong precision.
+        case POp::FloatRint:
+        case POp::FloatRintZ:
+        case POp::FloatRintP:
+        case POp::FloatRintM: {
+            const uint32_t w = fpWidth(cx, st, ex, dstSizeBytes, true);
+            if (w == 0) return nullptr;
+            if (w != 8) {
+                cx.fail(st, "p-code op " + ex.opName +
+                               " needs an 8-byte (double) operand; the "
+                               "IR has no single-precision round op");
+                return nullptr;
+            }
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            const UnOp op = ex.op == POp::FloatRint  ? UnOp::FRoundD
+                           : ex.op == POp::FloatRintZ ? UnOp::FTruncD
+                           : ex.op == POp::FloatRintP ? UnOp::FCeilD
+                                                      : UnOp::FFloorD;
+            return Expr::makeUn(op, std::move(a));
+        }
         case POp::Select: {
             // dc-sleigh extension: SELECT(cond, then, else) -> IR
             // Select node. cond is translated like any int-valued

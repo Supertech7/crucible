@@ -892,6 +892,17 @@ public:
                         case UnOp::FCvtTO:
                             text = "dc_f64_to_f32_rto_bits((uint64_t)(" + arg + "))";
                             break;
+                        // 64-bit int -> double bit reinterpret (fmv.d.x):
+                        // dc_u64d is emitted whenever any FP code exists.
+                        case UnOp::FMvDX:
+                            text = "dc_u64d((uint64_t)(" + arg + "))";
+                            break;
+                        // FP-domain round-to-integral (double -> double):
+                        // the result stays a double value in the FPR.
+                        case UnOp::FTruncD: text = "trunc(" + arg + ")"; break;
+                        case UnOp::FCeilD:  text = "ceil(" + arg + ")"; break;
+                        case UnOp::FFloorD: text = "floor(" + arg + ")"; break;
+                        case UnOp::FRoundD: text = "nearbyint(" + arg + ")"; break;
                         default: text = arg; break;
                     }
                     precedence = 100;
@@ -1212,8 +1223,20 @@ public:
                 precedence = 100;
                 break;
             case Expr::Kind::ZeroExt:
-                text = "__dc_zext(" + print(expr->lhs, 0) + ", " +
-                       std::to_string(expr->bits) + ")";
+                // A provably <=32-bit source zero-extended to 64 bits
+                // prints as a real C cast chain (the sleigh FMV_DX path
+                // needs this for FPSCR->FPR: a signed 32-bit register
+                // must not sign-extend into the double's high word).
+                // Wider or unknown-width sources keep the placeholder.
+                if (expr->bits == 64 && expr->lhs &&
+                    expr->lhs->bits != 0 && expr->lhs->bits <= 32) {
+                    text = "(uint64_t)(" +
+                           std::string(uintTypeForWidth(expr->lhs->bits)) +
+                           ")(" + print(expr->lhs, 0) + ")";
+                } else {
+                    text = "__dc_zext(" + print(expr->lhs, 0) + ", " +
+                           std::to_string(expr->bits) + ")";
+                }
                 precedence = 100;
                 break;
             case Expr::Kind::SignExt:

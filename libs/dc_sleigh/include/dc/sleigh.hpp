@@ -128,14 +128,20 @@
 //   FLOAT_SQRT FLOAT_EQUAL FLOAT_NOTEQUAL FLOAT_LESS FLOAT_LESSEQUAL
 //   FLOAT_NAN
 //   FMV_XW FMV_WX   (dc-sleigh subset extensions — see POp note)
+//   FMV_DX          (dc-sleigh subset extension — 64-bit int->double
+//                    bit move; see POp note)
+//   FLOAT_RINT FLOAT_RINTZ FLOAT_RINTP FLOAT_RINTM
+//                  (dc-sleigh subset extensions — FP-domain
+//                    round-to-integral; see POp note)
 //   FLOAT_SGNJ FLOAT_SGNJN FLOAT_SGNJX
 //                  (dc-sleigh subset extensions — copysign family)
 //   BOOL_AND BOOL_OR BOOL_XOR BOOL_NEGATE
 //   BRANCH BRANCHIND CBRANCH CALL CALLIND CCALL CCALLIND RETURN
 // Everything else parses into POp::Unknown and fails at lift time with a
 // diagnostic — never a silent miscompile. Deliberately unmapped (no
-// matching dc IR op): FLOAT_CEIL FLOAT_FLOOR FLOAT_ROUND (no floor/ceil/
-// round-to-nearest UnOp), MULTIEQUAL/CALLOTHER/CPOOLREF/NEW/INDIRECT
+// matching dc IR op): FLOAT_CEIL FLOAT_FLOOR FLOAT_ROUND (no S-width
+// round UnOps; the double-only extensions are FLOAT_RINT*),
+// MULTIEQUAL/CALLOTHER/CPOOLREF/NEW/INDIRECT
 // (internal analysis ops, not spec-level), CPUI_*/PUSHDATA, and the
 // space-qualified LOAD/STORE ('space:offset' varnode) forms.
 // A constructor is bound to the pattern of the SAME NAME (matched after
@@ -368,7 +374,11 @@
 //         reproduces that exactly (FEq alone cannot express it).
 //       - FLOAT_NAN -> Ne(And(FClass(x), 0x300), 0): the IR FClass
 //         RISC-V-style bitmask sets bits 8/9 for sNaN/qNaN.
-//       - FLOAT_CEIL/FLOOR/ROUND have NO dc IR op and stay Unknown.
+//       - FLOAT_CEIL/FLOOR/ROUND stay Unknown (p-code ROUND's
+//         tie-breaking is not the ties-to-even FRoundD; CEIL/FLOOR
+//         lack *S variants). The double-only dc-sleigh extensions
+//         FLOAT_RINT/FLOAT_RINTZ/FLOAT_RINTP/FLOAT_RINTM cover the
+//         round-to-integral family for double-valued FP registers.
 //       - BIT-MODEL FP REGS (v13): SLEIGH varnodes are untyped, so a
 //         spec that keeps IEEE-754 BIT PATTERNS in ordinary registers
 //         (e.g. MIPS32 $f0..$f31) must reinterpret them around every
@@ -773,6 +783,23 @@ enum class POp : uint32_t {
     // that real SLEIGH expresses with if/else constructor syntax this
     // subset does not have.
     Select,
+    // dc-sleigh SUBSET EXTENSIONS (not real p-code ops): 64-bit raw
+    // IEEE-754 bit move and FP-domain round-to-integral ops, mapped to
+    // the IR's FMvDX / FTruncD / FCeilD / FFloorD / FRoundD UnOps.
+    //   FMV_DX(x)     -> UnOp::FMvDX   (int64 bits -> double bits,
+    //                    fmv.d.x raw reinterpret — NO numeric convert)
+    //   FLOAT_RINT(x) -> UnOp::FRoundD (round to nearest, ties-to-even
+    //                    = C nearbyint/rint; the FPSCR RN default)
+    //   FLOAT_RINTZ(x)-> UnOp::FTruncD (round toward zero = C trunc)
+    //   FLOAT_RINTP(x)-> UnOp::FCeilD  (round toward +inf = C ceil)
+    //   FLOAT_RINTM(x)-> UnOp::FFloorD (round toward -inf = C floor)
+    // All are unary and DOUBLE-ONLY: the operand varnode must be 8
+    // bytes (the IR has no *S round variants and FMvDX is the 64-bit
+    // move); any other width is a lift diagnostic. The real p-code
+    // FLOAT_CEIL/FLOAT_FLOOR/FLOAT_ROUND stay unmapped (FLOAT_ROUND's
+    // tie-breaking is not the FPSCR-RN ties-to-even FRoundD models;
+    // CEIL/FLOOR remain Unknown for lack of *S variants).
+    FmvDX, FloatRint, FloatRintZ, FloatRintP, FloatRintM,
     BoolAnd, BoolOr, BoolXor, BoolNegate,
     Branch, Call, CallInd, Return,
     UserOp,

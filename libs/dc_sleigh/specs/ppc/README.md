@@ -54,13 +54,19 @@ rounding FMA via the IR `Fma` node), `fsel` (floating-point select —
 takes `frb` and `-0` counts as `>= 0`, exactly the hardware rule),
 `fmr` `fneg` `fabs` `frsp`
 (primary-63 X-form moves — width-generic on the full FPR),
+`frin` `friz` `frip` `frim` (round-to-integral — FP-domain via the
+`FLOAT_RINT*` extensions; `frin` assumes the FPSCR RN default,
+round-to-nearest-ties-to-even),
 `fcmpu` `fcmpo` (full-FPR compares writing CR fields), `fcfid`
 (FPR->FPR: raw int64 bits -> double), `fctiw` `fctiwz` `fctid`
 `fctidz` (FPR->FPR integer conversions — see approximations),
 `stfiwx` (FPR low word -> memory, indexed EA = rA + rB),
 `mtfsfi` `mtfsfi.` `mtfsf` `mtfsf.` `mtfsb0`
-`mtfsb0.` `mtfsb1` `mtfsb1.` `mcrfs` (FPSCR moves against the
-opaque `fpscr` register — `.` forms also write CR1 <- FPSCR[0:3])
+`mtfsb0.` `mtfsb1` `mtfsb1.` `mcrfs` `mffs` `mffs.` (FPSCR moves
+against the opaque `fpscr` register — `.` forms also write CR1 <-
+FPSCR[0:3]; `mffs`/`mffs.` place FPSCR into the FPR's low word via
+the `FMV_DX` raw bit reinterpret — high word is 0, an approximation
+of the architecturally-undefined upper half)
 
 **Decode-only, no constructor (same loud marker at lift):**
 conditional `bclrl`/`bcctrl` forms (LK=1 needs a conditional-call form
@@ -69,16 +75,9 @@ cannot be expressed (a computed Select target would lose the
 fall-through CFG edge); `mfspr`/`mtspr` to SPRs other than
 lr/ctr/xer, `mulhw`/`mulhwu` (64-bit product-high), `tw`,
 `sync`/`lwsync`/`eieio` (memory barriers), `cntlzw`, `sc` (syscall),
-`frin`/`friz`/`frip`/`frim` (round-to-integral-double — the IR has
-no float->integral-double op: `TRUNC` is the saturating int32
-`FCvtWD` yielding an INT result, and there is no FP-domain
-ceil/floor/round UnOp), `fres`/`frsqrtes`/`fre`/`frsqrte` (hardware-
+`fres`/`frsqrtes`/`fre`/`frsqrte` (hardware-
 defined estimates with implementation-dependent accuracy — no exact
 semantics exist to model),
-`mffs`/`mffs.` (FPSCR->FPR raw bits — the double-valued FPR model
-has no raw-bits->FPR op: the IR's only FP<->int bit moves are the
-32-bit `FMvXW`/`FMvWX` pair, with no 64-bit `FMv.X.D`/`FMvd.X` or
-int64->double bitcast),
 and other opcode-19/31 XL-form encodings not listed above.
 
 **Not covered — fail to decode entirely:**

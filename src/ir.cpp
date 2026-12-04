@@ -443,6 +443,30 @@ ExprPtr evalFpUn(UnOp op, const ExprPtr& operand) {
             // fp32 -> fp16/bf16: the narrow result has no FImm width, so
             // these never fold — the Un node is kept for the emitter.
             return nullptr;
+        case UnOp::FMvDX: {
+            // int64 bits -> double bits (raw reinterpret, fmv.d.x): the
+            // integer operand's low 64 bits become the double's bit
+            // pattern. Imm carries the full 64-bit pattern in `imm`.
+            if (operand->kind != Expr::Kind::Imm) return nullptr;
+            return Expr::makeFImm(operand->imm, 8);
+        }
+        case UnOp::FTruncD: case UnOp::FCeilD:
+        case UnOp::FFloorD: case UnOp::FRoundD: {
+            // FP-domain round-to-integral (double -> double). NaN input
+            // yields the canonical NaN like the other FP ops.
+            if (operand->kind != Expr::Kind::FImm || operand->width != 8)
+                return nullptr;
+            const double d = fp::bitsToDouble(operand->imm, 8);
+            double r;
+            switch (op) {
+                case UnOp::FTruncD: r = std::trunc(d); break;
+                case UnOp::FCeilD:  r = std::ceil(d);  break;
+                case UnOp::FFloorD: r = std::floor(d); break;
+                default:            r = std::nearbyint(d); break;  // FRoundD
+            }
+            if (std::isnan(r)) return Expr::makeFImm(fp::canonicalNan(8), 8);
+            return Expr::makeFImm(fp::doubleToBits(r, 8), 8);
+        }
         default:
             return nullptr;
     }
@@ -455,7 +479,7 @@ bool isFpBinOp(BinOp op) {
 }
 bool isFpUnOp(UnOp op) {
     return (op >= UnOp::FSqrtS && op <= UnOp::FCvtDWU) ||
-           (op >= UnOp::FCvtSH && op <= UnOp::FCvtTO);
+           (op >= UnOp::FCvtSH && op <= UnOp::FRoundD);
 }
 uint32_t fpBinWidth(BinOp op) { return op <= BinOp::FLeS ? 4u : 8u; }
 bool isFpSingle(BinOp op) { return op >= BinOp::FAddS && op <= BinOp::FLeS; }

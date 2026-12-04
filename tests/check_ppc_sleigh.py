@@ -787,11 +787,15 @@ FNSTF_WORDS = [
     0x4E800020,                   # blr
 ]
 
-# fnfr.bin: decode-only FP round/estimate/move ops — each must surface
-# the loud `ebreak` unsupported marker, not a silent mis-decode.
+# fnfr.bin: mixed FP round/estimate/move ops.  frin/friz/frip/frim and
+# mffs/mffs. now lift (FP-domain round-to-integral + the FMV_DX raw
+# FPSCR->FPR bit move); only the hardware-defined fres/frsqrtes/fre/
+# frsqrte estimates stay decode-only and must surface the loud
+# `ebreak` unsupported marker.  Stores after the ops keep the FPR/CR
+# results observable (dead FPR writes would be DCE'd).
 #   frin f1,f2 ; friz f3,f4 ; frip f5,f6 ; frim f7,f8
 #   fres f9,f10 ; frsqrtes f11,f12 ; fre f13,f14 ; frsqrte f15,f16
-#   mffs f17 ; mffs. f18        (FPR dest needs raw-bits->FPR — gap)
+#   mffs f17 ; mffs. f18 ; stfd x6 ; mfcr/stw (CR1 of mffs.)
 #   blr
 FNFR_WORDS = [
     fxtype(63, 1, 2, 392),        # frin f1,f2
@@ -804,6 +808,14 @@ FNFR_WORDS = [
     fatype(63, 15, 0, 16, 0, 26), # frsqrte f15,f16
     fxtype(63, 17, 0, 583),       # mffs f17
     fxtype(63, 18, 0, 583, rc=1), # mffs. f18
+    fdtype(54, 1, 3, 0),          # stfd f1,0(r3)   — frin result
+    fdtype(54, 3, 3, 8),          # stfd f3,8(r3)   — friz result
+    fdtype(54, 5, 3, 16),         # stfd f5,16(r3)  — frip result
+    fdtype(54, 7, 3, 24),         # stfd f7,24(r3)  — frim result
+    fdtype(54, 17, 3, 32),        # stfd f17,32(r3) — mffs  (fpscr->FPR)
+    fdtype(54, 18, 3, 40),        # stfd f18,40(r3) — mffs.
+    spr(31, 4, 0, 19),            # mfcr r4         — captures mffs. CR1
+    ityp(36, 4, 3, 48),           # stw r4,48(r3)
     0x4E800020,                   # blr
 ]
 
@@ -1418,18 +1430,27 @@ def main() -> int:
         check("ebreak" not in out and "unsupported" not in out.lower(),
               "fnstf: unexpected unsupported marker:\n" + out)
 
-        # 6y. Decode-only FP round/estimate/move ops: frin/friz/
-        #     frip/frim, fres/frsqrtes/fre/frsqrte and mffs/mffs.
-        #     must each surface the loud ebreak marker (10 of them),
-        #     never a mis-decode.
+        # 6y. FP round/estimate/move mix: frin/friz/frip/frim and
+        #     mffs/mffs. lift (FP-domain round ops + the FMV_DX raw
+        #     FPSCR->FPR bit move); only fres/frsqrtes/fre/frsqrte
+        #     remain decode-only and must each surface the loud
+        #     ebreak marker (4 of them), never a mis-decode.
         d = run(args.decomp, "--image", "--raw", "0x10000",
                 "--sleigh", be, "--all", fnfr)
         check(d.returncode == 0,
               f"fnfr --all failed: {d.stderr.decode()}")
         out = d.stdout.decode()
-        check(out.count("ebreak") >= 10,
-              "fnfr: decode-only FP ops did not all mark unsupported:\n"
+        check(out.count("ebreak") == 4,
+              "fnfr: only the four estimate ops may mark unsupported:\n"
               + out)
+        check("unsupported" not in out.lower(),
+              "fnfr: unexpected unsupported marker:\n" + out)
+        check("nearbyint(" in out and "trunc(" in out and
+              "ceil(" in out and "floor(" in out,
+              "fnfr: round-to-integral ops did not lift:\n" + out)
+        check("dc_u64d" in out and "fpscr" in out,
+              "fnfr: mffs/mffs. did not lift as the raw FPSCR->FPR "
+              "bit move:\n" + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",
