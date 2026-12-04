@@ -1238,6 +1238,25 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     set_tests_properties(ir_difftest PROPERTIES
         FIXTURES_REQUIRED sample_elf
         TIMEOUT 600)
+
+    # Corpus mode: run the same lifted-IR-vs-emulator diff over every
+    # *.elf fixture in the binary dir (sample/stripped/extern/names/
+    # dwarf_types + any others the make_* tests produced), not just
+    # sample.elf — different fixtures exercise different IR shapes.
+    # FIXTURES_REQUIRED pulls in every fixture that generates a corpus
+    # ELF so a full `ctest` run populates it; ELFs absent at run time
+    # (e.g. manual fixtures not built this run) are simply not globbed.
+    # tests/check_ir_difftest_corpus.py exits nonzero on any divergence
+    # or lift failure; ELFs with no in-fragment functions report SKIP.
+    add_test(NAME ir_difftest_corpus
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_ir_difftest_corpus.py
+            --decomp $<TARGET_FILE:dc_ir_difftest>
+            --dir ${CMAKE_CURRENT_BINARY_DIR}
+            --cases 100)
+    set_tests_properties(ir_difftest_corpus PROPERTIES
+        FIXTURES_REQUIRED "sample_elf;stripped_elf;extern_elf;names_stripped_elf;names_elf;dwarf_types_elf"
+        TIMEOUT 1800)
 endif()
 
 # RV64 end-to-end CFG-build tests: hand-built BinaryImage (arch=RV64)
