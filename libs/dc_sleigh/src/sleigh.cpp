@@ -672,6 +672,9 @@ POp pOpFromName(const std::string& name) {
         {"FLOAT_SGNJ", POp::FloatSgnj},
         {"FLOAT_SGNJN", POp::FloatSgnjn},
         {"FLOAT_SGNJX", POp::FloatSgnjx},
+        // dc-sleigh subset extension (NOT a real p-code op): fused
+        // multiply-add -> IR Fma node — see the POp note in sleigh.hpp.
+        {"FLOAT_FMA", POp::FloatFma},
         {"BOOL_AND", POp::BoolAnd},    {"BOOL_OR", POp::BoolOr},
         {"BOOL_XOR", POp::BoolXor},    {"BOOL_NEGATE", POp::BoolNegate},
         {"BRANCH", POp::Branch},       {"CALL", POp::Call},

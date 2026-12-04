@@ -716,6 +716,37 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
         case POp::FloatSgnjx:
             return fpBinOp(cx, st, ex, BinOp::FSGnjxS, BinOp::FSGnjxD,
                            dstSizeBytes);
+        case POp::FloatFma: {
+            // dc-sleigh extension: FLOAT_FMA(fmaOp, a, b, c) — fused
+            // multiply-add -> IR Fma (single rounding). arg0 is an Imm
+            // variant selector (0..3, the IR fmaOp encoding); args 1..3
+            // are multiplicand/multiplicand/addend. Precision comes
+            // from args[1]'s varnode size (4 -> fmaf, 8 -> fma), same
+            // width rule as the binary FLOAT_* ops.
+            if (!checkArity(cx, st, ex, 4, ex.opName.c_str()))
+                return nullptr;
+            if (ex.args[0].kind != PArg::Kind::Imm ||
+                ex.args[0].imm < 0 || ex.args[0].imm > 3) {
+                cx.fail(st, "FLOAT_FMA first arg must be an immediate "
+                           "fmaOp in 0..3");
+                return nullptr;
+            }
+            const uint32_t w =
+                argSizeBytes(cx, ex.args[1], dstSizeBytes);
+            if (w != 4 && w != 8) {
+                cx.fail(st, "p-code op " + ex.opName +
+                               " needs a 4- or 8-byte floating-point "
+                               "operand");
+                return nullptr;
+            }
+            ExprPtr a = translateArg(cx, ex.args[1], st, dstSizeBytes);
+            ExprPtr b = translateArg(cx, ex.args[2], st, dstSizeBytes);
+            ExprPtr c = translateArg(cx, ex.args[3], st, dstSizeBytes);
+            if (cx.failed() || !a || !b || !c) return nullptr;
+            return Expr::makeFma(static_cast<uint32_t>(ex.args[0].imm), w,
+                                 std::move(a), std::move(b),
+                                 std::move(c));
+        }
         case POp::FloatNeg: {
             // Sign-bit flip: exact on IEEE-754 bits, NaN payload kept.
             uint32_t w = fpWidth(cx, st, ex, dstSizeBytes, true);

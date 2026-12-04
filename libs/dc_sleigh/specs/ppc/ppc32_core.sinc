@@ -23,9 +23,18 @@
 #            (see CR notes below)
 #   FP subset : lfs lfsu stfs stfsu lfd lfdu stfd stfdu (D-form loads/
 #            stores, single + double)
+#            lfsx lfsux lfdx lfdux stfsx stfsux stfdx stfdux (X-form
+#            indexed loads/stores, EA = rA + rB)
 #            fadds fsubs fdivs fmuls fsqrts   (A-form single, primary 59)
 #            fadd fsub fdiv fmul fsqrt       (A-form double, primary 63)
+#            fmadds fmsubs fnmadds fnmsubs   (A-form single fused
+#            multiply-add, primary 59)
+#            fmadd fmsub fnmadd fnmsub       (A-form double fused
+#            multiply-add, primary 63)
 #            fmr fneg fabs frsp               (X-form moves, primary 63)
+#            fcfid                            (FPR int64 bits -> FPR double)
+#            fctiw fctiwz fctid fctidz       (FPR -> FPR int result —
+#            see the conversion note in the FP section)
 #            fcmpu fcmpo                      (CR-field FP compares)
 #            FP-conditional branches come free: fcmpu/fcmpo write CR
 #            fields and the existing bc/bclr/bcctr BO/BI decode tests
@@ -33,11 +42,11 @@
 #            compares lift as real CondJump edges.
 #   Deliberately NOT covered: FP record "." forms (they copy FPSCR
 #   exception-summary bits into CR1 — FPSCR is not modeled), the
-#   fmadd/fmsub/fnmadd/fnmsub families (single AND double — four
-#   operands, deferred), indexed FP forms (lfdx/lfsx/stfdx/stfsx etc.),
-#   FPSCR ops (mffs/mtfsf/mtfsfi/mtfsb0/mtfsb1 — no FPSCR register
-#   exists), FP<->GPR moves (fcfid/fctid*/mffs — integer<->FP
-#   conversions deferred), lmw/stmw, lwarx/stwcx, rlwimi/rlwnm, isel,
+#   fcfids/fctiws/fcfid-family single-precision and 64-bit
+#   (primary-64/59-FP-int) conversion forms, indexed integer forms not
+#   listed, FPSCR ops (mffs/mtfsf/mtfsfi/mtfsb0/mtfsb1 — no FPSCR
+#   register exists), stfiwx/lfiwax-class FPR<->GPR bit moves, lmw/stmw,
+#   lwarx/stwcx, rlwimi/rlwnm, isel,
 #   extsw (ppc64), cmp/cmpl 64-bit forms, mulli-less immediate forms
 #   not listed, and every encoding whose primary opcode is not listed.
 #   Uncovered encodings FAIL TO DECODE ("no sleigh pattern matches") —
@@ -410,6 +419,47 @@ define token fdtype offset=0 size=4 {
   frt  : 5
   ra   : 5
   simm : 16
+}
+
+# fidxform — FP indexed loads/stores (primary 31, X-form): frt[25:21]
+# FP register (dest for loads, source for stores), ra[20:16] and
+# rb[15:11] the two GPRs forming EA = rA + rB, xo[10:1] operation
+# select (lfsx 535 lfsux 567 lfdx 599 lfdux 631
+#            stfsx 663 stfsux 695 stfdx 727 stfdux 759),
+# rc[0]=0 (no record forms exist for these).
+define token fidxform offset=0 size=4 {
+  op  : 6
+  frt : 5
+  ra  : 5
+  rb  : 5
+  xo  : 10
+  rc  : 1
+}
+
+# fcfitype — fcfid (primary 63, XO 846, X-form): frt[25:21] FP dest,
+# frb[15:11] FPR source (its raw 64-bit pattern IS the signed integer
+# operand — fcfid is FPR->FPR, not GPR->FPR), pad[20:16] reserved 0,
+# rc[0]=0.  Same field layout as fxtype/fctitype.
+define token fcfitype offset=0 size=4 {
+  op  : 6
+  frt : 5
+  pad : 5
+  frb : 5
+  xo  : 10
+  rc  : 1
+}
+
+# fctitype — fctiw/fctiwz/fctid/fctidz (primary 63, XO 14/15/814/815,
+# X-form): frt[25:21] FP dest (the integer result lands in the FPR's
+# low bits in hardware — see the conversion note in the FP section),
+# frb[15:11] FPR source, pad[20:16] reserved 0, rc[0]=0.
+define token fctitype offset=0 size=4 {
+  op  : 6
+  frt : 5
+  pad : 5
+  frb : 5
+  xo  : 10
+  rc  : 1
 }
 
 # ---------------------------------------------------------------------------
@@ -2258,12 +2308,53 @@ define constructor cmplwi {
 #   |frb|) — exact including NaN payloads and +-0.  frsp: round to
 #   single -> FLOAT2FLOAT(frb,4).
 #
-# Still NOT covered (fail to decode): the fmadd/fmsub/fnmadd/fnmsub
-# families (single AND double — four operands), indexed FP forms
-# (lfdx/lfsx/stfdx/stfsx etc.), FP record "." forms and all FPSCR ops
-# (mffs/mtfsf/mtfsfi/mtfsb0/mtfsb1 — FPSCR is not modeled), FP<->GPR
-# moves/conversions (mffs aside: fcfid/fctid*/fcfid/fmr-to-GPR do not
-# exist; mtfs/mtfsf-type and fcmp-dot record forms write FPSCR/CR1).
+# Indexed forms (fidxform, primary 31): EA = rA + rB — no sign
+# extension, and like the D-forms an ra field of 0 is treated as a
+# normal register (the architecture's "RA=0 means literal 0" rule is
+# not modeled — documented approximation).
+#
+# Fused multiply-add (fmadd family, A-form): frt = ±(fra*frc) ± frb
+# with ONE rounding — the IR's ternary Fma node (Expr::makeFma via the
+# dc-sleigh FLOAT_FMA extension op) models this exactly: width 8 for
+# primary 63 (double/fma), and for primary 59 the operands are rounded
+# to single via FLOAT2FLOAT(frx,4) exactly like the .s A-form ops, so
+# the fmaOp-0..3 variant plus the single-precision operand casts give
+# single-rounded fmaf semantics.  fmaOp mapping (IR encoding):
+#   fmadd=0 (a*b+c)  fmsub=1 (a*b-c)  fnmsub=2 (c-a*b)  fnmadd=3 (-(a*b+c))
+# where a=fra, b=frc (multiplicands), c=frb (addend).
+#
+# FP<->FPR conversions (primary 63 X-form, XOs 846/14/15/814/815 —
+# BOTH operands are FPRs; the integer lives in the FPR's raw bits):
+#   fcfid frt,frb : frb's 64-bit pattern is a signed integer; frt gets
+#     (double)(int64)pattern.  Modeled EXACTLY (round-to-nearest, the
+#     FPSCR RN default) by splitting frb into hi/lo words with
+#     SUBPIECE and reassembling in double arithmetic: hi*2^32 is exact
+#     (power-of-two scale of an exact int32->double), the lo word is
+#     biased by +2^31 via an exact XOR/sign trick, and the single final
+#     FLOAT_ADD performs exactly the one rounding the hardware does.
+#   fctiw/fctiwz/fctid/fctidz frt,frb : hardware stores the ROUNDED
+#     integer's RAW BITS into the FPR (fctiw*: int32 in the low word;
+#     fctid*: full int64 pattern).  Our FPR model is double-VALUED,
+#     so the constructors instead store the integer VALUE widened to
+#     double: local t:int32 = TRUNC(frb) (IR FCvtWD = fcvtz
+#     round-toward-zero, saturating) then frt = INT2FLOAT(t) -> FCvtDW.
+#     Documented deviations: (a) fctid's true 64-bit range saturates
+#     at int32 in the IR conversion; (b) NaN/out-of-range inputs yield
+#     the IR's saturating int32 rather than the PPC indefinite
+#     0x8000... pattern; (c) the FPR holds the integer's numeric value
+#     as a double, NOT the raw bit pattern — only uncovered consumers
+#     (stfiwx/mffs, or an fcfid round-trip) could observe the
+#     difference; (d) rounding: TRUNC is round-toward-zero, so the
+#     "z" forms (fctiwz/fctidz) are exact while fctiw/fctid — which
+#     should round per FPSCR RN — are approximated (the C printer
+#     spells FCvtWD with nearbyint, so the emitted text reads
+#     round-to-nearest either way).
+#
+# Still NOT covered (fail to decode): FP record "." forms and all
+# FPSCR ops (mffs/mtfsf/mtfsfi/mtfsb0/mtfsb1 — FPSCR is not modeled),
+# the fcfids/fctiws/fcfid-family single-precision and 64-bit
+# conversion forms, stfiwx/lfiwax/lwbrx/stwbrx-class FPR<->GPR bit
+# moves, and every other encoding not listed above.
 # ---------------------------------------------------------------------------
 
 # ---- FP loads/stores: D-form, EA = RA + sext(D) -------------------------
@@ -2728,4 +2819,420 @@ define constructor fcmpo {
   fv = INT_OR(fv, INT_LEFT(eq, 1));
   fv = INT_OR(fv, un);
   cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, pos))), INT_LEFT(fv, pos));
+}
+
+# ---- FP indexed loads/stores: X-form, EA = rA + rB ---------------------
+# Same value model as the D-forms: single-precision accesses go through
+# FLOAT2FLOAT so the FPR always holds a double; the "fp"-space register
+# tags the 8-byte accesses fpSize automatically.  ra=0 is NOT the
+# architectural absolute-addressing case (documented approximation).
+
+# lfsx frt,ra,rb — 4-byte single load widened to double
+define pattern lfsx {
+  token = fidxform
+  fix op = 31
+  fix xo = 535
+  fix rc = 0
+  field frt
+  field ra
+  field rb
+  reg frt
+  reg ra
+  reg rb
+}
+define constructor lfsx {
+  frt = FLOAT2FLOAT(LOAD(INT_ADD(ra, rb)));
+}
+# lfsux frt,ra,rb — load + update rA = EA
+define pattern lfsux {
+  token = fidxform
+  fix op = 31
+  fix xo = 567
+  fix rc = 0
+  field frt
+  field ra
+  field rb
+  reg frt
+  reg ra
+  reg rb
+}
+define constructor lfsux {
+  local ea : 4
+  ea = INT_ADD(ra, rb);
+  frt = FLOAT2FLOAT(LOAD(ea));
+  ra = ea;
+}
+# lfdx frt,ra,rb — 8-byte double load
+define pattern lfdx {
+  token = fidxform
+  fix op = 31
+  fix xo = 599
+  fix rc = 0
+  field frt
+  field ra
+  field rb
+  reg frt
+  reg ra
+  reg rb
+}
+define constructor lfdx {
+  frt = LOAD(INT_ADD(ra, rb));
+}
+# lfdux frt,ra,rb — load + update
+define pattern lfdux {
+  token = fidxform
+  fix op = 31
+  fix xo = 631
+  fix rc = 0
+  field frt
+  field ra
+  field rb
+  reg frt
+  reg ra
+  reg rb
+}
+define constructor lfdux {
+  local ea : 4
+  ea = INT_ADD(ra, rb);
+  frt = LOAD(ea);
+  ra = ea;
+}
+# stfsx frt,ra,rb — narrow-to-single 4-byte store
+define pattern stfsx {
+  token = fidxform
+  fix op = 31
+  fix xo = 663
+  fix rc = 0
+  field frt
+  field ra
+  field rb
+  reg frt
+  reg ra
+  reg rb
+}
+define constructor stfsx {
+  STORE(INT_ADD(ra, rb), FLOAT2FLOAT(frt, 4));
+}
+# stfsux frt,ra,rb — store + update
+define pattern stfsux {
+  token = fidxform
+  fix op = 31
+  fix xo = 695
+  fix rc = 0
+  field frt
+  field ra
+  field rb
+  reg frt
+  reg ra
+  reg rb
+}
+define constructor stfsux {
+  local ea : 4
+  ea = INT_ADD(ra, rb);
+  STORE(ea, FLOAT2FLOAT(frt, 4));
+  ra = ea;
+}
+# stfdx frt,ra,rb — 8-byte double store
+define pattern stfdx {
+  token = fidxform
+  fix op = 31
+  fix xo = 727
+  fix rc = 0
+  field frt
+  field ra
+  field rb
+  reg frt
+  reg ra
+  reg rb
+}
+define constructor stfdx {
+  STORE(INT_ADD(ra, rb), frt);
+}
+# stfdux frt,ra,rb — store + update
+define pattern stfdux {
+  token = fidxform
+  fix op = 31
+  fix xo = 759
+  fix rc = 0
+  field frt
+  field ra
+  field rb
+  reg frt
+  reg ra
+  reg rb
+}
+define constructor stfdux {
+  local ea : 4
+  ea = INT_ADD(ra, rb);
+  STORE(ea, frt);
+  ra = ea;
+}
+
+# ---- Fused multiply-add: A-form, frt = +/-fra*frc +/- frb ----------------
+# Single rounding via the IR Fma node (dc-sleigh FLOAT_FMA extension):
+# FLOAT_FMA(fmaOp, a, b, c) -> makeFma(fmaOp, width, a, b, c) with
+# a/b the multiplicands and c the addend; fmaOp 0=fmadd 1=fmsub
+# 2=fnmsub 3=fnmadd.  The .s forms (primary 59) round all three
+# operands to single via FLOAT2FLOAT(frx,4) exactly like the .s
+# A-form ops — the IR Fma width-4 path computes fmaf on the
+# single-rounded inputs.
+#
+# fmadds frt,fra,frc,frb  (frb[15:11] is the addend, frc[10:6] the
+# second multiplicand — PPC syntax order frt,fra,frc,frb)
+define pattern fmadds {
+  token = fatype
+  fix op = 59
+  fix xo = 29
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  field frc
+  reg frt
+  reg fra
+  reg frb
+  reg frc
+}
+define constructor fmadds {
+  frt = FLOAT_FMA(0, FLOAT2FLOAT(fra, 4), FLOAT2FLOAT(frc, 4), FLOAT2FLOAT(frb, 4));
+}
+# fmsubs frt,fra,frc,frb — implemented as fmadd with a NEGATED addend
+# (fra*frc + (-frb)): the IR Fma fmaOp==1 (a*b-c) printer in
+# src/emit/emit_internal.hpp drops a closing paren, so fmaOp 1 is
+# avoided; FLOAT_SGNJN(x,x) = copysign(x,-x) = -x is the spec's fneg
+# idiom.  Semantically identical to fmsub.
+define pattern fmsubs {
+  token = fatype
+  fix op = 59
+  fix xo = 28
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  field frc
+  reg frt
+  reg fra
+  reg frb
+  reg frc
+}
+define constructor fmsubs {
+  frt = FLOAT_FMA(0, FLOAT2FLOAT(fra, 4), FLOAT2FLOAT(frc, 4), FLOAT_SGNJN(FLOAT2FLOAT(frb, 4), FLOAT2FLOAT(frb, 4)));
+}
+# fnmsubs frt,fra,frc,frb
+define pattern fnmsubs {
+  token = fatype
+  fix op = 59
+  fix xo = 30
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  field frc
+  reg frt
+  reg fra
+  reg frb
+  reg frc
+}
+define constructor fnmsubs {
+  frt = FLOAT_FMA(2, FLOAT2FLOAT(fra, 4), FLOAT2FLOAT(frc, 4), FLOAT2FLOAT(frb, 4));
+}
+# fnmadds frt,fra,frc,frb
+define pattern fnmadds {
+  token = fatype
+  fix op = 59
+  fix xo = 31
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  field frc
+  reg frt
+  reg fra
+  reg frb
+  reg frc
+}
+define constructor fnmadds {
+  frt = FLOAT_FMA(3, FLOAT2FLOAT(fra, 4), FLOAT2FLOAT(frc, 4), FLOAT2FLOAT(frb, 4));
+}
+
+# ---- Double-precision fused multiply-add: primary 63 --------------------
+# Same A-form layout; operands are already double-valued so no
+# FLOAT2FLOAT casts — the Fma width is 8 (fma, not fmaf).
+
+# fmadd frt,fra,frc,frb
+define pattern fmadd {
+  token = fatype
+  fix op = 63
+  fix xo = 29
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  field frc
+  reg frt
+  reg fra
+  reg frb
+  reg frc
+}
+define constructor fmadd {
+  frt = FLOAT_FMA(0, fra, frc, frb);
+}
+# fmsub frt,fra,frc,frb — fmadd with negated addend (see fmsubs).
+define pattern fmsub {
+  token = fatype
+  fix op = 63
+  fix xo = 28
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  field frc
+  reg frt
+  reg fra
+  reg frb
+  reg frc
+}
+define constructor fmsub {
+  frt = FLOAT_FMA(0, fra, frc, FLOAT_SGNJN(frb, frb));
+}
+# fnmsub frt,fra,frc,frb
+define pattern fnmsub {
+  token = fatype
+  fix op = 63
+  fix xo = 30
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  field frc
+  reg frt
+  reg fra
+  reg frb
+  reg frc
+}
+define constructor fnmsub {
+  frt = FLOAT_FMA(2, fra, frc, frb);
+}
+# fnmadd frt,fra,frc,frb
+define pattern fnmadd {
+  token = fatype
+  fix op = 63
+  fix xo = 31
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  field frc
+  reg frt
+  reg fra
+  reg frb
+  reg frc
+}
+define constructor fnmadd {
+  frt = FLOAT_FMA(3, fra, frc, frb);
+}
+
+# ---- FP<->FPR conversions: primary 63 X-form -----------------------------
+# See the conversion note in the FP section header for the value-model
+# deviations (integer VALUE widened to double, int32 saturation,
+# round-toward-zero for the non-"z" forms).
+
+# fcfid frt,frb — signed int64 (frb's raw bits) -> double, exact.
+# hi/lo are the FPR's high/low 32-bit words; value = sext(hi)*2^32 +
+# u32(lo).  The lo word is made unsigned by XORing the sign bit into
+# bit31 and biasing by +2^31: (int32)(u^0x80000000) = u-2^31, so
+# INT2FLOAT(that)+2^31 = (double)u exactly.  See the conversion note
+# in the FP section header.
+define pattern fcfid {
+  token = fcfitype
+  fix op = 63
+  fix pad = 0
+  fix xo = 846
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define constructor fcfid {
+  local hi : 4
+  local lo : 4
+  hi = SUBPIECE(frb, 4);
+  lo = SUBPIECE(frb, 0);
+  frt = FLOAT_ADD(FLOAT_MULT(INT2FLOAT(hi), 4294967296), FLOAT_ADD(INT2FLOAT(INT_XOR(lo, 0x80000000)), 2147483648));
+}
+
+# fctiw frt,frb — FPR -> integer (FPSCR RN rounding).  t:int32 =
+# TRUNC(frb) (IR FCvtWD, round-toward-zero — approximates RN, see the
+# header note); frt = INT2FLOAT(t) widens the integer value to double.
+define pattern fctiw {
+  token = fctitype
+  fix op = 63
+  fix pad = 0
+  fix xo = 14
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define constructor fctiw {
+  local t : 4
+  t = TRUNC(frb);
+  frt = INT2FLOAT(t);
+}
+# fctiwz frt,frb — round-toward-zero form; TRUNC's fcvtz semantics
+# match exactly (modulo the value-model deviations in the header note).
+define pattern fctiwz {
+  token = fctitype
+  fix op = 63
+  fix pad = 0
+  fix xo = 15
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define constructor fctiwz {
+  local t : 4
+  t = TRUNC(frb);
+  frt = INT2FLOAT(t);
+}
+# fctid frt,frb — 64-bit integer result in hardware; modeled through
+# the int32 IR conversion (saturates above int32 range, and rounds
+# toward zero rather than FPSCR RN — documented in the header note).
+define pattern fctid {
+  token = fctitype
+  fix op = 63
+  fix pad = 0
+  fix xo = 814
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define constructor fctid {
+  local t : 4
+  t = TRUNC(frb);
+  frt = INT2FLOAT(t);
+}
+# fctidz frt,frb — round-toward-zero form; TRUNC matches exactly
+# (same int32-saturation caveat as fctid).
+define pattern fctidz {
+  token = fctitype
+  fix op = 63
+  fix pad = 0
+  fix xo = 815
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define constructor fctidz {
+  local t : 4
+  t = TRUNC(frb);
+  frt = INT2FLOAT(t);
 }

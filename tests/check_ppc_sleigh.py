@@ -25,7 +25,11 @@ verifies disassembly/decompile output.  Covers:
     lfs/lfsu/stfs/stfsu lift as `*(float *)`, lfd/lfdu/stfd/stfdu as
     `*(double *)`; fr0..31 are 8-byte double-valued registers so .s ops
     round through single and .d ops are native double arithmetic;
-    fcmpu/fcmpo write real CR fields feeding bc conditions.
+    fcmpu/fcmpo write real CR fields feeding bc conditions; fmadd
+    family lifts to IR Fma (fma/fmaf), indexed lfsx/lfdx/stfsx/stfdx
+    forms lift as rA+rB accesses, fcfid/fctiw-family conversions lift
+    as FPR<->double/int casts (fcfid is the exact int64-bits->double
+    reassembly).
   * b (pc-relative unconditional branch) -> direct Jump/tail-call edge;
     bl -> call statement + lr link write; bc CTR-loop (bdnz-style) ->
     do-while; ba (absolute branch) -> direct Jump edge; sc ->
@@ -176,6 +180,23 @@ def fdtype(op, frt, ra, simm):
     # simm[15:0].  lfs=48 lfsu=49 lfd=50 lfdu=51
     # stfs=52 stfsu=53 stfd=54 stfdu=55.
     return ((op << 26) | (frt << 21) | (ra << 16) | (simm & 0xFFFF))
+
+
+def fidxform(frt, ra, rb, xo):
+    # fidxform token (FP indexed X-form, op 31): frt[25:21]
+    # ra[20:16] rb[15:11] xo[10:1] rc[0]=0.
+    # lfsx=535 lfsux=567 lfdx=599 lfdux=631
+    # stfsx=663 stfsux=695 stfdx=727 stfdux=759.
+    return ((31 << 26) | (frt << 21) | (ra << 16) | (rb << 11)
+            | (xo << 1))
+
+
+def fcvttype(d, s, xo):
+    # fcfitype/fctitype share one layout (primary 63 X-form):
+    # d[25:21] (FP dest) pad[20:16]=0 s[15:11] (FPR src — fcfid reads
+    # the raw int64 bits, fcti* read a double) xo[10:1] rc[0]=0.
+    # fcfid=846 fctiw=14 fctiwz=15 fctid=814 fctidz=815.
+    return ((63 << 26) | (d << 21) | (s << 11) | (xo << 1))
 
 
 # fn.bin: a prologue/epilogue-style function exercising the integer
@@ -625,6 +646,63 @@ FNFPD_WORDS = [
     0x4E800020,                   # blr
 ]
 
+# fnfma.bin: fused multiply-add — all four variants plus the .s form.
+#   lfd f1..f4,0/8/16/24(a0)
+#   fmadd  f5,f1,f2,f3   (f5 = f1*f2 + f3)
+#   fmsub  f6,f5,f1,f4   (f6 = f5*f1 - f4)
+#   fnmsub f7,f6,f2,f3   (f7 = f3 - f6*f2)
+#   fnmadd f8,f7,f1,f2   (f8 = -(f7*f1 + f2))
+#   fmadds f9,f8,f1,f2   (single: f9 = f8*f1 + f2, single-rounded)
+#   stfd f9,32(a0) ; blr
+FNFMA_WORDS = [
+    fdtype(50, 1, 3, 0),          # lfd f1,0(a0)
+    fdtype(50, 2, 3, 8),          # lfd f2,8(a0)
+    fdtype(50, 3, 3, 16),         # lfd f3,16(a0)
+    fdtype(50, 4, 3, 24),         # lfd f4,24(a0)
+    fatype(63, 5, 1, 3, 2, 29),   # fmadd f5,f1,f2,f3
+    fatype(63, 6, 5, 4, 1, 28),   # fmsub f6,f5,f1,f4
+    fatype(63, 7, 6, 3, 2, 30),   # fnmsub f7,f6,f2,f3
+    fatype(63, 8, 7, 2, 1, 31),   # fnmadd f8,f7,f1,f2
+    fatype(59, 9, 8, 2, 1, 29),   # fmadds f9,f8,f1,f2
+    fdtype(54, 9, 3, 32),         # stfd f9,32(a0)
+    0x4E800020,                   # blr
+]
+
+# fnfpx.bin: indexed FP loads/stores — EA = rA + rB (r3=a0 base,
+# r4=a1 index).  Covers all eight X-form opcodes including the
+# update forms (rA writeback).
+#   lfdx f1,r3,r4 ; lfsx f2,r3,r4 ; lfdux f3,r3,r4 (r3 += r4)
+#   lfsux f4,r3,r4 (r3 += r4) ; stfsx f2,r3,r4 ; stfsux f2,r3,r4
+#   stfdx f1,r3,r4 ; stfdux f1,r3,r4 ; blr
+FNFPX_WORDS = [
+    fidxform(1, 3, 4, 599),       # lfdx f1,r3,r4
+    fidxform(2, 3, 4, 535),       # lfsx f2,r3,r4
+    fidxform(3, 3, 4, 631),       # lfdux f3,r3,r4  (r3 += r4)
+    fidxform(4, 3, 4, 567),       # lfsux f4,r3,r4  (r3 += r4)
+    fidxform(2, 3, 4, 663),       # stfsx f2,r3,r4
+    fidxform(2, 3, 4, 695),       # stfsux f2,r3,r4 (r3 += r4)
+    fidxform(1, 3, 4, 727),       # stfdx f1,r3,r4
+    fidxform(1, 3, 4, 759),       # stfdux f1,r3,r4 (r3 += r4)
+    0x4E800020,                   # blr
+]
+
+# fnfpcv.bin: FP<->FPR conversions (both operands are FPRs).
+#   fcfid f1,f3        (f1 = (double)(int64)rawbits(f3))
+#   fctiw f2,f1        (f2 = int value of f1)
+#   fctiwz f3,f2       (f3 = int value of f2)
+#   fctid f4,f3        (f4 = int value of f3)
+#   fctidz f5,f4       (f5 = int value of f4)
+#   stfd f5,0(a0) ; blr
+FNFPCV_WORDS = [
+    fcvttype(1, 3, 846),          # fcfid f1,r3
+    fcvttype(2, 1, 14),           # fctiw f2,f1
+    fcvttype(3, 2, 15),           # fctiwz f3,f2
+    fcvttype(4, 3, 814),          # fctid f4,f3
+    fcvttype(5, 4, 815),          # fctidz f5,f4
+    fdtype(54, 5, 3, 0),          # stfd f5,0(a0)
+    0x4E800020,                   # blr
+]
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -673,6 +751,9 @@ def main() -> int:
         fnfp = os.path.join(td, "fnfp.bin")
         fnfcmp = os.path.join(td, "fnfcmp.bin")
         fnfpd = os.path.join(td, "fnfpd.bin")
+        fnfma = os.path.join(td, "fnfma.bin")
+        fnfpx = os.path.join(td, "fnfpx.bin")
+        fnfpcv = os.path.join(td, "fnfpcv.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -705,6 +786,9 @@ def main() -> int:
         open(fnfp, "wb").write(be32(FNFPS_WORDS))
         open(fnfcmp, "wb").write(be32(FNFCMP_WORDS))
         open(fnfpd, "wb").write(be32(FNFPD_WORDS))
+        open(fnfma, "wb").write(be32(FNFMA_WORDS))
+        open(fnfpx, "wb").write(be32(FNFPX_WORDS))
+        open(fnfpcv, "wb").write(be32(FNFPCV_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -1112,6 +1196,56 @@ def main() -> int:
               "fnfpd: fneg/fabs did not produce copysign ops:\n" + out)
         check("ebreak" not in out and "unsupported" not in out.lower(),
               "fnfpd: unexpected unsupported marker:\n" + out)
+
+        # 6t. Fused multiply-add: fmadd/fmsub/fnmsub/fnmadd (double)
+        #     plus fmadds (single) lift to the IR Fma node — the C
+        #     output must show fma()/fmaf() calls, NOT separate * and +
+        #     (a fused op has one rounding; mul+add would miscompile).
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnfma)
+        check(d.returncode == 0,
+              f"fnfma --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("fma(" in out,
+              "fnfma: double fmadd family did not produce fma():\n" + out)
+        check("fmaf(" in out,
+              "fnfma: fmadds did not produce fmaf():\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnfma: unexpected unsupported marker:\n" + out)
+
+        # 6u. Indexed FP forms: all eight X-form opcodes decode and lift
+        #     as rA+rB effective addresses; the u-forms write rA back.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnfpx)
+        check(d.returncode == 0,
+              f"fnfpx --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("*(double *)" in out and "*(float *)" in out,
+              "fnfpx: indexed loads/stores did not lift as FP "
+              "accesses:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnfpx: unexpected unsupported marker:\n" + out)
+
+        # 6v. FP<->FPR conversions: fcfid is the exact int64-bits ->
+        #     double conversion (hi/lo reassembly with the 2^32 scale
+        #     and +2^31 lo-word bias); the fcti* family goes through
+        #     the saturating round-toward-zero int32 conversion
+        #     widened back to double.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnfpcv)
+        check(d.returncode == 0,
+              f"fnfpcv --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("(double)(int32_t)" in out,
+              "fnfpcv: fcfid/fcti* conversions missing:\n" + out)
+        check("0x100000000" in out and "0x80000000" in out,
+              "fnfpcv: fcfid did not produce the exact int64 "
+              "hi/lo reassembly:\n" + out)
+        check("nearbyint(" in out,
+              "fnfpcv: fctiw-family did not produce the "
+              "int conversion:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnfpcv: unexpected unsupported marker:\n" + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",

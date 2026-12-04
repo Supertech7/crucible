@@ -739,6 +739,16 @@ enum class POp : uint32_t {
     //   FLOAT_SGNJN(a,b) -> copysign(a, -b)
     //   FLOAT_SGNJX(a,b) -> copysign(a, sign(a) XOR sign(b))
     FloatSgnj, FloatSgnjn, FloatSgnjx,
+    // dc-sleigh SUBSET EXTENSION (not a real p-code op): fused
+    // multiply-add, mapped to the IR's ternary Fma node.
+    //   FLOAT_FMA(fmaOp, a, b, c) -> Expr::makeFma(fmaOp, w, a, b, c)
+    // fmaOp is an Imm literal in 0..3 (the IR's encoding:
+    // 0=a*b+c, 1=a*b-c, 2=c-a*b, 3=-(a*b+c) — see ir.hpp); a/b are the
+    // multiplicands, c the addend. Width w is taken from the SECOND
+    // argument's varnode size (4 -> single/fmaf, 8 -> double/fma), same
+    // rule as the FLOAT_* ops; arg0 is the variant selector, not an
+    // operand.
+    FloatFma,
     BoolAnd, BoolOr, BoolXor, BoolNegate,
     Branch, Call, CallInd, Return,
     UserOp,

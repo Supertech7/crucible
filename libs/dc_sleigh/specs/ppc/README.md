@@ -43,11 +43,17 @@ riscv-decomp --image --raw 0x10000 --sleigh ppc32be.slaspec --dump-disasm fw.bin
 `rlwinm` `rlwinm.`
 (the `.`-suffixed record forms also write CR0 — see approximations)
 FP: `lfs` `lfsu` `lfd` `lfdu` `stfs` `stfsu` `stfd` `stfdu`
-(single+double D-form loads/stores), `fadds` `fsubs` `fdivs` `fmuls`
-`fsqrts` (primary-59 single A-form), `fadd` `fsub` `fdiv` `fmul`
-`fsqrt` (primary-63 double A-form), `fmr` `fneg` `fabs` `frsp`
+(single+double D-form loads/stores), `lfsx` `lfsux` `lfdx` `lfdux`
+`stfsx` `stfsux` `stfdx` `stfdux` (indexed X-form loads/stores,
+EA = rA + rB), `fadds` `fsubs` `fdivs` `fmuls` `fsqrts` (primary-59
+single A-form), `fadd` `fsub` `fdiv` `fmul` `fsqrt` (primary-63 double
+A-form), `fmadds` `fmsubs` `fnmadds` `fnmsubs` `fmadd` `fmsub`
+`fnmadd` `fnmsub` (fused multiply-add, single+double — true single-
+rounding FMA via the IR `Fma` node), `fmr` `fneg` `fabs` `frsp`
 (primary-63 X-form moves — width-generic on the full FPR),
-`fcmpu` `fcmpo` (full-FPR compares writing CR fields)
+`fcmpu` `fcmpo` (full-FPR compares writing CR fields), `fcfid`
+(FPR->FPR: raw int64 bits -> double), `fctiw` `fctiwz` `fctid`
+`fctidz` (FPR->FPR integer conversions — see approximations)
 
 **Decode-only, no constructor (same loud marker at lift):**
 conditional `bclrl`/`bcctrl` forms (LK=1 needs a conditional-call form
@@ -60,11 +66,9 @@ and other opcode-19/31 XL-form encodings not listed above.
 
 **Not covered — fail to decode entirely:**
 FP record (`.`) forms and every FPSCR instruction (`mffs`/`mtfsf`/
-`mtfsfi`/`mtfsb0`/`mtfsb1`), the `fmadd`/`fmsub`/`fnmadd`/`fnmsub`
-families (single AND double — four operands), indexed FP forms
-(`lfdx`/`lfsx`/`lfdux`/`lfsux`/`stfdx`/`stfsx`/`stfdux`/`stfsux`),
-FP<->GPR moves/conversions (`mffs` aside: `fcfid`/`fctid`/`fctidz`/
-`fctiw`/`fctiwz` and the `mftb`-class), `lmw`/`stm`,
+`mtfsfi`/`mtfsb0`/`mtfsb1`), the `fcfids`/`fctiws`-family
+single-precision/64-bit conversion forms and `stfiwx`/`lfiwax`-class
+FPR<->GPR bit moves, `lmw`/`stm`,
 `lwarx`/`stwcx.`/`lwarx`, `rlwimi`/`rlwnm`, `isel`, `extsw` and other
 ppc64-only forms, 64-bit `cmp`/`cmpl` (L=1), `dcbf`/`dcbst`/`dcbt`/
 `icbi`/`tlbie` and every other cache/TLB op, `mftb`/`mttb`, `mfsrin`/
@@ -153,7 +157,23 @@ to decode rather than mis-decode.
   result back as a double, primary-63 `.d` ops are native double
   arithmetic, `frsp` rounds to single, `fneg`/`fabs` are `copysign`
   on the double (NaN payloads and +-0 preserved), and `fcmpu`/`fcmpo`
-  compare the full 64-bit FPR — a plain double compare.  FPSCR is NOT
+  compare the full 64-bit FPR — a plain double compare.  Indexed
+  forms (`lfsx`/`lfdx`/`stfsx`/`stfdx` + `u` update variants) compute
+  EA = rA + rB and share the D-form value model.  The `fmadd` family
+  lifts to the IR's ternary `Fma` node (`fma`/`fmaf` in C output) —
+  a true fused single-rounding multiply-add, not mul+add; the `.s`
+  forms round operands through single exactly like the other `.s`
+  A-form ops.  `fcfid` is exact: the source FPR's raw 64-bit pattern
+  is a signed integer and the constructor reassembles
+  `hi*2^32 + u32(lo)` in double arithmetic so the single final add
+  performs the hardware's one round-to-nearest.  The
+  `fctiw`/`fctid`/`fctiwz`/`fctidz` conversions store the integer
+  VALUE widened to double (hardware places raw int bits in the FPR —
+  only uncovered consumers like `stfiwx`/`mffs` or an `fcfid`
+  round-trip could observe the difference), use the IR's
+  round-toward-zero `FCvtWD` so the `z` forms are exact while the
+  plain forms approximate FPSCR RN, and saturate at the int32 range.
+  FPSCR is NOT
   modeled: the rounding mode is assumed round-to-nearest (the C
   default), and exception flags/summary bits (`VX`/`ZX`/`XX`/...) plus
   the record (`.`) forms' CR1 writes are uncovered — those encodings
