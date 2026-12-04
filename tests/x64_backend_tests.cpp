@@ -5,6 +5,8 @@
 // dc_arch_tests so it does not disturb the shared dc_tests harness.
 
 #include "dc/arch_backend.hpp"
+#include "dc/cfg.hpp"
+#include "dc/image.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -1727,6 +1729,115 @@ int main() {
         CHECK(a.term.kind == b.term.kind);
         CHECK(a.term.target == b.term.target);
         CHECK(a.stmts.size() == b.stmts.size());
+    }
+
+    // ---- buildFunction decodeHalt (cfg.cpp Fall->Return rewrite) -----
+    // `into` (0xCE) is impossible in 64-bit mode: Zydis rejects it, so
+    // the decode loop halts at decodeHaltPc and the truncated tail is
+    // synthesized as a Return carrying Terminator::decodeHalt — the
+    // flag IR consumers (difftest walker -> Fault, emit -> WARNING,
+    // PathEmu/recover -> honest skip) use to tell it apart from a real
+    // ret. Same shape as the rv64_cfg_tests decodeHalt cases and the
+    // f_decode_halt* fixtures in tests/make_x64_difftest.py.
+    {
+        // Premise: the byte really is undecodable in this mode.
+        const uint8_t intoOnly[1] = {0xCE};
+        CHECK(!be.decode(intoOnly, 0x5000).ok);
+
+        auto makeX64Image = [](Addr base,
+                               const std::vector<uint8_t>& code) {
+            dc::BinaryImage img;
+            img.setArch(dc::ArchId::X64);
+            img.setImageBase(base);
+            img.entryPoints.push_back(base);
+            dc::ImageSegment seg;
+            seg.vaddr = base;
+            seg.memsz = code.size();
+            seg.filesz = code.size();
+            seg.perms = dc::Perm::Read | dc::Perm::Exec;
+            seg.space = dc::AddrSpace::Ram;
+            img.addSegment(seg, std::span<const uint8_t>(
+                                       code.data(), code.size()));
+            dc::ImageSection sec;
+            sec.name = ".text";
+            sec.addr = base;
+            sec.size = code.size();
+            sec.perms = dc::Perm::Read | dc::Perm::Exec;
+            sec.fileBacked = true;
+            img.sections.push_back(sec);
+            return img;
+        };
+        auto x64Sym = [](const char* name, Addr addr, Addr size) {
+            dc::ElfSymbol s;
+            s.name = name;
+            s.value = addr;
+            s.size = size;
+            s.info = 0x12;   // STB_GLOBAL | STT_FUNC
+            return s;
+        };
+
+        // mov eax, edi (8B C7) / add eax, esi (01 F0) / into (CE) /
+        // dead mov eax,7 (B8..) + ret — the bytes past 0xCE are real
+        // code neither side ever reaches (mid-function halt, not
+        // tail padding).
+        const std::vector<uint8_t> kHalt = {
+            0x8B, 0xC7,                    // mov eax, edi   @+0
+            0x01, 0xF0,                    // add eax, esi   @+2
+            0xCE,                          // into           @+4 HALT
+            0xB8, 0x07, 0x00, 0x00, 0x00,  // mov eax, 7     @+5 dead
+            0xC3,                          // ret            @+10 dead
+        };
+        {
+            dc::BinaryImage img = makeX64Image(0x6000, kHalt);
+            dc::ImageProgramView view(img);
+            auto fnR = dc::buildFunction(
+                view, x64Sym("halt", 0x6000, kHalt.size()));
+            CHECK(fnR.ok);
+            if (fnR.ok) {
+                const dc::Function& fn = fnR.value;
+                CHECK(fn.decodeHaltPc == 0x6004);
+                CHECK(!fn.blocks.empty());
+                // The tail block ends at the halt pc and its
+                // synthesized Return is flagged; no other block may
+                // carry the flag.
+                const dc::BasicBlock* tail = nullptr;
+                for (const auto& b : fn.blocks)
+                    if (b.end == 0x6004) tail = &b;
+                CHECK(tail != nullptr);
+                if (tail) {
+                    CHECK(tail->term.kind == dc::TermKind::Return);
+                    CHECK(tail->term.decodeHalt);
+                }
+                for (const auto& b : fn.blocks)
+                    if (&b != tail) CHECK(!b.term.decodeHalt);
+            }
+        }
+
+        // Same halt, but a REAL ret is the last decoded insn: the
+        // decodeHaltPc still lands on the bad bytes yet no terminator
+        // may carry the flag (block.end == decodeHaltPc alone would
+        // false-positive here).
+        const std::vector<uint8_t> kHaltAfterRet = {
+            0x8B, 0xC7,                    // mov eax, edi   @+0
+            0xC3,                          // ret            @+2
+            0xCE,                          // into           @+3 HALT
+            0xB8, 0x03, 0x00, 0x00, 0x00,  // mov eax, 3     @+4 dead
+            0xC3,                          // ret            @+9 dead
+        };
+        {
+            dc::BinaryImage img = makeX64Image(0x7000, kHaltAfterRet);
+            dc::ImageProgramView view(img);
+            auto fnR = dc::buildFunction(
+                view, x64Sym("haltret", 0x7000, kHaltAfterRet.size()));
+            CHECK(fnR.ok);
+            if (fnR.ok) {
+                const dc::Function& fn = fnR.value;
+                CHECK(fn.decodeHaltPc == 0x7003);
+                CHECK(!fn.blocks.empty());
+                for (const auto& b : fn.blocks)
+                    CHECK(!b.term.decodeHalt);
+            }
+        }
     }
 
     if (failures == 0) {

@@ -1594,7 +1594,11 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 // rejects, like `into` in 64-bit mode), so the machine
                 // faults fetching that address. Mirror it as a fault at
                 // the halt pc — NOT a ret/pop — so the judge sees the
-                // same fault pc on both sides.
+                // same fault pc on both sides. Covered end-to-end by
+                // the f_decode_halt fixture (fault==fault at the halt
+                // pc) and f_decode_halt_after_ret (real ret, no flag,
+                // both sides return); the flag itself is unit-asserted
+                // in dc_x86_tests (x64_backend_tests.cpp).
                 if (term.decodeHalt) {
                     return faultAt(fn->decodeHaltPc);
                 }

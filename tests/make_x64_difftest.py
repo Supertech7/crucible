@@ -44,6 +44,11 @@ rejects FP/intrinsics/syscalls):
     which the difftest's evaluator implements including #DE faults.
   * f_crc32/f_div32/f_idiv32/f_div8: crc32 + narrow div/idiv at
     w=32/8 — the remaining integer intrinsics (crc32, DivNQ/DivNR).
+  * f_decode_halt/f_decode_halt_after_ret: a Zydis-undecodable byte
+    (into/0xCE, impossible in 64-bit mode) mid-extent — exercises
+    Terminator::decodeHalt (synthetic Return -> IR fault at
+    decodeHaltPc == machine decode-fault pc) and the real-ret
+    discrimination case.
 """
 
 import struct
@@ -711,12 +716,35 @@ def f_int1(a):
     a.emit(RET)                             # unreachable
 
 
-# NOTE: `into` (0xCE) is deliberately absent — Zydis rejects it as
-# impossible in 64-bit mode, so buildFunction's decode loop halts at
-# decodeHaltPc and rewrites the truncated tail to Return (cfg.cpp
-# Fall-off-extent rule) while X64Emu faults on the bad encoding. That
-# decodeHaltPc-vs-machine-fault divergence is a known cfg.cpp gap, not
-# lifter coverage.
+# Decode-halt fixtures (Terminator::decodeHalt coverage): `into` (0xCE)
+# is impossible in 64-bit mode, so Zydis rejects it and buildFunction's
+# decode loop halts at decodeHaltPc — the truncated tail is synthesized
+# as a decodeHalt-flagged Return while X64Emu faults fetching the bad
+# bytes. The walker mirrors that as IrOutcome::Fault at decodeHaltPc, so
+# both sides agree on a fault at the exact same pc (judgeCase's
+# "fault pc mismatch" check is the assertion). Bytes AFTER the halt are
+# real code neither side ever reaches — they pin the mid-function
+# (not tail-padding) shape.
+def f_decode_halt(a):
+    _trap_prelude(a)
+    a.emit(b'\xce')                         # into — Zydis-rejects in 64-bit
+    a.emit(mov_ri_imm(RAX, 7, 32))          # dead: never decoded
+    a.emit(RET)                             # dead: never decoded
+
+
+def f_decode_halt_after_ret(a):
+    # Same undecodable byte, but a REAL ret is the last decoded insn:
+    # decodeHaltPc still lands on the bad bytes yet no terminator may
+    # carry decodeHalt (the flag discriminates the synthetic Return
+    # from a genuine one — block.end == decodeHaltPc alone would
+    # false-positive here). Both sides must simply return.
+    _trap_prelude(a)
+    a.emit(RET)
+    a.emit(b'\xce')                         # into — decode halt here
+    a.emit(mov_ri_imm(RAX, 3, 32))          # dead: never decoded
+    a.emit(RET)                             # dead: never decoded
+
+
 def f_hlt(a):
     _trap_prelude(a)
     a.emit(b'\xf4')                         # hlt
@@ -828,6 +856,8 @@ FUNCS = [
     ('f_hlt', f_hlt),
     ('f_ud1', f_ud1),
     ('f_ud2', f_ud2),
+    ('f_decode_halt', f_decode_halt),
+    ('f_decode_halt_after_ret', f_decode_halt_after_ret),
     ('f_xadd', f_xadd),
     ('f_xadd32', f_xadd32),
     ('f_cmpxchg', f_cmpxchg),
