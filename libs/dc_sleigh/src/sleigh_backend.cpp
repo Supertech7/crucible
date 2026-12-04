@@ -895,6 +895,20 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
             return Expr::makeUn(srcW == 4 ? UnOp::FCvtWS : UnOp::FCvtWD,
                                 std::move(a));
         }
+        case POp::Select: {
+            // dc-sleigh extension: SELECT(cond, then, else) -> IR
+            // Select node. cond is translated like any int-valued
+            // expression; then/else carry their own precision (float
+            // arms arrive as FLOAT2FLOAT/FLOAT_* exprs or fp varnodes).
+            if (!checkArity(cx, st, ex, 3, ex.opName.c_str()))
+                return nullptr;
+            ExprPtr c = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            ExprPtr t = translateArg(cx, ex.args[1], st, dstSizeBytes);
+            ExprPtr e = translateArg(cx, ex.args[2], st, dstSizeBytes);
+            if (cx.failed() || !c || !t || !e) return nullptr;
+            return Expr::makeSelect(std::move(c), std::move(t),
+                                    std::move(e));
+        }
     }
     cx.fail(st, "internal: unmapped p-code op " + ex.opName);
     return nullptr;

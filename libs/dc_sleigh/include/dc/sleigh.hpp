@@ -761,6 +761,18 @@ enum class POp : uint32_t {
     // rule as the FLOAT_* ops; arg0 is the variant selector, not an
     // operand.
     FloatFma,
+    // dc-sleigh SUBSET EXTENSION (not a real p-code op): ternary
+    // select, mapped to the IR's Select node.
+    //   SELECT(cond, then, else) -> Expr::makeSelect(cond, then, else)
+    // cond is any int-valued 0/1 expression (fcc flag, INT_EQUAL, an
+    // INT_AND'd bit test, ...); then/else may be integer- or
+    // float-valued — the IR Select carries no width tag, each arm's
+    // own expression determines its precision. Needed by specs whose
+    // FP registers are float-valued (the "fp" space) for conditional
+    // moves/selects (MIPS movf/movt/movz/movn, r6 sel/seleqz/selnez)
+    // that real SLEIGH expresses with if/else constructor syntax this
+    // subset does not have.
+    Select,
     BoolAnd, BoolOr, BoolXor, BoolNegate,
     Branch, Call, CallInd, Return,
     UserOp,

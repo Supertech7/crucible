@@ -48,22 +48,30 @@ COP1 (`fmt=16` single / `fmt=17` double): `add` `sub` `mul` `div`
 `round.w` `trunc.w` `cvt.w` `.s`/`.d` (funct `0x0C`/`0x0D`/`0x24`),
 `fmin` `fmax` `.s`/`.d` (MIPS32r6, funct `0x1C`/`0x1E`),
 `class` `.s`/`.d` (r6, funct `0x1B`), `maddf`/`msubf` `.s`/`.d`
-(r6, funct `0x18`/`0x19`, fused single-rounding)
+(r6, funct `0x18`/`0x19`, fused single-rounding),
+`movf`/`movt` `.s`/`.d` (fmovc, funct `0x11`), `movz`/`movn` `.s`/`.d`
+(GPR-conditional, funct `0x12`/`0x13`),
+`sel`/`seleqz`/`selnez` `.s`/`.d` (r6, funct `0x10`/`0x14`/`0x17` —
+bit0-of-FPR-pattern selects via `SELECT`),
+`ceil.w`/`floor.w` `.s`/`.d` (funct `0x0E`/`0x0F`),
+`rint.s` (r6, funct `0x1A` on fmt=16),
+`cmp.*.s` (r6, fmt=20 — 22 IEEE-754-2008 predicates -> all-0s/all-1s
+mask), `cvt.s.w`/`cvt.d.w` (fmt=20, funct `0x20`/`0x21`)
 COP1X fused multiply-add: `madd` `msub` `nmadd` `nmsub` `.s`/`.d`;
-indexed FP load/store `lwxc1` `ldxc1` `swxc1` `sdxc1`
+indexed FP load/store `lwxc1` `ldxc1` `swxc1` `sdxc1` `luxc1` `suxc1`;
+`prefx` (prefetch hint — nop-equivalent)
 
 **Decode-only, no constructor (same loud marker at lift):**
 `sync` `syscall` `break` `teq` `tge` `tgeu` `tlt` `tltu` `tne`
 `teqi` `tgei` `tgeiu` `tlti` `tltiu` `synci` `rdhwr`
 `dmfc1` `dmtc1` `mfhc1` `mthc1` `cfc1` `ctc1` (COP1 move subops), and
 every other COP1/COP1X encoding via the `cop1.unsupported` /
-`cop1x.unsupported` catch-alls: `ceil.w`/`floor.w` and every `.l`
-int64 form (`trunc`/`round`/`ceil`/`floor`/`cvt` `.l`),
-`cvt.s.w`/`cvt.d.w`/`cvt.s.l`/`cvt.d.l`/`cvt.l.*` (int-source forms —
-the FPR's raw bit pattern is not a value in this model), `fsel`
-(r6 `sel`), `fmov*` `frecip*` `frsqrt*` `frint`/`rint` `fcmp.*` (r6),
-paired-single `.ps`/`.w`/`.l` fmts,
-`luxc1`/`suxc1`/`alnv.ps`/`prefetch`, and reserved fields.
+`cop1x.unsupported` catch-alls: `rint.d`, `cmp.*.d` (64-bit mask
+forms — no 64-bit FMV path), every `.l` int64 form
+(`trunc`/`round`/`ceil`/`floor`/`cvt` `.l`),
+`cvt.s.l`/`cvt.d.l`/`cvt.l.*` (64-bit int forms), `frecip*`/`frsqrt*`
+estimates, paired-single `.ps`/`.w`/`.l` fmts and `alnv.ps`, and
+reserved fields.
 
 **Not covered — fail to decode entirely:**
 MIPS16/micromips, all COP2/CP0 (`mfc0`, ...),
@@ -72,7 +80,8 @@ MIPS16/micromips, all COP2/CP0 (`mfc0`, ...),
 the REGIMM link variants
 (`bltzal` `bgezal` `bltzall` `bgezall` — their `ra` write happens only
 on the taken path, inexpressible per-insn), MIPS32r6 forms
-(`bitswap`, DSP `ext`/`ins` variants, `movci`/`seleqz`/`selez`), and
+(`bitswap`, DSP `ext`/`ins` variants, integer `movci`/`seleqz`/`selez`
+— the FP `sel.*`/`seleqz.*`/`selnez.*` selects ARE covered above), and
 every other encoding. Nonzero values in architecturally
 reserved fields (e.g. `rs` in `sll`, `sa` in `add`, `rt` in `blez`,
 `rt` in `clz`/`clo`, `sa` in `mul`, `rs` in `seb`/`seh`/`wsbh`/`rdhwr`,
@@ -177,9 +186,17 @@ mis-decode.
     exact overshoot correction: `n = nearest(x)`, `t = n - sign(n)`
     when `n` is farther from zero than `x` (the `n - x` difference is
     computed in FP and is exact by Sterbenz for every `|n| >= 1`).
-    `ceil.w`/`floor.w`, the `.l` int64 forms, and the int-source
-    `cvt.*.w`/`.l` forms stay decode-only (no IR ceil/floor, no 64-bit
-    int<->FP path, and a raw FPR bit pattern is not a value).
+    `ceil.w`/`floor.w` `.s`/`.d` (funct `0x0E`/`0x0F`) reuse the
+    toward-zero `TRUNC` result plus a guarded `+1`/`-1` adjustment
+    (`ceil = t + (t < x)`, `floor = t - (x < t)`, skipped at the
+    int32 limits so Inf/NaN saturate like hardware).  `cvt.s.w`/
+    `cvt.d.w` (fmt=20, funct `0x20`/`0x21`) read the GPR as an int32
+    bit pattern via the same `FMV_WX` view.  `rint.s` (r6, funct
+    `0x1A`) computes round-to-nearest-integral in the FP domain as a
+    magnitude-guarded `TRUNC` roundtrip (`|x| >= 2^23` is already
+    integral) plus a `FLOAT_SGNJ` sign restore for `-0`.  The `.l`
+    int64 forms and `cvt.*.l` stay decode-only (no 64-bit int<->FP
+    path).
   * `fmin`/`fmax` `.s`/`.d` (MIPS32r6, funct `0x1C`/`0x1E`) map to the
     IR `FMin*`/`FMax*` helpers via the dc-sleigh `FLOAT_MIN`/`FLOAT_MAX`
     extensions — IEEE 754-2008 minNum/maxNum semantics match (non-NaN
@@ -197,15 +214,31 @@ mis-decode.
   * `maddf`/`msubf` `.s`/`.d` (r6, funct `0x18`/`0x19`) are the FUSED
     forms — `fd = fs*ft ± fd` rounded ONCE — and map to the IR `Fma`
     node via `FLOAT_FMA` (unlike the unfused r2 `madd.*` above).
-  * `sel`/`fmov*`/`fcmp.*`/`frint`/`rint` (all r6) stay decode-only:
-    `sel` needs an FP-valued select on an FPR bit the value model
-    cannot expose, `frint`/`rint` need a round-to-integral-in-FP op,
-    and `fcmp` has no matching IR/p-code form.
+  * FP conditional moves `movf`/`movt`/`movz`/`movn` `.s`/`.d` and the
+    r6 selects `sel`/`seleqz`/`selnez` `.s`/`.d` lift to the IR
+    `SELECT` node (C ternary).  `movf`/`movt` test the `fccN` flag;
+    `movz`/`movn` test the GPR; `sel.*` tests BIT 0 of the raw FPR
+    bit pattern via `FMV_XW(...) & 1` (hardware SEL.fmt semantics —
+    NOT the sign bit), `seleqz`/`selnez` select `fs`-or-`+0.0` on the
+    same bit0 test of `ft`.  `sel.d`/`seleqz.d`/`selnez.d` take the
+    condition from the single-precision view of the FPR (no 64-bit
+    FMV path) — exact for `.s` data, documented approximation for
+    `.d` data.  `cmp.*.s` (r6, fmt=20) writes an all-0s/all-1s 32-bit
+    mask via `cond4 XOR (less/equal/unordered)`; the mask is a bit
+    pattern stored through the `FMV_WX` int->float-bits view (the
+    all-ones mask becomes an f32 NaN widened to double — `mfc1`
+    recovers the low word; same NaN-payload caveat as `class.s`).
+    `rint.d` and `cmp.*.d` stay decode-only: no FP-domain
+    round-to-integral IR op exists and the 64-bit mask cannot be
+    materialized through the FMV view.
   * Indexed FP load/store `lwxc1`/`ldxc1`/`swxc1`/`sdxc1` (COP1X
     funct `0x00`/`0x01`/`0x08`/`0x09`) use `EA = GPR[rs] + GPR[rt]`;
     loads mirror `lwc1`/`ldc1`, stores mirror `swc1`/`sdc1`.
-    `luxc1`/`suxc1` (unaligned), `alnv.ps`, and `prefetch` stay
-    decode-only.
+    `luxc1`/`suxc1` (unaligned forms, funct `0x05`/`0x0D`) are
+    modeled as the aligned-equivalent word load/store (the IR has
+    no unaligned-access node — documented approximation);
+    `prefx` (funct `0x0F`) is a prefetch hint lifted as a nop.
+    `alnv.ps` stays decode-only (paired-single).
 * **FP condition codes.** `fcc0..fcc7` (space `fcsr`) are 32-bit flag
   registers written by `c.cond.*` (the `cc` field value selects the
   flag through `attach variables`) and tested by `bc1t`/`bc1f`/

@@ -181,12 +181,40 @@ FNC_WORDS = [
     0x00000000, 0x03E00008, 0x00000000,
 ]
 
-# fpx2.bin: fpx.bin tail + decode-only COP1 (ceil.w.s, funct=0x0E —
-# still unsupported: no IR ceil op) which must produce a loud
-# unsupported marker, not a mis-decode.  (funct=0x0D trunc.w.s is now
-# implemented — see FNW_WORDS.)
+# fpx2.bin: fpx.bin tail + decode-only COP1 (rint.d, funct=0x1A on
+# fmt=17 — rint.s is now implemented but the .d mask/result path has
+# no 64-bit FMV route, same blocker as class.d/cmp.*.d) which must
+# produce a loud unsupported marker, not a mis-decode.  (funct=0x1A
+# on fmt=16 is rint.s — implemented; 0x0D trunc.w.s, 0x0E/0x0F
+# ceil.w/floor.w and 0x20/0x21 cvt.*.w are implemented too — see
+# FNW_WORDS/FNM_WORDS.)
 FPX2_WORDS = FPX_WORDS[:-3] + [
-    0x4600100E, 0x03E00008, 0x00000000,
+    0x4620001A, 0x03E00008, 0x00000000,
+]
+
+# fnm.bin: FP conditional-move/selects + rounding-to-int + int->FP .w
+# converts + indexed-unpaired load/store + COP1X prefx (decode-only hint).
+# Every result is stored so nothing is dead-code eliminated.
+#   ldc1 f0,0(a0) ; ldc1 f2,8(a0) ; ldc1 f16,16(a0)
+#   movf.s f4,f0,fcc2 ; movt.s f6,f2,fcc1 ; movf.d f8,f0,fcc0
+#   movt.d f10,f2,fcc3 ; movz.s f12,f0,t0 ; movn.s f14,f2,a0
+#   movz.d f18,f0,s0 ; movn.d f20,f2,t1 ; sel.s f22,f4,f6 ; sel.d f24,f8,f10
+#   seleqz.s f26,f2,f0 ; selnez.d f28,f10,f8
+#   cvt.s.w f1,f6 ; cvt.d.w f3,f10 ; ceil.w.s f5,f2 ; floor.w.d f7,f10
+#   luxc1 f0,t0(a0) ; suxc1 f2,t1(a0) ; prefx t2,a0(0)
+#   swc1/sdc1 -> 64..152(a0) ; nop ; jr ra ; nop
+FNM_WORDS = [
+    0xD4800000, 0xD4820008, 0xD4900010,
+    0x46080111, 0x46051191, 0x46200211, 0x462D1291,
+    0x46080312, 0x46041393, 0x46300492, 0x46291513,
+    0x46062590, 0x462A4610, 0x46001694, 0x46285717,
+    0x46803060, 0x468050E1, 0x4600114E, 0x462051CF,
+    0x4C880005, 0x4C89100D, 0x4C8A000F,
+    0xE4840040, 0xE4860044, 0xF4880048, 0xF48A0050,
+    0xE48C0058, 0xE48E005C, 0xF4920060, 0xF4940068,
+    0xE4960070, 0xF4980074, 0xE49A007C, 0xF49C0080,
+    0xE4810088, 0xF483008C, 0xE4850094, 0xF4870098,
+    0x00000000, 0x03E00008, 0x00000000,
 ]
 
 # fpu.bin: FP unary + precision converts observable via stores.
@@ -205,6 +233,25 @@ FPU_WORDS = [
     0x46000387, 0xE48E0030, 0x46000406, 0xE4900034,
     0x46200486, 0xF4920038,
     0x46020134, 0x45070004, 0x00000000, 0x03E00008, 0x00000000,
+]
+
+# fnq.bin: r6 rint.s + the cmp.*.s condition family (fmt=20).
+#   ldc1 f0,0(a0) ; ldc1 f2,8(a0)
+#   rint.s f4,f0                       (funct=0x1A on fmt=16)
+#   cmp.eq.s f8,f0,f2    cmp.un.s f10,f0,f2   cmp.or.s f12,f0,f2
+#   cmp.ne.s f14,f0,f2   cmp.ult.s f16,f0,f2  cmp.sle.s f18,f0,f2
+#   cmp.saf.s f20,f0,f2  cmp.sune.s f22,f0,f2
+#   sdc1 -> 16..80(a0) ; nop ; jr ra ; nop
+# cmp masks are all-ones/all-zeros bit patterns stored through the
+# FMV_WX int->float-bits view (dc_u32f recovers the low word).
+FNQ_WORDS = [
+    0xD4800000, 0xD4820008,
+    0x4600011A,
+    0x46820202, 0x46820281, 0x46820311, 0x46820393,
+    0x46820405, 0x4682048E, 0x46820508, 0x4682059A,
+    0xF4840010, 0xF4880018, 0xF48A0020, 0xF48C0028, 0xF48E0030,
+    0xF4900038, 0xF4920040, 0xF4940048, 0xF4960050,
+    0x00000000, 0x03E00008, 0x00000000,
 ]
 
 # fnb.bin: forward beq -> constant-folded CondJump -> ternary return.
@@ -341,9 +388,11 @@ def main() -> int:
         fpx = os.path.join(td, "fpx.bin")
         fpx3 = os.path.join(td, "fpx3.bin")
         fpx2 = os.path.join(td, "fpx2.bin")
+        fnq = os.path.join(td, "fnq.bin")
         fpu = os.path.join(td, "fpu.bin")
         fnw = os.path.join(td, "fnw.bin")
         fnc = os.path.join(td, "fnc.bin")
+        fnm = os.path.join(td, "fnm.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -366,9 +415,11 @@ def main() -> int:
         open(fpx, "wb").write(be32(FPX_WORDS))
         open(fpx3, "wb").write(be32(FPX3_WORDS))
         open(fpx2, "wb").write(be32(FPX2_WORDS))
+        open(fnq, "wb").write(be32(FNQ_WORDS))
         open(fpu, "wb").write(be32(FPU_WORDS))
         open(fnw, "wb").write(be32(FNW_WORDS))
         open(fnc, "wb").write(be32(FNC_WORDS))
+        open(fnm, "wb").write(be32(FNM_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -637,7 +688,9 @@ def main() -> int:
                 "--sleigh", be, "--all", fpx)
         check(d.returncode == 0, f"fpx --all failed: {d.stderr.decode()}")
         out = d.stdout.decode()
-        check("*(double *)" in out,
+        # struct inference may fold the accesses into "->f_N" members;
+        # either spelling is a 64-bit double memory access.
+        check("*(double *)" in out or ")->f_" in out,
               "fpx: ldc1/sdc1 double access missing:\n" + out)
         check("(f0 + f2) * f2" in out,
               "fpx: add.d/mul.d chain missing:\n" + out)
@@ -680,9 +733,9 @@ def main() -> int:
               "fpx3: fused Fma node leaked — r2 madd.* must be unfused:\n"
               + out)
 
-        # 6l. Decode-only COP1 (ceil.w.s, funct=0x0E) must produce a
-        # loud ebreak marker inside the branch delay slot — not a
-        # mis-decode.
+        # 6l. Decode-only COP1 (rint.d, funct=0x1A on fmt=17) must
+        # produce a loud ebreak marker inside the branch delay slot —
+        # not a mis-decode.
         d = run(args.decomp, "--image", "--raw", "0x10000",
                 "--sleigh", be, "--all", fpx2)
         check(d.returncode == 0, f"fpx2 --all failed: {d.stderr.decode()}")
@@ -760,6 +813,80 @@ def main() -> int:
         for mnem in ("class.s", "class.d", "maddf.s", "maddf.d",
                      "msubf.s", "msubf.d"):
             check(mnem in dis, f"fnc disasm missing '{mnem}':\n" + dis)
+
+        # 6p. FP conditional moves/selects + ceil.w/floor.w + cvt.*.w +
+        # luxc1/suxc1 + prefx (fnm): SELECT cond/then/else -> IR Select
+        # (C ternary); movf/movt test the FCC, movz/movn the GPR;
+        # sel.*/seleqz/selnez test BIT 0 of the raw FPR pattern
+        # (MIPS32r6 SEL.fmt/SELEQZ.fmt/SELNEZ.fmt — NOT the sign bit)
+        # via FMV_XW(...) & 1; ceil/floor.w synthesize round-to-int
+        # from TRUNC + compares; cvt.*.w are int32-bit-pattern ->
+        # float/double converts; luxc1/suxc1 are aligned-equivalent
+        # word load/store; prefx is a decode-only nop.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnm)
+        check(d.returncode == 0, f"fnm --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnm: unexpected unsupported marker:\n" + out)
+        # FCC-conditional moves and GPR-conditional moves are ternaries.
+        check("fcc2 ?" in out and "fcc1 ?" in out and "fcc3 ?" in out,
+              "fnm: movf/movt FCC ternaries missing:\n" + out)
+        check("t0 == 0 ?" in out and "a0 != 0 ?" in out,
+              "fnm: movz/movn GPR ternaries missing:\n" + out)
+        # sel.*/seleqz/selnez: bit-0-of-FPR-pattern tests (r6 semantics).
+        check("& 1" in out and "== 0 ?" in out and "!= 0 ?" in out,
+              "fnm: sel.* bit0 FPR selects missing:\n" + out)
+        # cvt.*.w: int32 bit pattern -> numeric float/double convert.
+        check("dc_f2u32" in out,
+              "fnm: cvt.*.w/sel FMV_XW view missing:\n" + out)
+        # ceil.w/floor.w synthesize an integral float via TRUNC path.
+        check("nearbyint" in out,
+              "fnm: ceil.w/floor.w TRUNC synthesis missing:\n" + out)
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--dump-disasm", "--func", "sub_10000",
+                fnm)
+        check(d.returncode == 0,
+              f"fnm --dump-disasm failed: {d.stderr.decode()}")
+        dis = d.stdout.decode()
+        for mnem in ("movf.s", "movt.s", "movf.d", "movt.d",
+                     "movz.s", "movn.s", "movz.d", "movn.d",
+                     "sel.s", "sel.d", "seleqz.s", "selnez.d",
+                     "cvt.s.w", "cvt.d.w", "ceil.w.s", "floor.w.d",
+                     "luxc1", "suxc1", "prefx"):
+            check(mnem in dis, f"fnm disasm missing '{mnem}':\n" + dis)
+
+        # 6q. r6 rint.s + cmp.*.s family (fnq): rint.s is round-to-
+        # nearest-integral FP->FP — modeled as a guarded TRUNC +
+        # copysign restore for |x| < 2^23 (8388608), exact for the
+        # single-precision range; cmp.*.s writes an all-ones/all-zeros
+        # mask into the FPR via the FMV_WX int-bits view (dc_u32f
+        # recovers it).  cmp.or/ne/sune exercise the cond4 XOR
+        # (less/equal/unordered) predicate formula including the
+        # unordered (dc_fclass_s NaN) terms; cmp.saf is the constant
+        # all-zero mask.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnq)
+        check(d.returncode == 0, f"fnq --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnq: unexpected unsupported marker:\n" + out)
+        check("nearbyint" in out and "8388608" in out,
+              "fnq: rint.s guarded TRUNC synthesis missing:\n" + out)
+        check("dc_u32f" in out and "dc_fclass_s" in out,
+              "fnq: cmp.*.s mask/FCLASS terms missing:\n" + out)
+        check("(float)(((float)(f2)))" in out,
+              "fnq: cmp.*.s f2 operand missing:\n" + out)
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--dump-disasm", "--func", "sub_10000",
+                fnq)
+        check(d.returncode == 0,
+              f"fnq --dump-disasm failed: {d.stderr.decode()}")
+        dis = d.stdout.decode()
+        for mnem in ("rint.s", "cmp.eq.s", "cmp.un.s", "cmp.or.s",
+                     "cmp.ne.s", "cmp.ult.s", "cmp.sle.s", "cmp.saf.s",
+                     "cmp.sune.s"):
+            check(mnem in dis, f"fnq disasm missing '{mnem}':\n" + dis)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",
