@@ -2647,13 +2647,15 @@ csrrw_words = [
 text += b"".join(word.to_bytes(4, "little") for word in csrrw_words)
 assert len(text) == CSR_RW_ADDR - TEXT_ADDR + 68
 
-# int sysnop(int a) { fence; fence.i; sfence.vma x0,x0; wfi; return a; }
+# int sysnop(int a) { fence.i; fence; sfence.vma x0,x0; wfi; return a; }
+# (fence.i first: bare `fence` is nop-equivalent and function discovery
+# skips nop-equivalent insns as candidate starts — see cfg.cpp sweep.)
 # All four are single-hart nops in the emulator; the IR models them as
 # Syscall markers 5/6/7 (nop) — vs ecall/ebreak which halt the run.
 SYSNOP_ADDR = CSR_RW_ADDR + 68
 sysnop_words = [
-    0x0FF0000F,                # 0x21c0  fence
-    i_type(0x0F, 0, 1, 0, 0),  # 0x21c4  fence.i = 0x0000100F
+    i_type(0x0F, 0, 1, 0, 0),  # 0x21c0  fence.i = 0x0000100F
+    0x0FF0000F,                # 0x21c4  fence
     sysreg(0, 0, 0x120, 0),    # 0x21c8  sfence.vma x0, x0
     sysreg(0, 0, 0x105, 0),    # 0x21cc  wfi
     ret(),                     # 0x21d0
