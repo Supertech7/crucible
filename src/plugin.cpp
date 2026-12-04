@@ -1,4 +1,4 @@
-// PluginManager implementation (Phase 7 plugin SDK v1+v4) — see
+// PluginManager implementation (Phase 7 plugin SDK v1+v5) — see
 // include/dc/plugin.hpp for the ABI contract, version negotiation, and
 // capability/mutation notes.
 //
@@ -72,8 +72,18 @@ struct PluginHost {
         dc_hook_fn fn = nullptr;
         void* user = nullptr;
     };
+    // v5 per-function transform hook (API v5): runs inside runPasses
+    // after all passes; returned text is collected as an emit
+    // annotation (see PluginManager::emitAnnotations).
+    struct Transform {
+        uint64_t id = 0;
+        std::string name;
+        dc_transform_fn fn = nullptr;
+        void* user = nullptr;
+    };
     std::vector<Pass> passes;
     std::vector<Hook> hooks;
+    std::vector<Transform> transforms;
     uint64_t nextLocalId = 1;
 
     // Plugin arch backends registered through register_arch_backend_v2.
@@ -738,6 +748,90 @@ int32_t hostApplyMutations(void* user, const dc_plugin_mutation* muts,
     return DC_PLUGIN_OK;
 }
 
+// ---- v5 transform registration + comment queries -------------------------
+
+uint64_t hostRegisterTransform(void* user, const char* name,
+                               dc_transform_fn fn, void* transform_user) {
+    PluginHost* h = static_cast<PluginHost*>(user);
+    if (!h || !name || !fn) return 0;
+    PluginHost::Transform t;
+    t.id = makeLocalId(*h);
+    t.name = name;
+    t.fn = fn;
+    t.user = transform_user;
+    h->transforms.push_back(std::move(t));
+    return h->transforms.back().id;
+}
+
+int32_t hostUnregisterTransform(void* user, uint64_t id) {
+    PluginHost* h = static_cast<PluginHost*>(user);
+    if (!h) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    for (auto it = h->transforms.begin(); it != h->transforms.end(); ++it) {
+        if (it->id == id) {
+            h->transforms.erase(it);
+            return DC_PLUGIN_OK;
+        }
+    }
+    return DC_PLUGIN_ERR_NOT_FOUND;
+}
+
+// Fetches the comment rows at `addr` once; returns nullptr (with *err
+// set) on db/query failure. Callers must not hold the result across
+// other db calls.
+std::unique_ptr<std::vector<Comment>> hostCommentsAt(ScriptContext* ctx,
+                                                     uint64_t addr,
+                                                     int32_t& err) {
+    err = DC_PLUGIN_OK;
+    if (!ctx || !ctx->db()) {
+        err = DC_PLUGIN_ERR_UNSUPPORTED;
+        return nullptr;
+    }
+    auto rows = ctx->db()->commentsAt(static_cast<Addr>(addr));
+    if (!rows) {
+        err = DC_PLUGIN_ERR_GENERIC;
+        return nullptr;
+    }
+    return std::make_unique<std::vector<Comment>>(std::move(*rows));
+}
+
+int32_t hostGetCommentCount(void* user, uint64_t addr, uint64_t* count) {
+    PluginHost* h = static_cast<PluginHost*>(user);
+    if (!h || !h->ctx || !count) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    int32_t err = DC_PLUGIN_OK;
+    auto rows = hostCommentsAt(h->ctx, addr, err);
+    if (!rows) return err;
+    *count = rows->size();
+    return DC_PLUGIN_OK;
+}
+
+int32_t hostGetComment(void* user, uint64_t addr, uint64_t index,
+                       uint32_t* kind, char* buf, uint32_t buflen,
+                       uint32_t* out_len) {
+    PluginHost* h = static_cast<PluginHost*>(user);
+    if (!h || !h->ctx || !kind || !out_len) {
+        return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    }
+    int32_t err = DC_PLUGIN_OK;
+    auto rows = hostCommentsAt(h->ctx, addr, err);
+    if (!rows) return err;
+    if (index >= rows->size()) {
+        *out_len = 0;
+        if (buf && buflen) buf[0] = '\0';
+        return DC_PLUGIN_ERR_NOT_FOUND;
+    }
+    const Comment& c = (*rows)[index];
+    *kind = c.kind;
+    const std::string& s = c.text;
+    *out_len = static_cast<uint32_t>(s.size());
+    if (buf && buflen) {
+        const size_t n = s.size() < buflen ? s.size()
+                                           : static_cast<size_t>(buflen) - 1;
+        std::memcpy(buf, s.data(), n);
+        buf[n] = '\0';
+    }
+    return DC_PLUGIN_OK;
+}
+
 // `servedVersion` is the negotiated API version
 // (min(desc.api_version, DC_HOST_API_VERSION)): v1 plugins get 1 and a
 // table whose v2 tail they never touch; v2 plugins get 2.
@@ -763,6 +857,10 @@ void fillHostApi(dc_host_api& api, PluginHost& host,
     api.register_arch_backend_v2 = hostRegisterArchBackendV2;
     api.get_function_signature = hostGetFunctionSignature;
     api.apply_mutations = hostApplyMutations;
+    api.register_transform = hostRegisterTransform;
+    api.unregister_transform = hostUnregisterTransform;
+    api.get_comment_count = hostGetCommentCount;
+    api.get_comment = hostGetComment;
 }
 
 #if defined(_WIN32)
@@ -835,6 +933,12 @@ struct PluginManager::Impl {
     // for the plugin's whole lifetime (no vector reallocation, no moves).
     std::deque<std::unique_ptr<Plugin>> plugins;
     uint64_t nextPluginId = 1;
+    // v5 emit annotations collected by transform hooks during the most
+    // recent runPasses() call, keyed by function address. Cleared at
+    // the start of every runPasses() — it reflects only the last
+    // function processed (see plugin.hpp "v5 additions").
+    std::unordered_map<uint64_t, std::vector<PluginEmitAnnotation>>
+        annotations;
 
     Plugin* find(uint64_t id) {
         for (auto& up : plugins)
@@ -850,6 +954,7 @@ struct PluginManager::Impl {
         }
         p.host.hooks.clear();
         p.host.passes.clear();
+        p.host.transforms.clear();
         // Tombstone arch backends: the IArchBackend registry has no
         // unregister, so the (leaked) adapter stays reachable through
         // backendFor() but must never call into the unloaded DLL.
@@ -1002,6 +1107,7 @@ bool PluginManager::stat(uint64_t pluginId, const char* name,
 }
 
 void PluginManager::runPasses(const dc_ir_view& view) {
+    impl_->annotations.clear();
     for (auto& up : impl_->plugins) {
         Plugin& p = *up;
         for (const PluginHost::Pass& pass : p.host.passes) {
@@ -1012,6 +1118,59 @@ void PluginManager::runPasses(const dc_ir_view& view) {
             }
         }
     }
+    // v5 transform hooks run AFTER every plugin's passes for this
+    // function, in plugin-registration order — still on the serialized
+    // calling thread (never inside emitProgram's --jobs pool). Each
+    // hook may annotate the function; non-empty text is collected for
+    // emitAnnotations(). Two-call string protocol: probe for length,
+    // then fetch. Plugin errors are skipped, never fatal.
+    constexpr uint32_t kMaxAnnotation = 64u * 1024u;
+    for (auto& up : impl_->plugins) {
+        Plugin& p = *up;
+        for (const PluginHost::Transform& t : p.host.transforms) {
+            uint32_t needed = 0;
+            int32_t rc = DC_PLUGIN_ERR_GENERIC;
+            try {
+                rc = t.fn(&p.host.api, t.user, &view, nullptr, 0,
+                          &needed);
+            } catch (...) {
+                continue;
+            }
+            if (rc != DC_PLUGIN_OK || needed == 0 ||
+                needed > kMaxAnnotation) {
+                continue;
+            }
+            std::string buf(static_cast<size_t>(needed) + 1, '\0');
+            uint32_t written = 0;
+            try {
+                rc = t.fn(&p.host.api, t.user, &view, buf.data(),
+                          static_cast<uint32_t>(buf.size()), &written);
+            } catch (...) {
+                continue;
+            }
+            if (rc != DC_PLUGIN_OK) continue;
+            // `written` is the FULL length; the buffer holds at most
+            // buflen-1 chars + NUL. A misbehaving hook that reports a
+            // smaller written than it filled is bounded by the NUL we
+            // pre-seeded; clamp defensively anyway.
+            size_t n = buf.size() - 1;
+            const size_t nul = buf.find('\0');
+            if (nul != std::string::npos) n = nul;
+            if (written < n) n = written;
+            if (n == 0) continue;
+            PluginEmitAnnotation ann;
+            ann.plugin = p.descName;
+            ann.text.assign(buf.data(), n);
+            impl_->annotations[view.func_addr].push_back(std::move(ann));
+        }
+    }
+}
+
+std::vector<PluginEmitAnnotation> PluginManager::emitAnnotations(
+    uint64_t funcAddr) const {
+    const auto it = impl_->annotations.find(funcAddr);
+    if (it == impl_->annotations.end()) return {};
+    return it->second;
 }
 
 }  // namespace dc

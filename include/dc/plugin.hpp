@@ -1,6 +1,6 @@
 #pragma once
 
-// Versioned C-ABI plugin interface (BUILD_PLAN Phase 7, plugin SDK v1+v4).
+// Versioned C-ABI plugin interface (BUILD_PLAN Phase 7, plugin SDK v1+v5).
 //
 // Design rules:
 //   * Everything crossing the DLL boundary is plain C: fixed-width
@@ -34,7 +34,11 @@
 //     * a v4 plugin (api_version == 4) receives version == 4 and may
 //       additionally query recorded function signatures
 //       (get_function_signature) and apply mutations in batches
-//       (apply_mutations) — see "v4 additions" below.
+//       (apply_mutations) — see "v4 additions" below;
+//     * a v5 plugin (api_version == 5) receives version == 5 and may
+//       additionally register per-function TRANSFORM hooks
+//       (register_transform) and query recorded comments
+//       (get_comment_count/get_comment) — see "v5 additions" below.
 //
 // Live capabilities:
 //   * DC_PLUGIN_CAP_HOST_QUERY  — image info + function list queries.
@@ -128,6 +132,29 @@
 //     single-shot callbacks — batch is a transport optimization, not a
 //     semantic change.
 //
+// v5 additions (API v5) — transform annotations + comment queries:
+//   * register_transform (DC_PLUGIN_CAP_TRANSFORMS): a per-function
+//     TRANSFORM hook run by PluginManager::runPasses AFTER every
+//     registered pass for the same function — the same serial,
+//     single-threaded point passes already occupy (post built-in pass
+//     chain, pre-emission). The hook cannot rewrite IR (there is still
+//     no C representation of dc::Function) — it ANNOTATES: it returns
+//     text the host attaches to that function's emitted output
+//     (ScriptContext::decompile prepends one `/* plugin: ... */` line
+//     per annotation, keeping EmitDocument span offsets valid). This
+//     is deliberately NOT a callback inside emitProgram: emitProgram's
+//     --jobs pool parallelizes per-function Emitter construction, and
+//     plugin code must never run on those workers — transforms stay on
+//     the serialized runPasses path, so they are thread-safe by
+//     construction. Hosts that drive emission themselves (the CLI
+//     PluginBridge) execute transform callbacks for their side effects
+//     but do not yet render the returned annotations.
+//   * get_comment_count/get_comment (DC_PLUGIN_CAP_COMMENT_QUERY):
+//     read-only queries over the attached project's recorded comments
+//     (ReprojDb::commentsAt) — count plus indexed fetch with the same
+//     buf/out_len string protocol as get_function_signature. Without
+//     a database both return DC_PLUGIN_ERR_UNSUPPORTED.
+//
 // Thread-safety: like ScriptContext, PluginManager is NOT internally
 // synchronized. All load/unload/pass/hook traffic must be serialized by
 // the caller. Plugin deinit runs during unload BEFORE FreeLibrary; a
@@ -149,8 +176,8 @@ extern "C" {
 
 #define DC_PLUGIN_ABI_VERSION 1u   // struct-layout version (unchanged:
                                    // dc_host_api grew only by appending)
-#define DC_PLUGIN_API_VERSION 4u   // host-callback semantics version
-#define DC_HOST_API_VERSION  4u    // dc_host_api.version value (host max)
+#define DC_PLUGIN_API_VERSION 5u   // host-callback semantics version
+#define DC_HOST_API_VERSION  5u    // dc_host_api.version value (host max)
 #define DC_IR_VIEW_VERSION   1u    // dc_ir_view.version value
 #define DC_IMAGE_INFO_VERSION 1u   // dc_image_info.version value
 
@@ -188,6 +215,8 @@ typedef enum dc_plugin_status : int32_t {
 #define DC_PLUGIN_CAP_ARCH_BACKEND  0x08u
 #define DC_PLUGIN_CAP_SIGNATURE_QUERY 0x10u   // v4: get_function_signature
 #define DC_PLUGIN_CAP_BATCH_MUTATIONS 0x20u   // v4: apply_mutations
+#define DC_PLUGIN_CAP_TRANSFORMS     0x40u    // v5: register_transform
+#define DC_PLUGIN_CAP_COMMENT_QUERY  0x80u    // v5: get_comment_*
 
 // Returned (as a pointer to static storage) by dc_plugin_get_desc.
 // `name`/`version` must point at string literals or otherwise static
@@ -464,6 +493,35 @@ typedef void (*dc_hook_fn)(struct dc_host_api* host, void* user,
                            uint32_t event, uint64_t addr,
                            const char* detail);
 
+// Per-function transform hook (API v5, see "v5 additions" above).
+// Registered via dc_host_api::register_transform; invoked by
+// PluginManager::runPasses once per function AFTER all registered
+// passes, on the same serialized thread. `user` is the transform_user
+// given at registration; `view` is the same dc_ir_view the passes saw.
+//
+// The hook ANNOTATES rather than rewrites: it returns NUL-terminated
+// text the host attaches to the function's emitted output
+// (ScriptContext::decompile prepends `/* plugin: ... */` lines). There
+// is still no C representation of dc::Function, so IR mutation remains
+// impossible.
+//
+// String protocol (same convention as get_function_signature):
+//   * First call probe: buf == NULL, buflen == 0, *out_len preset 0.
+//     On DC_PLUGIN_OK the hook sets *out_len to the annotation length
+//     in bytes EXCLUDING the NUL (0 = no annotation for this function).
+//   * Second call: host supplies a buffer of *out_len + 1 bytes; the
+//     hook writes at most buflen - 1 chars plus NUL and reports the
+//     FULL length in *out_len again (values > buflen - 1 mean the text
+//     was truncated — hosts may re-query larger or accept truncation;
+//     PluginManager accepts the truncated text).
+// Return DC_PLUGIN_OK (annotation optional), or any dc_plugin_status
+// error to skip annotation (the error is logged host-side, not fatal).
+// Annotations longer than the host cap (64 KiB) are dropped.
+typedef int32_t (*dc_transform_fn)(struct dc_host_api* host, void* user,
+                                   const dc_ir_view* view,
+                                   char* buf, uint32_t buflen,
+                                   uint32_t* out_len);
+
 // Comment kinds for dc_host_api::add_comment. Mirrors the dc::kComment*
 // constants in dc/db.hpp; duplicated here so this header stays
 // dependency-free (pure C, no dc headers).
@@ -609,6 +667,39 @@ typedef struct dc_host_api {
     int32_t (*apply_mutations)(void* user,
                                const dc_plugin_mutation* muts,
                                uint64_t count, int32_t* results);
+
+    // ---- v5: transform annotations + comment queries (api >= 5) ------
+    //
+    // register_transform: registers a per-function transform hook (see
+    // dc_transform_fn above). Returns a registration id (>0) or 0.
+    // Hooks run inside PluginManager::runPasses AFTER every pass for
+    // the same function — serial, on the calling thread, never inside
+    // emitProgram's --jobs worker pool. Returned annotation text is
+    // collected per function and exposed to hosts through
+    // PluginManager::emitAnnotations(); ScriptContext::decompile()
+    // renders each as a `/* plugin: ... */` line above the function.
+    // unregister_transform removes a registration (0 on success codes
+    // mirror unregister_pass: DC_PLUGIN_OK / DC_PLUGIN_ERR_NOT_FOUND).
+    uint64_t (*register_transform)(void* user, const char* name,
+                                   dc_transform_fn fn, void* transform_user);
+    int32_t (*unregister_transform)(void* user, uint64_t id);
+    //
+    // get_comment_count: number of recorded comments at `addr` in the
+    // attached project database (ReprojDb::commentsAt ordering).
+    // Returns DC_PLUGIN_ERR_UNSUPPORTED without a database,
+    // DC_PLUGIN_ERR_BAD_ARGUMENT for bad arguments.
+    // get_comment: fetches comment `index` (0-based, same order as
+    // get_comment_count) at `addr`. On success `*kind` receives the
+    // DC_COMMENT_* selector and the text follows the
+    // get_function_signature string protocol (buf may be NULL to query
+    // length via out_len; truncation detectable via out_len > buflen-1).
+    // Returns DC_PLUGIN_ERR_NOT_FOUND when index >= count (or no
+    // comments exist at addr), DC_PLUGIN_ERR_UNSUPPORTED without a db.
+    int32_t (*get_comment_count)(void* user, uint64_t addr,
+                                 uint64_t* count);
+    int32_t (*get_comment)(void* user, uint64_t addr, uint64_t index,
+                           uint32_t* kind, char* buf, uint32_t buflen,
+                           uint32_t* out_len);
 } dc_host_api;
 
 // ---- plugin entry points ----------------------------------------------------
@@ -637,12 +728,25 @@ typedef void (*dc_plugin_deinit_fn)(void);
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "dc/result.hpp"
 
 namespace dc {
 
 class ScriptContext;  // dc/script.hpp
+
+// One annotation returned by a v5 transform hook during the most recent
+// PluginManager::runPasses() call, keyed by the function address the
+// dc_ir_view described. `plugin` is the registering plugin's name,
+// `text` the plugin-supplied payload (single-line sanitized by the
+// renderer). Collected for host-side rendering — ScriptContext::
+// decompile() prepends `/* plugin: text */` lines; see plugin.hpp's
+// "v5 additions" notes for the emitProgram/--jobs threading rationale.
+struct PluginEmitAnnotation {
+    std::string plugin;
+    std::string text;
+};
 
 // PluginManager — the host side of the C ABI above. Owns loaded plugin
 // DLLs, the per-plugin dc_host_api tables, and the registries that
@@ -685,15 +789,29 @@ public:
     // Reads a stat set by the plugin via dc_host_api::set_stat.
     bool stat(uint64_t pluginId, const char* name, uint64_t& value) const;
 
-    // Runs every registered plugin pass against `view`. Called by
+    // Runs every registered plugin pass against `view`, then every
+    // registered v5 transform hook (API v5). Called by
     // ScriptContext::decompile() at the end of its pass chain and by
     // the CLI decompile pipelines (PluginBridge in src/cli) at the
-    // equivalent pre-emission point; public so embedders/tests can
-    // drive passes directly. API-v2 passes may call
+    // equivalent pre-emission point — always serially on the calling
+    // thread, never inside emitProgram's --jobs worker pool; public so
+    // embedders/tests can drive passes directly. API-v2 passes may call
     // the host mutation callbacks (add_comment/rename_function/set_type)
-    // reentrantly from inside this call. Exceptions thrown by a
-    // misbehaving plugin are swallowed (same rule as ScriptContext hooks).
+    // reentrantly from inside this call. API-v5 transform hooks run
+    // after ALL passes and may also call host callbacks; their returned
+    // annotation text is collected per function — read it back with
+    // emitAnnotations(func_addr) after this call returns (the map is
+    // cleared at the start of each runPasses call, so it reflects only
+    // the most recent function). Exceptions thrown by a misbehaving
+    // plugin are swallowed (same rule as ScriptContext hooks).
     void runPasses(const dc_ir_view& view);
+
+    // Annotations collected by the transform hooks during the most
+    // recent runPasses() call for the function at `funcAddr` (empty
+    // when none). Returned by value; order is plugin-registration
+    // order, then transform-registration order within each plugin.
+    std::vector<PluginEmitAnnotation> emitAnnotations(
+        uint64_t funcAddr) const;
 
 private:
     struct Impl;

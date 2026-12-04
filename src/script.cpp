@@ -730,6 +730,41 @@ Result<std::string> ScriptContext::decompile(const std::string& nameOrAddr) {
                                     nullptr, overrides, nullptr, nullptr,
                                     nullptr, nullptr, nullptr, nullptr,
                                     arch, nullptr, nullptr, nullptr);
+
+    // API-v5 transform annotations (plugin.hpp "v5 additions"): text a
+    // plugin transform hook returned during runPasses() above is
+    // rendered as `/* plugin: ... */` lines ABOVE the function. The
+    // prefix shifts every emitted line down, so TokenSpan::line and
+    // SourceSpan::{offset,line} are adjusted to keep the annotation
+    // map truthful (columns are unchanged — the prefix is whole lines).
+    const auto anns = impl_->plugins.emitAnnotations(fn->address);
+    if (!anns.empty()) {
+        std::string prefix;
+        for (const PluginEmitAnnotation& a : anns) {
+            prefix += "/* plugin ";
+            prefix += a.plugin;
+            prefix += ": ";
+            // Keep the annotation on one line and out of comment
+            // terminators — a hostile/buggy plugin must not break the
+            // emitted document's structure.
+            char prev = '\0';
+            for (char ch : a.text) {
+                if (ch == '\n' || ch == '\r') ch = ' ';
+                if (ch == '*' && prev == '/') ch = ' ';  // "/ *" safe
+                prefix += ch;
+                prev = ch;
+            }
+            prefix += " */\n";
+        }
+        const size_t prefixBytes = prefix.size();
+        const int prefixLines = static_cast<int>(anns.size());
+        for (TokenSpan& sp : doc.spans) sp.line += prefixLines;
+        for (SourceSpan& sp : doc.sources) {
+            sp.offset += prefixBytes;
+            sp.line += prefixLines;
+        }
+        doc.text = prefix + std::move(doc.text);
+    }
     fire(ScriptEvent::FunctionDecompiled, s.value, s.name);
     return Result<std::string>::success(std::move(doc.text));
 }

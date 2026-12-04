@@ -1,4 +1,4 @@
-// PluginManager / C-ABI plugin tests (Phase 7 plugin SDK v1+v2).
+// PluginManager / C-ABI plugin tests (Phase 7 plugin SDK v1+v5).
 //
 // Loads tests/plugin_sample.cpp built as the dc_test_plugin DLL
 // (argv[2]) against the make_fixture.py sample.elf (argv[1], same
@@ -13,6 +13,9 @@
 //     dc_host_api.version), and the v2 mutation channel — a pass that
 //     comments + renames complex functions lands real rows in the
 //     ReprojDb; a v1-negotiated plugin cannot mutate.
+//   * v5: transform hooks return per-function emit annotations that
+//     ScriptContext::decompile renders above the function, and the
+//     get_comment_count/get_comment channel reads db comments back.
 
 #include "dc/plugin.hpp"
 #include "dc/script.hpp"
@@ -501,6 +504,103 @@ void testV4SignatureAndBatch(const char* elf, const char* dll) {
     setPluginV4Batch(false);
 }
 
+// v5 path: api_version=5 -> the sample plugin registers a transform
+// hook that annotates complex functions; ScriptContext::decompile must
+// render the annotation as a `/* plugin dc-test-plugin: ... */` line
+// above the function. The transform also reads comments back through
+// get_comment_count/get_comment — the v2 pass's add_comment lands
+// before transforms run, so a db-attached host reports rows > 0. A
+// below-threshold function (add) gets no annotation.
+void testV5TransformsAndComments(const char* elf, const char* dll) {
+    setPluginApi("5");
+    auto ctx = ScriptContext::open(elf);
+    CHECK(ctx);
+    if (!ctx) return;
+    CHECK(ctx->attachDb(":memory:"));
+    CHECK(ctx->analyze(0));
+
+    auto loaded = ctx->loadPlugin(dll);
+    CHECK(loaded);
+    if (!loaded) return;
+    const uint64_t pid = *loaded;
+    CHECK(stat(*ctx, pid, "api_version") == 5);
+    CHECK(stat(*ctx, pid, "v5_enabled") == 1);
+
+    auto sum = ctx->findFunction("sum_to");
+    auto add = ctx->findFunction("add");
+    CHECK(sum);
+    CHECK(add);
+    if (!sum || !add) {
+        CHECK(ctx->unloadPlugin(pid));
+        return;
+    }
+
+    const uint64_t trBefore = statOrZero(*ctx, pid, "transform_runs");
+    const uint64_t annBefore = statOrZero(*ctx, pid, "annotations_sent");
+    const uint64_t cqBefore = statOrZero(*ctx, pid, "comment_query_calls");
+    const uint64_t rowsBefore = statOrZero(*ctx, pid, "comment_rows_seen");
+    const uint64_t fetchBefore = statOrZero(*ctx, pid, "comment_fetches");
+
+    auto doc = ctx->decompile("sum_to");
+    CHECK(doc);
+    if (doc) {
+        CHECK(doc->find("/* plugin dc-test-plugin: v5 emit note:") !=
+              std::string::npos);
+        // The annotation sits ABOVE the emitted function text.
+        const size_t annPos = doc->find("v5 emit note:");
+        const size_t fnPos = doc->find("sum_to");
+        CHECK(annPos != std::string::npos);
+        CHECK(fnPos != std::string::npos);
+        if (annPos != std::string::npos && fnPos != std::string::npos) {
+            CHECK(annPos < fnPos);
+        }
+    }
+    CHECK(stat(*ctx, pid, "transform_runs") > trBefore);
+    CHECK(stat(*ctx, pid, "annotations_sent") > annBefore);
+    CHECK(stat(*ctx, pid, "comment_query_calls") > cqBefore);
+    // get_comment_count saw the v2 pass's comment rows (passes run
+    // before transforms) and get_comment fetched one back.
+    CHECK(stat(*ctx, pid, "comment_rows_seen") > rowsBefore);
+    CHECK(stat(*ctx, pid, "comment_fetches") > fetchBefore);
+    CHECK(stat(*ctx, pid, "comment_query_rc") ==
+          static_cast<uint64_t>(DC_PLUGIN_OK));
+
+    // Below-threshold function: transform runs but emits no annotation.
+    const uint64_t annMid = stat(*ctx, pid, "annotations_sent");
+    auto doc2 = ctx->decompile("add");
+    CHECK(doc2);
+    if (doc2) {
+        CHECK(doc2->find("v5 emit note:") == std::string::npos);
+    }
+    CHECK(stat(*ctx, pid, "annotations_sent") == annMid);
+
+    // No-db host: the comment query reports UNSUPPORTED (counted via
+    // comment_query_rc as the last rc — add had no comments anyway, so
+    // check the fresh-context path separately below).
+    CHECK(ctx->unloadPlugin(pid));
+    CHECK(ctx->pluginCount() == 0);
+
+    // Fresh context WITHOUT a database: transform still annotates, the
+    // comment query returns DC_PLUGIN_ERR_UNSUPPORTED.
+    {
+        auto ctx2 = ScriptContext::open(elf);
+        CHECK(ctx2);
+        if (!ctx2) return;
+        auto l2 = ctx2->loadPlugin(dll);
+        CHECK(l2);
+        if (!l2) return;
+        const uint64_t pid2 = *l2;
+        auto doc3 = ctx2->decompile("sum_to");
+        CHECK(doc3);
+        if (doc3) {
+            CHECK(doc3->find("v5 emit note:") != std::string::npos);
+        }
+        CHECK(stat(*ctx2, pid2, "comment_query_rc") ==
+              static_cast<uint64_t>(DC_PLUGIN_ERR_UNSUPPORTED));
+        CHECK(ctx2->unloadPlugin(pid2));
+    }
+}
+
 void testUnloadAllOnDestroy(const char* elf, const char* dll) {
     setPluginApi("1");
     {
@@ -543,6 +643,7 @@ int main(int argc, char** argv) {
     testV1NoMutation(argv[1], argv[2]);
     testArchBackend(argv[1], argv[2]);
     testV4SignatureAndBatch(argv[1], argv[2]);
+    testV5TransformsAndComments(argv[1], argv[2]);
     testUnloadAllOnDestroy(argv[1], argv[2]);
     if (failures == 0) {
         std::cout << "dc_plugin_tests: all checks passed\n";

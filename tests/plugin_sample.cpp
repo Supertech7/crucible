@@ -1,4 +1,4 @@
-// Sample plugin (dc_test_plugin DLL) for dc_plugin_tests — SDK v1+v4.
+// Sample plugin (dc_test_plugin DLL) for dc_plugin_tests — SDK v1+v5.
 // Exercises every live capability: host queries at init, an IR observer
 // pass that counts statements, a hook subscriber on all four events,
 // set_stat reporting, host->alloc/free — plus, when the host negotiates
@@ -24,6 +24,15 @@
 // gated on env DC_TEST_PLUGIN_V4_BATCH=1 so the metadb CLI test, which
 // loads this same DLL without the env, sees only the v2 mutations it
 // expects.
+//
+// API v5 demo: when the host negotiates version >= 5 the plugin also
+// registers a per-function TRANSFORM hook (register_transform) that
+// returns an emit annotation for complex functions — the host renders
+// it as a `/* plugin dc-test-plugin: ... */` line above the function in
+// ScriptContext::decompile() output. The transform also exercises the
+// get_comment_count/get_comment read-back channel (the v2 pass's
+// add_comment lands before transforms run, so the count is nonzero on
+// db-attached hosts; UNSUPPORTED without a db — counted, not fatal).
 //
 // Toy ISA encoding (one 32-bit little-endian word per insn):
 //   bits [7:0]   opcode    bits [11:8]  rd     bits [15:12] rs1
@@ -72,6 +81,13 @@ uint64_t g_sigQueryNotFound = 0;
 uint64_t g_batchCalls = 0;
 uint64_t g_batchOkCount = 0;
 uint64_t g_v4PostBatchSigOk = 0;
+// v5 transform + comment-query counters.
+uint64_t g_transformRuns = 0;
+uint64_t g_annotationsSent = 0;
+uint64_t g_commentQueries = 0;
+int64_t  g_lastCommentQueryRc = -999;
+uint64_t g_commentRowsSeen = 0;
+uint64_t g_commentFetches = 0;
 char g_lastDetail[128] = {};
 
 void reportStats() {
@@ -106,6 +122,15 @@ void reportStats() {
     g_host->set_stat(g_host->user, "batch_ok_count", g_batchOkCount);
     g_host->set_stat(g_host->user, "v4_post_batch_sig_ok",
                      g_v4PostBatchSigOk);
+    g_host->set_stat(g_host->user, "v5_enabled",
+                     g_apiVersion >= 5 ? 1 : 0);
+    g_host->set_stat(g_host->user, "transform_runs", g_transformRuns);
+    g_host->set_stat(g_host->user, "annotations_sent", g_annotationsSent);
+    g_host->set_stat(g_host->user, "comment_query_calls", g_commentQueries);
+    g_host->set_stat(g_host->user, "comment_query_rc",
+                     static_cast<uint64_t>(g_lastCommentQueryRc));
+    g_host->set_stat(g_host->user, "comment_rows_seen", g_commentRowsSeen);
+    g_host->set_stat(g_host->user, "comment_fetches", g_commentFetches);
 }
 
 // v4 signature query helper: returns the callback rc and leaves the
@@ -266,6 +291,64 @@ void annotateComplex(dc_host_api* host, void* /*user*/,
         }
     }
     reportStats();
+}
+
+// v5 transform hook: runs after all passes for each decompiled
+// function. Returns an emit annotation for complex functions via the
+// two-call string protocol, and queries the recorded comments at the
+// function address (the v2 pass's add_comment already landed — passes
+// run before transforms). Annotation-only: no mutations, so CLI
+// whole-program runs are unaffected.
+int32_t emitNote(dc_host_api* host, void* /*user*/,
+                 const dc_ir_view* view, char* buf, uint32_t buflen,
+                 uint32_t* out_len) {
+    ++g_transformRuns;
+    if (!out_len) return DC_PLUGIN_ERR_BAD_ARGUMENT;
+    *out_len = 0;
+    // Comment-query channel demo (independent of annotation gating so
+    // the counters move on every function).
+    if (host->version >= 5 && host->get_comment_count &&
+        host->get_comment) {
+        uint64_t cc = 0;
+        const int32_t crc = host->get_comment_count(
+            host->user, view->func_addr, &cc);
+        ++g_commentQueries;
+        g_lastCommentQueryRc = crc;
+        if (crc == DC_PLUGIN_OK) {
+            g_commentRowsSeen += cc;
+            // Fetch the first comment to exercise get_comment too.
+            uint32_t kind = 0;
+            char cbuf[160];
+            uint32_t clen = 0;
+            if (host->get_comment(host->user, view->func_addr, 0, &kind,
+                                  cbuf, sizeof cbuf, &clen) ==
+                DC_PLUGIN_OK) {
+                ++g_commentFetches;
+            }
+        }
+    }
+    if (view->block_count < kComplexBlockThreshold) {
+        reportStats();
+        return DC_PLUGIN_OK;
+    }
+    char text[192];
+    std::snprintf(text, sizeof text, "v5 emit note: %s (%llu blocks)",
+                  view->func_name ? view->func_name : "?",
+                  static_cast<unsigned long long>(view->block_count));
+    const uint32_t len = static_cast<uint32_t>(std::strlen(text));
+    if (!buf || buflen == 0) {
+        // Length probe: report the full size, write nothing.
+        *out_len = len;
+        reportStats();
+        return DC_PLUGIN_OK;
+    }
+    const uint32_t n = len < buflen ? len : buflen - 1;
+    std::memcpy(buf, text, n);
+    buf[n] = '\0';
+    *out_len = len;
+    ++g_annotationsSent;
+    reportStats();
+    return DC_PLUGIN_OK;
 }
 
 // One hook for every event: count fires and remember the last payload.
@@ -498,7 +581,8 @@ DC_PLUGIN_EXPORT const dc_plugin_desc* dc_plugin_get_desc(void) {
         "1.1",
         DC_PLUGIN_CAP_HOST_QUERY | DC_PLUGIN_CAP_PASSES |
             DC_PLUGIN_CAP_HOOKS | DC_PLUGIN_CAP_ARCH_BACKEND |
-            DC_PLUGIN_CAP_SIGNATURE_QUERY | DC_PLUGIN_CAP_BATCH_MUTATIONS,
+            DC_PLUGIN_CAP_SIGNATURE_QUERY | DC_PLUGIN_CAP_BATCH_MUTATIONS |
+            DC_PLUGIN_CAP_TRANSFORMS | DC_PLUGIN_CAP_COMMENT_QUERY,
     };
     desc.api_version = declaredApiVersion();
     return &desc;
@@ -588,6 +672,22 @@ DC_PLUGIN_EXPORT int32_t dc_plugin_init(dc_host_api* host) {
                   "api < v3 — arch backend registration skipped");
     }
 
+    // v5 transform hook — only when the host negotiated API >= 5 (the
+    // register_transform/get_comment_* fields do not exist for older
+    // negotiated versions; gate on version AND non-NULL like v3/v4).
+    if (host->version >= 5 && host->register_transform &&
+        host->get_comment_count) {
+        if (host->register_transform(host->user, "emit-note",
+                                     &emitNote, nullptr) == 0) {
+            host->log(host->user, 2, "register_transform failed");
+        } else {
+            host->log(host->user, 1, "v5 transform hook registered");
+        }
+    } else {
+        host->log(host->user, 1,
+                  "api < v5 — transform hook registration skipped");
+    }
+
     // Subscribe to every event.
     for (uint32_t ev = 0; ev <= DC_EVENT_TYPE_CHANGED; ++ev) {
         if (host->subscribe_hook(host->user, ev, &onEvent, nullptr) == 0) {
@@ -616,6 +716,12 @@ DC_PLUGIN_EXPORT void dc_plugin_deinit(void) {
     g_batchCalls = 0;
     g_batchOkCount = 0;
     g_v4PostBatchSigOk = 0;
+    g_transformRuns = 0;
+    g_annotationsSent = 0;
+    g_commentQueries = 0;
+    g_lastCommentQueryRc = -999;
+    g_commentRowsSeen = 0;
+    g_commentFetches = 0;
 }
 
 }  // extern "C"
