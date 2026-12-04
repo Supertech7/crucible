@@ -5,6 +5,9 @@
 # raw_bin fixtures. Included inside the Python3_FOUND block.
 
 set(DC_RV64_ELF "${CMAKE_CURRENT_BINARY_DIR}/rv64.elf64")
+# Extended RV64 fixture (same generator, second output): the difftest
+# function corpus consumed by tests/ir_difftest_rv64.cpp.
+set(DC_RV64_DIFFTEST_ELF "${CMAKE_CURRENT_BINARY_DIR}/rv64_difftest.elf64")
 set(DC_A64_ELF "${CMAKE_CURRENT_BINARY_DIR}/aarch64.elf64")
 set(DC_X64_ELF "${CMAKE_CURRENT_BINARY_DIR}/x86_64.elf64")
 set(DC_PE_EXE "${CMAKE_CURRENT_BINARY_DIR}/pe_pdata.exe")
@@ -16,7 +19,7 @@ set(DC_MACHO_IMP "${CMAKE_CURRENT_BINARY_DIR}/macho_imports.macho")
 add_test(NAME make_rv64_elf
     COMMAND ${Python3_EXECUTABLE}
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_rv64_elf.py"
-            "${DC_RV64_ELF}")
+            "${DC_RV64_ELF}" "${DC_RV64_DIFFTEST_ELF}")
 set_tests_properties(make_rv64_elf PROPERTIES
     FIXTURES_SETUP rv64_elf)
 

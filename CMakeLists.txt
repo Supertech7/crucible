@@ -1257,6 +1257,28 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     set_tests_properties(ir_difftest_corpus PROPERTIES
         FIXTURES_REQUIRED "sample_elf;stripped_elf;extern_elf;names_stripped_elf;names_elf;dwarf_types_elf"
         TIMEOUT 1800)
+
+    # RV64 sibling of ir_difftest (tests/ir_difftest_rv64.cpp): the same
+    # lifted-IR-vs-machine-code differential over an RV64 ELF64 fixture —
+    # lift via buildFunction on an ImageProgramView (ElfFile is ELF32-only),
+    # interpret the supported IR fragment with a local 64-bit evaluator,
+    # and compare the full x0..x31 file against dc::Rv64Emu stepped
+    # directly. Uses the rv64_difftest.elf64 fixture — the extended
+    # second output of tests/make_rv64_elf.py (image_tests.cmake,
+    # rv64_elf fixture).
+    add_executable(dc_ir_difftest_rv64 tests/ir_difftest_rv64.cpp)
+    target_link_libraries(dc_ir_difftest_rv64 PRIVATE dc_rv64_emu)
+    if(MINGW)
+        target_link_options(dc_ir_difftest_rv64 PRIVATE -static-libgcc -static-libstdc++)
+        get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        add_custom_command(TARGET dc_ir_difftest_rv64 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_ir_difftest_rv64>")
+    endif()
+    add_test(NAME ir_difftest_rv64 COMMAND dc_ir_difftest_rv64 ${DC_RV64_DIFFTEST_ELF} --cases 300)
+    set_tests_properties(ir_difftest_rv64 PROPERTIES
+        FIXTURES_REQUIRED rv64_elf
+        TIMEOUT 600)
 endif()
 
 # RV64 end-to-end CFG-build tests: hand-built BinaryImage (arch=RV64)
