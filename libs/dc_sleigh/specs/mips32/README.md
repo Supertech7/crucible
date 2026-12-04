@@ -38,21 +38,28 @@ riscv-decomp --image --raw 0x10000 --sleigh mips32be.slaspec --dump-disasm fw.bi
 `xori` `lui` `lb` `lbu` `lh` `lhu` `lw` `sb` `sh` `sw` `j` `jal`
 `beq` `bne` `blez` `bgtz` `bltz` `bgez`
 `beql` `bnel` `blezl` `bgtzl` `bltzl` `bgezl` (branch-likely)
-COP1 single-precision (`fmt=16`): `add.s` `sub.s` `mul.s` `div.s`
-`sqrt.s` `abs.s` `mov.s` `neg.s` `lwc1` `swc1` `mfc1` `mtc1`
-`c.f.s` `c.un.s` `c.eq.s` `c.ueq.s` `c.olt.s` `c.ult.s` `c.ole.s`
-`c.ule.s` `c.sf.s` `c.ngle.s` `c.seq.s` `c.ngl.s` `c.lt.s` `c.nge.s`
-`c.le.s` `c.ngt.s` `bc1t` `bc1f` `bc1tl` `bc1fl`
+COP1 (`fmt=16` single / `fmt=17` double): `add` `sub` `mul` `div`
+`sqrt` `abs` `mov` `neg` `.s`/`.d`, `lwc1` `ldc1` `swc1` `sdc1`,
+`mfc1` `mtc1`, `cvt.d.s` `cvt.s.d`,
+`c.f` `c.un` `c.eq` `c.ueq` `c.olt` `c.ult` `c.ole` `c.ule` `c.sf`
+`c.ngle` `c.seq` `c.ngl` `c.lt` `c.nge` `c.le` `c.ngt` `.s`/`.d`,
+`bc1t` `bc1f` `bc1tl` `bc1fl` `bc1any2t` `bc1any2f` `bc1any4t`
+`bc1any4f`
+COP1X fused multiply-add: `madd` `msub` `nmadd` `nmsub` `.s`/`.d`
 
 **Decode-only, no constructor (same loud marker at lift):**
 `sync` `syscall` `break` `teq` `tge` `tgeu` `tlt` `tltu` `tne`
 `teqi` `tgei` `tgeiu` `tlti` `tltiu` `synci` `rdhwr`
+`dmfc1` `dmtc1` `mfhc1` `mthc1` `cfc1` `ctc1` (COP1 move subops), and
+every other COP1/COP1X encoding via the `cop1.unsupported` /
+`cop1x.unsupported` catch-alls: `cvt.w`/`cvt.l`/`cvt.*.w`/`.l`,
+`trunc`/`round`/`ceil`/`floor` (`.w`/`.l` forms), `fsel` `fmov*`
+`frecip*` `frsqrt*` `frint` `fclass` `fmin*` `fmax*`, `fmaddf`
+`fmsubf`, paired-single `.ps`/`.w`/`.l` fmts, indexed FP loads
+(`lwxc1`/`ldxc1`/`swxc1`/`sdxc1`), and reserved fields.
 
 **Not covered — fail to decode entirely:**
-MIPS16/micromips, all COP1 non-`.s` encodings (double `.d`, word
-`.w`, 64-bit `.l`, paired-single `.ps`, COP1X, `cvt`/`round`/`trunc`/
-`rint`/`movf`/`movt`/`rsqrt`/`madd`/`msub` FP forms, `bc1any*`),
-all COP2/CP0 (`mfc0`, `add.d`, ...),
+MIPS16/micromips, all COP2/CP0 (`mfc0`, ...),
 `lwl`/`lwr`/`swl`/`swr`, `ll`/`sc`, `madd`/`maddu`/`msub`/`msubu`
 (needs a 64-bit HI:LO accumulate the p-code subset cannot express),
 the REGIMM link variants
@@ -125,30 +132,68 @@ mis-decode.
   code).
 * **`sync`** now accepts any `stype` (sa field) value — all variants
   are barriers and stay decode-only.
-* **FP registers are raw bit patterns.** The dc-sleigh subset has no
-  typed varnodes, so `f0..f31` (space `cop1`) are ordinary 32-bit
-  registers holding IEEE-754 single-precision BITS. Every `FLOAT_*`
-  operand is wrapped in `FMV_WX` (bits -> float value, the
-  dc-sleigh extension op -> IR `FMvWX`) and every result in `FMV_XW`
-  (`FMvXW`). `lwc1`/`swc1`/`mfc1`/`mtc1`/`mov.s` are plain 32-bit
-  accesses — already bit-exact. Emitted code therefore shows
-  `dc_u32f`/`dc_f2u32` reinterpret helpers around every FP op.
+* **FP registers are double-valued (the `fp` space model).**
+  `f0..f31` (space `fp`, 8 bytes each) hold DOUBLE-VALUED expressions —
+  the same model the PPC spec uses for `fr0..fr31`. Single-precision
+  values are stored widened to double:
+  * `.s` (fmt=16) ops narrow both operands through
+    `FLOAT2FLOAT(frx, 4)` (-> single-precision `*S` IR ops, one
+    rounding) and store the result widened — exact hardware `.s`
+    semantics. `.d` (fmt=17) ops use the double operands directly
+    (`*D` IR ops).
+  * `lwc1` is the fused FP-load form `FLOAT2FLOAT(LOAD(ea))` (4-byte
+    single load widened to double); `swc1` stores
+    `FLOAT2FLOAT(ft, 4)` (narrow to single, 4-byte store);
+    `ldc1`/`sdc1` are plain 64-bit `LOAD`/`STORE` of the double value.
+  * `abs`/`neg` use the `FLOAT_SGNJX`/`FLOAT_SGNJN` copysign extensions
+    (exact on NaN payloads and +-0); `sqrt`/`mov`/arith map to the
+    matching `FSqrt*`/copy/`FAdd*`-family IR ops.
+  * `mfc1`/`mtc1` move raw 32-bit FPR fields in hardware; the model's
+    FPRs are float-VALUED so they go through the FP<->int bit views:
+    `mfc1` = `FMV_XW(FLOAT2FLOAT(fs,4))` (single-precision encoding of
+    the value), `mtc1` = `FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(rt),4),8)`
+    (GPR bits -> single -> widened double). Exact for the
+    single-precision data path; a `.d` value moved through `mfc1`/
+    `mtc1` is an approximation (the 64-bit `dmfc1`/`dmtc1` forms are
+    decode-only).
+  * `cvt.d.s` is the identity on widened-single data; `cvt.s.d`
+    narrows via `FLOAT2FLOAT(fs,4)`. `cvt.w`/`cvt.l` and the
+    `trunc`/`round`/`ceil`/`floor` family produce integer bit-patterns
+    the double-valued FPR cannot hold — decode-only.
 * **FP condition codes.** `fcc0..fcc7` (space `fcsr`) are 32-bit flag
   registers written by `c.cond.*` (the `cc` field value selects the
   flag through `attach variables`) and tested by `bc1t`/`bc1f`/
-  `bc1tl`/`bc1fl` (`bc1f` negates via `BOOL_NEGATE`). The 16
-  conditions map onto ordered IR compares + `FLOAT_NAN`; the
-  signaling spellings (`c.sf`, `c.seq`, `c.ngl`, `c.lt`, `c.le`,
-  `c.nge`, `c.ngt`, `c.ngle`) produce the same VALUE — the
-  invalid-operation flag they would raise is not modeled.
+  `bc1tl`/`bc1fl` (`bc1f` negates via `BOOL_NEGATE`) and the MIPS-3D
+  `bc1any2t/f`/`bc1any4t/f` pair/quad tests (fixed-`cc` patterns OR the
+  concrete `fccN` registers; misaligned `cc` fields fail to decode).
+  `.s` and `.d` conditions share bodies — the double-valued compare is
+  exact for both (a widened single orders identically to its single
+  source). The 16 conditions map onto ordered IR compares +
+  `FLOAT_NAN`; the signaling spellings (`c.sf`, `c.seq`, `c.ngl`,
+  `c.lt`, `c.le`, `c.nge`, `c.ngt`, `c.ngle`) produce the same VALUE —
+  the invalid-operation flag they would raise is not modeled.
+* **Multiply-add** (`madd`/`msub`/`nmadd`/`nmsub` fd,fr,fs,ft, COP1X)
+  is modeled UNFUSED, matching MIPS32r2: the product `fs*ft` is first
+  rounded to the operand precision, then combined with the addend
+  `fr` under a second rounding (`FLOAT_MULT` then `FLOAT_ADD`/`SUB`;
+  `nmadd` negates the product via `FLOAT_SGNJN`, `nmsub` subtracts the
+  product from `fr`). The IR `Fma` node / dc-sleigh `FLOAT_FMA` is
+  deliberately NOT used — its single rounding models the MIPS32r6/R6
+  `maddf.*` fused form, not r2 `madd.*`. `fd` is a pure destination;
+  `fr` is the addend (four distinct registers). `.s` forms stage the
+  product in a 4-byte local so both ops select single precision;
+  `.d` forms use the 8-byte operands directly. The COP1-space
+  funct=0x1C..0x1F `madd.*` "D,S,T" forms (MIPS32r2-EE) and the
+  `.ps`/`.e` COP1X variants remain decode-only.
 
 ## Registers
 
 `zero at v0 v1 a0..a3 t0..t9 s0..s7 k0 k1 gp sp fp ra` ($0..$31, ABI
-names) plus `hi`/`lo`, the COP1 file `f0..f31` (space `cop1`), and
-the condition flags `fcc0..fcc7` (space `fcsr`). `rs`/`rt`/`rd`
-operand fields are bound to the GPR table, `fs`/`ft`/`fd` to the FP
-table, and `cc` to the FCC table via `attach variables`. The `.cspec`
+names) plus `hi`/`lo`, the COP1 file `f0..f31` (space `fp`, 8-byte
+double-valued), and the condition flags `fcc0..fcc7` (space `fcsr`).
+`rs`/`rt`/`rd` operand fields are bound to the GPR table,
+`fs`/`ft`/`fd`/`fr` to the FP table, and `cc` to the FCC table via
+`attach variables`. The `.cspec`
 declares the o32-ish
 ABI: args `a0..a3`, return `v0`/`v1`, stack pointer `sp`, link `ra`,
 callee-saved `s0..s7 fp gp sp`.

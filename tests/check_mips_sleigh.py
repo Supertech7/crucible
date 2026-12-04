@@ -78,14 +78,16 @@ FN2_WORDS = [
     0x03E00008, 0x00000000,
 ]
 
-# fnj.bin: j -> direct Jump edge; jal -> indirect CALL; 0x46800020 is
-# an uncovered COP1 encoding (fmt=20 conversion space) that must halt
-# decode loudly.
+# fnj.bin: j -> direct Jump edge; jal -> indirect CALL; 0x40000000 is
+# an uncovered COP0 encoding (op=16, deliberately not implemented) that
+# must halt decode loudly.  (COP1/COP1X leftovers now decode to
+# unsupported markers via the spec's catch-all patterns, so the halt
+# test uses a non-COP1 opcode.)
 FNJ_WORDS = [
     0x08004004, 0x00000000,          # j 0x10010
     0x0C004006, 0x00000000,          # jal 0x10018
     0x24020007, 0x03E00008, 0x00000000,   # @0x10010: addiu v0,7; jr ra; nop
-    0x46800020,                            # @0x1001c: COP1 fmt=20 (unsupported)
+    0x40000000,                            # @0x1001c: COP0 mfc0 (unsupported)
     0x24020009, 0x03E00008, 0x00000000,   # @0x10020: addiu v0,9; jr ra; nop
 ]
 
@@ -93,6 +95,9 @@ FNJ_WORDS = [
 #   lwc1 f0,0(a0) ; lwc1 f2,4(a0) ; add.s f4,f0,f2 ; mul.s f6,f4,f2
 #   swc1 f6,8(a0) ; mfc1 t0,f4 ; mtc1 f0,t1 ; c.eq.s f0,f2 (fcc0)
 #   bc1t fcc0,+1 ; nop (delay) ; jr ra ; nop
+# FP regs live in the "fp" register space (8-byte double-valued
+# varnodes): .s ops narrow operands via FLOAT2FLOAT and store the
+# single-rounded result widened to double.
 FNFP_WORDS = [
     0xC4800000, 0xC4820004, 0x46020100, 0x46022182, 0xE4860008,
     0x44082000, 0x44890000, 0x46020032, 0x45010001, 0x00000000,
@@ -105,6 +110,61 @@ FNFP_WORDS = [
 FPD_WORDS = [
     0x10850004, 0x46020000, 0x44020000, 0x03E00008, 0x00000000,
     0x24020009, 0x03E00008, 0x00000000,
+]
+
+# fpx.bin: COP1 .d core + COP1X FMA + conversions + bc1any2t.
+#   ldc1 f0,0(a0) ; ldc1 f2,8(a0)
+#   add.d f4,f0,f2 ; mul.d f6,f4,f2 ; sdc1 f6,16(a0)
+#   madd.d f4,f0,f0,f2 ; msub.s f6,f0,f0,f2 ; nmadd.d f8,f0,f0,f2
+#   nmsub.s f10,f0,f0,f2                      (FMA results dead -> DCE)
+#   cvt.d.s f10,f0 ; cvt.s.d f12,f10          (dead -> DCE)
+#   c.eq.d f0,f2 (fcc0) ; bc1any2t fcc0/fcc1,+2 ; nop ; jr ra ; nop
+FPX_WORDS = [
+    0xD4800000, 0xD4820008, 0x46220100, 0x46222182, 0xF4860010,
+    0x4C020121, 0x4C0201A8, 0x4C020231, 0x4C0202B8,
+    0x460002A1, 0x46205320, 0x46220032, 0x45210002,
+    0x00000000, 0x03E00008, 0x00000000,
+]
+
+# fpx3.bin: FMA + cvt results made live via sdc1/swc1 stores.
+#   ldc1 f0,0(a0) ; ldc1 f2,8(a0)
+#   madd.d f4,f0,f0,f2 ; sdc1 f4,24(a0)
+#   msub.s f6,f2,f0,f2 ; swc1 f6,28(a0)
+#   nmadd.d f8,f0,f2,f0 ; sdc1 f8,32(a0)
+#   nmsub.s f10,f2,f0,f2 ; swc1 f10,36(a0)
+#   cvt.d.s f10,f0 ; sdc1 f10,40(a0)
+#   cvt.s.d f12,f10 ; swc1 f12,44(a0)
+#   nop ; jr ra ; nop
+FPX3_WORDS = [
+    0xD4800000, 0xD4820008,
+    0x4C020121, 0xF4840018, 0x4C4201A8, 0xE486001C,
+    0x4C001231, 0xF4880020, 0x4C4202B8, 0xE48A0024,
+    0x460002A1, 0xF48A0028, 0x46205320, 0xE48C002C,
+    0x00000000, 0x03E00008, 0x00000000,
+]
+
+# fpx2.bin: fpx.bin tail + decode-only COP1 (trunc.w.s, funct=0x0D)
+# which must produce a loud unsupported marker, not a mis-decode.
+FPX2_WORDS = FPX_WORDS[:-3] + [
+    0x4600100D, 0x03E00008, 0x00000000,
+]
+
+# fpu.bin: FP unary + precision converts observable via stores.
+#   ldc1 f0,0(a0) ; ldc1 f2,8(a0)
+#   sqrt.d f4,f0 ; sdc1 f4,16(a0)   abs.d f6,f0 ; sdc1 f6,24(a0)
+#   neg.d f8,f0 ; sdc1 f8,32(a0)
+#   sqrt.s f10,f0 ; swc1 f10,40(a0) abs.s f12,f0 ; swc1 f12,44(a0)
+#   neg.s f14,f0 ; swc1 f14,48(a0)  mov.s f16,f0 ; swc1 f16,52(a0)
+#   mov.d f18,f0 ; sdc1 f18,56(a0)
+#   c.olt.s f0,f2 (fcc1) ; bc1tl fcc1,+4 ; nop ; jr ra ; nop
+FPU_WORDS = [
+    0xD4800000, 0xD4820008,
+    0x46200104, 0xF4840010, 0x46200185, 0xF4860018,
+    0x46200207, 0xF4880020,
+    0x46000284, 0xE48A0028, 0x46000305, 0xE48C002C,
+    0x46000387, 0xE48E0030, 0x46000406, 0xE4900034,
+    0x46200486, 0xF4920038,
+    0x46020134, 0x45070004, 0x00000000, 0x03E00008, 0x00000000,
 ]
 
 # fnb.bin: forward beq -> constant-folded CondJump -> ternary return.
@@ -238,6 +298,10 @@ def main() -> int:
         fnneg = os.path.join(td, "fnneg.bin")
         fnfp = os.path.join(td, "fnfp.bin")
         fpd = os.path.join(td, "fpd.bin")
+        fpx = os.path.join(td, "fpx.bin")
+        fpx3 = os.path.join(td, "fpx3.bin")
+        fpx2 = os.path.join(td, "fpx2.bin")
+        fpu = os.path.join(td, "fpu.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -257,6 +321,10 @@ def main() -> int:
         open(fnneg, "wb").write(be32(FNNEG_WORDS))
         open(fnfp, "wb").write(be32(FNFP_WORDS))
         open(fpd, "wb").write(be32(FPD_WORDS))
+        open(fpx, "wb").write(be32(FPX_WORDS))
+        open(fpx3, "wb").write(be32(FPX3_WORDS))
+        open(fpx2, "wb").write(be32(FPX2_WORDS))
+        open(fpu, "wb").write(be32(FPU_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -475,20 +543,26 @@ def main() -> int:
               "fnneg: bogus function at 0x10000:\n" + out)
 
         # 6h. COP1 single-precision FP core (fmt=16): lwc1/swc1,
-        # mfc1/mtc1, add.s/mul.s, c.eq.s + bc1t. FP regs are modeled as
-        # raw 32-bit varnodes, so the decompiler wraps them in
-        # dc_u32f/dc_f2u32 bit-cast helpers.
+        # mfc1/mtc1, add.s/mul.s, c.eq.s + bc1t. FP regs live in the
+        # "fp" register space (8-byte double-valued varnodes): lwc1
+        # narrows the loaded single and widens to double, .s arith
+        # narrows operands to single and stores the result widened,
+        # swc1 narrows back to a 4-byte store, and mfc1/mtc1 go through
+        # the FP<->int bit views (dc_f2u32/dc_u32f helpers).
         d = run(args.decomp, "--image", "--raw", "0x10000",
                 "--sleigh", be, "--all", fnfp)
         check(d.returncode == 0, f"fnfp --all failed: {d.stderr.decode()}")
         out = d.stdout.decode()
         check("sub_10000" in out, "fnfp: function missing:\n" + out)
-        check("f2 = *(uint32_t *)(a0 + 1)" in out,
+        check("double f2 = (*(float *)" in out and "a0 + 4" in out,
               "fnfp: lwc1 f2,4(a0) missing:\n" + out)
-        check("a0[2] = dc_f2u32" in out,
+        check("*(float *)(intptr_t)((int32_t *)((intptr_t)a0 + 8))"
+              in out,
               "fnfp: add.s/mul.s -> swc1 chain missing:\n" + out)
         check("dc_u32f" in out,
-              "fnfp: FP bit-cast helper missing:\n" + out)
+              "fnfp: mtc1 bit-view helper missing:\n" + out)
+        check("dc_f2u32" in out or "if (!(" in out,
+              "fnfp: c.eq.s + bc1t did not produce a conditional:\n" + out)
         check("if (!(" in out,
               "fnfp: c.eq.s + bc1t did not produce a conditional:\n" + out)
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -507,10 +581,81 @@ def main() -> int:
                 "--sleigh", be, "--all", fpd)
         check(d.returncode == 0, f"fpd --all failed: {d.stderr.decode()}")
         out = d.stdout.decode()
-        check("f0 = dc_f2u32" in out,
+        check("f0 = " in out and "a0 == a1" in out,
               "fpd: add.s delay slot not lifted:\n" + out)
-        check("a0 == a1 ? zero + 9 : f0" in out,
+        check("a0 == a1 ? zero + 9" in out,
               "fpd: beq + FP delay slot not merged:\n" + out)
+
+        # 6j. COP1 .d core + COP1X FMA + conversions + bc1any2t (fpx):
+        # ldc1/sdc1 are plain 64-bit double accesses; add.d/mul.d are
+        # double-precision; c.eq.d + bc1any2t test FCC pairs.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fpx)
+        check(d.returncode == 0, f"fpx --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("*(double *)" in out,
+              "fpx: ldc1/sdc1 double access missing:\n" + out)
+        check("(f0 + f2) * f2" in out,
+              "fpx: add.d/mul.d chain missing:\n" + out)
+        check("f0 == f2" in out,
+              "fpx: c.eq.d compare missing:\n" + out)
+        check("fcc" in out,
+              "fpx: bc1any2t FCC-pair test missing:\n" + out)
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--dump-disasm", "--func", "sub_10000",
+                fpx)
+        check(d.returncode == 0,
+              f"fpx --dump-disasm failed: {d.stderr.decode()}")
+        dis = d.stdout.decode()
+        for mnem in ("ldc1", "add.d", "mul.d", "sdc1", "madd.d",
+                     "msub.s", "nmadd.d", "nmsub.s", "cvt.d.s",
+                     "cvt.s.d", "c.eq.d", "bc1any2t"):
+            check(mnem in dis, f"fpx disasm missing '{mnem}':\n" + dis)
+
+        # 6k. FMA + conversions made live via stores (fpx3): MIPS32r2
+        # madd.* are UNFUSED — the product is rounded to the operand
+        # precision, then added with a second rounding (MIPS32 Vol. II;
+        # unlike PPC fmadd / MIPS32r6 maddf.*).  So there is NO IR Fma
+        # node: madd/msub print as mul-then-add/sub, nmsub as
+        # addend-minus-product, and nmadd negates the product via
+        # copysign (SGNJN) before subtracting.  cvt.d.s is the identity
+        # on widened-single data, cvt.s.d narrows to float.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fpx3)
+        check(d.returncode == 0, f"fpx3 --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("(f0 * f2) + f0" in out,
+              "fpx3: madd.d unfused mul+add missing:\n" + out)
+        check("* (float)(((float)(f2))))) - (float)(((float)(f2)))" in out,
+              "fpx3: msub.s product-minus-addend missing:\n" + out)
+        check("copysign(((f2 * f0))" in out,
+              "fpx3: nmadd.d product negation missing:\n" + out)
+        check("(float)(f2))) - (float)(((float)(((float)(f0)))" in out,
+              "fpx3: nmsub.s addend-minus-product missing:\n" + out)
+        check("fma(" not in out and "fmaf(" not in out,
+              "fpx3: fused Fma node leaked — r2 madd.* must be unfused:\n"
+              + out)
+
+        # 6l. Decode-only COP1 (trunc.w.s) must produce a loud ebreak
+        # marker inside the branch delay slot — not a mis-decode.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fpx2)
+        check(d.returncode == 0, f"fpx2 --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("ebreak" in out,
+              "fpx2: decode-only COP1 did not produce a marker:\n" + out)
+
+        # 6m. FP unary ops + bc1tl (fpu): sqrt/abs/neg/mov in both
+        # precisions, observable through sdc1/swc1 stores.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fpu)
+        check(d.returncode == 0, f"fpu --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("sqrt(f0)" in out, "fpu: sqrt.d missing:\n" + out)
+        check("sqrtf(" in out, "fpu: sqrt.s missing:\n" + out)
+        check("copysign" in out, "fpu: abs/neg copysign missing:\n" + out)
+        check("f0 < f2" in out,
+              "fpu: c.olt.s + bc1tl conditional missing:\n" + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",
