@@ -42,6 +42,12 @@ riscv-decomp --image --raw 0x10000 --sleigh ppc32be.slaspec --dump-disasm fw.bin
 (single-bit CR ops) `mfcr` `mtcrf` `mfxer` `mtxer` `mcrf` `mcrxr`
 `rlwinm` `rlwinm.`
 (the `.`-suffixed record forms also write CR0 — see approximations)
+FP: `lfs` `lfsu` `lfd` `lfdu` `stfs` `stfsu` `stfd` `stfdu`
+(single+double D-form loads/stores), `fadds` `fsubs` `fdivs` `fmuls`
+`fsqrts` (primary-59 single A-form), `fadd` `fsub` `fdiv` `fmul`
+`fsqrt` (primary-63 double A-form), `fmr` `fneg` `fabs` `frsp`
+(primary-63 X-form moves — width-generic on the full FPR),
+`fcmpu` `fcmpo` (full-FPR compares writing CR fields)
 
 **Decode-only, no constructor (same loud marker at lift):**
 conditional `bclrl`/`bcctrl` forms (LK=1 needs a conditional-call form
@@ -53,7 +59,12 @@ lr/ctr/xer, `mulhw`/`mulhwu` (64-bit product-high), `tw`,
 and other opcode-19/31 XL-form encodings not listed above.
 
 **Not covered — fail to decode entirely:**
-all FP (`lfs`/`lfd`/`stfs`/`stfd`/`fcmpu`/...), `lmw`/`stm`,
+FP record (`.`) forms and every FPSCR instruction (`mffs`/`mtfsf`/
+`mtfsfi`/`mtfsb0`/`mtfsb1`), the `fmadd`/`fmsub`/`fnmadd`/`fnmsub`
+families (single AND double — four operands), indexed FP forms
+(`lfdx`/`lfsx`/`lfdux`/`lfsux`/`stfdx`/`stfsx`/`stfdux`/`stfsux`),
+FP<->GPR moves/conversions (`mffs` aside: `fcfid`/`fctid`/`fctidz`/
+`fctiw`/`fctiwz` and the `mftb`-class), `lmw`/`stm`,
 `lwarx`/`stwcx.`/`lwarx`, `rlwimi`/`rlwnm`, `isel`, `extsw` and other
 ppc64-only forms, 64-bit `cmp`/`cmpl` (L=1), `dcbf`/`dcbst`/`dcbt`/
 `icbi`/`tlbie` and every other cache/TLB op, `mftb`/`mttb`, `mfsrin`/
@@ -131,6 +142,22 @@ to decode rather than mis-decode.
 * **`mulli`/`mullw`/`divw`/`divwu`** model only the low 32 bits of the
   result, matching the 32-bit GPRs.
 * **Register shifts** (`slw`/`srw`/`sraw`) mask the count with `&31`.
+* **FP model** — `fr0`..`fr31` are 8-byte varnodes in a dedicated
+  `fp` register space holding double-VALUED expressions, matching the
+  hardware FPR format in which single-precision values are stored
+  widened to double.  This is exact for every covered instruction:
+  `lfs`/`lfsu` lift as a 4-byte `*(float *)` load widened to double,
+  `stfs`/`stfsu` as a narrowing `*(float *)` store, the primary-59
+  `.s` ops convert operands through single precision (`(float)` casts +
+  `sqrtf`/`copysignf`-class helpers) and store the single-rounded
+  result back as a double, primary-63 `.d` ops are native double
+  arithmetic, `frsp` rounds to single, `fneg`/`fabs` are `copysign`
+  on the double (NaN payloads and +-0 preserved), and `fcmpu`/`fcmpo`
+  compare the full 64-bit FPR — a plain double compare.  FPSCR is NOT
+  modeled: the rounding mode is assumed round-to-nearest (the C
+  default), and exception flags/summary bits (`VX`/`ZX`/`XX`/...) plus
+  the record (`.`) forms' CR1 writes are uncovered — those encodings
+  fail to decode rather than mis-decode.
 
 ## Registers
 
@@ -139,7 +166,10 @@ r2=rtoc, r3-r10=args/returns, r13=sda, r14-r31 callee-saved) plus `lr`,
 `ctr`, `cr` (32-bit condition register), and `xer` (bits 0-2 stand in
 for XER[SO]/[OV]/[CA]; `addic`/`addic.` set SO sticky and OV on
 signed overflow, `mtxer` writes all bits from a GPR, and `mcrxr`
-copies XER[0:3] into a CR field then clears them). `rs`/`rt`/`ra`/`rb` operand fields are
+copies XER[0:3] into a CR field then clears them). `fr0`..`fr31` are
+the 64-bit floating-point registers in the `fp` register space —
+double-valued (single-precision values are held widened, per the ISA
+FPR format). `rs`/`rt`/`ra`/`rb` operand fields are
 bound to the GPR
 table via `attach variables`. The `.cspec` declares the SysV-ish ppc32
 ABI: args `a0..a7`, returns `a0`/`a1`, stack pointer `sp`, link `lr`,

@@ -128,6 +128,8 @@
 //   FLOAT_SQRT FLOAT_EQUAL FLOAT_NOTEQUAL FLOAT_LESS FLOAT_LESSEQUAL
 //   FLOAT_NAN
 //   FMV_XW FMV_WX   (dc-sleigh subset extensions — see POp note)
+//   FLOAT_SGNJ FLOAT_SGNJN FLOAT_SGNJX
+//                  (dc-sleigh subset extensions — copysign family)
 //   BOOL_AND BOOL_OR BOOL_XOR BOOL_NEGATE
 //   BRANCH BRANCHIND CBRANCH CALL CALLIND CCALL CCALLIND RETURN
 // Everything else parses into POp::Unknown and fails at lift time with a
@@ -309,7 +311,13 @@
 //     signExt=false); STORE produces Stmt::makeStore(addr, val,
 //     width=val var size, or addrBits/8 for non-var values). Register
 //     operand widths therefore size memory accesses correctly (e.g. a
-//     2-byte register operand -> 2-byte LOAD/STORE).
+//     2-byte register operand -> 2-byte LOAD/STORE). FP-FILE TAGGING
+//     (v14): when the load's destination var (or the store's value var)
+//     resolves to an "fp"-space register (SleighSpec::registerIsFp),
+//     the access is tagged fpSize=width (4 or 8) so it prints
+//     `*(float|double*)` and exprFpResult recognizes it — this is how
+//     lfd/fsd-class FP loads/stores of double-VALUED registers lift.
+//     Integer-space vars are unaffected.
 //   * INT_DIV/INT_REM map to unsigned DivU/RemU; INT_SDIV/INT_SREM to
 //     signed Div/Rem (p-code convention). INT_LESS/LESSEQUAL unsigned,
 //     INT_SLESS/SLESSEQUAL signed. EDGE SEMANTICS (deliberate): p-code
@@ -377,7 +385,17 @@
 //     assumed 32-bit: a Var operand wider than 4 bytes is a lift
 //     diagnostic (the IR has no int64->float conversion).
 //     FLOAT2FLOAT(d, s): source width from s's varnode size (fallback:
-//     dst width -> Copy); 4->8 = FCvtDS, 8->4 = FCvtSD.
+//     dst width -> Copy); 4->8 = FCvtDS, 8->4 = FCvtSD. v14: an
+//     optional second Imm arg gives the destination width explicitly
+//     in bytes — FLOAT2FLOAT(x, 4) narrows to single even when the
+//     enclosing dst is 8 bytes (needed for single-precision ops on a
+//     double-valued FP register file, and the width is visible to
+//     argSizeBytes so FLOAT_* ops pick the *S variants). The fused
+//     form FLOAT2FLOAT(LOAD(addr)) performs an FP-TYPED load at the
+//     source precision (the non-dst width: 4-byte load + FCvtDS when
+//     dst is 8) — models lfs-class single loads into a
+//     double-valued register where a plain LOAD would read the full
+//     register width.
 //     TRUNC(d, s): float -> signed int, round toward zero — FCvtWS
 //     (f32) / FCvtWD (f64), matching the IR's fcvtz semantics exactly.
 //     The IR result is always 32-bit; a destination varnode wider than
@@ -421,9 +439,12 @@
 // Specs WITH 'define space'/'define register' declarations get a real
 // register model: SleighSpec::spaces/registers/contexts record the
 // declarations, ArchInfo::regs is populated with one RegisterInfo per
-// varnode (id = kSleighRegIdBase + declaration index, isFp=false — SLEIGH
-// varnodes carry no type info in this subset), and bound operand vars /
-// direct register references lift to those ids. The CallingConv stays
+// varnode (id = kSleighRegIdBase + declaration index), and bound operand
+// vars / direct register references lift to those ids. Registers
+// declared in a register-type space NAMED "fp" are marked isFp=true
+// (they print/behave as the double-precision FP file — see
+// SleighSpec::registerIsFp); every other varnode stays isFp=false —
+// SLEIGH varnodes otherwise carry no type info in this subset. The CallingConv stays
 // empty UNLESS a .cspec was loaded with the spec (v6 — see the CSPEC
 // section): .cspec files (argument registers, stack pointer, return
 // register) are a separate Ghidra artifact, parsed by
@@ -708,6 +729,16 @@ enum class POp : uint32_t {
     // Used to feed bit-pattern FP registers into FLOAT_* ops (whose
     // operands are float-VALUED) and back. Unary, no width rule.
     FmvXW, FmvWX,
+    // dc-sleigh SUBSET EXTENSIONS (not real p-code ops): IEEE-754
+    // copysign on float-VALUED operands, mapped to the IR's
+    // FSGnj*/FSGnjn*/FSGnjx* BinOps (width rule like FLOAT_*: 4 -> *S,
+    // 8 -> *D). Needed by specs whose FP registers hold double VALUES
+    // (the "fp" register space — see registerIsFp): bit-pattern
+    // Xor/And cannot express fneg/fabs there.
+    //   FLOAT_SGNJ(a,b)  -> copysign(a, b)
+    //   FLOAT_SGNJN(a,b) -> copysign(a, -b)
+    //   FLOAT_SGNJX(a,b) -> copysign(a, sign(a) XOR sign(b))
+    FloatSgnj, FloatSgnjn, FloatSgnjx,
     BoolAnd, BoolOr, BoolXor, BoolNegate,
     Branch, Call, CallInd, Return,
     UserOp,
@@ -942,6 +973,17 @@ struct SleighSpec {
     const SleighBitRange* bitrangeByName(std::string_view name) const;
     // True when `name` was declared by 'define pcodeop'.
     bool pcodeopByName(std::string_view name) const;
+    // True when registers[regIndex] is an FP-file varnode: declared in a
+    // register-type space NAMED "fp" (the dc-sleigh FP-register-file
+    // convention — see the FLOAT width/FP-load notes in the header).
+    // archInfo() marks such registers isFp (they behave as the
+    // double-precision FP file — see the FLOAT width/FP-load notes in
+    // the header), and
+    // the lifter tags LOADs into / STOREs out of them fpSize so FP
+    // accesses print `*(float|double*)`. Integer register spaces
+    // ("register", "cop1"-style names that are not exactly "fp") are
+    // unaffected.
+    bool registerIsFp(size_t regIndex) const;
 
     // Match instruction bytes against the pattern table. `bytes` is the
     // remaining stream at pc; patterns whose token needs more bytes than

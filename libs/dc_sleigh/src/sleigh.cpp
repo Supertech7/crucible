@@ -667,6 +667,11 @@ POp pOpFromName(const std::string& name) {
         // dc-sleigh subset extensions (NOT real p-code ops): raw
         // IEEE-754 bit-reinterpret moves — see the POp note in sleigh.hpp.
         {"FMV_XW", POp::FmvXW},      {"FMV_WX", POp::FmvWX},
+        // dc-sleigh subset extensions (NOT real p-code ops): IEEE-754
+        // copysign family on float-valued operands — see the POp note.
+        {"FLOAT_SGNJ", POp::FloatSgnj},
+        {"FLOAT_SGNJN", POp::FloatSgnjn},
+        {"FLOAT_SGNJX", POp::FloatSgnjx},
         {"BOOL_AND", POp::BoolAnd},    {"BOOL_OR", POp::BoolOr},
         {"BOOL_XOR", POp::BoolXor},    {"BOOL_NEGATE", POp::BoolNegate},
         {"BRANCH", POp::Branch},       {"CALL", POp::Call},
@@ -5537,6 +5542,17 @@ const SleighRegister* SleighSpec::registerByName(
     return i < 0 ? nullptr : &registers[static_cast<size_t>(i)];
 }
 
+bool SleighSpec::registerIsFp(size_t regIndex) const {
+    if (regIndex >= registers.size()) return false;
+    const SleighRegister& r = registers[regIndex];
+    // FP-file convention: a register-type space literally named "fp".
+    // The space lookup keeps a same-named non-register space (or a
+    // missing declaration) from being misread as FP.
+    if (r.space != "fp") return false;
+    const SleighSpace* sp = spaceByName(r.space);
+    return sp && sp->type == SpaceType::Register;
+}
+
 const SleighBitRange* SleighSpec::bitrangeByName(
     std::string_view name) const {
     for (const auto& b : bitranges)
@@ -5639,13 +5655,18 @@ ArchInfo SleighSpec::archInfo() const {
         return n;
     };
     // v3: 'define register' varnodes become real RegisterFile entries
-    // (id = kSleighRegIdBase + declaration index, integer file — SLEIGH
-    // varnodes carry no type info in this subset). Empty for specs
-    // without register declarations, preserving v2 behavior. Entries
-    // are already sorted by id (irId assigned sequentially).
+    // (id = kSleighRegIdBase + declaration index). Registers in an
+    // "fp"-type register space are marked isFp (v14 FP-file convention,
+    // SleighSpec::registerIsFp) so they emit as `double` and feed
+    // FP-aware analyses; every other varnode stays integer-file.
+    // Empty for specs without register declarations, preserving v2
+    // behavior. Entries are already sorted by id (irId assigned
+    // sequentially).
     a.regs.entries.reserve(registers.size());
-    for (const auto& r : registers)
-        a.regs.entries.push_back({r.irId, pspecDisplay(r.name), false});
+    for (size_t i = 0; i < registers.size(); ++i)
+        a.regs.entries.push_back(
+            {registers[i].irId, pspecDisplay(registers[i].name),
+             registerIsFp(i)});
     // v6: fill CallingConv from the parsed .cspec (hasCspec). The
     // FIRST <prototype> supplies the ABI: int/fp argument registers in
     // <input> order, retReg/fpRetReg from the first <output> register

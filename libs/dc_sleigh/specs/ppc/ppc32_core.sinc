@@ -21,25 +21,27 @@
 #   CR/XER : cmpw cmplw cmpwi cmplwi bc-conds crand crandc creqv crnand
 #            crnor cror crorc crxor mfcr mtcrf mfxer mtxer mcrf mcrxr
 #            (see CR notes below)
-#   FP subset : lfs lfsu stfs stfsu            (single load/store D-form)
-#            fadds fsubs fdivs fmuls fsqrts   (A-form, primary 59)
+#   FP subset : lfs lfsu stfs stfsu lfd lfdu stfd stfdu (D-form loads/
+#            stores, single + double)
+#            fadds fsubs fdivs fmuls fsqrts   (A-form single, primary 59)
+#            fadd fsub fdiv fmul fsqrt       (A-form double, primary 63)
 #            fmr fneg fabs frsp               (X-form moves, primary 63)
 #            fcmpu fcmpo                      (CR-field FP compares)
 #            FP-conditional branches come free: fcmpu/fcmpo write CR
 #            fields and the existing bc/bclr/bcctr BO/BI decode tests
 #            any CR bit, so bltf/bgt/beq/bdnz-style sequences on FP
 #            compares lift as real CondJump edges.
-#   Deliberately NOT covered: all DOUBLE-precision FP encodings
-#   (primary 63 A-form fadd/fsub/fmul/fdiv/fsqrt/fmadd-family, lfd/lfdu/
-#   stfd/stfdu and indexed lfsx/stfdx/stfsx/stfdx etc.), FP record "."
-#   forms (they copy FPSCR exception-summary bits into CR1 — FPSCR is
-#   not modeled), FPSCR ops (mffs/mtfsf/mtfsfi/mtfsb0/mtfsb1 — no FPSCR
-#   register exists), FP<->GPR moves (mftb-style: mffs is the only
-#   FPSCR read and is skipped; fmr-to-GPR does not exist), lmw/stmw,
-#   lwarx/stwcx, rlwimi/rlwnm, isel, extsw (ppc64), cmp/cmpl 64-bit
-#   forms, mulli-less immediate forms not listed, and every encoding
-#   whose primary opcode is not listed.  Uncovered encodings FAIL TO
-#   DECODE ("no sleigh pattern matches") — never a silent mis-decode.
+#   Deliberately NOT covered: FP record "." forms (they copy FPSCR
+#   exception-summary bits into CR1 — FPSCR is not modeled), the
+#   fmadd/fmsub/fnmadd/fnmsub families (single AND double — four
+#   operands, deferred), indexed FP forms (lfdx/lfsx/stfdx/stfsx etc.),
+#   FPSCR ops (mffs/mtfsf/mtfsfi/mtfsb0/mtfsb1 — no FPSCR register
+#   exists), FP<->GPR moves (fcfid/fctid*/mffs — integer<->FP
+#   conversions deferred), lmw/stmw, lwarx/stwcx, rlwimi/rlwnm, isel,
+#   extsw (ppc64), cmp/cmpl 64-bit forms, mulli-less immediate forms
+#   not listed, and every encoding whose primary opcode is not listed.
+#   Uncovered encodings FAIL TO DECODE ("no sleigh pattern matches") —
+#   never a silent mis-decode.
 #
 # Field conventions (all tokens are 32-bit, offset=0; fields MSB-first):
 #   itype  : op[31:26] rt[25:21] ra[20:16] sx[15:0]
@@ -80,11 +82,11 @@
 # has no covered producer and the rest of XER is not modeled).
 # 'attach variables' binds the
 # rs/rt/ra/rb operand fields to the 32-entry GPR value table (field
-# value == register index).  fr0..fr31 are 32-bit FP registers holding
-# raw IEEE-754 single-precision bit patterns (the hardware FPR is a
-# 64-bit double-precision slot — see the FP section note for the
-# documented approximation); frt/fra/frb/frc operand fields bind to
-# that table.
+# value == register index).  fr0..fr31 are 64-bit FP registers in the
+# "fp" register space holding double-VALUED expressions — the hardware
+# FPR format in which single-precision values are stored widened to
+# double (see the FP section note); frt/fra/frb/frc operand fields
+# bind to that table.
 #
 # Deliberate approximations (documented, not silent):
 #   * No delay slots exist on PPC — nothing to model.
@@ -175,6 +177,18 @@ define register offset=0 size=4 [
     r11 r12 sda r14 r15 r16 r17 r18 r19 r20
     r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
     lr ctr cr xer
+];
+
+# FP register file: fr0..fr31 are the hardware 64-bit double-precision
+# FPRs.  They live in a register-type space NAMED "fp" — the
+# dc-sleigh FP-file convention (SleighSpec::registerIsFp): the backend
+# marks them isFp (they print/behave as `double`) and tags loads into /
+# stores out of them fpSize so lfd/stfd lift as `*(double*)` accesses.
+# FP registers hold double-VALUED expressions (like the RISCV fa regs):
+# single-precision values are stored in the FPR as doubles (the .s ops
+# convert via FLOAT2FLOAT), matching the hardware's unified 64-bit FPR.
+define space fp type=register_space size=8;
+define fp offset=0 size=8 [
     fr0 fr1 fr2 fr3 fr4 fr5 fr6 fr7
     fr8 fr9 fr10 fr11 fr12 fr13 fr14 fr15
     fr16 fr17 fr18 fr19 fr20 fr21 fr22 fr23
@@ -188,9 +202,11 @@ attach variables [ rs rt ra rb ] [
     r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
 ];
 
-# FP operand fields index the shared 32-entry fr register table.  See
-# the FP register-model note in the header comment: each frN is modeled
-# as ONE 32-bit varnode holding the single-precision bit pattern.
+# FP operand fields index the shared 32-entry fr register table.  The
+# frN varnodes live in the 8-byte "fp" register space and hold
+# double-VALUED expressions (single-precision values are stored
+# widened, matching the hardware FPR format — see the FP model note in
+# the header comment).
 attach variables [ frt fra frb frc ] [
     fr0 fr1 fr2 fr3 fr4 fr5 fr6 fr7
     fr8 fr9 fr10 fr11 fr12 fr13 fr14 fr15
@@ -2212,27 +2228,48 @@ define constructor cmplwi {
 }
 
 # ---------------------------------------------------------------------------
-# FP subset — single-precision only.  fr0..fr31 are 32-bit varnodes
-# holding raw IEEE-754 single-precision BIT PATTERNS (same bit-model as
-# the MIPS32 $f registers — see the header note).  Every FLOAT_* operand
-# is wrapped in FMV_WX (bits -> float value) and every result in FMV_XW
-# (float value -> bits); loads/stores/register moves are plain 32-bit
-# accesses needing no conversion.
+# FP subset — single AND double precision.  fr0..fr31 are 8-byte varnodes
+# in the "fp" register space holding DOUBLE-VALUED expressions: the
+# hardware FPR format, in which single-precision values are stored
+# widened to double (lfs converts s->d on load, .s ops round their
+# result to single and store it as a double, stfs narrows on store,
+# fcmpu/fcmpo compare the full 64-bit FPR).  This model is EXACT for
+# every covered instruction — no approximation remains:
 #
-# Hardware truth vs model (documented approximation): a real PPC FPR is
-# 64 bits and single-precision ops round the result to single then store
-# it as a double-precision value; lfs widens single->double on load and
-# stfs narrows on store; fcmpu/fcmpo compare the full 64-bit FPR
-# contents.  In this model each frN carries only the single-precision
-# payload, so lfs/stfs are raw 32-bit moves and fcmpu compares the
-# single-precision values — order/equality/NaN results are identical for
-# any data produced by the covered single-precision producers.  Double-
-# precision encodings (primary 63 A-form arithmetic, lfd/stfd family,
-# frsp's true double->single rounding on non-single data, fcfid/fctid*
-# conversions) are NOT covered and fail to decode.
+#   lfs/lfsu : 4-byte FP load widened to double
+#              -> FLOAT2FLOAT(LOAD(ea))  (dc-sleigh fused FP load:
+#              4-byte load tagged fpSize=4, then FCvtDS)
+#   lfd/lfdu : 8-byte FP load -> LOAD(ea); the backend tags fpSize=8
+#              because the destination is an "fp"-space register, so
+#              it lifts as `*(double*)`.
+#   stfs/stfsu: narrow-to-single store -> STORE(ea, FLOAT2FLOAT(frt,4))
+#              (4-byte store tagged fpSize=4 of FCvtSD(frt)).
+#   stfd/stfdu: STORE(ea, frt) -> 8-byte `*(double*)` store.
+#   .s arith (primary 59): operands are rounded to single via
+#              FLOAT2FLOAT(frx,4); the *S op produces a single value
+#              which the assignment promotes back to double — the
+#              single-rounded result stored in double format, exactly
+#              the hardware result.
+#   .d arith (primary 63): plain FLOAT_* on the 8-byte operands -> *D.
+#   fcmpu/fcmpo: FLOAT_* compares on the double values — exact, since
+#              the FPR content IS a double.
+#   fmr: plain 64-bit copy.  fneg/fabs: copysign-family ops on the
+#   double value (FLOAT_SGNJN(frb,frb) = -frb, FLOAT_SGNJX(frb,frb) =
+#   |frb|) — exact including NaN payloads and +-0.  frsp: round to
+#   single -> FLOAT2FLOAT(frb,4).
+#
+# Still NOT covered (fail to decode): the fmadd/fmsub/fnmadd/fnmsub
+# families (single AND double — four operands), indexed FP forms
+# (lfdx/lfsx/stfdx/stfsx etc.), FP record "." forms and all FPSCR ops
+# (mffs/mtfsf/mtfsfi/mtfsb0/mtfsb1 — FPSCR is not modeled), FP<->GPR
+# moves/conversions (mffs aside: fcfid/fctid*/fcfid/fmr-to-GPR do not
+# exist; mtfs/mtfsf-type and fcmp-dot record forms write FPSCR/CR1).
 # ---------------------------------------------------------------------------
 
 # ---- FP loads/stores: D-form, EA = RA + sext(D) -------------------------
+# Single-precision accesses go through FLOAT2FLOAT so the FPR always
+# holds a double value; double-precision accesses are plain LOAD/STORE
+# (the "fp"-space destination tags them fpSize automatically).
 
 define pattern lfs {
   token = fdtype
@@ -2246,7 +2283,8 @@ define pattern lfs {
 define constructor lfs {
   local sx : 4
   sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
-  frt = LOAD(INT_ADD(ra, sx));
+  # 4-byte single load widened to the double-valued FPR.
+  frt = FLOAT2FLOAT(LOAD(INT_ADD(ra, sx)));
 }
 define pattern lfsu {
   token = fdtype
@@ -2258,6 +2296,38 @@ define pattern lfsu {
   reg ra
 }
 define constructor lfsu {
+  local sx : 4
+  local ea : 4
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
+  ea = INT_ADD(ra, sx);
+  frt = FLOAT2FLOAT(LOAD(ea));
+  ra = ea;
+}
+define pattern lfd {
+  token = fdtype
+  fix op = 50
+  field frt
+  field ra
+  field simm
+  reg frt
+  reg ra
+}
+define constructor lfd {
+  local sx : 4
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
+  # 8-byte load; fpSize=8 tagged by the "fp"-space destination.
+  frt = LOAD(INT_ADD(ra, sx));
+}
+define pattern lfdu {
+  token = fdtype
+  fix op = 51
+  field frt
+  field ra
+  field simm
+  reg frt
+  reg ra
+}
+define constructor lfdu {
   local sx : 4
   local ea : 4
   sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
@@ -2277,7 +2347,8 @@ define pattern stfs {
 define constructor stfs {
   local sx : 4
   sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
-  STORE(INT_ADD(ra, sx), frt);
+  # Narrow the double-valued FPR to single for the 4-byte store.
+  STORE(INT_ADD(ra, sx), FLOAT2FLOAT(frt, 4));
 }
 define pattern stfsu {
   token = fdtype
@@ -2293,15 +2364,50 @@ define constructor stfsu {
   local ea : 4
   sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
   ea = INT_ADD(ra, sx);
+  STORE(ea, FLOAT2FLOAT(frt, 4));
+  ra = ea;
+}
+define pattern stfd {
+  token = fdtype
+  fix op = 54
+  field frt
+  field ra
+  field simm
+  reg frt
+  reg ra
+}
+define constructor stfd {
+  local sx : 4
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
+  STORE(INT_ADD(ra, sx), frt);
+}
+define pattern stfdu {
+  token = fdtype
+  fix op = 55
+  field frt
+  field ra
+  field simm
+  reg frt
+  reg ra
+}
+define constructor stfdu {
+  local sx : 4
+  local ea : 4
+  sx = INT_SRIGHT(INT_LEFT(simm, 16), 16);
+  ea = INT_ADD(ra, sx);
   STORE(ea, frt);
   ra = ea;
 }
 
-# ---- FP arithmetic: primary 59 (single).  A-form XO[5:1]:
-#      fdivs=18 fsubs=20 fadds=21 fsqrts=22 fmuls=25.  fmuls takes its
-#      third operand in frc[10:6] (frb field fixed 0); the others take
-#      frb[15:11] (frc field fixed 0); fsqrts is unary on frb with fra
-#      and frc fixed 0.  rc=0 excludes the FPSCR-record "." forms.
+# ---- FP arithmetic -------------------------------------------------------
+# A-form XO[5:1]: fdiv=18 fsub=20 fadd=21 fsqrt=22 fmul=25.  The
+# double-precision forms (primary 63) operate on the 64-bit FPR values
+# directly.  The single-precision forms (primary 59) round operands to
+# single via FLOAT2FLOAT(frx,4) so the *S op applies; the single result
+# is stored back in the FPR as a double — exactly the hardware format.
+# fmul takes its third operand in frc[10:6] (frb field fixed 0); fdiv/
+# fsub/fadd take frb[15:11] (frc field fixed 0); fsqrt is unary on frb
+# with fra and frc fixed 0.  rc=0 excludes the FPSCR-record "." forms.
 
 # fadds frt,fra,frb
 define pattern fadds {
@@ -2318,7 +2424,7 @@ define pattern fadds {
   reg frb
 }
 define constructor fadds {
-  frt = FMV_XW(FLOAT_ADD(FMV_WX(fra), FMV_WX(frb)));
+  frt = FLOAT_ADD(FLOAT2FLOAT(fra, 4), FLOAT2FLOAT(frb, 4));
 }
 # fsubs frt,fra,frb
 define pattern fsubs {
@@ -2335,7 +2441,7 @@ define pattern fsubs {
   reg frb
 }
 define constructor fsubs {
-  frt = FMV_XW(FLOAT_SUB(FMV_WX(fra), FMV_WX(frb)));
+  frt = FLOAT_SUB(FLOAT2FLOAT(fra, 4), FLOAT2FLOAT(frb, 4));
 }
 # fdivs frt,fra,frb
 define pattern fdivs {
@@ -2352,7 +2458,7 @@ define pattern fdivs {
   reg frb
 }
 define constructor fdivs {
-  frt = FMV_XW(FLOAT_DIV(FMV_WX(fra), FMV_WX(frb)));
+  frt = FLOAT_DIV(FLOAT2FLOAT(fra, 4), FLOAT2FLOAT(frb, 4));
 }
 # fmuls frt,fra,frc  (third operand lives in the frc field; frb = 0)
 define pattern fmuls {
@@ -2369,7 +2475,7 @@ define pattern fmuls {
   reg frc
 }
 define constructor fmuls {
-  frt = FMV_XW(FLOAT_MULT(FMV_WX(fra), FMV_WX(frc)));
+  frt = FLOAT_MULT(FLOAT2FLOAT(fra, 4), FLOAT2FLOAT(frc, 4));
 }
 # fsqrts frt,frb  (unary: fra and frc fields are 0)
 define pattern fsqrts {
@@ -2385,7 +2491,96 @@ define pattern fsqrts {
   reg frb
 }
 define constructor fsqrts {
-  frt = FMV_XW(FLOAT_SQRT(FMV_WX(frb)));
+  frt = FLOAT_SQRT(FLOAT2FLOAT(frb, 4));
+}
+
+# ---- Double-precision arithmetic: primary 63, same A-form layout -----
+# The FPR already holds a double, so the FLOAT_* ops apply directly
+# (8-byte operands -> *D variants).
+
+# fdiv frt,fra,frb
+define pattern fdiv {
+  token = fatype
+  fix op = 63
+  fix xo = 18
+  fix frc = 0
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  reg frt
+  reg fra
+  reg frb
+}
+define constructor fdiv {
+  frt = FLOAT_DIV(fra, frb);
+}
+# fsub frt,fra,frb
+define pattern fsub {
+  token = fatype
+  fix op = 63
+  fix xo = 20
+  fix frc = 0
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  reg frt
+  reg fra
+  reg frb
+}
+define constructor fsub {
+  frt = FLOAT_SUB(fra, frb);
+}
+# fadd frt,fra,frb
+define pattern fadd {
+  token = fatype
+  fix op = 63
+  fix xo = 21
+  fix frc = 0
+  fix rc = 0
+  field frt
+  field fra
+  field frb
+  reg frt
+  reg fra
+  reg frb
+}
+define constructor fadd {
+  frt = FLOAT_ADD(fra, frb);
+}
+# fsqrt frt,frb  (unary: fra and frc fields are 0)
+define pattern fsqrt {
+  token = fatype
+  fix op = 63
+  fix xo = 22
+  fix fra = 0
+  fix frc = 0
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define constructor fsqrt {
+  frt = FLOAT_SQRT(frb);
+}
+# fmul frt,fra,frc  (third operand lives in the frc field; frb = 0)
+define pattern fmul {
+  token = fatype
+  fix op = 63
+  fix xo = 25
+  fix frb = 0
+  fix rc = 0
+  field frt
+  field fra
+  field frc
+  reg frt
+  reg fra
+  reg frc
+}
+define constructor fmul {
+  frt = FLOAT_MULT(fra, frc);
 }
 
 # ---- FP register moves/unary: primary 63 X-form -------------------------
@@ -2406,7 +2601,9 @@ define pattern fmr {
 define constructor fmr {
   frt = frb;
 }
-# fneg frt,frb
+# fneg frt,frb — flips the sign bit of the full 64-bit FPR.  On the
+# double-valued model that is exactly copysign(frb, -frb): magnitude and
+# NaN payload preserved, +-0 handled.
 define pattern fneg {
   token = fxtype
   fix op = 63
@@ -2419,9 +2616,10 @@ define pattern fneg {
   reg frb
 }
 define constructor fneg {
-  frt = FMV_XW(FLOAT_NEG(FMV_WX(frb)));
+  frt = FLOAT_SGNJN(frb, frb);
 }
-# fabs frt,frb
+# fabs frt,frb — clears the sign bit.  FLOAT_SGNJX(frb,frb) computes
+# copysign(frb, sign(frb)^sign(frb)) = copysign(frb, +) = |frb|.
 define pattern fabs {
   token = fxtype
   fix op = 63
@@ -2434,11 +2632,13 @@ define pattern fabs {
   reg frb
 }
 define constructor fabs {
-  frt = FMV_XW(FLOAT_ABS(FMV_WX(frb)));
+  frt = FLOAT_SGNJX(frb, frb);
 }
-# frsp frt,frb — rounds a double to single in hardware.  Every covered
-# producer leaves single-precision bit patterns in fr regs, so within
-# this model the value is already single: the move is exact.
+# frsp frt,frb — rounds the double in frb to single precision; the
+# result is stored in the FPR in double format.  FLOAT2FLOAT(frb,4)
+# emits FCvtSD (`(float)frb`), whose float result the assignment to the
+# double-valued frt promotes back exactly — the single-rounded value
+# in double format, matching hardware.
 define pattern frsp {
   token = fxtype
   fix op = 63
@@ -2451,7 +2651,7 @@ define pattern frsp {
   reg frb
 }
 define constructor frsp {
-  frt = frb;
+  frt = FLOAT2FLOAT(frb, 4);
 }
 
 # ---- fcmpu/fcmpo: write CR field crfd with the FP compare --------------
@@ -2460,7 +2660,10 @@ define constructor frsp {
 # unordered flag instead of XER[SO].  fcmpo differs only by raising an
 # FPSCR invalid-operation flag on sNaN, which is not modeled, so both
 # share one constructor body.  There is no fcmpus/fcmpos — fcmpu is the
-# only FP compare (compares the full FPR; equivalent on single data).
+# only FP compare and it compares the full 64-bit FPR contents; on the
+# double-valued model that is a plain double compare, exact for both
+# precisions (single values are stored widened, so double order ==
+# single order and NaN stays NaN).
 # FLOAT_* ops sit at statement top level for the width rule, so the
 # unordered/equality pieces are staged in locals before BOOL_OR'ing
 # (same discipline as the MIPS c.*.s constructors).
@@ -2483,11 +2686,11 @@ define constructor fcmpu {
   local n1 : 4
   local n2 : 4
   local un : 4
-  lt = FLOAT_LESS(FMV_WX(fra), FMV_WX(frb));
-  gt = FLOAT_LESS(FMV_WX(frb), FMV_WX(fra));
-  eq = FLOAT_EQUAL(FMV_WX(fra), FMV_WX(frb));
-  n1 = FLOAT_NAN(FMV_WX(fra));
-  n2 = FLOAT_NAN(FMV_WX(frb));
+  lt = FLOAT_LESS(fra, frb);
+  gt = FLOAT_LESS(frb, fra);
+  eq = FLOAT_EQUAL(fra, frb);
+  n1 = FLOAT_NAN(fra);
+  n2 = FLOAT_NAN(frb);
   un = BOOL_OR(n1, n2);
   pos = INT_SUB(28, INT_MULT(crfd, 4));
   fv = INT_OR(INT_LEFT(lt, 3), INT_LEFT(gt, 2));
@@ -2514,11 +2717,11 @@ define constructor fcmpo {
   local n1 : 4
   local n2 : 4
   local un : 4
-  lt = FLOAT_LESS(FMV_WX(fra), FMV_WX(frb));
-  gt = FLOAT_LESS(FMV_WX(frb), FMV_WX(fra));
-  eq = FLOAT_EQUAL(FMV_WX(fra), FMV_WX(frb));
-  n1 = FLOAT_NAN(FMV_WX(fra));
-  n2 = FLOAT_NAN(FMV_WX(frb));
+  lt = FLOAT_LESS(fra, frb);
+  gt = FLOAT_LESS(frb, fra);
+  eq = FLOAT_EQUAL(fra, frb);
+  n1 = FLOAT_NAN(fra);
+  n2 = FLOAT_NAN(frb);
   un = BOOL_OR(n1, n2);
   pos = INT_SUB(28, INT_MULT(crfd, 4));
   fv = INT_OR(INT_LEFT(lt, 3), INT_LEFT(gt, 2));

@@ -21,6 +21,11 @@ verifies disassembly/decompile output.  Covers:
   * mcrf (CR field copy) and mcrxr (XER[0:3] -> CR field + clear,
     positional SO->LT/OV->GT/CA->EQ) lift for real; addic produces
     XER[OV] so mcrxr observes a real overflow_add flag.
+  * FP single (.s, primary 59) and double (.d, primary 63) coverage:
+    lfs/lfsu/stfs/stfsu lift as `*(float *)`, lfd/lfdu/stfd/stfdu as
+    `*(double *)`; fr0..31 are 8-byte double-valued registers so .s ops
+    round through single and .d ops are native double arithmetic;
+    fcmpu/fcmpo write real CR fields feeding bc conditions.
   * b (pc-relative unconditional branch) -> direct Jump/tail-call edge;
     bl -> call statement + lr link write; bc CTR-loop (bdnz-style) ->
     do-while; ba (absolute branch) -> direct Jump edge; sc ->
@@ -168,7 +173,8 @@ def fcmpf(crfd, fra, frb, xo=0):
 
 def fdtype(op, frt, ra, simm):
     # fdtype token (FP D-form): op[31:26] frt[25:21] ra[20:16]
-    # simm[15:0].  lfs=48 lfsu=49 stfs=52 stfsu=53.
+    # simm[15:0].  lfs=48 lfsu=49 lfd=50 lfdu=51
+    # stfs=52 stfsu=53 stfd=54 stfdu=55.
     return ((op << 26) | (frt << 21) | (ra << 16) | (simm & 0xFFFF))
 
 
@@ -555,8 +561,10 @@ FNADDOV_WORDS = [
 
 # fnfp.bin: single-precision FP core — lfs loads, the full A-form
 # arithmetic set (fadds/fsubs/fdivs/fmuls/fsqrts), X-form moves
-# (fabs/fneg/fmr/frsp), stfs store.  fr regs hold raw single-precision
-# bit patterns so the decompiler wraps them in dc_u32f/dc_f2u32 helpers.
+# (fabs/fneg/fmr/frsp), stfs store.  fr regs are 8-byte double-valued
+# varnodes: .s ops round through single (FLOAT2FLOAT) so the output is
+# real `float` arithmetic widened back to `double`, and lfs/stfs lift
+# as `*(float *)` accesses — no dc_u32f/dc_f2u32 bit helpers.
 #   lfs f1,0(a0) ; lfs f2,4(a0) ; fadds f3,f1,f2 ; fmuls f4,f3,f1
 #   fsubs f5,f4,f2 ; fdivs f6,f5,f1 ; fsqrts f7,f6
 #   fabs f8,f7 ; fneg f9,f8 ; fmr f10,f9 ; frsp f11,f10
@@ -591,11 +599,29 @@ FNFCMP_WORDS = [
     0x4E800020,                   # blr
 ]
 
-# fnfpd.bin: double-precision encodings are NOT covered — lfd/stfd
-# (primary 50/54) must fail to decode loudly, never mis-decode.
+# fnfpd.bin: double-precision FP core — lfd/lfdu/stfd/stfdu D-form
+# loads/stores (update forms write back rA) plus the primary-63 A-form
+# set (fadd/fsub/fdiv/fmul/fsqrt) and the width-generic X-form moves
+# (fneg/fabs/fmr/frsp).  The FPR holds a true double, so the chain
+# lifts as `double` arithmetic with `*(double *)` accesses.
+#   lfd f1,0(a0) ; lfdu f2,8(a0)   (a0 += 8)
+#   fadd f3,f1,f2 ; fmul f4,f3,f1 ; fsub f5,f4,f2 ; fdiv f6,f5,f1
+#   fsqrt f7,f6 ; fneg f8,f7 ; fabs f9,f8 ; fmr f10,f9 ; frsp f11,f10
+#   stfd f11,0(a0) ; stfdu f10,8(a0) (a0 += 8) ; blr
 FNFPD_WORDS = [
-    fdtype(50, 1, 3, 0),          # lfd f1,0(a0)  (uncovered)
-    fdtype(54, 1, 3, 0),          # stfd f1,0(a0) (uncovered)
+    fdtype(50, 1, 3, 0),          # lfd f1,0(a0)
+    fdtype(51, 2, 3, 8),          # lfdu f2,8(a0)  (a0 += 8)
+    fatype(63, 3, 1, 2, 0, 21),   # fadd f3,f1,f2
+    fatype(63, 4, 3, 0, 1, 25),   # fmul f4,f3,f1   (frc operand)
+    fatype(63, 5, 4, 2, 0, 20),   # fsub f5,f4,f2
+    fatype(63, 6, 5, 1, 0, 18),   # fdiv f6,f5,f1
+    fatype(63, 7, 0, 6, 0, 22),   # fsqrt f7,f6     (unary on frb)
+    fxtype(63, 8, 7, 40),         # fneg f8,f7
+    fxtype(63, 9, 8, 264),        # fabs f9,f8
+    fxtype(63, 10, 9, 72),        # fmr f10,f9
+    fxtype(63, 11, 10, 12),       # frsp f11,f10
+    fdtype(54, 11, 3, 0),         # stfd f11,0(a0)
+    fdtype(55, 10, 3, 8),         # stfdu f10,8(a0) (a0 += 8)
     0x4E800020,                   # blr
 ]
 
@@ -644,6 +670,9 @@ def main() -> int:
         fnmxr = os.path.join(td, "fnmxr.bin")
         fnmxrc = os.path.join(td, "fnmxrc.bin")
         fnaddov = os.path.join(td, "fnaddov.bin")
+        fnfp = os.path.join(td, "fnfp.bin")
+        fnfcmp = os.path.join(td, "fnfcmp.bin")
+        fnfpd = os.path.join(td, "fnfpd.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -673,6 +702,9 @@ def main() -> int:
         open(fnmxr, "wb").write(be32(FNMXR_WORDS))
         open(fnmxrc, "wb").write(be32(FNMXRC_WORDS))
         open(fnaddov, "wb").write(be32(FNADDOV_WORDS))
+        open(fnfp, "wb").write(be32(FNFPS_WORDS))
+        open(fnfcmp, "wb").write(be32(FNFCMP_WORDS))
+        open(fnfpd, "wb").write(be32(FNFPD_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -1017,6 +1049,69 @@ def main() -> int:
         check("__dc_flag_overflow_add" in d.stdout.decode(),
               "fnaddov: addic OV did not reach the bc condition:\n"
               + d.stdout.decode())
+
+        # 6q. Single-precision FP: lfs/stfs lift as `*(float *)`, the
+        #     .s A-form ops produce real single-precision arithmetic
+        #     (sqrtf, (float) casts), fabs/fneg/frsp lift as copysign /
+        #     float casts — and NO dc_u32f/dc_f2u32 bit-reinterpret
+        #     helpers appear (the FPR holds a true double value).
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnfp)
+        check(d.returncode == 0,
+              f"fnfp --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("*(float *)" in out,
+              "fnfp: lfs/stfs did not lift as float accesses:\n" + out)
+        check("sqrtf(" in out,
+              "fnfp: fsqrts did not produce single-precision sqrt:\n"
+              + out)
+        check("copysign(" in out,
+              "fnfp: fabs/fneg did not produce copysign ops:\n" + out)
+        # The dc_u32f/dc_f2u32 helpers are always #defined in the
+        # boilerplate preamble; what matters is that the function body
+        # never CALLS them (the value model needs no bit reinterpret).
+        body = out.split("/* sub_10000", 1)[-1]
+        check("dc_u32f(" not in body and "dc_f2u32(" not in body,
+              "fnfp: bit-pattern helpers leaked into the value model:\n"
+              + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnfp: unexpected unsupported marker:\n" + out)
+
+        # 6r. fcmpu + bc on cr0.EQ -> the FP compare writes a real CR
+        #     field, so the CondJump condition is a data-dependent
+        #     double compare (plus the unordered NaN check).
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnfcmp)
+        check(d.returncode == 0,
+              f"fnfcmp --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("fr1 < fr2" in out and "fr2 < fr1" in out,
+              "fnfcmp: fcmpu did not produce double compares:\n" + out)
+        check("dc_fclass_d" in out,
+              "fnfcmp: unordered (NaN) check missing:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnfcmp: unexpected unsupported marker:\n" + out)
+
+        # 6s. Double-precision FP: lfd/lfdu/stfd/stfdu lift as
+        #     `*(double *)` accesses, the primary-63 A-form ops produce
+        #     real double arithmetic (sqrt, + - * /), and the
+        #     width-generic X-form moves lift as copysign/float casts.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnfpd)
+        check(d.returncode == 0,
+              f"fnfpd --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("*(double *)" in out,
+              "fnfpd: lfd/stfd did not lift as double accesses:\n" + out)
+        check("double fr" in out,
+              "fnfpd: FP registers are not double-valued:\n" + out)
+        check("sqrt(" in out,
+              "fnfpd: fsqrt did not produce double-precision sqrt:\n"
+              + out)
+        check("copysign(" in out,
+              "fnfpd: fneg/fabs did not produce copysign ops:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnfpd: unexpected unsupported marker:\n" + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",

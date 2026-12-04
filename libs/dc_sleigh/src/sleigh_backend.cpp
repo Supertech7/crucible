@@ -168,6 +168,29 @@ uint32_t varRegId(TranslateCtx& cx, int32_t varIdx, const PStmt& st,
     return 0;
 }
 
+// v14: true when ctor var `varIdx` resolves to an FP-file register —
+// a direct 'define register' reference in an "fp"-space, or an
+// 'attach variables' indexed operand whose whole table is FP regs.
+// Used to tag FP loads/stores (fpSize) — see SleighSpec::registerIsFp.
+bool varIsFpReg(TranslateCtx& cx, int32_t varIdx) {
+    if (varIdx < 0 ||
+        varIdx >= static_cast<int32_t>(cx.ctor.vars.size()))
+        return false;
+    const PCtorVar& v = cx.ctor.vars[static_cast<size_t>(varIdx)];
+    if (!v.regIndexTable.empty()) {
+        bool saw = false;
+        for (int32_t ri : v.regIndexTable) {
+            if (ri < 0) continue;  // '_' gap
+            if (!cx.spec.registerIsFp(static_cast<size_t>(ri)))
+                return false;
+            saw = true;
+        }
+        return saw;
+    }
+    return v.regIndex >= 0 &&
+           cx.spec.registerIsFp(static_cast<size_t>(v.regIndex));
+}
+
 // v7: read lowering for a non-byte-aligned 'define bitrange' var —
 // Extract(baseReg, bitLoBit, bitSizeBits). Fails (diagnostic) when the
 // base register or bit geometry is unusable.
@@ -400,13 +423,22 @@ Addr branchTargetAddr(const SleighSpec& spec, int64_t imm) {
 }
 
 // Byte size of a p-code operand for width-sensitive ops: Var args use
-// their declared sizeBytes; anything else (Imm / nested expr) falls
-// back to `fallback`. See the FLOAT width rule in sleigh.hpp.
+// their declared sizeBytes; a nested FLOAT2FLOAT(x, n) reports its
+// explicit destination width n (dc-sleigh extension — lets a spec
+// express single-precision values inside an 8-byte FP register file);
+// anything else (Imm / other nested expr) falls back to `fallback`.
+// See the FLOAT width rule in sleigh.hpp.
 uint32_t argSizeBytes(const TranslateCtx& cx, const PArg& a,
                       uint32_t fallback) {
     if (a.kind == PArg::Kind::Var && a.var >= 0 &&
         a.var < static_cast<int32_t>(cx.ctor.vars.size()))
         return cx.ctor.vars[static_cast<size_t>(a.var)].sizeBytes;
+    if (a.kind == PArg::Kind::Expr && a.expr &&
+        a.expr->op == POp::Float2Float && a.expr->args.size() == 2 &&
+        a.expr->args[1].kind == PArg::Kind::Imm) {
+        const int64_t w = a.expr->args[1].imm;
+        if (w == 4 || w == 8) return static_cast<uint32_t>(w);
+    }
     return fallback;
 }
 
@@ -672,6 +704,18 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
         case POp::FloatSqrt:
             return fpUnOp(cx, st, ex, UnOp::FSqrtS, UnOp::FSqrtD,
                           dstSizeBytes);
+        // dc-sleigh copysign extensions: FLOAT_SGNJ(a,b) = copysign(a,b),
+        // FLOAT_SGNJN(a,b) = copysign(a,-b), FLOAT_SGNJX(a,b) =
+        // copysign(a, sign(a)^sign(b)). Same width rule as FLOAT_*.
+        case POp::FloatSgnj:
+            return fpBinOp(cx, st, ex, BinOp::FSGnjS, BinOp::FSGnjD,
+                           dstSizeBytes);
+        case POp::FloatSgnjn:
+            return fpBinOp(cx, st, ex, BinOp::FSGnjnS, BinOp::FSGnjnD,
+                           dstSizeBytes);
+        case POp::FloatSgnjx:
+            return fpBinOp(cx, st, ex, BinOp::FSGnjxS, BinOp::FSGnjxD,
+                           dstSizeBytes);
         case POp::FloatNeg: {
             // Sign-bit flip: exact on IEEE-754 bits, NaN payload kept.
             uint32_t w = fpWidth(cx, st, ex, dstSizeBytes, true);
@@ -721,17 +765,54 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
                                 std::move(a));
         }
         case POp::Float2Float: {
-            // Precision conversion. Source width from the operand
-            // varnode (fallback: dst width -> plain Copy).
-            if (!checkArity(cx, st, ex, 1, ex.opName.c_str()))
+            // Precision conversion. Destination width: an optional
+            // second Imm arg gives it explicitly in bytes (dc-sleigh
+            // extension — needed when the conversion sits inside a
+            // wider assignment, e.g. narrowing an 8-byte FP register
+            // to single for an frsp-class op or an fstfs store);
+            // otherwise the enclosing dstSizeBytes applies.
+            // FLOAT2FLOAT(LOAD(addr)) is the fused FP-load form
+            // (dc-sleigh extension): the memory access takes the
+            // SOURCE precision — the non-dst width — is tagged
+            // fpSize, and the result is converted to dst precision.
+            // This models lfs (4-byte single load widened to the
+            // double-valued FPR) where a plain LOAD would read the
+            // register's full 8 bytes.
+            if (ex.args.size() != 1 && ex.args.size() != 2) {
+                cx.fail(st, "FLOAT2FLOAT expects 1 or 2 arg(s), got " +
+                               std::to_string(ex.args.size()));
                 return nullptr;
-            if (dstSizeBytes != 4 && dstSizeBytes != 8) {
+            }
+            uint32_t dstW = dstSizeBytes;
+            if (ex.args.size() == 2) {
+                if (ex.args[1].kind != PArg::Kind::Imm ||
+                    (ex.args[1].imm != 4 && ex.args[1].imm != 8)) {
+                    cx.fail(st, "FLOAT2FLOAT size arg must be an "
+                                   "immediate 4 or 8 (bytes)");
+                    return nullptr;
+                }
+                dstW = static_cast<uint32_t>(ex.args[1].imm);
+            }
+            if (dstW != 4 && dstW != 8) {
                 cx.fail(st, "FLOAT2FLOAT destination must be 4 or 8 "
                            "bytes (single/double)");
                 return nullptr;
             }
-            const uint32_t srcW =
-                argSizeBytes(cx, ex.args[0], dstSizeBytes);
+            if (ex.args[0].kind == PArg::Kind::Expr && ex.args[0].expr &&
+                ex.args[0].expr->op == POp::Load) {
+                const PExpr& ld = *ex.args[0].expr;
+                if (!checkArity(cx, st, ld, 1, "LOAD")) return nullptr;
+                const uint32_t loadW = dstW == 8 ? 4 : 8;
+                ExprPtr addr =
+                    translateArg(cx, ld.args[0], st, dstSizeBytes);
+                if (cx.failed() || !addr) return nullptr;
+                ExprPtr load = Expr::makeLoad(std::move(addr), loadW,
+                                              false, loadW);
+                return Expr::makeUn(dstW == 8 ? UnOp::FCvtDS
+                                             : UnOp::FCvtSD,
+                                    std::move(load));
+            }
+            const uint32_t srcW = argSizeBytes(cx, ex.args[0], dstW);
             if (srcW != 4 && srcW != 8) {
                 cx.fail(st, "FLOAT2FLOAT source must be 4 or 8 bytes "
                            "(single/double)");
@@ -739,7 +820,7 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
             }
             ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
             if (cx.failed() || !a) return nullptr;
-            if (srcW == dstSizeBytes) return a;  // same precision: Copy
+            if (srcW == dstW) return a;  // same precision: Copy
             // FCvtDS = single->double; FCvtSD = double->single.
             return Expr::makeUn(srcW == 4 ? UnOp::FCvtDS : UnOp::FCvtSD,
                                 std::move(a));
@@ -771,6 +852,56 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
     return nullptr;
 }
 
+// v14: true when a translated store value is FP-typed — mirrors the
+// exprFpResult classification in detail_ssa.cpp (kept TU-local there):
+// FP loads, FP-typed registers' producers, FP binops (non-compare) and
+// FP unops whose result is a float value. Used to tag STORE fpSize for
+// values that are not bare FP-register vars (e.g. an frsp-class
+// FLOAT2FLOAT narrowing stored by an fstfs).
+bool exprFpTyped(const ExprPtr& e) {
+    if (!e) return false;
+    switch (e->kind) {
+        case Expr::Kind::FImm:
+            return true;
+        case Expr::Kind::Load:
+            return e->fpSize != 0;
+        case Expr::Kind::Bin:
+            return isFpBinOp(e->binOp) && !isFpCompare(e->binOp);
+        case Expr::Kind::Un: {
+            if (!isFpUnOp(e->unOp)) return false;
+            switch (e->unOp) {
+                case UnOp::FClassS:
+                case UnOp::FClassD:
+                case UnOp::FMvXW:
+                case UnOp::FCvtWS:
+                case UnOp::FCvtWUS:
+                case UnOp::FCvtWD:
+                case UnOp::FCvtWUD:
+                    return false;  // integral result
+                default:
+                    return true;
+            }
+        }
+        default:
+            return false;
+    }
+}
+
+// v14: FP-load tagging. When an assignment's RHS is a Load and the
+// destination var resolves to an "fp"-space register (lfd-class double
+// loads of a double-VALUED FPR), rebuild the Load with fpSize=width so
+// it prints `*(float|double*)` and exprFpResult sees an FP value.
+// Non-FP destinations and non-Load RHS pass through unchanged.
+ExprPtr tagFpLoad(TranslateCtx& cx, const PStmt& st, int32_t dstVar,
+                  ExprPtr val) {
+    if (!val || val->kind != Expr::Kind::Load ||
+        !varIsFpReg(cx, dstVar) ||
+        (val->width != 4 && val->width != 8))
+        return val;
+    return Expr::makeLoad(std::move(val->lhs), val->width,
+                          val->signExt, val->width);
+}
+
 void translateStmt(TranslateCtx& cx, const PStmt& st) {
     if (cx.failed()) return;
 
@@ -791,6 +922,8 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
             const PCtorVar& v = cx.ctor.vars[static_cast<size_t>(st.dst)];
             ExprPtr val = translateExpr(cx, st.expr, st, v.sizeBytes, true);
             if (cx.failed() || !val) return;
+            val = tagFpLoad(cx, st, st.dst, std::move(val));
+            if (cx.failed()) return;
             if (v.kind == PVarKind::BitRange) {
                 // v7: write to a non-byte-aligned bitrange ->
                 // read-modify-write on the base register.
@@ -817,6 +950,8 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
             const PCtorVar& v = cx.ctor.vars[static_cast<size_t>(st.dst)];
             ExprPtr val = translateExpr(cx, st.expr, st, v.sizeBytes, true);
             if (cx.failed() || !val) return;
+            val = tagFpLoad(cx, st, st.dst, std::move(val));
+            if (cx.failed()) return;
             if (v.kind == PVarKind::BitRange) {
                 // v7: write to a non-byte-aligned bitrange ->
                 // read-modify-write on the base register.
@@ -851,7 +986,19 @@ void translateStmt(TranslateCtx& cx, const PStmt& st) {
             }
             if (width == 0 || width > 16)
                 width = defaultAccessWidthBytes(cx.spec);
-            Stmt s = Stmt::makeStore(std::move(addr), std::move(val), width);
+            // v14: a store whose value is FP-typed is FP-typed — tag
+            // fpSize so it prints `*(float|double*)` like the RISCV
+            // fsw/fsd path. Covers a bare "fp"-space register var
+            // (stfd-class, fpSize=width) and FP-producing exprs such as
+            // FLOAT2FLOAT(frt, 4) (stfs-class narrowing, width 4).
+            uint32_t fpSize = 0;
+            if ((width == 4 || width == 8) &&
+                ((st.storeVal.kind == PArg::Kind::Var &&
+                  varIsFpReg(cx, st.storeVal.var)) ||
+                 exprFpTyped(val)))
+                fpSize = width;
+            Stmt s = Stmt::makeStore(std::move(addr), std::move(val),
+                                     width, fpSize);
             s.insnAddr = cx.pc;
             cx.out.stmts.push_back(std::move(s));
             return;
