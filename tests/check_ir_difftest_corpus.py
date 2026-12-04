@@ -11,8 +11,11 @@ populate), parses the per-file summary line, and reports coverage:
 Status is one of:
   PASS    diff ran clean (rc 0, no failures, >=1 supported function)
   SKIP    no in-fragment functions to exercise (0 supported) — coverage
-          gap, not a failure; fixtures without symbol-table functions
-          (e.g. fully stripped ELFs) land here
+          gap, not a failure; fixtures with no discoverable functions
+          land here (stripped ELFs are handled: when a fixture carries
+          no STT_FUNC symbols dc_ir_difftest falls back to the project's
+          own function discovery — entry traversal + linear sweep — and
+          reports a stderr "function discovery found N" line)
   FAIL    divergence / lift failure / tool error — exits nonzero
 
 Exit code: 0 when every ELF passes or skips, 1 on any FAIL/ERROR.

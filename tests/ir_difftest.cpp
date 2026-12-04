@@ -1900,6 +1900,31 @@ int main(int argc, char** argv) {
 
     std::vector<const ElfSymbol*> fns = elf.functions();
 
+    // Stripped fixtures carry no STT_FUNC symbols: fall back to the
+    // project's own function discovery (entry traversal + linear sweep —
+    // the same path src/cli/pipeline.cpp buildContext uses), so stripped
+    // ELFs get real coverage instead of a 0-function SKIP. Discovered
+    // ElfSymbols are owned by `discovered` and `fns` points into it, so
+    // the vector must not be resized after the pointers are taken.
+    std::vector<ElfSymbol> discovered;
+    if (fns.empty()) {
+        if (auto disc = dc::discoverFunctions(elf); disc) {
+            discovered = std::move(disc.value);
+            for (const auto& sym : discovered) {
+                // Let functionAt resolve discovered callees too (call
+                // arity, callee types) — same as the pipeline does.
+                elf.addDiscoveredSymbol(sym);
+                fns.push_back(&sym);
+            }
+            std::fprintf(stderr,
+                         "ir_difftest: no function symbols; function "
+                         "discovery found %zu\n", discovered.size());
+        } else {
+            std::fprintf(stderr, "ir_difftest: function discovery failed: "
+                                 "%s\n", disc.error.c_str());
+        }
+    }
+
     // Phase 1: lift and fragment-scan EVERY symbol — even ones filtered
     // out by --func — because TailCall/IndirectJump continuation needs
     // the callee's lifted blocks in the run table.

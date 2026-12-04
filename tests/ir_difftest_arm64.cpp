@@ -1,54 +1,44 @@
 // Translation-validation pilot: lifted-IR vs machine-code differential
-// for AArch64 (the ARM64 sibling of tests/ir_difftest_rv64.cpp — same
-// harness shape, different register file / semantics).
+// for AArch64 (the ARM64 sibling of tests/ir_difftest_rv64.cpp).
 //
 // For every function symbol in an AArch64 ELF64 fixture this tool:
 //   1. lifts the function to IR with buildFunction() over an
-//      ImageProgramView (BinaryImage::load + ImageProgramView — ElfFile
-//      only accepts ELF32). The lift goes through the dc_arm backend
-//      (decode -> liftDecoded), so what is checked is exactly what the
-//      AArch64 lifter emits, raw per-instruction — no decompiler
-//      passes run,
-//   2. checks the IR stays inside a supported fragment. The fragment is
-//      integer-only: 64-bit Imm/Reg/Bin/Un values plus the IR v2 width
-//      nodes (Extract/Concat/ZeroExt/SignExt — the W-form ops lower
-//      through zext32/sext32 wrappers and `extr` emits Concat-free
-//      Or/Shl/Shr trees, but pair loads and select lowering can still
-//      produce Concat), Select, Load exprs of width 1/2/4/8, non-atomic
-//      unmasked Store stmts of width 1/2/4/8, and
+//      ImageProgramView (BinaryImage::load + ImageProgramView). The lift
+//      goes through the dc_arch arm64 backend (decode -> liftDecoded),
+//      so what is checked is exactly what the AArch64 lifter emits,
+//      raw per-instruction — no decompiler passes run,
+//   2. checks the IR stays inside a supported fragment. A64 carries no
+//      FP in this fragment (vector-register destinations are rejected),
+//      so the fragment is integer-only but WIDER than RV64's in one
+//      respect: 64-bit Imm/Reg/Bin/Un values plus the IR v2 width nodes
+//      (Extract/ZeroExt/SignExt/Concat — `extr` and the partial-register
+//      merges lower through them), Select, Load exprs of width 1/2/4/8,
+//      non-atomic unmasked Store stmts of width 1/2/4/8, and
 //      Jump/CondJump/Return/Fall terminators plus IndirectJump, TailCall
-//      and Call stmts with the same continuation-frame semantics as the
-//      RV64 harness (bl/blr x30: args are the AAPCS64 x0..x7 registers,
-//      x30 = insnAddr + 4 — A64 instructions are always 4 bytes, so no
-//      length probe is needed; see buildStmtInsn below for how the
-//      per-stmt insn address is recovered),
+//      and Call stmts (bl/blr x30: args arrive in x0..x7 = IR ids 1..8,
+//      link register x30 = insnPc + 4),
 //   3. interprets that IR directly on random/edge inputs with a tiny CFG
 //      walker. Integer expressions are evaluated by a local 64-bit
 //      evaluator mirroring Arm64Emu::evalExpr's node set and op tables
-//      (A64 sdiv/udiv by zero produce 0 — NOT the RV64 ~0 result — and
-//      sdiv INT64_MIN/-1 yields INT64_MIN). Load leaves resolve through
-//      a flat byte memory model replicating Arm64Emu::read/write
-//      (byte-granular, cross-region, permissive — no writability),
+//      (A64 SDIV/UDIV by zero produce 0 — defined, no traps). Load
+//      leaves resolve through a flat byte memory model replicating
+//      Arm64Emu::read/write (byte-granular, cross-region, permissive —
+//      no writability, no wrap limit),
 //   4. compares the result against the machine code on identical inputs —
-//      the full architectural register file: x0..x30 (IR ids 1..31),
-//      xzr/sp (32/33), the NZCV pseudo-registers (0x600..0x603 — pure
-//      dataflow in this fragment: adds/subs/ands/ccmp assign them like
-//      normal registers), and the kArmTmp/kArmTmp2 scratch slots
-//      (0x1000/0x1001). The machine side is dc::Arm64Emu
-//      (src/arm64_interp.cpp): fetch -> arm64::decodeInsn ->
-//      arm64::liftInsn -> interpret, stepped directly so the
-//      halt/fault/budget/syscall/unsupported classes stay distinct
-//      (Arm64Emu::run() folds budget and fault into one flag). For
-//      memory-touching functions each case runs on a FRESH Arm64Emu
+//      the architectural scalar state: x0..x30/xzr/sp plus NZCV and the
+//      lifter scratch slots. The machine side is dc::Arm64Emu
+//      (src/arm64_interp.cpp): fetch -> arm64Backend().decode ->
+//      liftDecoded -> interpret, stepped directly so the
+//      halt/fault/budget/syscall/unsupported classes stay distinct.
+//      For memory-touching functions each case runs on a FRESH Arm64Emu
 //      mapped from the same region list the IR FlatMem64 mirrors, and
 //      post-run memory is diffed region-by-region against the IR side's
-//      memory (both derive from the same BinaryImage segment bytes plus
-//      the same private stack region).
+//      memory.
 //
 // This catches LIFT bugs exactly like the RV64 pilot: wrong operand
 // order, wrong BinOp selection, sign/zero-extension slips (including
-// the W-form Extract/SignExt/ZeroExt lowering), branch-condition
-// inversion (NZCV dataflow), wrong register destination, masked-shift
+// the W-form Extract/SignExt/ZeroExt lowering and Concat joins),
+// branch-condition inversion, wrong register destination, NZCV flag
 // mistakes. It does NOT validate the decompiler passes and cannot see
 // functions outside the supported fragment (reported as coverage, not
 // failures).
@@ -57,12 +47,18 @@
 //   * Functions needing > IR_BUDGET block visits or > EMU_BUDGET machine
 //     steps on both sides are counted as consistent non-termination;
 //     one-sided budget exhaustion is a failure.
-//   * The 64-bit evaluator is this file's own implementation of the
-//     AArch64 semantics (there is no shared evalConst64 in libdc).
-//     A bug shared between it and Arm64Emu's evaluator would cancel
-//     out; the two are independent implementations.
-//   * IndirectJump/Call targets that are neither a block start of the
-//     current function nor the entry of another supported function
+//   * The 64-bit evaluator is this port's own implementation of the
+//     AArch64 semantics. A bug shared between it and Arm64Emu's
+//     evaluator would cancel out; the two are independent
+//     implementations. The evaluator core itself is shared with the
+//     rv64 port through tests/ir_difftest_eval64.hpp (traits carry the
+//     per-arch deltas).
+//   * The A64 lifter stamps only Terminator::insnAddr, while Stmt::Call
+//     needs insnAddr + 4 for the x30 link value and fault attribution
+//     wants the producing insn's pc — buildStmtPc re-decodes each
+//     block's instruction stream to recover per-stmt pcs.
+//   * IndirectJump whose evaluated target is neither a block start of
+//     the current function nor the entry of another supported function
 //     cannot be followed; those cases are counted "skipped (foreign
 //     target)". TailCall targets and direct (Imm-callee) Call targets
 //     are resolved statically via the same greatest-fixpoint supported-
@@ -70,20 +66,14 @@
 //     resolve per case.
 //   * Call depth is bounded (kMaxCallDepth = 16 frames); deeper nesting
 //     is "skipped (unevaluable)".
-//   * Atomic/exclusive (ldxr/stxr/cas/LSE) stores are outside the
-//     fragment — the scan rejects Stmt::Syscall markers and masked/
-//     atomic stores, so functions containing them are coverage gaps.
-//     Arm64Emu models them; the IR walker does not need to.
-//   * Scalar FP/SIMD and every kIntrinsicA64 lowering (DataProc1Src
-//     rbit/rev/clz/cls/ror, CRC32, and all vector intrinsics) are
-//     outside the fragment — expr/stmt kinds the scan rejects.
+//   * Exclusive/CAS/LSE atomics arrive as Stmt::Syscall (not Store) and
+//     are rejected by the scan — coverage gaps, not failures.
 //   * Memory: each memory-touching case runs both sides on a fresh copy
 //     of the image's initial memory (segments + zeroed stack). Unmapped
 //     accesses fault on both sides and are counted consistent; when the
-//     lifter attributed the faulting node the machine's fault pc must
-//     equal it (arm64 stmts carry insnAddr == 0 — the lifter only stamps
-//     the terminator — so the per-stmt pc is recovered by re-decoding
-//     the block's instruction stream; see buildStmtInsn).
+//     faulting node's insn pc is known the machine's fault pc must
+//     equal it. Post-run memory is diffed only when both sides stopped
+//     cleanly.
 //
 // Usage: dc_ir_difftest_arm64 <fixture.elf> [--cases N] [--seed S]
 //        [--func NAME]...
@@ -97,6 +87,8 @@
 #include "dc/image.hpp"
 #include "dc/ir.hpp"
 #include "dc/program_view.hpp"
+
+#include "ir_difftest_eval64.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -129,11 +121,26 @@ using dc::StmtKind;
 using dc::TermKind;
 using dc::Terminator;
 using dc::UnOp;
-using Env = std::unordered_map<uint32_t, uint64_t>;
+
+// Shared 64-bit evaluator/driver core (tests/ir_difftest_eval64.hpp).
+using dtd64::CallFrame;
+using dtd64::Env;
+using dtd64::EvalR;
+using dtd64::FlatMem64;
+using dtd64::IrFuncTabBase;
+using dtd64::IrOutcome;
+using dtd64::IrResult;
+using dtd64::kMaxCallDepth;
+using dtd64::maskBits;
+using dtd64::MachOut;
+using dtd64::mapEmuRegions;
+using dtd64::memoriesEqual;
+using dtd64::RegionSpec;
+using dtd64::sext;
+using dtd64::Stats;
 
 // AAPCS64: integer args arrive in x0..x7 = IR ids 1..8; the link
-// register is x30 = id 31; sp = id 33; the return value register is
-// x0 = id 1.
+// register is x30 = id 31, sp = id 33, xzr = id 32.
 constexpr int kNArgs = 8;
 constexpr uint32_t kX0 = 1;      // IR id of architectural x0
 constexpr uint32_t kXR = 31;     // IR id of x30 (link register)
@@ -146,18 +153,15 @@ constexpr uint64_t kEmuBudget = 4000000;
 constexpr uint64_t kIrBudget = 4000000;
 constexpr uint64_t kEmuBudgetRetry = 16000000;
 // Lifter scratch pseudo-register ids (arm64_lift.cpp kArmTmp/kArmTmp2 —
-// staging for rd==xzr loads and exclusive/atomic temporaries).
+// keep in sync with arm64Common.hpp).
 constexpr uint32_t kArmTmp = 0x1000;
 constexpr uint32_t kArmTmp2 = 0x1001;
 // NZCV pseudo-register ids (arm64Common.hpp kFlagN/Z/C/V).
 constexpr uint32_t kFlagBase = 0x600;
-// v-register file window: Assign dsts / Reg reads inside
-// [0x4000, 0x4020) are 128-bit vector state the scalar env cannot
-// model — the scan rejects them.
+// Vector-register id window — scalar env cannot model 128-bit v state.
 constexpr uint32_t kVRegLo = 0x4000;
 constexpr uint32_t kVRegHi = 0x4020;
 constexpr Addr kHaltPc = dc::kArm64HaltPc;
-constexpr uint64_t kStackSize = 0x100000;  // mirrors mapEmuStackRegion
 
 // ---------------------------------------------------------------------------
 // Supported-fragment scan
@@ -247,696 +251,139 @@ bool exprSupported(const ExprPtr& e) {
     }
 }
 
-// True when the expr tree contains at least one Load node (used to flag
-// memory-touching functions). Also descends Concat/Intrinsic args so a
-// Load hiding in an n-ary node is not missed (intrinsics are rejected
-// anyway, but the check stays conservative).
-bool exprHasLoad(const ExprPtr& e, int depth = 0) {
-    if (!e || depth > 64) return false;
-    if (e->kind == Expr::Kind::Load) return true;
-    if (exprHasLoad(e->lhs, depth + 1) ||
-        exprHasLoad(e->rhs, depth + 1) ||
-        exprHasLoad(e->selElse, depth + 1))
-        return true;
-    for (const auto& a : e->args)
-        if (exprHasLoad(a, depth + 1)) return true;
-    return false;
-}
-
-// Why a function is outside the fragment (for reporting).
-const char* stmtKindName(const Stmt& s) {
-    switch (s.kind) {
-        case StmtKind::Assign: return "Assign";
-        case StmtKind::Store: return "Store";
-        case StmtKind::Call: return "Call";
-        case StmtKind::Syscall: return "Syscall";
-    }
-    return "?";
-}
-
-const char* termKindName(const Terminator& t) {
-    switch (t.kind) {
-        case TermKind::Fall: return "Fall";
-        case TermKind::Jump: return "Jump";
-        case TermKind::CondJump: return "CondJump";
-        case TermKind::Return: return "Return";
-        case TermKind::IndirectJump: return "IndirectJump";
-        case TermKind::TailCall: return "TailCall";
-    }
-    return "?";
-}
-
-// Returns nullptr when supported, else a short reason string. Sets
-// `usesMemory` when the function contains any Load expr or Store stmt.
-// Same contract as the RV64 harness: tailTargets/callTargets collect
-// static jump-out/call targets for the driver's fixpoint; hasIndirect/
-// hasDynCall report dynamic edges resolved per case at run time.
-const char* scanSupported(const Function& fn, bool& usesMemory,
-                          std::vector<Addr>* tailTargets = nullptr,
-                          bool* hasIndirect = nullptr,
-                          std::vector<Addr>* callTargets = nullptr,
-                          bool* hasDynCall = nullptr) {
-    static thread_local std::string why;
-    why.clear();
-    usesMemory = false;
-    for (const auto& b : fn.blocks) {
-        for (const auto& s : b.stmts) {
-            if (s.kind == StmtKind::Store) {
-                // Non-atomic, unmasked stores only, width 1/2/4/8,
-                // fpSize == 0. (Exclusive/CAS/LSE markers arrive as
-                // Stmt::Syscall, not Store, and are rejected below.)
-                if (s.atomic) {
-                    why = "stmt Store(atomic)";
-                    return why.c_str();
-                }
-                if (s.mask) {
-                    why = "stmt Store(masked)";
-                    return why.c_str();
-                }
-                if (s.fpSize != 0 ||
-                    (s.width != 1 && s.width != 2 && s.width != 4 &&
-                     s.width != 8) ||
-                    !s.addr || !s.value) {
-                    why = "stmt Store with unsupported form";
-                    return why.c_str();
-                }
-                if (!exprSupported(s.addr) || !exprSupported(s.value)) {
-                    why = "stmt Store with unsupported expr";
-                    return why.c_str();
-                }
-                usesMemory = true;
-                continue;
-            }
-            if (s.kind == StmtKind::Call) {
-                // bl / blr x30: callee expr + the AAPCS64 x0..x7 arg
-                // regs (the lifter emits exactly Reg(1..8)); control
-                // continues at the next stmt after the callee returns
-                // (shared env — the machine has one register file). A
-                // direct bl lifts an Imm callee checked against the
-                // supported set by the driver fixpoint; a blr lifts a
-                // computed callee resolved per case.
-                if (!s.callee || !exprSupported(s.callee) ||
-                    s.args.size() > 8) {
-                    why = "stmt Call with unsupported callee/args";
-                    return why.c_str();
-                }
-                if (s.cond && !exprSupported(s.cond)) {
-                    why = "stmt Call with unsupported cond";
-                    return why.c_str();
-                }
-                for (const auto& a : s.args) {
-                    if (!a || !exprSupported(a)) {
-                        why = "stmt Call with unsupported arg";
-                        return why.c_str();
-                    }
-                }
-                if (exprHasLoad(s.callee) ||
-                    (s.cond && exprHasLoad(s.cond)))
-                    usesMemory = true;
-                for (const auto& a : s.args)
-                    if (exprHasLoad(a)) usesMemory = true;
-                if (s.callee->kind == Expr::Kind::Imm) {
-                    if (callTargets)
-                        callTargets->push_back(
-                            static_cast<Addr>(s.callee->imm));
-                } else if (hasDynCall) {
-                    *hasDynCall = true;
-                }
-                continue;
-            }
-            if (s.kind != StmtKind::Assign || !s.value ||
-                !exprSupported(s.value)) {
-                why = std::string("stmt ") + stmtKindName(s);
-                if (s.kind == StmtKind::Assign && s.value &&
-                    !exprSupported(s.value))
-                    why += " with unsupported expr";
-                return why.c_str();
-            }
-            // Vector-register destinations carry 128-bit state the
-            // scalar env cannot model (Arm64Emu evaluates them through
-            // evalWide into vregs_). The scalar fixture never produces
-            // them; reject so coverage stays honest.
-            if (s.dst >= kVRegLo && s.dst < kVRegHi) {
-                why = "stmt Assign to v register";
-                return why.c_str();
-            }
-            if (exprHasLoad(s.value)) usesMemory = true;
-        }
-        switch (b.term.kind) {
-            case TermKind::Fall:
-            case TermKind::Jump:
-            case TermKind::CondJump:
-            case TermKind::Return:
-                break;
-            case TermKind::IndirectJump: {
-                // `br xN` / `blr xN` (N != 30) / `ret xN` (N != 30).
-                // Evaluated like any other expr; whether it lands on a
-                // followable block/function is decided at run time.
-                const Terminator& t = b.term;
-                if (!t.targetExpr || !exprSupported(t.targetExpr)) {
-                    why = "indirectjump with unsupported targetExpr";
-                    return why.c_str();
-                }
-                if (t.cond && !exprSupported(t.cond)) {
-                    why = "indirectjump with unsupported cond";
-                    return why.c_str();
-                }
-                if (exprHasLoad(t.targetExpr) ||
-                    (t.cond && exprHasLoad(t.cond)))
-                    usesMemory = true;
-                if (hasIndirect) *hasIndirect = true;
-                break;
-            }
-            case TermKind::TailCall:
-                if (tailTargets) tailTargets->push_back(b.term.target);
-                break;
-            default:
-                why = std::string("term ") + termKindName(b.term);
-                return why.c_str();
-        }
-        if (b.term.kind == TermKind::CondJump &&
-            (!b.term.cond || !exprSupported(b.term.cond))) {
-            why = "condjump with unsupported cond";
-            return why.c_str();
-        }
-        if (b.term.kind == TermKind::CondJump && exprHasLoad(b.term.cond))
-            usesMemory = true;
-        if (b.term.kind == TermKind::Return && b.term.retVal &&
-            !exprSupported(b.term.retVal)) {
-            why = "return with unsupported retVal";
-            return why.c_str();
-        }
-        if (b.term.kind == TermKind::Return && b.term.retVal &&
-            exprHasLoad(b.term.retVal))
-            usesMemory = true;
-    }
-    return nullptr;
-}
-
-// ---------------------------------------------------------------------------
-// Flat memory model — test-side replica of Arm64Emu::read/write
-// (src/arm64_interp.cpp). Byte-granular little-endian, sizes 1..8,
-// cross-region accesses allowed when every touched byte is mapped, no
-// per-region writability (every mapped byte is writable).
-// ---------------------------------------------------------------------------
-
-struct FlatMem64 {
-    struct Region {
-        Addr base = 0;
-        std::vector<uint8_t> bytes;
-    };
-    std::vector<Region> regions;
-
-    static bool contains(const Region& r, Addr a) {
-        return a >= r.base && a < r.base + r.bytes.size();
-    }
-
-    bool read(Addr addr, uint32_t size, uint64_t& out) const {
-        out = 0;
-        if (size == 0 || size > 8) return false;
-        for (uint32_t i = 0; i < size; ++i) {
-            const Addr a = addr + i;
-            bool found = false;
-            for (const auto& r : regions) {
-                if (contains(r, a)) {
-                    out |= static_cast<uint64_t>(r.bytes[a - r.base])
-                           << (8 * i);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return false;
-        }
-        return true;
-    }
-
-    bool write(Addr addr, uint32_t size, uint64_t val) {
-        if (size == 0 || size > 8) return false;
-        // Validate the whole byte range before committing any of it,
-        // matching Arm64Emu::write.
-        for (uint32_t i = 0; i < size; ++i) {
-            const Addr a = addr + i;
-            bool found = false;
-            for (const auto& r : regions) {
-                if (contains(r, a)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return false;
-        }
-        for (uint32_t i = 0; i < size; ++i) {
-            const Addr a = addr + i;
-            for (auto& r : regions) {
-                if (contains(r, a)) {
-                    r.bytes[a - r.base] =
-                        static_cast<uint8_t>(val >> (8 * i));
-                    break;
-                }
-            }
-        }
-        return true;
+// Scan hooks for the shared scanSupportedImpl (ir_difftest_eval64.hpp):
+// Assign dsts inside the v-register window carry 128-bit state the
+// scalar env cannot model — reject them; Call arg exprs do feed
+// usesMemory (the args are evaluated into x0..x7).
+struct Arm64Scan : dtd64::ScanHooksBase {
+    static bool exprOk(const ExprPtr& e) { return exprSupported(e); }
+    static const char* assignDstWhy(uint32_t dst) {
+        // Vector-register destinations carry 128-bit state the
+        // scalar env cannot model (Arm64Emu evaluates them through
+        // evalWide into vregs_). The scalar fixture never produces
+        // them; reject so coverage stays honest.
+        return (dst >= kVRegLo && dst < kVRegHi)
+                   ? "stmt Assign to v register"
+                   : nullptr;
     }
 };
-
-// ---------------------------------------------------------------------------
-// Image -> region list + Arm64Emu mapping.
-//
-// Both the IR FlatMem64 and every machine-side Arm64Emu are built from
-// the SAME region list: the image's PT_LOAD-style segments (materialized
-// bytes via BinaryImage::view, memsz zero-fill tail included) plus one
-// private stack region. The mapping rules mirror src/cli/imagepipe.cpp's
-// mapImageSegmentsForEmu/mapEmuStackRegion (64 MiB per region, 512 MiB
-// total, same candidate stack bases, stackTop = base + size - 16).
-// ---------------------------------------------------------------------------
-
-struct RegionSpec {
-    Addr base = 0;
-    std::vector<uint8_t> bytes;  // filesz bytes + zero-fill to memsz
-};
-
-constexpr uint64_t kMaxRegionBytes = 64ull << 20;
-constexpr uint64_t kMaxTotalBytes = 512ull << 20;
-
-// Collects the region list for `img`. Returns false when a segment's
-// materialized bytes cannot be read; oversized segments are skipped
-// (same policy as imagepipe). `stackTop` receives the sp value
-// reset() primes (0 when no stack could be mapped — the fixture always
-// maps one).
-bool buildRegionSpecs(const dc::BinaryImage& img,
-                      std::vector<RegionSpec>& out, Addr& stackTop) {
-    out.clear();
-    stackTop = 0;
-    uint64_t total = 0;
-    for (const auto& seg : img.segments) {
-        if (seg.memsz == 0) continue;
-        if (seg.memsz > kMaxRegionBytes ||
-            total + seg.memsz > kMaxTotalBytes)
-            continue;
-        auto bytes = img.view(seg.vaddr, static_cast<size_t>(seg.memsz));
-        if (!bytes) return false;
-        RegionSpec r;
-        r.base = seg.vaddr;
-        r.bytes.assign(bytes->begin(), bytes->end());
-        total += seg.memsz;
-        out.push_back(std::move(r));
-    }
-    if (out.empty()) return false;
-
-    // Private stack: first candidate base that does not overlap any
-    // image region (same candidate list as mapEmuStackRegion).
-    static constexpr Addr kBases[] = {
-        0x7f000000, 0x60000000, 0x50000000, 0x40000000, 0x30000000,
-        0x20000000, 0x10000000, 0x08000000};
-    for (const Addr base : kBases) {
-        const Addr end = base + kStackSize;
-        bool overlap = false;
-        for (const auto& r : out) {
-            if (base < r.base + r.bytes.size() && r.base < end) {
-                overlap = true;
-                break;
-            }
-        }
-        if (overlap) continue;
-        RegionSpec st;
-        st.base = base;
-        st.bytes.assign(static_cast<size_t>(kStackSize), 0);
-        out.push_back(std::move(st));
-        stackTop = base + kStackSize - 16;  // AAPCS64 16-byte alignment
-        return true;
-    }
-    return false;  // no stack base available
-}
-
-FlatMem64 flatMemFromSpecs(const std::vector<RegionSpec>& specs) {
-    FlatMem64 m;
-    m.regions.reserve(specs.size());
-    for (const auto& s : specs) {
-        FlatMem64::Region r;
-        r.base = s.base;
-        r.bytes = s.bytes;
-        m.regions.push_back(std::move(r));
-    }
-    return m;
-}
-
-bool mapEmuRegions(dc::Arm64Emu& emu,
-                   const std::vector<RegionSpec>& specs) {
-    for (const auto& s : specs) {
-        // The stack region is the last spec; mapStack records stackTop_
-        // for reset()'s sp prime. Detect it by position.
-        const bool isStack = &s == &specs.back();
-        if (isStack) {
-            if (!emu.mapStack(s.base, s.bytes.size())) return false;
-        } else {
-            if (!emu.map(s.base, s.bytes.data(), s.bytes.size()))
-                return false;
-        }
-    }
-    return true;
-}
-
-bool memoriesEqual(const FlatMem64& a,
-                   const std::vector<dc::Arm64Emu::Region>& b) {
-    if (a.regions.size() != b.size()) return false;
-    for (size_t i = 0; i < a.regions.size(); ++i) {
-        if (a.regions[i].base != b[i].base ||
-            a.regions[i].bytes != b[i].bytes)
-            return false;
-    }
-    return true;
-}
 
 // ---------------------------------------------------------------------------
 // 64-bit expression evaluation.
 //
-// Mirrors Arm64Emu::evalExpr (src/arm64_interp.cpp) node-for-node and
-// op-for-op, extended with a FlatMem64 for Load leaves and an EvalR
-// status so memory faults and structurally-unsupported nodes stay
-// distinguishable. A64 sdiv/udiv by zero produce 0 (unlike RV64's ~0)
-// and sdiv INT64_MIN/-1 yields INT64_MIN. Select keeps the lazy
-// taken-arm rule. Reg reads never fault on the machine side
-// (reg(id) yields 0 for unknown ids), so they never fault here either.
+// The evaluator core (evalBin64/evalExpr64 node set) is shared with the
+// rv64 port via dtd64::evalExpr64Impl; Arm64EvalTr carries the AArch64
+// semantics: SDIV/UDIV by zero produce 0, reg() never faults (unknown
+// ids read 0), Rev8 is implemented, loads take width from `width ?: 8`
+// and mask the raw bytes when not signExtending, Extract evaluates its
+// operand BEFORE the loBit >= 64 early-out and handles windows
+// crossing bit 63, and Concat joins hi:lo keeping the low 64 bits.
 // ---------------------------------------------------------------------------
 
-enum class EvalR { Ok, Uneval, Fault };
+struct Arm64EvalTr {
+    static constexpr uint64_t kDivZero = 0;
 
-constexpr int kEvalDepth = 64;
-
-// 64x64 -> 128 high-word multiplies for A64 smulh/umulh/smaddl-family
-// (same intrinsics/__int128 split as src/arm64_interp.cpp's mul64x64
-// helpers — mulhiUU/mulhiSU/mulhiSS).
-#if defined(_MSC_VER)
-uint64_t mulhu64(uint64_t a, uint64_t b) {
-    uint64_t hi;
-    _umul128(a, b, &hi);
-    return hi;
-}
-uint64_t mulh64(int64_t a, int64_t b) {
-    int64_t hi;
-    _mul128(a, b, &hi);
-    return static_cast<uint64_t>(hi);
-}
-#else
-uint64_t mulhu64(uint64_t a, uint64_t b) {
-    const unsigned __int128 p =
-        static_cast<unsigned __int128>(a) *
-        static_cast<unsigned __int128>(b);
-    return static_cast<uint64_t>(p >> 64);
-}
-uint64_t mulh64(int64_t a, int64_t b) {
-    const __int128 p = static_cast<__int128>(a) * static_cast<__int128>(b);
-    return static_cast<uint64_t>(p >> 64);
-}
-#endif
-
-uint64_t mulhsu64(uint64_t a, uint64_t b) {
-    // mulhiSU: zext(a)*zext(b) high word minus b when a < 0.
-    return mulhu64(a, b) - (static_cast<int64_t>(a) < 0 ? b : 0);
-}
-
-uint64_t maskBits(unsigned bits) {
-    if (bits >= 64) return ~0ull;
-    return (1ull << bits) - 1;
-}
-
-int64_t sext(uint64_t v, unsigned bits) {
-    if (bits >= 64) return static_cast<int64_t>(v);
-    const uint64_t m = maskBits(bits);
-    const uint64_t x = v & m;
-    const uint64_t sign = 1ull << (bits - 1);
-    return static_cast<int64_t>((x ^ sign) - sign);
-}
-
-// 64-bit binop semantics — identical table to Arm64Emu::evalBin's int
-// half. NOTE the A64 difference from RV64: sdiv/udiv by zero produce 0
-// (not ~0), and sdiv INT64_MIN/-1 produces INT64_MIN (the dividend).
-bool evalBin64(BinOp op, uint64_t a, uint64_t b, uint64_t& out) {
-    switch (op) {
-        case BinOp::Add: out = a + b; return true;
-        case BinOp::Sub: out = a - b; return true;
-        case BinOp::Mul: out = a * b; return true;
-        case BinOp::And: out = a & b; return true;
-        case BinOp::Or:  out = a | b; return true;
-        case BinOp::Xor: out = a ^ b; return true;
-        case BinOp::Shl: out = a << (b & 63); return true;
-        case BinOp::Shr: out = a >> (b & 63); return true;
-        case BinOp::Sar:
-            out = static_cast<uint64_t>(static_cast<int64_t>(a) >> (b & 63));
-            return true;
-        case BinOp::MulH:
-            out = mulh64(static_cast<int64_t>(a), static_cast<int64_t>(b));
-            return true;
-        case BinOp::MulHU: out = mulhu64(a, b); return true;
-        case BinOp::MulHSU: out = mulhsu64(a, b); return true;
-        case BinOp::Div: {
-            const int64_t x = static_cast<int64_t>(a);
-            const int64_t y = static_cast<int64_t>(b);
-            if (y == 0) { out = 0; return true; }
-            if (x == INT64_MIN && y == -1) { out = a; return true; }
-            out = static_cast<uint64_t>(x / y);
-            return true;
-        }
-        case BinOp::DivU: {
-            if (b == 0) { out = 0; return true; }
-            out = a / b;
-            return true;
-        }
-        case BinOp::Rem: {
-            const int64_t x = static_cast<int64_t>(a);
-            const int64_t y = static_cast<int64_t>(b);
-            if (y == 0) { out = a; return true; }
-            if (x == INT64_MIN && y == -1) { out = 0; return true; }
-            out = static_cast<uint64_t>(x % y);
-            return true;
-        }
-        case BinOp::RemU: {
-            if (b == 0) { out = a; return true; }
-            out = a % b;
-            return true;
-        }
-        case BinOp::Eq:  out = a == b ? 1 : 0; return true;
-        case BinOp::Ne:  out = a != b ? 1 : 0; return true;
-        case BinOp::Lt:  out = static_cast<int64_t>(a) <
-                                static_cast<int64_t>(b) ? 1 : 0;
-            return true;
-        case BinOp::Le:  out = static_cast<int64_t>(a) <=
-                                static_cast<int64_t>(b) ? 1 : 0;
-            return true;
-        case BinOp::Gt:  out = static_cast<int64_t>(a) >
-                                static_cast<int64_t>(b) ? 1 : 0;
-            return true;
-        case BinOp::Ge:  out = static_cast<int64_t>(a) >=
-                                static_cast<int64_t>(b) ? 1 : 0;
-            return true;
-        case BinOp::LtU: out = a < b ? 1 : 0; return true;
-        case BinOp::LeU: out = a <= b ? 1 : 0; return true;
-        case BinOp::GtU: out = a > b ? 1 : 0; return true;
-        case BinOp::GeU: out = a >= b ? 1 : 0; return true;
-        default: return false;  // Clmul*/FP — never produced here
+    static bool regFaults(uint32_t) {
+        // reg(id) on the machine side never faults: unknown ids read 0,
+        // id 32 (xzr) reads 0, ids in the v window read the low v word
+        // (rejected by the scan — unreachable here).
+        return false;
     }
-}
+
+    static bool unOpExtra(UnOp op, uint64_t a, uint64_t& out) {
+        if (op == UnOp::Rev8) {
+#if defined(_MSC_VER)
+            out = _byteswap_uint64(a);
+#else
+            out = __builtin_bswap64(a);
+#endif
+            return true;
+        }
+        return false;
+    }
+
+    static uint32_t loadWidth(const Expr& e) {
+        return e.width ? e.width : 8;
+    }
+
+    static void loadPost(const Expr& e, uint32_t w, uint64_t raw,
+                         uint64_t& out) {
+        // Mirror Arm64Emu: signExt sign-extends from w*8 bits;
+        // otherwise the raw bytes are already masked to w*8.
+        if (e.signExt && w * 8 < 64)
+            out = static_cast<uint64_t>(sext(raw, w * 8));
+        else if (w * 8 < 64)
+            out = raw & maskBits(w * 8);
+        else
+            out = raw;
+    }
+
+    static EvalR evalExtract(const ExprPtr& e, const Env& env,
+                             const FlatMem64* mem, uint64_t& out,
+                             int depth) {
+        // Scalar sources only reach here through the low-64 view;
+        // for loBit + width crossing bit 63 the machine's wide
+        // evaluator yields the same low word as the scalar formula
+        // (upper limbs are zero for scalar producers).
+        const unsigned ew = e->bits ? e->bits : 64;
+        if (e->loBit >= 64) { out = 0; return EvalR::Ok; }
+        uint64_t v;
+        const EvalR r = dtd64::evalExpr64Impl<Arm64EvalTr>(
+            e->lhs, env, mem, v, depth + 1);
+        if (r != EvalR::Ok) return r;
+        if (e->loBit + ew > 64) {
+            // Window crosses bit 63: result is v >> loBit (the
+            // bits above 63 are zero in the scalar container).
+            out = v >> e->loBit;
+        } else {
+            out = (v >> e->loBit) & maskBits(ew);
+        }
+        return EvalR::Ok;
+    }
+
+    // Concat hi:lo join — mirrors Arm64Emu::evalExpr's Concat case:
+    // only the low 64 bits are representable in the scalar container.
+    static EvalR evalConcat(const ExprPtr& e, const Env& env,
+                            const FlatMem64* mem, uint64_t& out,
+                            int depth) {
+        uint64_t hi = 0, lo = 0;
+        EvalR r = dtd64::evalExpr64Impl<Arm64EvalTr>(
+            e->lhs, env, mem, hi, depth + 1);
+        if (r != EvalR::Ok) return r;
+        r = dtd64::evalExpr64Impl<Arm64EvalTr>(
+            e->rhs, env, mem, lo, depth + 1);
+        if (r != EvalR::Ok) return r;
+        unsigned loW = e->rhs->bits ? e->rhs->bits : 64;
+        if (!e->rhs->bits && e->bits && e->bits < 128)
+            loW = e->bits / 2;    // best-effort split of total width
+        if (loW >= 64) {
+            out = lo;
+        } else {
+            out = ((hi & maskBits(64 - loW)) << loW) |
+                  (lo & maskBits(loW));
+        }
+        return EvalR::Ok;
+    }
+};
 
 EvalR evalExpr64(const ExprPtr& e, const Env& env,
-                 const FlatMem64* mem, uint64_t& out, int depth = 0);
-
-// Concat hi:lo join — mirrors Arm64Emu::evalExpr's Concat case: only
-// the low 64 bits are representable in the scalar container.
-EvalR evalConcat64(const ExprPtr& e, const Env& env,
-                   const FlatMem64* mem, uint64_t& out, int depth) {
-    uint64_t hi = 0, lo = 0;
-    EvalR r = evalExpr64(e->lhs, env, mem, hi, depth + 1);
-    if (r != EvalR::Ok) return r;
-    r = evalExpr64(e->rhs, env, mem, lo, depth + 1);
-    if (r != EvalR::Ok) return r;
-    unsigned loW = e->rhs->bits ? e->rhs->bits : 64;
-    if (!e->rhs->bits && e->bits && e->bits < 128)
-        loW = e->bits / 2;    // best-effort split of total width
-    if (loW >= 64) {
-        out = lo;
-    } else {
-        out = ((hi & maskBits(64 - loW)) << loW) |
-              (lo & maskBits(loW));
-    }
-    return EvalR::Ok;
-}
-
-EvalR evalExpr64(const ExprPtr& e, const Env& env,
-                 const FlatMem64* mem, uint64_t& out, int depth) {
-    if (!e || depth > kEvalDepth) return EvalR::Uneval;
-    switch (e->kind) {
-        case Expr::Kind::Imm:
-            out = static_cast<uint64_t>(e->imm);
-            return EvalR::Ok;
-        case Expr::Kind::Reg: {
-            // reg(id) on the machine side never faults: unknown ids
-            // read 0, id 32 (xzr) reads 0, ids in the v window read the
-            // low v word (rejected by the scan — unreachable here).
-            const auto it = env.find(e->reg);
-            out = it == env.end() ? 0ull : it->second;
-            return EvalR::Ok;
-        }
-        case Expr::Kind::Bin: {
-            uint64_t a, b;
-            EvalR r = evalExpr64(e->lhs, env, mem, a, depth + 1);
-            if (r != EvalR::Ok) return r;
-            r = evalExpr64(e->rhs, env, mem, b, depth + 1);
-            if (r != EvalR::Ok) return r;
-            if (!evalBin64(e->binOp, a, b, out)) return EvalR::Uneval;
-            return EvalR::Ok;
-        }
-        case Expr::Kind::Un: {
-            uint64_t a;
-            const EvalR r = evalExpr64(e->lhs, env, mem, a, depth + 1);
-            if (r != EvalR::Ok) return r;
-            switch (e->unOp) {
-                case UnOp::Neg: out = 0ull - a; return EvalR::Ok;
-                case UnOp::LogNot: out = a == 0 ? 1 : 0; return EvalR::Ok;
-                case UnOp::BitNot: out = ~a; return EvalR::Ok;
-                case UnOp::Clz:
-                    out = a == 0 ? 64 :
-                          static_cast<uint64_t>(std::countl_zero(a));
-                    return EvalR::Ok;
-                case UnOp::Ctz:
-                    out = a == 0 ? 64 :
-                          static_cast<uint64_t>(std::countr_zero(a));
-                    return EvalR::Ok;
-                case UnOp::CPop:
-                    out = static_cast<uint64_t>(std::popcount(a));
-                    return EvalR::Ok;
-                case UnOp::Rev8:
-#if defined(_MSC_VER)
-                    out = _byteswap_uint64(a);
-#else
-                    out = __builtin_bswap64(a);
-#endif
-                    return EvalR::Ok;
-                default:
-                    return EvalR::Uneval;  // FP unops — unused
-            }
-        }
-        case Expr::Kind::Load: {
-            uint64_t addr;
-            const EvalR r = evalExpr64(e->lhs, env, mem, addr, depth + 1);
-            if (r != EvalR::Ok) return r;
-            const uint32_t w = e->width ? e->width : 8;
-            if (!mem || (w != 1 && w != 2 && w != 4 && w != 8))
-                return EvalR::Uneval;
-            uint64_t raw;
-            if (!mem->read(addr, w, raw)) return EvalR::Fault;
-            // Mirror Arm64Emu: signExt sign-extends from w*8 bits;
-            // otherwise the raw bytes are already masked to w*8.
-            if (e->signExt && w * 8 < 64)
-                out = static_cast<uint64_t>(sext(raw, w * 8));
-            else if (w * 8 < 64)
-                out = raw & maskBits(w * 8);
-            else
-                out = raw;
-            return EvalR::Ok;
-        }
-        case Expr::Kind::Select: {
-            uint64_t c;
-            const EvalR r = evalExpr64(e->lhs, env, mem, c, depth + 1);
-            if (r != EvalR::Ok) return r;
-            // Only the taken arm is evaluated — a Load in the dead arm
-            // must not fault, matching both Arm64Emu::evalExpr and the
-            // RV64 harness's lazy Select.
-            return evalExpr64(c != 0 ? e->rhs : e->selElse, env, mem, out,
-                              depth + 1);
-        }
-        case Expr::Kind::Extract: {
-            // Scalar sources only reach here through the low-64 view;
-            // for loBit + width crossing bit 63 the machine's wide
-            // evaluator yields the same low word as the scalar formula
-            // (upper limbs are zero for scalar producers).
-            const unsigned ew = e->bits ? e->bits : 64;
-            if (e->loBit >= 64) { out = 0; return EvalR::Ok; }
-            uint64_t v;
-            const EvalR r = evalExpr64(e->lhs, env, mem, v, depth + 1);
-            if (r != EvalR::Ok) return r;
-            if (e->loBit + ew > 64) {
-                // Window crosses bit 63: result is v >> loBit (the
-                // bits above 63 are zero in the scalar container).
-                out = v >> e->loBit;
-            } else {
-                out = (v >> e->loBit) & maskBits(ew);
-            }
-            return EvalR::Ok;
-        }
-        case Expr::Kind::Concat:
-            return evalConcat64(e, env, mem, out, depth);
-        case Expr::Kind::ZeroExt: {
-            uint64_t v;
-            const EvalR r = evalExpr64(e->lhs, env, mem, v, depth + 1);
-            if (r != EvalR::Ok) return r;
-            const unsigned w = e->bits ? e->bits : 64;
-            out = (w >= 64) ? v : (v & maskBits(w));
-            return EvalR::Ok;
-        }
-        case Expr::Kind::SignExt: {
-            // Source width comes from the operand's `bits` (e.g.
-            // SignExt(Extract(x,0,32),64) sign-extends 32 -> 64);
-            // `bits` on the node is the destination width.
-            uint64_t v;
-            const EvalR r = evalExpr64(e->lhs, env, mem, v, depth + 1);
-            if (r != EvalR::Ok) return r;
-            const unsigned sw = e->lhs->bits ? e->lhs->bits : 64;
-            const unsigned tw = e->bits ? e->bits : 64;
-            if (sw == 0 || sw >= 64) {
-                out = (tw >= 64) ? v : (v & maskBits(tw));
-                return EvalR::Ok;
-            }
-            const uint64_t m = 1ull << (sw - 1);
-            v &= maskBits(sw);
-            const int64_t sv = static_cast<int64_t>((v ^ m) - m);
-            out = static_cast<uint64_t>(sv);
-            if (tw < 64) out &= maskBits(tw);
-            return EvalR::Ok;
-        }
-        default:
-            return EvalR::Uneval;  // Ssa/Opaque/FImm/Fma/Intrinsic/Flag
-    }
+                 const FlatMem64* mem, uint64_t& out, int depth = 0) {
+    return dtd64::evalExpr64Impl<Arm64EvalTr>(e, env, mem, out, depth);
 }
 
 // ---------------------------------------------------------------------------
 // IR interpreter (supported fragment only)
 // ---------------------------------------------------------------------------
 
-enum class IrOutcome {
-    Returned, Budget, Unevaluable, NavError, Fault, ForeignTarget
-};
-
-struct IrResult {
-    IrOutcome outcome = IrOutcome::Unevaluable;
-    uint64_t x0 = 0;
-    // insn pc of the stmt/terminator whose evaluation faulted (0 when
-    // not attributable). Compared against the machine's fault pc.
-    Addr faultAddr = 0;
-};
-
 // Table of IR-runnable functions (the supported set after the driver's
 // fixpoint) — same contract as the RV64 harness, plus stmtPc: the
 // per-stmt instruction address recovered by re-decoding each block's
 // A64 stream (the arm64 lifter only stamps terminator.insnAddr, while
 // Stmt::Call needs insnAddr + 4 for the x30 link value).
-struct IrFuncTab {
-    std::vector<const Function*> fns;
-    std::vector<std::unordered_map<Addr, int>> blockAt;
-    std::unordered_map<Addr, int> entryAt;  // function entry addr -> index
+struct IrFuncTab : IrFuncTabBase {
     // stmtPc[fn][block][stmt] -> insn pc; 0 = unknown (block failed
     // reconstruction — any Call inside reports Unevaluable).
     std::vector<std::vector<std::vector<Addr>>> stmtPc;
-};
-
-// Call-stack bound for nested Call stmts (same as RV64: recursion and
-// deep nesting are honest "cannot model" skips).
-constexpr size_t kMaxCallDepth = 16;
-
-struct CallFrame {
-    int fn = -1;
-    int block = -1;
-    size_t stmt = 0;
-    Addr retAddr = 0;
 };
 
 // Re-decode one block's instruction stream and stamp every stmt with
@@ -1204,7 +651,7 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 }
                 if (frames.empty()) {
                     const auto it = env.find(kX0);
-                    r.x0 = it == env.end() ? 0ull : it->second;
+                    r.retval = it == env.end() ? 0ull : it->second;
                     r.outcome = IrOutcome::Returned;
                     return r;
                 }
@@ -1327,17 +774,6 @@ void primeEnv(Env& env, const std::vector<uint64_t>& args, Addr sp) {
 // memory-touching cases).
 // ---------------------------------------------------------------------------
 
-struct MachOut {
-    bool ok = false;         // reached kArm64HaltPc
-    bool faulted = false;    // fetch/decode/data-memory failure (-1)
-    bool unsupported = false;// unimplemented IR/opcode (-4)
-    bool syscall = false;    // exception/system insn (-3)
-    bool budgetOut = false;  // step budget exceeded (-2)
-    uint64_t x0 = 0;         // architectural return register (x0)
-    Addr pc = 0;
-    uint64_t steps = 0;
-};
-
 MachOut runMachineArm64(dc::Arm64Emu& emu, Addr entry,
                         const std::vector<uint64_t>& args,
                         uint64_t budget) {
@@ -1351,7 +787,7 @@ MachOut runMachineArm64(dc::Arm64Emu& emu, Addr entry,
         r.syscall = rc == -3;
         r.unsupported = rc == -4;
         r.budgetOut = rc == -2;
-        r.x0 = emu.reg(kX0);
+        r.retval = emu.reg(kX0);
         r.pc = emu.pc();
         r.steps = emu.steps();
         return r;
@@ -1446,606 +882,107 @@ void dumpRegDiffs(const Env& env, const dc::Arm64Emu& emu,
 }
 
 // ---------------------------------------------------------------------------
-// Driver
+// Driver config — plugs this port into the shared dtd64 driver.
 // ---------------------------------------------------------------------------
 
-struct Stats {
-    int functions = 0;
-    int liftFail = 0;
-    int unsupported = 0;
-    int supported = 0;
-    int memFunctions = 0;
-    int casesCompared = 0;
-    int casesSkippedUneval = 0;
-    int casesSkippedForeign = 0;
-    int casesSkippedBudget = 0;
-    int casesBothFault = 0;
-    int failures = 0;
-};
+struct Arm64Cfg {
+    using Emu = dc::Arm64Emu;
+    using Mem = FlatMem64;
+    using Tab = IrFuncTab;
 
-std::string hexArgs(const std::vector<uint64_t>& a) {
-    char buf[320];
-    int n = 0;
-    for (size_t i = 0; i < a.size() && n < 300; ++i)
-        n += std::snprintf(buf + n, sizeof(buf) - n, "%s0x%llx", i ? "," : "",
-                           static_cast<unsigned long long>(a[i]));
-    return buf;
-}
+    static constexpr const char* kTag = "ir_difftest_arm64";
+    static constexpr const char* kArchName = "AArch64";
+    static constexpr ArchId kArch = ArchId::AARCH64;
+    static constexpr uint32_t kSeed = 0x1DEAF001;
+    static constexpr Addr kStackPad = 16;   // AAPCS64 16-byte alignment
+    static constexpr Addr kSpAdj = 0;
+    static constexpr int kNArgs = 8;
+    static constexpr uint64_t kEmuBudget = 4000000;
+    static constexpr uint64_t kIrBudget = 4000000;
+    static constexpr uint64_t kEmuBudgetRetry = 16000000;
+    static constexpr const char* kTraceArg = "x0";
+    static constexpr const char* kRetWhy = "x0 mismatch";
+    static constexpr const char* kMOTag = "x0";
+    static constexpr const char* kNoMemWarn =
+        "no memory template; load/store functions will be skipped";
 
-int runFunction(const ElfSymbol& sym, dc::Arm64Emu& emu,
-                Addr sp, bool bounded, int cases, std::mt19937& rng,
-                const std::vector<RegionSpec>& specs,
-                const FlatMem64* memTempl, Stats& st,
-                const IrFuncTab& tab, int fi) {
-
-    Env env;
-    env.reserve(64);
-    const uint64_t edges[] = {0, 1, ~0ull, 2, ~1ull,
-                              0x7fffffffffffffffull,
-                              0x8000000000000000ull,
-                              0xffffffffull, 0x100000000ull,
-                              4095, ~4095ull, 0x123456789abcdef0ull,
-                              ~0x123456789abcdef0ull, 100, ~100ull};
-    constexpr int nEdges =
-        static_cast<int>(sizeof(edges) / sizeof(edges[0]));
-    // Bounded-domain edges: small magnitudes only — on O(n^2) loop
-    // functions large counts can never finish inside the step budgets.
-    const int64_t boundedEdges[] = {INT64_MIN, -1, 0, 1, 2, 100, 5, 6, 7, 8};
-    constexpr int nBoundedEdges =
-        static_cast<int>(sizeof(boundedEdges) / sizeof(boundedEdges[0]));
-
-    int funcFail = 0;
-    for (int i = 0; i < cases; ++i) {
-        std::vector<uint64_t> args(kNArgs);
-        if (bounded) {
-            args[0] = i < nBoundedEdges
-                          ? static_cast<uint64_t>(boundedEdges[i])
-                          : static_cast<uint64_t>(
-                                static_cast<int64_t>(rng() % 1025) - 256);
-            for (int j = 1; j < kNArgs; ++j)
-                args[j] = static_cast<uint64_t>(rng()) |
-                          (static_cast<uint64_t>(rng()) << 32);
-        } else if (i < nEdges * nEdges) {
-            args[0] = edges[i / nEdges];
-            args[1] = edges[i % nEdges];
-            args[2] = edges[(i / nEdges + i % nEdges) % nEdges];
-            for (int j = 3; j < kNArgs; ++j)
-                args[j] = edges[(i + j) % nEdges];
-        } else {
-            for (int j = 0; j < kNArgs; ++j)
-                args[j] = static_cast<uint64_t>(rng()) |
-                          (static_cast<uint64_t>(rng()) << 32);
-        }
-
-        if (std::getenv("IRDIFF_TRACE"))
-            std::fprintf(stderr, "  case %d x0=0x%llx\n", i,
-                         static_cast<unsigned long long>(args[0]));
-
-        // IR side first. Memory-touching functions evaluate against a
-        // fresh FlatMem64 copy; the machine side gets a fresh Arm64Emu
-        // mapped from the same region specs so post-run memory can be
-        // diffed region-by-region.
-        primeEnv(env, args, sp);
-        FlatMem64 irMem;
-        dc::Arm64Emu machEmu, retryEmu;
-        const dc::Arm64Emu* memEmu = &machEmu;
-        MachOut mo;
-        const bool usesMemory = memTempl != nullptr;
-        if (usesMemory) {
-            irMem = *memTempl;
-            if (!mapEmuRegions(machEmu, specs)) {
-                // Mapping failed — cannot compare honestly.
-                ++st.casesSkippedUneval;
-                continue;
-            }
-            IrResult ir = runIr(tab, fi, env, kIrBudget, &irMem);
-            mo = runMachineArm64(machEmu, sym.value, args, kEmuBudget);
-            if (ir.outcome == IrOutcome::Unevaluable) {
-                ++st.casesSkippedUneval;
-                continue;
-            }
-            if (mo.budgetOut &&
-                (ir.outcome == IrOutcome::Returned ||
-                 ir.outcome == IrOutcome::Budget ||
-                 ir.outcome == IrOutcome::Fault)) {
-                // Retry on a fresh machine image with a larger budget;
-                // the memory diff below must see THIS run's regions.
-                if (mapEmuRegions(retryEmu, specs)) {
-                    mo = runMachineArm64(retryEmu, sym.value, args,
-                                         kEmuBudgetRetry);
-                    memEmu = &retryEmu;
-                }
-            }
-            const bool emuHalted = mo.ok;
-            const bool emuFault = mo.faulted;
-            const bool emuBudgetOut = mo.budgetOut;
-
-            bool bad = false;
-            const char* why = nullptr;
-            if (ir.outcome == IrOutcome::Returned) {
-                if (emuHalted) {
-                    if (!regFileMatch(env, *memEmu)) {
-                        bad = true;
-                        why = "register mismatch";
-                    }
-                    if (!bad && ir.x0 != mo.x0) {
-                        bad = true;
-                        why = "x0 mismatch";
-                    }
-                    if (!bad && !memoriesEqual(irMem, memEmu->regions())) {
-                        bad = true;
-                        why = "memory mismatch";
-                    }
-                } else if (emuBudgetOut) {
-                    bad = true;
-                    why = "IR returned but emulator exhausted budget";
-                } else {
-                    bad = true;
-                    why = emuFault ? "IR returned but emulator faulted"
-                                   : "IR returned but emulator stopped";
-                }
-            } else if (ir.outcome == IrOutcome::Budget) {
-                if (emuHalted) {
-                    ++st.casesSkippedBudget;
-                    continue;
-                } else if (!emuBudgetOut) {
-                    bad = true;
-                    why = "IR exhausted budget but emulator stopped";
-                } else {
-                    ++st.casesSkippedBudget;
-                    continue;
-                }
-            } else if (ir.outcome == IrOutcome::Fault) {
-                if (emuHalted) {
-                    bad = true;
-                    why = "IR faulted but emulator returned";
-                } else if (emuFault) {
-                    if (ir.faultAddr != 0 && mo.pc != ir.faultAddr) {
-                        bad = true;
-                        why = "fault pc mismatch";
-                    } else {
-                        ++st.casesBothFault;
-                    }
-                } else if (emuBudgetOut) {
-                    bad = true;
-                    why = "IR faulted but emulator exhausted budget";
-                } else {
-                    bad = true;
-                    why = "IR faulted but emulator stopped";
-                }
-            } else if (ir.outcome == IrOutcome::ForeignTarget) {
-                ++st.casesSkippedForeign;
-                continue;
-            } else if (ir.outcome == IrOutcome::NavError) {
-                bad = true;
-                why = "IR jump target outside block map";
-            }
-
-            if (bad) {
-                ++funcFail;
-                ++st.failures;
-                if (funcFail <= 5) {
-                    std::fprintf(stderr,
-                        "MISMATCH %s(%s): %s\n"
-                        "  emu: ok=%d fault=%d sys=%d unsup=%d x0=0x%llx "
-                        "steps=%llu pc=0x%llx\n"
-                        "  ir : outcome=%d x0=0x%llx\n",
-                        sym.name.c_str(), hexArgs(args).c_str(), why,
-                        emuHalted ? 1 : 0, emuFault ? 1 : 0,
-                        mo.syscall ? 1 : 0, mo.unsupported ? 1 : 0,
-                        static_cast<unsigned long long>(mo.x0),
-                        static_cast<unsigned long long>(mo.steps),
-                        static_cast<unsigned long long>(mo.pc),
-                        static_cast<int>(ir.outcome),
-                        static_cast<unsigned long long>(ir.x0));
-                    if (ir.outcome == IrOutcome::Returned)
-                        dumpRegDiffs(env, *memEmu, 24);
-                }
-            } else {
-                ++st.casesCompared;
-            }
-            continue;
-        }
-
-        // Pure-function path: shared Arm64Emu (memory untouched, so
-        // reset() alone reproduces a fresh run).
-        IrResult ir = runIr(tab, fi, env, kIrBudget, nullptr);
-        mo = runMachineArm64(emu, sym.value, args, kEmuBudget);
-
-        if (ir.outcome == IrOutcome::Unevaluable) {
-            ++st.casesSkippedUneval;
-            continue;
-        }
-        if (mo.budgetOut &&
-            (ir.outcome == IrOutcome::Returned ||
-             ir.outcome == IrOutcome::Budget ||
-             ir.outcome == IrOutcome::Fault)) {
-            mo = runMachineArm64(emu, sym.value, args, kEmuBudgetRetry);
-        }
-        const bool emuHalted = mo.ok;
-        const bool emuFault = mo.faulted;
-        const bool emuBudgetOut = mo.budgetOut;
-
-        bool bad = false;
-        const char* why = nullptr;
-        if (ir.outcome == IrOutcome::Returned) {
-            if (emuHalted) {
-                if (!regFileMatch(env, emu)) {
-                    bad = true;
-                    why = "register mismatch";
-                }
-                if (!bad && ir.x0 != mo.x0) {
-                    bad = true;
-                    why = "x0 mismatch";
-                }
-            } else if (emuBudgetOut) {
-                bad = true;
-                why = "IR returned but emulator exhausted budget";
-            } else {
-                bad = true;
-                why = emuFault ? "IR returned but emulator faulted"
-                               : "IR returned but emulator stopped";
-            }
-        } else if (ir.outcome == IrOutcome::Budget) {
-            if (emuHalted) {
-                ++st.casesSkippedBudget;
-                continue;
-            } else if (!emuBudgetOut) {
-                bad = true;
-                why = "IR exhausted budget but emulator stopped";
-            } else {
-                ++st.casesSkippedBudget;
-                continue;
-            }
-        } else if (ir.outcome == IrOutcome::Fault) {
-            if (emuHalted) {
-                bad = true;
-                why = "IR faulted but emulator returned";
-            } else if (emuFault) {
-                if (ir.faultAddr != 0 && mo.pc != ir.faultAddr) {
-                    bad = true;
-                    why = "fault pc mismatch";
-                } else {
-                    ++st.casesBothFault;
-                }
-            } else if (emuBudgetOut) {
-                bad = true;
-                why = "IR faulted but emulator exhausted budget";
-            } else {
-                bad = true;
-                why = "IR faulted but emulator stopped";
-            }
-        } else if (ir.outcome == IrOutcome::ForeignTarget) {
-            ++st.casesSkippedForeign;
-            continue;
-        } else if (ir.outcome == IrOutcome::NavError) {
-            bad = true;
-            why = "IR jump target outside block map";
-        }
-
-        if (bad) {
-            ++funcFail;
-            ++st.failures;
-            if (funcFail <= 5) {
-                std::fprintf(stderr,
-                    "MISMATCH %s(%s): %s\n"
-                    "  emu: ok=%d fault=%d sys=%d unsup=%d x0=0x%llx "
-                    "steps=%llu pc=0x%llx\n"
-                    "  ir : outcome=%d x0=0x%llx\n",
-                    sym.name.c_str(), hexArgs(args).c_str(), why,
-                    emuHalted ? 1 : 0, emuFault ? 1 : 0,
-                    mo.syscall ? 1 : 0, mo.unsupported ? 1 : 0,
-                    static_cast<unsigned long long>(mo.x0),
-                    static_cast<unsigned long long>(mo.steps),
-                    static_cast<unsigned long long>(mo.pc),
-                    static_cast<int>(ir.outcome),
-                    static_cast<unsigned long long>(ir.x0));
-                if (ir.outcome == IrOutcome::Returned)
-                    dumpRegDiffs(env, emu, 24);
-            }
-        } else {
-            ++st.casesCompared;
-        }
+    static void ensureBackend() {
+        // Pull in the AArch64 backend: its TU carries the static
+        // registerArchBackend(AARCH64) object that backendFor()
+        // consults in buildFunction (same pattern as imagepipe.cpp's
+        // explicit call).
+        (void)dc::arm64Backend();
     }
-    return funcFail;
-}
+
+    static const char* scan(const Function& fn, bool& usesMemory,
+                            std::vector<Addr>* tailTargets,
+                            bool* hasIndirect,
+                            std::vector<Addr>* callTargets,
+                            bool* hasDynCall) {
+        return dtd64::scanSupportedImpl<Arm64Scan>(
+            fn, usesMemory, tailTargets, hasIndirect, callTargets,
+            hasDynCall);
+    }
+
+    static IrResult evalIr(const Tab& tab, int fi, Env& env,
+                           uint64_t budget, Mem* mem) {
+        return runIr(tab, fi, env, budget, mem);
+    }
+
+    static MachOut runMachine(Emu& emu, Addr entry,
+                              const std::vector<uint64_t>& args,
+                              uint64_t budget) {
+        return runMachineArm64(emu, entry, args, budget);
+    }
+
+    static void primeEnvCase(Env& env, const std::vector<uint64_t>& args,
+                             Addr sp, Mem*) {
+        primeEnv(env, args, sp);
+    }
+
+    static void makeArgs(int i, bool bounded, std::mt19937& rng,
+                         std::vector<uint64_t>& args) {
+        dtd64::genArgsBasic(i, bounded, rng, args);
+    }
+
+    static bool regsMatch(const Env& env, const Emu& emu) {
+        return regFileMatch(env, emu);
+    }
+
+    static void dumpDiffs(const Env& env, const Emu& emu) {
+        dumpRegDiffs(env, emu, 24);
+    }
+
+    static void computeMemNeed(std::vector<dtd64::LiftedFn>& lifted,
+                               const std::vector<char>& supported,
+                               const std::unordered_map<Addr, int>&
+                                   liftIndex) {
+        dtd64::memNeedFixpointImpl(lifted, supported, liftIndex);
+    }
+
+    static bool tabAddPre(dtd64::LiftedFn&, Tab&, const Mem*) {
+        return true;
+    }
+
+    static void tabAddPost(dtd64::LiftedFn& lf, Tab& tab,
+                           const dc::ImageProgramView& view) {
+        tab.stmtPc.emplace_back();
+        buildStmtPc(view, lf.fn, tab.stmtPc.back());
+    }
+
+    static const char* phase4Skip(const dtd64::LiftedFn& lf,
+                                  bool memTemplOk, int) {
+        return lf.memNeed && !memTemplOk ? "no memory template" : nullptr;
+    }
+
+    static const Mem* caseMemTempl(const dtd64::LiftedFn& lf,
+                                   bool memTemplOk, const Mem& t) {
+        return memTemplOk && lf.memNeed ? &t : nullptr;
+    }
+};
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    const char* elfPath = nullptr;
-    int cases = 300;
-    uint32_t seed = 0x1DEAF001;
-    std::unordered_set<std::string> only;
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "--cases" && i + 1 < argc) {
-            cases = std::atoi(argv[++i]);
-        } else if (arg == "--seed" && i + 1 < argc) {
-            seed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
-        } else if (arg == "--func" && i + 1 < argc) {
-            only.insert(argv[++i]);
-        } else if (!arg.empty() && arg[0] != '-') {
-            elfPath = argv[i];
-        } else {
-            std::fprintf(stderr, "ir_difftest_arm64: bad argument '%s'\n",
-                         arg.c_str());
-            return 2;
-        }
-    }
-    if (!elfPath || cases <= 0) {
-        std::fprintf(stderr,
-            "usage: dc_ir_difftest_arm64 <fixture.elf> [--cases N] "
-            "[--seed S] [--func NAME]...\n");
-        return 2;
-    }
-
-    auto imgR = dc::BinaryImage::load(elfPath);
-    if (!imgR) {
-        std::fprintf(stderr, "ir_difftest_arm64: cannot load '%s': %s\n",
-                     elfPath, imgR.error.c_str());
-        return 2;
-    }
-    dc::BinaryImage& img = imgR.value;
-    if (img.arch() != ArchId::AARCH64) {
-        std::fprintf(stderr,
-                     "ir_difftest_arm64: AArch64 ELF required\n");
-        return 2;
-    }
-
-    dc::ImageProgramView view(img);
-
-    // Pull in the AArch64 backend: its TU carries the static
-    // registerArchBackend(AARCH64) object that backendFor() consults in
-    // buildFunction (same pattern as imagepipe.cpp's explicit call).
-    (void)dc::arm64Backend();
-
-    // Region specs shared by the IR FlatMem64 template and every
-    // machine-side Arm64Emu (fresh emu per memory-touching case).
-    std::vector<RegionSpec> specs;
-    Addr stackTop = 0;
-    const bool specsOk = buildRegionSpecs(img, specs, stackTop);
-    FlatMem64 memTempl;
-    bool memTemplOk = false;
-    if (specsOk) {
-        memTempl = flatMemFromSpecs(specs);
-        memTemplOk = true;
-    }
-    if (!memTemplOk)
-        std::fprintf(stderr,
-            "ir_difftest_arm64: warning: no memory template; load/store "
-            "functions will be skipped\n");
-
-    // Shared machine emu for pure functions (reset() per run; memory is
-    // never touched by the supported pure fragment).
-    dc::Arm64Emu emu;
-    if (specsOk && !mapEmuRegions(emu, specs)) {
-        std::fprintf(stderr,
-            "ir_difftest_arm64: failed to map image regions\n");
-        return 2;
-    }
-    const Addr sp = stackTop;
-
-    Stats st;
-    std::mt19937 rng(seed);
-
-    std::vector<const ElfSymbol*> fns = view.functions();
-
-    // Phase 1: lift and fragment-scan EVERY symbol — even ones filtered
-    // out by --func — because TailCall/IndirectJump/Call continuation
-    // needs the callee's lifted blocks in the run table.
-    struct LiftedFn {
-        const ElfSymbol* sym = nullptr;
-        Function fn;
-        bool liftOk = false;
-        bool scanOk = false;
-        bool ownMem = false;
-        bool hasInd = false;
-        bool hasDynCall = false;
-        std::vector<Addr> tailTargets;
-        std::vector<Addr> callTargets;
-        std::string why;
-        std::string liftErr;
-        Addr badTail = 0;
-        Addr badCall = 0;
-        bool memNeed = false;
-    };
-    std::vector<LiftedFn> lifted;
-    lifted.reserve(fns.size());
-    std::unordered_map<Addr, int> liftIndex;
-    for (const ElfSymbol* sym : fns) {
-        LiftedFn lf;
-        lf.sym = sym;
-        auto fr = dc::buildFunction(view, *sym);
-        if (!fr) {
-            lf.liftErr = fr.error;
-        } else {
-            lf.fn = std::move(fr.value);
-            lf.liftOk = true;
-            bool usesMemory = false;
-            std::vector<Addr> tt, ct;
-            bool hi = false, hd = false;
-            const char* why = scanSupported(lf.fn, usesMemory, &tt, &hi,
-                                            &ct, &hd);
-            if (why) {
-                lf.why = why;
-            } else {
-                lf.scanOk = true;
-                lf.ownMem = usesMemory;
-                lf.hasInd = hi;
-                lf.hasDynCall = hd;
-                lf.tailTargets = std::move(tt);
-                lf.callTargets = std::move(ct);
-            }
-            liftIndex.emplace(lf.fn.address,
-                              static_cast<int>(lifted.size()));
-        }
-        lifted.push_back(std::move(lf));
-    }
-    const auto entryOf = [&](Addr a) -> int {
-        const auto it = liftIndex.find(a);
-        return it == liftIndex.end() ? -1 : it->second;
-    };
-
-    // Phase 2: supported-set fixpoint — identical to the RV64 harness.
-    std::vector<char> supported(lifted.size(), 0);
-    for (size_t i = 0; i < lifted.size(); ++i)
-        supported[i] = lifted[i].scanOk ? 1 : 0;
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t i = 0; i < lifted.size(); ++i) {
-            if (!supported[i]) continue;
-            for (Addr t : lifted[i].tailTargets) {
-                const int j = entryOf(t);
-                if (j < 0 || !supported[j]) {
-                    supported[i] = 0;
-                    lifted[i].badTail = t;
-                    changed = true;
-                    break;
-                }
-            }
-            if (!supported[i]) continue;
-            for (Addr t : lifted[i].callTargets) {
-                const int j = entryOf(t);
-                if (j < 0 || !supported[j]) {
-                    supported[i] = 0;
-                    lifted[i].badCall = t;
-                    changed = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    // Memory need: own fragment touches memory, can reach a
-    // memory-touching function via tail/direct call, or has an
-    // IndirectJump/dynamic Call while any supported function touches
-    // memory (runtime target could be any supported entry).
-    bool anyOwnMem = false;
-    for (size_t i = 0; i < lifted.size(); ++i)
-        if (supported[i] && lifted[i].ownMem) anyOwnMem = true;
-    for (size_t i = 0; i < lifted.size(); ++i) {
-        if (!supported[i]) continue;
-        lifted[i].memNeed = lifted[i].ownMem ||
-            ((lifted[i].hasInd || lifted[i].hasDynCall) && anyOwnMem);
-    }
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t i = 0; i < lifted.size(); ++i) {
-            if (!supported[i] || lifted[i].memNeed) continue;
-            const auto reachesMem = [&](Addr t) {
-                const int j = entryOf(t);
-                return j >= 0 && supported[j] && lifted[j].memNeed;
-            };
-            bool hit = false;
-            for (Addr t : lifted[i].tailTargets) hit |= reachesMem(t);
-            for (Addr t : lifted[i].callTargets) hit |= reachesMem(t);
-            if (hit) {
-                lifted[i].memNeed = true;
-                changed = true;
-            }
-        }
-    }
-
-    // Phase 3: build the run table over the supported set only, and
-    // recover each block's per-stmt insn pcs (needed for Call link
-    // values — see buildStmtInsn).
-    IrFuncTab tab;
-    std::vector<int> tabIndex(lifted.size(), -1);
-    for (size_t i = 0; i < lifted.size(); ++i) {
-        if (!supported[i]) continue;
-        tabIndex[i] = static_cast<int>(tab.fns.size());
-        tab.fns.push_back(&lifted[i].fn);
-        tab.blockAt.emplace_back();
-        auto& bm = tab.blockAt.back();
-        bm.reserve(lifted[i].fn.blocks.size() * 2);
-        for (const auto& b : lifted[i].fn.blocks) bm[b.start] = b.id;
-        tab.entryAt.emplace(lifted[i].fn.address, tabIndex[i]);
-        tab.stmtPc.emplace_back();
-        buildStmtPc(view, lifted[i].fn, tab.stmtPc.back());
-    }
-
-    // Phase 4: report + run cases for the (possibly --func-filtered) set.
-    for (size_t i = 0; i < lifted.size(); ++i) {
-        LiftedFn& lf = lifted[i];
-        const ElfSymbol* sym = lf.sym;
-        if (!only.empty() && !only.count(sym->name)) continue;
-        ++st.functions;
-
-        if (!lf.liftOk) {
-            ++st.liftFail;
-            std::fprintf(stderr, "LIFT-FAIL %s @0x%llx: %s\n",
-                         sym->name.c_str(),
-                         static_cast<unsigned long long>(sym->value),
-                         lf.liftErr.c_str());
-            continue;
-        }
-        if (!lf.scanOk) {
-            ++st.unsupported;
-            std::printf("%-14s unsupported (%s)\n", sym->name.c_str(),
-                        lf.why.c_str());
-            continue;
-        }
-        if (!supported[i]) {
-            ++st.unsupported;
-            char buf[128];
-            if (lf.badCall)
-                std::snprintf(buf, sizeof(buf),
-                              "stmt Call to unsupported target 0x%llx",
-                              static_cast<unsigned long long>(lf.badCall));
-            else
-                std::snprintf(buf, sizeof(buf),
-                              "term TailCall to unsupported target 0x%llx",
-                              static_cast<unsigned long long>(lf.badTail));
-            std::printf("%-14s unsupported (%s)\n", sym->name.c_str(), buf);
-            continue;
-        }
-        if (lf.memNeed && !memTemplOk) {
-            ++st.unsupported;
-            std::printf("%-14s unsupported (no memory template)\n",
-                        sym->name.c_str());
-            continue;
-        }
-        ++st.supported;
-        if (lf.memNeed) ++st.memFunctions;
-
-        // Probe: does the function fail to halt on large arguments?
-        // step() rc -2 (budgetOut) is the non-terminating signal —
-        // mirrors the RV32 `!ok && !faulted && !syscall` predicate.
-        // memNeed functions probe on a fresh emu so stores cannot pollute
-        // the shared instance's image regions.
-        std::vector<uint64_t> probe(kNArgs, 0x7fffffffffffffffull);
-        bool bounded = false;
-        if (lf.memNeed && specsOk) {
-            dc::Arm64Emu probeEmu;
-            if (mapEmuRegions(probeEmu, specs)) {
-                const MachOut pr = runMachineArm64(
-                    probeEmu, sym->value, probe, 100000);
-                bounded = pr.budgetOut;
-            }
-        } else {
-            const MachOut pr = runMachineArm64(
-                emu, sym->value, probe, 100000);
-            bounded = pr.budgetOut;
-        }
-
-        const int before = st.failures;
-        runFunction(*sym, emu, sp, bounded, cases, rng, specs,
-                    memTemplOk && lf.memNeed ? &memTempl : nullptr, st,
-                    tab, tabIndex[i]);
-        std::printf("%-14s %s %d cases, %d new failures\n",
-                    sym->name.c_str(), bounded ? "[bounded]" : "        ",
-                    cases, st.failures - before);
-    }
-
-    std::printf(
-        "ir_difftest_arm64: %d functions (%d lift-fail, %d unsupported, "
-        "%d supported, %d with memory), %d cases compared, %d skipped "
-        "(unevaluable), %d skipped (foreign target), %d skipped (budget), "
-        "%d both-fault, %d failures (seed 0x%x)\n",
-        st.functions, st.liftFail, st.unsupported, st.supported,
-        st.memFunctions, st.casesCompared, st.casesSkippedUneval,
-        st.casesSkippedForeign, st.casesSkippedBudget, st.casesBothFault,
-        st.failures, seed);
-    return st.failures == 0 && st.liftFail == 0 ? 0 : 1;
+    return dtd64::difftestMainImpl<Arm64Cfg>(argc, argv);
 }
