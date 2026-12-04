@@ -659,6 +659,10 @@ POp pOpFromName(const std::string& name) {
         {"FLOAT_MULT", POp::FloatMult},{"FLOAT_DIV", POp::FloatDiv},
         {"FLOAT_NEG", POp::FloatNeg},  {"FLOAT_ABS", POp::FloatAbs},
         {"FLOAT_SQRT", POp::FloatSqrt},
+        // dc-sleigh subset extensions (NOT real p-code ops): min/max
+        // and fp-classify — see the POp note in sleigh.hpp.
+        {"FLOAT_MIN", POp::FloatMin},  {"FLOAT_MAX", POp::FloatMax},
+        {"FLOAT_CLASS", POp::FloatClass},
         {"FLOAT_EQUAL", POp::FloatEqual},
         {"FLOAT_NOTEQUAL", POp::FloatNotEqual},
         {"FLOAT_LESS", POp::FloatLess},

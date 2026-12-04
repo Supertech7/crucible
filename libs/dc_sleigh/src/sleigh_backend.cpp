@@ -704,6 +704,23 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
         case POp::FloatSqrt:
             return fpUnOp(cx, st, ex, UnOp::FSqrtS, UnOp::FSqrtD,
                           dstSizeBytes);
+        // dc-sleigh subset extensions: FLOAT_MIN/FLOAT_MAX -> IR
+        // FMin*/FMax* (RISC-V NaN semantics — see the POp note), and
+        // FLOAT_CLASS -> IR FClass* (int32 classification bitmask).
+        case POp::FloatMin:
+            return fpBinOp(cx, st, ex, BinOp::FMinS, BinOp::FMinD,
+                           dstSizeBytes);
+        case POp::FloatMax:
+            return fpBinOp(cx, st, ex, BinOp::FMaxS, BinOp::FMaxD,
+                           dstSizeBytes);
+        case POp::FloatClass: {
+            uint32_t w = fpWidth(cx, st, ex, dstSizeBytes, true);
+            if (w == 0) return nullptr;
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            return Expr::makeUn(w == 4 ? UnOp::FClassS : UnOp::FClassD,
+                                std::move(a));
+        }
         // dc-sleigh copysign extensions: FLOAT_SGNJ(a,b) = copysign(a,b),
         // FLOAT_SGNJN(a,b) = copysign(a,-b), FLOAT_SGNJX(a,b) =
         // copysign(a, sign(a)^sign(b)). Same width rule as FLOAT_*.

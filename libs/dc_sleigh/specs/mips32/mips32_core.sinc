@@ -21,16 +21,25 @@
 #            ngl/lt/nge/le/ngt .s/.d; cvt.d.s cvt.s.d; mfc1 mtc1;
 #            lwc1 (op=49) swc1 (op=57) ldc1 (op=53) sdc1 (op=61);
 #            bc1t bc1f bc1tl bc1fl bc1any2t/f bc1any4t/f
+#            round.w/trunc.w/cvt.w .s/.d (funct 0x0C/0x0D/0x24 — RM=nearest
+#            via TRUNC for round/cvt; trunc.w via an exact overshoot
+#            correction); fmin/fmax .s/.d (r6, funct 0x1C/0x1E);
+#            class .s/.d (r6, funct 0x1B — IR FClass mask IS the
+#            MIPS mask, stored as an int bit-pattern); maddf/msubf
+#            .s/.d (r6, funct 0x18/0x19 — fused, via FLOAT_FMA)
 #   COP1X (op=0x13): madd.s/.d msub.s/.d nmadd.s/.d nmsub.s/.d
+#            lwxc1/ldxc1/swxc1/sdxc1 (indexed GPR+GPR EA, funct
+#            0x00/0x01/0x08/0x09)
 #   Decode-only (match + disassemble, unsupported marker at lift):
 #            sync syscall break teq tge tgeu tlt tltu tne
 #            teqi tgei tgeiu tlti tltiu (REGIMM rt=8..12)
 #            rdhwr synci (REGIMM rt=31)
 #            dmfc1 dmtc1 mfhc1 mthc1 cfc1 ctc1 (COP1 move subops)
 #            every other COP1/COP1X encoding via the cop1.unsupported /
-#            cop1x.unsupported catch-alls (cvt.w/l, trunc/round/ceil/
-#            floor, fmov*/fsel/fmin*/fmax*/frecip/frsqrt/frint/fclass,
-#            paired-single .ps/.w/.l fmts, indexed FP loads, reserved)
+#            cop1x.unsupported catch-alls (ceil/floor .w, all .l
+#            int64 forms, cvt.*.w/.l int-source forms, fsel/fmov*/
+#            frecip/frsqrt/frint/rint/fcmp.* (r6), paired-single
+#            .ps/.w/.l fmts, luxc1/suxc1/alnv.ps/prefetch, reserved)
 #   Deliberately NOT covered: MIPS16/micromips, all COP2/CP0 encodings,
 #   unaligned load/store (lwl/lwr/swl/swr), ll/sc,
 #   madd/msub/msubu/maddu (64-bit HI:LO accumulate — no p-code mulh),
@@ -249,6 +258,21 @@ define token ltype offset=0 size=4 {
   rs  : 5
   ft  : 5
   imm : 16
+}
+
+# COP1X indexed FP load/store (lwxc1/ldxc1/swxc1/sdxc1): same bit
+# layout as fmatype but the [25:21]/[20:16] fields are GPRs, not FP
+# registers — rs is the base, rt the index (EA = rs + rt, 32-bit).
+# Loads take the FP destination in fd[10:6] with fs[15:11]=0; stores
+# take the FP source in fs[15:11] with fd[10:6]=0 (verified against
+# binutils mips-opc.c masks 0xfc00f83f / 0xfc0007ff).
+define token xtype offset=0 size=4 {
+  op    : 6
+  rs    : 5
+  rt    : 5
+  fs    : 5
+  fd    : 5
+  funct : 6
 }
 
 # ---------------------------------------------------------------------------
@@ -1550,14 +1574,17 @@ define constructor jal {
 #     path (the only path our .s ops produce), an approximation for
 #     .d values (the 64-bit dmtc1/dmfc1 forms are decode-only below).
 #
-# cvt.w/cvt.l/cvt.*.w/.l, trunc/round/ceil/floor (.w/.l), fsel/fmov*/
-# frecip/frsqrt/frint/fclass/fmin*/fmax* and paired-single (.ps/.w/.l)
-# formats are NOT lifted: they either produce integer bit-patterns the
+# ceil.w/floor.w (.w), every .l int64 form, cvt.*.w/.l (int-source
+# forms), and fsel/fmov*/frecip/frsqrt/frint/rint/fcmp.* (r6) are NOT
+# lifted: they either produce 64-bit integer bit-patterns the
 # double-valued FPR cannot hold, select GPR operands in the rt field,
-# or need IR ops that do not exist.  They still match the decode-only
-# catch-alls at the end of this section (loud unsupported marker rather
-# than silent mis-decode).  dmfc1/dmtc1/mfhc1/mthc1/cfc1/ctc1 (64-bit
-# or control-register moves) are likewise decode-only.
+# need an FP-valued Select the p-code subset lacks, or need IR ops
+# that do not exist.  (class .s/.d, maddf/msubf, fmin/fmax and the
+# .w/.d round/trunc/cvt forms ARE lifted — see the patterns below.)
+# They still match the
+# decode-only catch-alls at the end of this section (loud unsupported
+# marker rather than silent mis-decode).  dmfc1/dmtc1/mfhc1/mthc1/
+# cfc1/ctc1 (64-bit or control-register moves) are likewise decode-only.
 # ---------------------------------------------------------------------------
 
 # add.s fd,fs,ft — single-rounded precision.
@@ -1842,6 +1869,233 @@ define pattern cvt.s.d {
 }
 define constructor cvt.s.d {
   fd = FLOAT2FLOAT(fs, 4);
+}
+# ---- FP->int rounding/conversion (funct 0x0C/0x0D/0x24, fmt=16/17) ----
+# round.w.s/d, trunc.w.s/d and cvt.w.s/d write a 32-bit INTEGER BIT
+# PATTERN into the FPR (the hardware FPR low word; high word zero on
+# MIPS32).  In this double-valued-FPR model the pattern is stored the
+# same way mtc1 stores GPR bits: int32 -> FMV_WX (bit reinterpret as a
+# single) -> FLOAT2FLOAT widen to double.  mfc1 then round-trips the
+# bits exactly, and .s arithmetic on the result sees the same single
+# bit pattern hardware would (documented approximation for .d data,
+# identical to the mtc1 caveat).
+#
+# The int32 itself comes from the TRUNC p-code op -> IR FCvtWS/WD,
+# which the emitter implements as nearbyint() — round-half-EVEN with
+# saturation (the RISC-V fcvt.w.* default).  That is EXACTLY the MIPS
+# FCSR rounding mode "round to nearest, ties to even" (RM=0, the
+# reset value; FCSR is not modeled — documented approximation for
+# non-default RM):
+#   round.w.* / cvt.w.* : RM rounding  -> plain TRUNC result.
+#   trunc.w.*           : round toward ZERO.  Computed as
+#     n   = nearest-even(x)          (TRUNC)
+#     sf  = sign(n) in {-1,0,1}
+#     df  = (double)n - x            (EXACT by Sterbenz: |n-x| <= 0.5
+#                                     and |n|,|x| within factor 2 for
+#                                     every |n| >= 1; n == 0 forces
+#                                     sf == 0 so df's sign is moot)
+#     cond = 0 < df*sf               (n is farther from zero than x
+#                                     -> nearest overshot -> adjust)
+#     t   = n - sf*cond
+#   NaN/Inf saturate through FCvtW* the same way hardware does
+#   (0x7FFFFFFF / 0x80000000).
+# ceil.w/floor.w (funct 0x0E/0x0F) and the .l forms (funct
+# 0x08-0x0B/0x25, 64-bit integer results) stay decode-only: the IR
+# has no ceil/floor and no 64-bit int<->FP path.
+define pattern round.w.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix ft = 0
+  fix funct = 12
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor round.w.s {
+  local n : 4
+  n = TRUNC(FLOAT2FLOAT(fs, 4));
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(n), 4), 8);
+}
+define pattern round.w.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 17
+  fix ft = 0
+  fix funct = 12
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor round.w.d {
+  local n : 4
+  n = TRUNC(fs);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(n), 4), 8);
+}
+# trunc.w.s — toward-zero via the overshoot correction above.
+define pattern trunc.w.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix ft = 0
+  fix funct = 13
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor trunc.w.s {
+  local n : 4
+  local sf : 4
+  local sff : 4
+  local z : 4
+  local df : 4
+  local cond : 4
+  local t : 4
+  n = TRUNC(FLOAT2FLOAT(fs, 4));
+  sf = INT_SUB(INT_SLESS(0, n), INT_SLESS(n, 0));
+  sff = INT2FLOAT(sf);
+  z = INT2FLOAT(0);
+  df = FLOAT_SUB(INT2FLOAT(n), FLOAT2FLOAT(fs, 4));
+  cond = FLOAT_LESS(z, FLOAT_MULT(df, sff));
+  t = INT_SUB(n, INT_MULT(cond, sf));
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(t), 4), 8);
+}
+define pattern trunc.w.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 17
+  fix ft = 0
+  fix funct = 13
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor trunc.w.d {
+  local n : 4
+  local sf : 4
+  local sff : 8
+  local z : 8
+  local df : 8
+  local cond : 4
+  local t : 4
+  n = TRUNC(fs);
+  sf = INT_SUB(INT_SLESS(0, n), INT_SLESS(n, 0));
+  sff = INT2FLOAT(sf);
+  z = INT2FLOAT(0);
+  df = FLOAT_SUB(INT2FLOAT(n), fs);
+  cond = FLOAT_LESS(z, FLOAT_MULT(df, sff));
+  t = INT_SUB(n, INT_MULT(cond, sf));
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(t), 4), 8);
+}
+# cvt.w.s/cvt.w.d (funct=36): functionally identical to round.w.* —
+# convert to signed word using the FCSR rounding mode (RM=nearest-even
+# default, unmodeled).
+define pattern cvt.w.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix ft = 0
+  fix funct = 36
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor cvt.w.s {
+  local n : 4
+  n = TRUNC(FLOAT2FLOAT(fs, 4));
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(n), 4), 8);
+}
+define pattern cvt.w.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 17
+  fix ft = 0
+  fix funct = 36
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor cvt.w.d {
+  local n : 4
+  n = TRUNC(fs);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(n), 4), 8);
+}
+# ---- fmin/fmax (funct 0x1C/0x1E, fmt=16/17) — MIPS32r6 ------------
+# r6 min.fmt/max.fmt are IEEE 754-2008 minNum/maxNum: the non-NaN
+# operand wins when exactly one is NaN, and min(-0,+0) = -0 — matching
+# the IR FMin*/FMax* helpers (fp::minMaxBits).  The only divergence is
+# both-NaN: hardware returns the fs NaN payload, the IR yields the
+# canonical NaN (documented approximation).  Reached through the
+# dc-sleigh FLOAT_MIN/FLOAT_MAX subset extensions (already mapped for
+# the PPC spec).
+# NOTE on funct allocation: fmt=16/17 funct 0x1C/0x1E are ALSO the
+# MIPS R5900 EE-only recip2/rsqrt1 encodings; this spec decodes them
+# as r6 min/max (r6 wins over the EE approximations — documented).
+define pattern fmin.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix funct = 28
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor fmin.s {
+  fd = FLOAT_MIN(FLOAT2FLOAT(fs, 4), FLOAT2FLOAT(ft, 4));
+}
+define pattern fmin.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 17
+  fix funct = 28
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor fmin.d {
+  fd = FLOAT_MIN(fs, ft);
+}
+define pattern fmax.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix funct = 30
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor fmax.s {
+  fd = FLOAT_MAX(FLOAT2FLOAT(fs, 4), FLOAT2FLOAT(ft, 4));
+}
+define pattern fmax.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 17
+  fix funct = 30
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor fmax.d {
+  fd = FLOAT_MAX(fs, ft);
 }
 # ---- c.cond.s / c.cond.d: write FCC[cc] with the fp comparison -------
 # fs REL ft (fs is bits[15:11], the FIRST source; ft bits[20:16] the
@@ -3042,13 +3296,202 @@ define pattern nmsub.d {
 define constructor nmsub.d {
   fd = FLOAT_SUB(fr, FLOAT_MULT(fs, ft));
 }
+# ---- COP1X indexed FP load/store (lwxc1/ldxc1/swxc1/sdxc1) -----------
+# EA = GPR[rs] + GPR[rt] (base + index).  Loads: funct 0x00 (lwxc1,
+# 32-bit single -> widened double, same as lwc1) and 0x01 (ldxc1,
+# 64-bit double, same as ldc1); the FP destination sits in fd[10:6]
+# and fs[15:11] is the fixed-zero field.  Stores: funct 0x08 (swxc1)
+# and 0x09 (sdxc1); the FP source sits in fs[15:11] and fd[10:6]=0.
+# (luxc1/suxc1 unaligned forms funct 0x05/0x0D, alnv.ps 0x1E and
+# prefetch 0x0F stay decode-only.)
+define pattern lwxc1 {
+  token = xtype
+  fix op = 19
+  fix fs = 0
+  fix funct = 0
+  field rs
+  field rt
+  field fd
+  reg rs
+  reg rt
+  reg fd
+}
+define constructor lwxc1 {
+  fd = FLOAT2FLOAT(LOAD(INT_ADD(rs, rt)));
+}
+define pattern ldxc1 {
+  token = xtype
+  fix op = 19
+  fix fs = 0
+  fix funct = 1
+  field rs
+  field rt
+  field fd
+  reg rs
+  reg rt
+  reg fd
+}
+define constructor ldxc1 {
+  fd = LOAD(INT_ADD(rs, rt));
+}
+define pattern swxc1 {
+  token = xtype
+  fix op = 19
+  fix fd = 0
+  fix funct = 8
+  field rs
+  field rt
+  field fs
+  reg rs
+  reg rt
+  reg fs
+}
+define constructor swxc1 {
+  STORE(INT_ADD(rs, rt), FLOAT2FLOAT(fs, 4));
+}
+define pattern sdxc1 {
+  token = xtype
+  fix op = 19
+  fix fd = 0
+  fix funct = 9
+  field rs
+  field rt
+  field fs
+  reg rs
+  reg rt
+  reg fs
+}
+define constructor sdxc1 {
+  STORE(INT_ADD(rs, rt), fs);
+}
+# ---- class.s / class.d (funct 0x1B, fmt=16/17) — MIPS32r6 ----------
+# FCLASS: fd receives the 10-bit IEEE class mask of fs as an integer
+# BIT PATTERN in the FPR low word (same FMV_WX widen-to-double model
+# as the .w conversions above — mfc1 round-trips the bits).  The dc-
+# sleigh FLOAT_CLASS extension -> IR FClassS/FClassD already yields
+# EXACTLY the MIPS fclass layout — bit0=-inf 1=-norm 2=-sub 3=-zero
+# 4=+zero 5=+sub 6=+norm 7=+inf 8=sNaN 9=qNaN (MIPS release-6 class
+# adopted this encoding; the IR helper's dc_fclass_s/d emits the same
+# one-hot positions, sNaN=bit8, qNaN=bit9).  So the value is stored
+# verbatim — no remap needed.
+define pattern class.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix ft = 0
+  fix funct = 27
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor class.s {
+  local cls : 4
+  cls = FLOAT_CLASS(FLOAT2FLOAT(fs, 4));
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(cls), 4), 8);
+}
+define pattern class.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 17
+  fix ft = 0
+  fix funct = 27
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor class.d {
+  local cls : 4
+  cls = FLOAT_CLASS(fs);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(cls), 4), 8);
+}
+# ---- maddf/msubf (funct 0x18/0x19, fmt=16/17) — MIPS32r6 ---------
+# Fused multiply-add with fd as BOTH addend source and destination:
+#   maddf fd = fs*ft + fd        (single rounding — the r6 form)
+#   msubf fd = fs*ft - fd
+# Unlike the r2 COP1X madd.*/msub.* (unfused: product rounded first),
+# these round ONCE — modeled by the dc-sleigh FLOAT_FMA extension ->
+# IR Fma node.  fd is read-modify-write, staged in a local first.
+# .s narrows all operands to single; .d uses the double values.
+# (funct 0x18/0x19 are unallocated in MIPS32r2 COP1 fmt=16/17, so the
+# r6 decode is unambiguous.)
+define pattern maddf.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix funct = 24
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor maddf.s {
+  local t : 8
+  t = fd;
+  fd = FLOAT_FMA(0, FLOAT2FLOAT(fs, 4), FLOAT2FLOAT(ft, 4), FLOAT2FLOAT(t, 4));
+}
+define pattern maddf.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 17
+  fix funct = 24
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor maddf.d {
+  local t : 8
+  t = fd;
+  fd = FLOAT_FMA(0, fs, ft, t);
+}
+define pattern msubf.s {
+  token = ftype
+  fix op = 17
+  fix fmt = 16
+  fix funct = 25
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor msubf.s {
+  local t : 8
+  t = fd;
+  fd = FLOAT_FMA(1, FLOAT2FLOAT(fs, 4), FLOAT2FLOAT(ft, 4), FLOAT2FLOAT(t, 4));
+}
+define pattern msubf.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 17
+  fix funct = 25
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor msubf.d {
+  local t : 8
+  t = fd;
+  fd = FLOAT_FMA(1, fs, ft, t);
+}
 # ---- decode-only catch-alls ----------------------------------------------
-# Every remaining COP1 (op=17) encoding — cvt.w/cvt.l/cvt.*.w/.l,
-# trunc/round/ceil/floor (.w/.l), fsel/fmov*/frecip/frsqrt/frint/
-# fclass/fmin*/fmax*, fmaddf/fmsubf, paired-single fmt=22, reserved
-# fmt/rs values, and misaligned bc1any cc fields — matches here (no
-# constructor -> loud unsupported marker at lift) instead of failing
-# decode.  Placed LAST so every implemented pattern above wins first.
+# Every remaining COP1 (op=17) encoding — ceil.w/floor.w, all .l
+# int64 forms, cvt.*.w/.l int-source forms, fsel/fmov*/frecip/
+# frsqrt/frint/rint/fcmp.* (r6), paired-single
+# fmt=22, reserved fmt/rs values, and misaligned bc1any cc fields —
+# matches here (no constructor -> loud unsupported marker at lift)
+# instead of failing decode.  Placed LAST so every implemented pattern
+# above wins first.
 # Fields are declared for a readable disassembly listing.
 define pattern cop1.unsupported {
   token = ftype
@@ -3059,8 +3502,8 @@ define pattern cop1.unsupported {
   field fd
   field funct
 }
-# Same for COP1X (op=19): indexed lwxc1/ldxc1/swxc1/sdxc1, prefetch,
-# and reserved functs.
+# Same for COP1X (op=19): indexed luxc1/suxc1/alnv.ps/prefetch and
+# reserved functs (lwxc1/ldxc1/swxc1/sdxc1 are implemented above).
 define pattern cop1x.unsupported {
   token = fmatype
   fix op = 19

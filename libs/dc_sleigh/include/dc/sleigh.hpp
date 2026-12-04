@@ -718,6 +718,18 @@ enum class POp : uint32_t {
     Int2Float, Float2Float, Trunc,
     FloatAdd, FloatSub, FloatMult, FloatDiv,
     FloatNeg, FloatAbs, FloatSqrt,
+    // dc-sleigh SUBSET EXTENSIONS (not real p-code ops): min/max and
+    // fp-classify on float-VALUED operands, mapped to the IR's
+    // FMin*/FMax* BinOps and FClass* UnOps (same 4->*S / 8->*D width
+    // rule as the other FLOAT_* ops).  MIPS32r6 fmin/fmax are IEEE
+    // 754-2008 minNum/maxNum — a NaN operand yields the OTHER operand,
+    // matching the IR helpers; the only divergence is the both-NaN
+    // case (hardware returns the fs NaN payload, IR yields the
+    // canonical NaN) — a documented approximation.
+    //   FLOAT_MIN(a,b) -> BinOp::FMinS/FMinD
+    //   FLOAT_MAX(a,b) -> BinOp::FMaxS/FMaxD
+    //   FLOAT_CLASS(a) -> UnOp::FClassS/FClassD (int32 bitmask result)
+    FloatMin, FloatMax, FloatClass,
     FloatEqual, FloatNotEqual, FloatLess, FloatLessEqual, FloatNan,
     // dc-sleigh SUBSET EXTENSIONS (not real p-code ops): raw IEEE-754
     // bit-reinterpret moves between the integer and floating-point

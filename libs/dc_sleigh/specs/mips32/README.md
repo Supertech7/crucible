@@ -45,18 +45,25 @@ COP1 (`fmt=16` single / `fmt=17` double): `add` `sub` `mul` `div`
 `c.ngle` `c.seq` `c.ngl` `c.lt` `c.nge` `c.le` `c.ngt` `.s`/`.d`,
 `bc1t` `bc1f` `bc1tl` `bc1fl` `bc1any2t` `bc1any2f` `bc1any4t`
 `bc1any4f`
-COP1X fused multiply-add: `madd` `msub` `nmadd` `nmsub` `.s`/`.d`
+`round.w` `trunc.w` `cvt.w` `.s`/`.d` (funct `0x0C`/`0x0D`/`0x24`),
+`fmin` `fmax` `.s`/`.d` (MIPS32r6, funct `0x1C`/`0x1E`),
+`class` `.s`/`.d` (r6, funct `0x1B`), `maddf`/`msubf` `.s`/`.d`
+(r6, funct `0x18`/`0x19`, fused single-rounding)
+COP1X fused multiply-add: `madd` `msub` `nmadd` `nmsub` `.s`/`.d`;
+indexed FP load/store `lwxc1` `ldxc1` `swxc1` `sdxc1`
 
 **Decode-only, no constructor (same loud marker at lift):**
 `sync` `syscall` `break` `teq` `tge` `tgeu` `tlt` `tltu` `tne`
 `teqi` `tgei` `tgeiu` `tlti` `tltiu` `synci` `rdhwr`
 `dmfc1` `dmtc1` `mfhc1` `mthc1` `cfc1` `ctc1` (COP1 move subops), and
 every other COP1/COP1X encoding via the `cop1.unsupported` /
-`cop1x.unsupported` catch-alls: `cvt.w`/`cvt.l`/`cvt.*.w`/`.l`,
-`trunc`/`round`/`ceil`/`floor` (`.w`/`.l` forms), `fsel` `fmov*`
-`frecip*` `frsqrt*` `frint` `fclass` `fmin*` `fmax*`, `fmaddf`
-`fmsubf`, paired-single `.ps`/`.w`/`.l` fmts, indexed FP loads
-(`lwxc1`/`ldxc1`/`swxc1`/`sdxc1`), and reserved fields.
+`cop1x.unsupported` catch-alls: `ceil.w`/`floor.w` and every `.l`
+int64 form (`trunc`/`round`/`ceil`/`floor`/`cvt` `.l`),
+`cvt.s.w`/`cvt.d.w`/`cvt.s.l`/`cvt.d.l`/`cvt.l.*` (int-source forms —
+the FPR's raw bit pattern is not a value in this model), `fsel`
+(r6 `sel`), `fmov*` `frecip*` `frsqrt*` `frint`/`rint` `fcmp.*` (r6),
+paired-single `.ps`/`.w`/`.l` fmts,
+`luxc1`/`suxc1`/`alnv.ps`/`prefetch`, and reserved fields.
 
 **Not covered — fail to decode entirely:**
 MIPS16/micromips, all COP2/CP0 (`mfc0`, ...),
@@ -157,9 +164,48 @@ mis-decode.
     `mtc1` is an approximation (the 64-bit `dmfc1`/`dmtc1` forms are
     decode-only).
   * `cvt.d.s` is the identity on widened-single data; `cvt.s.d`
-    narrows via `FLOAT2FLOAT(fs,4)`. `cvt.w`/`cvt.l` and the
-    `trunc`/`round`/`ceil`/`floor` family produce integer bit-patterns
-    the double-valued FPR cannot hold — decode-only.
+    narrows via `FLOAT2FLOAT(fs,4)`.
+  * `round.w`/`cvt.w` `.s`/`.d` (funct `0x0C`/`0x24`) and `trunc.w`
+    `.s`/`.d` (funct `0x0D`) write a 32-bit integer BIT PATTERN into
+    the FPR — modeled like `mtc1`: `int32 -> FMV_WX -> FLOAT2FLOAT`
+    widen, so `mfc1` round-trips the bits and `.s` arithmetic sees the
+    same single bit pattern hardware would. The integer comes from
+    `TRUNC` -> IR `FCvtWS`/`FCvtWD`, which the emitter implements as
+    `nearbyint` (round-half-EVEN, saturating) — exactly the MIPS FCSR
+    RM=nearest-even default (FCSR/RM is not modeled). `round.w`/`cvt.w`
+    use that result directly; `trunc.w` (round toward ZERO) applies an
+    exact overshoot correction: `n = nearest(x)`, `t = n - sign(n)`
+    when `n` is farther from zero than `x` (the `n - x` difference is
+    computed in FP and is exact by Sterbenz for every `|n| >= 1`).
+    `ceil.w`/`floor.w`, the `.l` int64 forms, and the int-source
+    `cvt.*.w`/`.l` forms stay decode-only (no IR ceil/floor, no 64-bit
+    int<->FP path, and a raw FPR bit pattern is not a value).
+  * `fmin`/`fmax` `.s`/`.d` (MIPS32r6, funct `0x1C`/`0x1E`) map to the
+    IR `FMin*`/`FMax*` helpers via the dc-sleigh `FLOAT_MIN`/`FLOAT_MAX`
+    extensions — IEEE 754-2008 minNum/maxNum semantics match (non-NaN
+    operand wins, `min(-0,+0) = -0`); the only divergence is the
+    both-NaN case (hardware returns the fs NaN payload, IR yields the
+    canonical NaN — documented approximation). funct `0x1C`/`0x1E`
+    are also the R5900-EE-only `recip2`/`rsqrt1` encodings; this spec
+    decodes them as r6 min/max (documented choice).
+  * `class` `.s`/`.d` (r6, funct `0x1B`) map to the IR `FClassS`/`FClassD`
+    classification bitmask via the dc-sleigh `FLOAT_CLASS` extension.
+    The IR mask layout is IDENTICAL to the MIPS FCLASS mask (both use
+    the RISC-V fclass encoding: bit0=-inf … bit7=+inf, bit8=sNaN,
+    bit9=qNaN — sNaN/qNaN ARE distinguished), so it is stored verbatim
+    like `mtc1` (`FMV_WX` widen) and `mfc1` sees the raw bit pattern.
+  * `maddf`/`msubf` `.s`/`.d` (r6, funct `0x18`/`0x19`) are the FUSED
+    forms — `fd = fs*ft ± fd` rounded ONCE — and map to the IR `Fma`
+    node via `FLOAT_FMA` (unlike the unfused r2 `madd.*` above).
+  * `sel`/`fmov*`/`fcmp.*`/`frint`/`rint` (all r6) stay decode-only:
+    `sel` needs an FP-valued select on an FPR bit the value model
+    cannot expose, `frint`/`rint` need a round-to-integral-in-FP op,
+    and `fcmp` has no matching IR/p-code form.
+  * Indexed FP load/store `lwxc1`/`ldxc1`/`swxc1`/`sdxc1` (COP1X
+    funct `0x00`/`0x01`/`0x08`/`0x09`) use `EA = GPR[rs] + GPR[rt]`;
+    loads mirror `lwc1`/`ldc1`, stores mirror `swc1`/`sdc1`.
+    `luxc1`/`suxc1` (unaligned), `alnv.ps`, and `prefetch` stay
+    decode-only.
 * **FP condition codes.** `fcc0..fcc7` (space `fcsr`) are 32-bit flag
   registers written by `c.cond.*` (the `cc` field value selects the
   flag through `attach variables`) and tested by `bc1t`/`bc1f`/
@@ -178,8 +224,9 @@ mis-decode.
   `fr` under a second rounding (`FLOAT_MULT` then `FLOAT_ADD`/`SUB`;
   `nmadd` negates the product via `FLOAT_SGNJN`, `nmsub` subtracts the
   product from `fr`). The IR `Fma` node / dc-sleigh `FLOAT_FMA` is
-  deliberately NOT used — its single rounding models the MIPS32r6/R6
-  `maddf.*` fused form, not r2 `madd.*`. `fd` is a pure destination;
+  deliberately NOT used here — its single rounding models the
+  MIPS32r6/R6 `maddf.*`/`msubf.*` fused form (which DO use it, above),
+  not r2 `madd.*`. `fd` is a pure destination;
   `fr` is the addend (four distinct registers). `.s` forms stage the
   product in a 4-byte local so both ops select single precision;
   `.d` forms use the 8-byte operands directly. The COP1-space

@@ -143,10 +143,50 @@ FPX3_WORDS = [
     0x00000000, 0x03E00008, 0x00000000,
 ]
 
-# fpx2.bin: fpx.bin tail + decode-only COP1 (trunc.w.s, funct=0x0D)
-# which must produce a loud unsupported marker, not a mis-decode.
+# fnw.bin: FP rounding/conversion + r6 min/max + indexed load/store.
+#   ldc1 f0,0(a0) ; ldc1 f2,8(a0)
+#   round.w.s f4,f0 ; round.w.d f6,f2 ; trunc.w.s f8,f0
+#   trunc.w.d f16,f2 ; cvt.w.d f10,f2
+#   fmin.s f12,f0,f2 ; fmax.d f14,f0,f2           (r6, funct 0x1C/0x1E)
+#   sdc1 f4/f6/f8/f16/f10/f12/f14 -> 16..64(a0)   (results observable)
+#   lwxc1 f16,t0(a0) ; ldxc1 f18,t1(a0)
+#   swxc1 f16,t0(a0) ; sdxc1 f18,t1(a0)           (indexed EA = rs+rt)
+#   nop ; jr ra ; nop
+FNW_WORDS = [
+    0xD4800000, 0xD4820008,
+    0x4600010C, 0x4620118C, 0x4600020D,
+    0x4620140D, 0x462012A4,
+    0x4602031C, 0x4622039E,
+    0x4600051B, 0x4620159B,   # class.s f20,f0 ; class.d f22,f2
+    0xF4840010, 0xF4860018, 0xF4880020,
+    0xF4900028, 0xF48A0030, 0xF48C0038, 0xF48E0040,
+    0xF4940048, 0xF4960050,
+    0x4C880400, 0x4C890481, 0x4C888008, 0x4C899009,
+    0x00000000, 0x03E00008, 0x00000000,
+]
+
+# fnc.bin: r6 class.s/.d + fused maddf/msubf .s/.d (funct 0x1B/0x18/0x19).
+#   ldc1 f0,0(a0) ; ldc1 f2,8(a0)
+#   class.s f4,f0 ; class.d f6,f2
+#   maddf.s f8,f0,f2 ; maddf.d f10,f0,f2
+#   msubf.s f12,f0,f2 ; msubf.d f14,f0,f2
+#   sdc1 -> 16..56(a0) ; nop ; jr ra ; nop
+FNC_WORDS = [
+    0xD4800000, 0xD4820008,
+    0x4600011B, 0x4620119B,
+    0x46020218, 0x46220298,
+    0x46020319, 0x46220399,
+    0xF4840010, 0xF4860018, 0xF4880020,
+    0xF48A0028, 0xF48C0030, 0xF48E0038,
+    0x00000000, 0x03E00008, 0x00000000,
+]
+
+# fpx2.bin: fpx.bin tail + decode-only COP1 (ceil.w.s, funct=0x0E —
+# still unsupported: no IR ceil op) which must produce a loud
+# unsupported marker, not a mis-decode.  (funct=0x0D trunc.w.s is now
+# implemented — see FNW_WORDS.)
 FPX2_WORDS = FPX_WORDS[:-3] + [
-    0x4600100D, 0x03E00008, 0x00000000,
+    0x4600100E, 0x03E00008, 0x00000000,
 ]
 
 # fpu.bin: FP unary + precision converts observable via stores.
@@ -302,6 +342,8 @@ def main() -> int:
         fpx3 = os.path.join(td, "fpx3.bin")
         fpx2 = os.path.join(td, "fpx2.bin")
         fpu = os.path.join(td, "fpu.bin")
+        fnw = os.path.join(td, "fnw.bin")
+        fnc = os.path.join(td, "fnc.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -325,6 +367,8 @@ def main() -> int:
         open(fpx3, "wb").write(be32(FPX3_WORDS))
         open(fpx2, "wb").write(be32(FPX2_WORDS))
         open(fpu, "wb").write(be32(FPU_WORDS))
+        open(fnw, "wb").write(be32(FNW_WORDS))
+        open(fnc, "wb").write(be32(FNC_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -636,8 +680,9 @@ def main() -> int:
               "fpx3: fused Fma node leaked — r2 madd.* must be unfused:\n"
               + out)
 
-        # 6l. Decode-only COP1 (trunc.w.s) must produce a loud ebreak
-        # marker inside the branch delay slot — not a mis-decode.
+        # 6l. Decode-only COP1 (ceil.w.s, funct=0x0E) must produce a
+        # loud ebreak marker inside the branch delay slot — not a
+        # mis-decode.
         d = run(args.decomp, "--image", "--raw", "0x10000",
                 "--sleigh", be, "--all", fpx2)
         check(d.returncode == 0, f"fpx2 --all failed: {d.stderr.decode()}")
@@ -656,6 +701,65 @@ def main() -> int:
         check("copysign" in out, "fpu: abs/neg copysign missing:\n" + out)
         check("f0 < f2" in out,
               "fpu: c.olt.s + bc1tl conditional missing:\n" + out)
+
+        # 6n. FP rounding/conversion + r6 min/max + indexed load/store
+        # (fnw): round.w/cvt.w use TRUNC -> FCvtW* (nearbyint =
+        # round-half-even, the FCSR RM=nearest default); trunc.w adds
+        # the toward-zero overshoot correction; results are stored as
+        # int bit-patterns via the FMV_WX widen chain (dc_u32f).
+        # fmin/fmax are r6 minNum/maxNum -> fminf/fmax.  The indexed
+        # forms compute EA = rs + rt (a0 + t0 / a0 + t1).
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnw)
+        check(d.returncode == 0, f"fnw --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("nearbyint" in out,
+              "fnw: round.w/cvt.w -> FCvtW* nearbyint missing:\n" + out)
+        check("dc_u32f" in out,
+              "fnw: int-pattern FPR store (FMV_WX widen) missing:\n" + out)
+        check("fminf(" in out, "fnw: fmin.s missing:\n" + out)
+        check("fmax(" in out, "fnw: fmax.d missing:\n" + out)
+        check("dc_fclass_s" in out and "dc_fclass_d" in out,
+              "fnw: class.s/class.d -> FClass bitmask missing:\n" + out)
+        check("a0 + t0" in out and "a0 + t1" in out,
+              "fnw: indexed EA = rs+rt missing:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnw: unexpected unsupported marker:\n" + out)
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--dump-disasm", "--func", "sub_10000",
+                fnw)
+        check(d.returncode == 0,
+              f"fnw --dump-disasm failed: {d.stderr.decode()}")
+        dis = d.stdout.decode()
+        for mnem in ("round.w.s", "round.w.d", "trunc.w.s", "trunc.w.d",
+                     "cvt.w.d", "fmin.s", "fmax.d", "class.s", "class.d",
+                     "lwxc1", "ldxc1", "swxc1", "sdxc1"):
+            check(mnem in dis, f"fnw disasm missing '{mnem}':\n" + dis)
+
+        # 6o. r6 class.s/.d + fused maddf/msubf .s/.d (fnc): class maps
+        # the IR FClass bitmask onto the MIPS mask and stores it as an
+        # int bit-pattern (dc_fclass_* helper + dc_u32f widen);
+        # maddf/msubf are SINGLE-rounding fused ops -> IR Fma
+        # (fmaf/fma), unlike the r2 unfused madd.* checked in 6k.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnc)
+        check(d.returncode == 0, f"fnc --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("dc_fclass_s" in out and "dc_fclass_d" in out,
+              "fnc: class.s/class.d mask missing:\n" + out)
+        check("fmaf(" in out and "fma(" in out,
+              "fnc: fused maddf/msubf Fma node missing:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnc: unexpected unsupported marker:\n" + out)
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--dump-disasm", "--func", "sub_10000",
+                fnc)
+        check(d.returncode == 0,
+              f"fnc --dump-disasm failed: {d.stderr.decode()}")
+        dis = d.stdout.decode()
+        for mnem in ("class.s", "class.d", "maddf.s", "maddf.d",
+                     "msubf.s", "msubf.d"):
+            check(mnem in dis, f"fnc disasm missing '{mnem}':\n" + dis)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",
