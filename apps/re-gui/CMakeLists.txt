@@ -30,6 +30,7 @@ add_executable(re-gui
     src/LinearDisasmView.cpp
     src/FunctionListDock.cpp
     src/StringsDock.cpp
+    src/CommentsDock.cpp
 )
 
 # dc_x86/dc_arm are linked (not just dc) so their IArchBackend

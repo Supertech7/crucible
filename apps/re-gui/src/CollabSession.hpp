@@ -102,16 +102,16 @@ public:
 
     // One op surfaced for local view application. The 1.5 s log scan
     // emits remoteEdits() for every live RenameFunction/SetType/
-    // Comment op NOT authored by this session that has not been
-    // surfaced before — including ops already live in the log when
+    // ClearType/Comment op NOT authored by this session that has not
+    // been surfaced before — including ops already live in the log when
     // the session opened (the view then converges to the shared
     // state once). Conflict resolutions that flip the winner to OUR
     // resubmitted op (UseMine/KeepBoth) emit it explicitly, since
     // own-authored ops never pass the author filter. `kind` is the
     // dc::OpKind value; `commentKind` carries the dc::kComment*
-    // constant for Comment ops (0 otherwise). `target` is the SetType
-    // name target ("" = the op is address-keyed); `text` is the new
-    // name / signature / comment body.
+    // constant for Comment ops (0 otherwise). `target` is the SetType/
+    // ClearType name target ("" = the op is address-keyed); `text` is
+    // the new name / signature / comment body ("" for ClearType).
     struct RemoteEdit {
         int kind = 0;
         quint64 addr = 0;
@@ -130,7 +130,7 @@ public:
         QString loserAuthor;
         QString winnerAuthor;
         dc::Addr addr = 0;     // primary address (0 for name-keyed ops)
-        QString target;        // SetType name target, "" otherwise
+        QString target;        // SetType/ClearType name target, "" else
         QString loserSummary;  // human description of the losing op
         QString winnerSummary; // human description of the winning op
         bool crossAuthor = false;    // loser/winner authored by peers
@@ -189,10 +189,10 @@ public slots:
     // through the active session — same channels as
     // submitRenameFunction. The spec is the --type grammar string the
     // GUI's Set Signature dialog produces. An empty spec or `auto`
-    // (the GUI's clear-override spelling) CANNOT be represented: the
-    // op vocabulary has no delete-type verb and ReprojDb::retype
-    // rejects empty signatures, so clears stay session-local (a
-    // sessionNote says so). Silent no-op when no session is open.
+    // (the GUI's clear-override spelling) streams as OpKind::ClearType
+    // — the delete-type verb, which shares SetType's conflict key so
+    // the two LWW against each other. Silent no-op when no session is
+    // open.
     void submitSetType(quint64 addr, const QString& spec);
     // Broadcast a local comment as a collab op (OpKind::Comment)
     // through the active session. `kind` is one of
@@ -219,7 +219,7 @@ signals:
     // Informational one-liner for the dock's status label (presence
     // send failures, etc.).
     void sessionNote(const QString& text);
-    // rename/setType/comment ops that should be reflected in the
+    // rename/setType/clearType/comment ops that should be reflected in the
     // local view (peer ops from the watermark scan, plus own ops that
     // won a conflict resolution). Emitted on the session thread;
     // receivers apply them WITHOUT re-submitting (applying an op
@@ -256,7 +256,7 @@ private:
     // kCommentEol, etc. Returns -1 for unknown kinds.
     static int commentKindValue(const QString& kind);
     // True for the OpKinds the view-sync channel carries
-    // (RenameFunction/SetType/Comment).
+    // (RenameFunction/SetType/ClearType/Comment).
     static bool viewSyncKind(dc::OpKind kind);
     // Flattens an op into a RemoteEdit (payload fields only).
     static RemoteEdit remoteEditOf(const dc::Operation& op);
@@ -286,7 +286,8 @@ private:
     QString lastPeersFingerprint_;
     // View-sync watermark: highest op seq already surfaced via
     // remoteEdits(). 0 = nothing surfaced yet (first rescan emits
-    // every live peer-authored rename/setType/comment op — the log's
+    // every live peer-authored rename/setType/clearType/comment op —
+    // the log's
     // converged state). Reset by teardown().
     quint64 remoteSeq_ = 0;
 

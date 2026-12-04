@@ -3030,6 +3030,93 @@ Result<Addr> ReprojDb::retype(const std::string& target,
     });
 }
 
+Result<Addr> ReprojDb::clearType(const std::string& target) {
+    return withTx(("clear type " + target).c_str(), [&]() -> Result<Addr> {
+        // Resolve target: address first, then symbol/function name —
+        // identical precedence to retype() so a ClearType collab op
+        // addresses the same function a SetType would have.
+        Addr t = 0;
+        bool resolved = parseDbAddr(target, t);
+        if (!resolved) {
+            auto syms = symbols();
+            if (!syms) return Result<Addr>::failure(syms.error);
+            for (const Symbol& s : *syms) {
+                if (s.name == target) { t = s.addr; resolved = true; break; }
+            }
+            if (!resolved) {
+                auto fns = functions();
+                if (!fns) return Result<Addr>::failure(fns.error);
+                for (const FunctionRow& f : *fns) {
+                    if (f.name == target) { t = f.addr; resolved = true; break; }
+                }
+            }
+        }
+        if (!resolved)
+            return Result<Addr>::failure(
+                "clearType: cannot resolve '" + target + "'");
+
+        Addr fnAddr = t;
+        Addr fnEnd = 0;
+        {
+            auto st = prepare(
+                "SELECT addr,endAddr FROM functions WHERE addr<=?1 AND "
+                "endAddr>?1 ORDER BY addr DESC LIMIT 1");
+            if (!st) return Result<Addr>::failure(st.error);
+            if (auto b = bindInt(st->s, 1, static_cast<int64_t>(t)); !b)
+                return Result<Addr>::failure(b.error);
+            auto r = stepRow(st->s, db_);
+            if (!r) return Result<Addr>::failure(r.error);
+            if (*r) {
+                fnAddr = static_cast<Addr>(colInt(st->s, 0));
+                fnEnd = static_cast<Addr>(colInt(st->s, 1));
+            }
+        }
+
+        // Same dependency set as retype(): the function plus callers
+        // and callees reachable through the xref graph.
+        std::set<Addr> dirty;
+        dirty.insert(fnAddr);
+        {
+            auto cl = callersOf(fnAddr, fnEnd, dirty);
+            if (!cl) return Result<Addr>::failure(cl.error);
+            auto ce = calleesOf(fnAddr, fnEnd, dirty);
+            if (!ce) return Result<Addr>::failure(ce.error);
+        }
+
+        // Drop the meta key that maps this function to its recorded
+        // signature's types.id. The types blob stays (append-only,
+        // possibly shared); readers fall back to the functions.proto
+        // extras channel / inference once the key is gone. Absent key
+        // = already clear = success (idempotent under LWW replay).
+        const std::string key = "fn_type_" + editHex(fnAddr);
+        int64_t rid = -1;
+        {
+            auto st = prepare("SELECT rowid FROM meta WHERE key=?1");
+            if (!st) return Result<Addr>::failure(st.error);
+            if (auto b = bindText(st->s, 1, key); !b)
+                return Result<Addr>::failure(b.error);
+            auto r = stepRow(st->s, db_);
+            if (!r) return Result<Addr>::failure(r.error);
+            if (*r) rid = colInt(st->s, 0);
+        }
+        if (rid >= 0) {
+            // loggedWrite needs the real rowid: rowid=-1 would resolve
+            // to sqlite3_last_insert_rowid and log a bogus delta.
+            auto del = loggedWrite("meta", rid, [&]() -> Result<void> {
+                auto st = prepare("DELETE FROM meta WHERE key=?1");
+                if (!st) return Result<void>::failure(st.error);
+                if (auto b = bindText(st->s, 1, key); !b) return b;
+                return stepDone(st->s, db_);
+            });
+            if (!del) return Result<Addr>::failure(del.error);
+        }
+
+        if (auto m = mergeDirtyFunctions(dirty); !m)
+            return Result<Addr>::failure(m.error);
+        return Result<Addr>::success(fnAddr);
+    });
+}
+
 Result<uint64_t> ReprojDb::setComment(Addr addr, uint8_t kind,
                                       const std::string& text) {
     return withTx(("set comment " + editHex(addr)).c_str(), [&]() -> Result<uint64_t> {

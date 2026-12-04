@@ -605,6 +605,10 @@ std::string validateOperation(const Operation& op) {
         case OpKind::SetType:
             if (op.str.empty()) return "setType: empty signature";
             break;
+        case OpKind::ClearType:
+            if (op.target.empty() && op.addr == 0)
+                return "clearType: no target";
+            break;
         case OpKind::Comment:
             if (op.commentKind > kCommentFunctionHeader)
                 return "comment: bad commentKind";
@@ -638,7 +642,8 @@ std::string validateOperation(const Operation& op) {
 uint8_t conflictGroup(OpKind kind) {
     switch (kind) {
         case OpKind::RenameFunction: return 1;
-        case OpKind::SetType: return 2;
+        case OpKind::SetType:
+        case OpKind::ClearType: return 2;
         case OpKind::Comment: return 3;
         case OpKind::MakeCode:
         case OpKind::MakeData:
@@ -674,6 +679,17 @@ Operation Operation::setType(std::string target, std::string sig) {
 }
 Operation Operation::setTypeAt(Addr addr, std::string sig) {
     Operation op = setType("", std::move(sig));
+    op.addr = addr;
+    return op;
+}
+Operation Operation::clearType(std::string target) {
+    Operation op;
+    op.kind = OpKind::ClearType;
+    op.target = std::move(target);
+    return op;
+}
+Operation Operation::clearTypeAt(Addr addr) {
+    Operation op = clearType("");
     op.addr = addr;
     return op;
 }
@@ -751,6 +767,7 @@ const char* opKindName(OpKind kind) {
     switch (kind) {
         case OpKind::RenameFunction: return "renameFunction";
         case OpKind::SetType: return "setType";
+        case OpKind::ClearType: return "clearType";
         case OpKind::Comment: return "comment";
         case OpKind::MakeCode: return "makeCode";
         case OpKind::MakeData: return "makeData";
@@ -765,7 +782,8 @@ const char* opKindName(OpKind kind) {
 }
 
 std::optional<OpKind> opKindFromName(const std::string& name) {
-    for (uint8_t i = 0; i <= static_cast<uint8_t>(OpKind::RemoveXref); ++i) {
+    for (uint8_t i = 0;
+         i <= static_cast<uint8_t>(OpKind::ClearType); ++i) {
         const OpKind k = static_cast<OpKind>(i);
         const char* n = opKindName(k);
         if (n && name == n) return k;
@@ -920,6 +938,11 @@ Result<void> SyncEngine::applyToDb(const Operation& op) {
             const std::string target =
                 op.target.empty() ? hexU64(op.addr) : op.target;
             return asVoid(db_->retype(target, op.str));
+        }
+        case OpKind::ClearType: {
+            const std::string target =
+                op.target.empty() ? hexU64(op.addr) : op.target;
+            return asVoid(db_->clearType(target));
         }
         case OpKind::Comment:
             return asVoid(

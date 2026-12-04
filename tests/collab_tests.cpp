@@ -410,6 +410,68 @@ void testCreateFunctionAndEndOps() {
     CHECK(dbB.close());
 }
 
+void testClearTypeOp() {
+    TempDir td("cleartype");
+    const std::string dbPath = td.file("t.reproj");
+    ReprojDb dbA = openSeededDb(dbPath);
+    ReprojDb dbB = openSeededDb(dbPath);
+    SyncEngine engA("mia", &dbA);
+    SyncEngine engB("nick", &dbB);
+
+    // SetType records the override (meta "fn_type_0x1000" -> types.id).
+    CHECK(engA.submit(Operation::setTypeAt(0x1000, "int f(void)")));
+    {
+        auto m = dbA.getMeta("fn_type_0x1000");
+        CHECK(m && m->has_value());
+    }
+
+    // ClearType shares SetType's conflict key: same author supersede —
+    // the set op is retired and the meta key is deleted.
+    const std::string key =
+        conflictKeyOf(Operation::clearTypeAt(0x1000));
+    CHECK(key == conflictKeyOf(Operation::setTypeAt(0x1000, "")));
+    CHECK(engA.submit(Operation::clearTypeAt(0x1000)));
+    {
+        auto m = dbA.getMeta("fn_type_0x1000");
+        CHECK(m && !m->has_value());
+        const Operation* live = engA.log().liveForKey(key);
+        CHECK(live && live->kind == OpKind::ClearType &&
+              !live->conflicted);
+    }
+
+    // Peer convergence: B imports both ops; the clear wins the shared
+    // key and B's db ends with no recorded signature.
+    const std::string d = td.file("a.reops");
+    CHECK(engA.exportDelta(d));
+    auto imp = engB.importDelta(d);
+    CHECK(imp && *imp == 2);
+    {
+        auto m = dbB.getMeta("fn_type_0x1000");
+        CHECK(m && !m->has_value());
+        const Operation* live = engB.log().liveForKey(key);
+        CHECK(live && live->kind == OpKind::ClearType);
+    }
+
+    // A later SetType outranks the clear under LWW and re-records.
+    CHECK(engA.submit(Operation::setTypeAt(0x1000, "void g(void)")));
+    {
+        auto m = dbA.getMeta("fn_type_0x1000");
+        CHECK(m && m->has_value());
+    }
+    const std::string d2 = td.file("a2.reops");
+    CHECK(engA.exportDelta(d2, /*sinceSeq=*/2));
+    auto imp2 = engB.importDelta(d2);
+    CHECK(imp2 && *imp2 == 1);
+    {
+        auto m = dbB.getMeta("fn_type_0x1000");
+        CHECK(m && m->has_value());
+        const Operation* live = engB.log().liveForKey(key);
+        CHECK(live && live->kind == OpKind::SetType);
+    }
+    CHECK(dbA.close());
+    CHECK(dbB.close());
+}
+
 }  // namespace
 
 int main() {
@@ -421,6 +483,7 @@ int main() {
     testCorruptOpFile();
     testSidecarRoundTrip();
     testCreateFunctionAndEndOps();
+    testClearTypeOp();
 
     if (failures == 0) {
         std::printf("collab tests: all checks passed\n");

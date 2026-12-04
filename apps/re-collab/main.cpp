@@ -67,11 +67,12 @@ void usage() {
         << "commands:\n"
         << "  edit DB --kind KIND [payload] [--author ID]\n"
         << "      submit one op to DB (applied + recorded in DB.reops).\n"
-        << "      KIND: rename type comment make-code make-data undefine\n"
-        << "            patch create-function set-function-end\n"
+        << "      KIND: rename type clear-type comment make-code make-data\n"
+        << "            undefine patch create-function set-function-end\n"
         << "            add-xref remove-xref\n"
-        << "      payload flags: --addr ADDR (required except set-type\n"
-        << "      --target) --name S --sig S --text S --len N --end ADDR\n"
+        << "      payload flags: --addr ADDR (required except set-type/\n"
+        << "      clear-type --target) --name S --sig S --text S --len N\n"
+        << "      --end ADDR\n"
         << "      --to ADDR --count N --type-id N --bytes HEX\n"
         << "      --comment-kind pre|post|eol|repeatable|function\n"
         << "      --xref-kind call|jump|condjump|dataread|datawrite|\n"
@@ -251,6 +252,7 @@ int cmdEdit(const Args& a) {
     struct { const char* cli; OpKind k; } kmap[] = {
         {"rename", OpKind::RenameFunction},
         {"type", OpKind::SetType},
+        {"clear type", OpKind::ClearType},
         {"comment", OpKind::Comment},
         {"make code", OpKind::MakeCode},
         {"make data", OpKind::MakeData},
@@ -276,9 +278,11 @@ int cmdEdit(const Args& a) {
 
     Operation op;
     op.kind = ok;
-    // --addr is required for every kind except name-targeted SetType
-    // (which may carry only --target).
-    const bool needAddr = !(ok == OpKind::SetType && !a.has("addr"));
+    // --addr is required for every kind except name-targeted type ops
+    // (SetType/ClearType may carry only --target).
+    const bool needAddr =
+        !((ok == OpKind::SetType || ok == OpKind::ClearType) &&
+          !a.has("addr"));
     if (needAddr || a.has("addr")) {
         Addr addr = 0;
         if (!parseAddr(a.get("addr"), addr)) {

@@ -542,15 +542,19 @@ void CollabSession::submitRenameFunction(quint64 addr,
 
 void CollabSession::submitSetType(quint64 addr, const QString& spec) {
     const QString s = spec.trimmed();
-    // The op vocabulary cannot express "clear the override": an empty
-    // str fails validateOperation ("setType: empty signature") and
-    // `auto` would be stored as a literal return type by peers'
-    // retype(). Keep clears session-local and say so.
+    // Empty spec / `auto` is the GUI's clear-override spelling — it
+    // streams as OpKind::ClearType (the delete-type verb), which shares
+    // SetType's conflict key so the two LWW against each other.
     if (s.isEmpty() ||
         s.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0) {
-        emit sessionNote(QStringLiteral(
-            "setType: clearing a signature override is not "
-            "representable as a collab op — kept session-local"));
+        auto r = submitOp(dc::Operation::clearTypeAt(
+            static_cast<dc::Addr>(addr)));
+        if (!r) {
+            emit sessionNote(QStringLiteral("clearType op: %1")
+                                 .arg(QString::fromStdString(r.error)));
+        } else {
+            rescan();
+        }
         return;
     }
     auto r = submitOp(dc::Operation::setTypeAt(
@@ -600,6 +604,13 @@ QString CollabSession::summarize(const dc::Operation& op) {
             return QStringLiteral("%1 %2 : %3")
                 .arg(kind, tgt, QString::fromStdString(op.str));
         }
+        case dc::OpKind::ClearType: {
+            const QString tgt = op.target.empty()
+                                    ? hexAddr(op.addr)
+                                    : QString::fromStdString(op.target);
+            return QStringLiteral("%1 %2 (clear override)")
+                .arg(kind, tgt);
+        }
         case dc::OpKind::Comment:
             return QStringLiteral("%1 [%2] @%3 '%4'")
                 .arg(kind, commentKindName(op.commentKind),
@@ -636,7 +647,8 @@ QString CollabSession::summarize(const dc::Operation& op) {
 
 bool CollabSession::viewSyncKind(dc::OpKind kind) {
     return kind == dc::OpKind::RenameFunction ||
-           kind == dc::OpKind::SetType || kind == dc::OpKind::Comment;
+           kind == dc::OpKind::SetType || kind == dc::OpKind::ClearType ||
+           kind == dc::OpKind::Comment;
 }
 
 CollabSession::RemoteEdit

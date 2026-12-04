@@ -6,9 +6,9 @@
 // This header defines a transport-agnostic operation-log sync engine:
 //
 //   * Operation  — one typed edit mirroring the ReprojDb analyst-mutation
-//                  API (renameFunction, retype, comment, makeCode,
-//                  makeData, undefine, patchBytes, createFunction,
-//                  setFunctionEnd, add/remove xref).
+//                  API (renameFunction, retype, clearType, comment,
+//                  makeCode, makeData, undefine, patchBytes,
+//                  createFunction, setFunctionEnd, add/remove xref).
 //   * OpLog      — append-only, seq-numbered log with opId dedup and a
 //                  per-conflict-key "live op" index.
 //   * SyncEngine — submits local ops (applying them to an attached
@@ -33,11 +33,15 @@
 //     covers both cross-author conflicts AND same-author supersede
 //     (an author's later op on the same key retires their earlier one).
 //     MergeReport::conflicts lists only cross-author resolutions.
-//   * SetType has no field-level merge: ReprojDb::retype stores ONE
-//     opaque signature blob per function, so two analysts' signatures
-//     cannot be merged field-wise in this slice — SetType resolves by
-//     the same LWW rule (documented policy choice; a structured
-//     ret/params merge is deferred until retype stores structured data).
+//   * SetType/ClearType have no field-level merge: ReprojDb::retype
+//     stores ONE opaque signature blob per function, so two analysts'
+//     signatures cannot be merged field-wise in this slice — they
+//     resolve by the same LWW rule (documented policy choice; a
+//     structured ret/params merge is deferred until retype stores
+//     structured data). ClearType shares SetType's conflict group and
+//     key, so a clear and a set on the same function are mutually
+//     exclusive under LWW — the winner decides whether the function
+//     carries a signature override.
 //   * Item-claim ops (MakeCode/MakeData/Undefine) share one conflict
 //     group keyed by start address only — overlapping-but-not-identical
 //     ranges are NOT detected as conflicts yet (range-overlap indexing
@@ -92,6 +96,7 @@ enum class OpKind : uint8_t {
     SetFunctionEnd = 8,  // setFunctionEnd(addr, end)
     AddXref = 9,         // addManualXref(from, to, xrefKind)
     RemoveXref = 10,     // removeXref(from, to, xrefKind)
+    ClearType = 11,      // clearType(target|addr) — drop sig override
 };
 
 // One edit operation. Identity/ordering fields are filled by OpLog/
@@ -127,6 +132,12 @@ struct Operation {
     static Operation renameFunction(Addr addr, std::string name);
     static Operation setType(std::string target, std::string sig);
     static Operation setTypeAt(Addr addr, std::string sig);
+    // ClearType: removes the analyst signature override recorded by
+    // retype() (meta "fn_type_<hex>" -> types.id). Carries only
+    // target/addr — no payload. Shares SetType's conflict key so the
+    // two kinds LWW against each other on the same function.
+    static Operation clearType(std::string target);
+    static Operation clearTypeAt(Addr addr);
     static Operation comment(Addr addr, uint8_t kind, std::string text);
     static Operation makeCode(Addr addr, uint32_t len);
     static Operation makeData(Addr addr, uint32_t len, int64_t typeId = -1,

@@ -24,6 +24,7 @@ class HexView;
 class CfgView;
 class FunctionListDock;
 class StringsDock;
+class CommentsDock;
 class XrefsDock;
 class EntropyDock;
 class SigDock;
@@ -220,6 +221,11 @@ private slots:
     // local adds, GuiBridge ops, collab remote replay).
     void onAddComment();
     void onCommentChanged(dc::Addr addr);
+    // Comments-dock row activation (double-click/Enter): navigate to
+    // the comment's anchor — full decompile path inside a function
+    // (disasm cursor parked on the row), bounded decode window for
+    // out-of-function anchors.
+    void onCommentActivated(dc::Addr addr);
     // Decompile → Export All Decompilation… (File dialog, then the
     // prompt-less exportAllDecompilation() path) and the async
     // completions it drives.
@@ -282,6 +288,11 @@ private slots:
 private:
     void buildUi();
     void populateFunctionList();
+    // Rebuilds the Comments dock from WorkspaceController::allComments
+    // (every session-db comment, including out-of-function anchors).
+    // Empty until analysisReady_; called on image load, analysis
+    // completion, and every commentChanged.
+    void refreshComments();
     void refreshXrefs(dc::Addr addr);
     // Collab presence (proto >= 1, opaque JSON state): the JSON object
     // advertised to peers — view/func/addr for the active function plus
@@ -323,6 +334,7 @@ private:
     CfgView* cfgView_;
     FunctionListDock* functionsDock_;
     StringsDock* stringsDock_;
+    CommentsDock* commentsDock_ = nullptr;
     XrefsDock* xrefsDock_;
     EntropyDock* entropyDock_;
     SigDock* sigDock_;

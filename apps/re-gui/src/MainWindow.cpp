@@ -2,6 +2,7 @@
 
 #include "AiAssistDock.hpp"
 #include "CollabDock.hpp"
+#include "CommentsDock.hpp"
 #include "DecompileView.hpp"
 #include "DebugDock.hpp"
 #include "CompareView.hpp"
@@ -57,6 +58,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             this, &MainWindow::onFunctionActivated);
     connect(stringsDock_, &StringsDock::stringActivated,
             this, &MainWindow::onStringActivated);
+    connect(commentsDock_, &CommentsDock::commentActivated,
+            this, &MainWindow::onCommentActivated);
     connect(disasmView_, &LinearDisasmView::addressChanged,
             hexView_, &HexView::followAddress);
     connect(disasmView_, &LinearDisasmView::addressChanged,
@@ -131,6 +134,13 @@ void MainWindow::buildUi() {
     // Strings inventory (right, top).
     stringsDock_ = new StringsDock(this);
     addDockWidget(Qt::RightDockWidgetArea, stringsDock_);
+
+    // Comments inventory (right, tabbed with Strings): every session-db
+    // comment including anchors outside every function extent — the
+    // decompile view only renders in-function comments.
+    commentsDock_ = new CommentsDock(this);
+    addDockWidget(Qt::RightDockWidgetArea, commentsDock_);
+    tabifyDockWidget(stringsDock_, commentsDock_);
 
     // Xrefs panel (right, below strings).
     xrefsDock_ = new XrefsDock(this);
@@ -432,6 +442,7 @@ void MainWindow::onImageLoaded(const QString& path) {
     // Strings dock.
     QList<QPair<dc::Addr, QString>> strs = controller_->strings();
     stringsDock_->setEntries(strs);
+    refreshComments();
 
     // Phase 6 report docks: entropy scan is a synchronous byte pass
     // (fast even on large images); signature/diff panels clear until
@@ -484,6 +495,20 @@ void MainWindow::onImageLoaded(const QString& path) {
             .arg(funcs.size())
             .arg(strs.size()),
         8000);
+}
+
+void MainWindow::refreshComments() {
+    // The session comment db only becomes readable once analysis has
+    // populated it (analysisReady_); before that — and with no image —
+    // the dock shows empty.
+    QList<CommentsDock::Entry> entries;
+    if (controller_->hasImage() && controller_->analysisReady()) {
+        const auto rows = controller_->allComments(1000000);
+        entries.reserve(rows.size());
+        for (const auto& c : rows)
+            entries.push_back({c.addr, c.kind, c.text});
+    }
+    commentsDock_->setEntries(entries);
 }
 
 void MainWindow::populateFunctionList() {
@@ -985,10 +1010,10 @@ bool MainWindow::setSignatureAt(dc::Addr addr, const QString& spec) {
         s.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0;
 
     // Op streaming (collab): broadcast the override through the active
-    // session — same channel as renames. Clears are not representable
-    // as a collab op (no delete-type verb); the session reports that
-    // via its status note and the clear stays session-local.
-    if (!cleared && collabDock_)
+    // session — same channel as renames. Clears stream as
+    // OpKind::ClearType (the delete-type verb); submitSetType maps the
+    // empty/`auto` spelling onto it.
+    if (collabDock_)
         collabDock_->submitSetType(entry != 0 ? entry : addr, s);
 
     // Refresh the views that embed decompiled text. Only the central
@@ -1087,14 +1112,42 @@ void MainWindow::onCommentChanged(dc::Addr addr) {
     // only the displayed function's document needs re-issuing. The
     // async result is dropped by the stale-address guard if the user
     // navigated away while it ran.
-    if (!controller_->hasImage() || activeAddr_ == 0 || addr == 0) return;
-    const dc::Addr activeEntry =
-        controller_->functionEntryFor(activeAddr_);
-    if (activeEntry == 0 ||
-        controller_->functionEntryFor(addr) != activeEntry) {
-        return;
+    if (controller_->hasImage() && activeAddr_ != 0 && addr != 0) {
+        const dc::Addr activeEntry =
+            controller_->functionEntryFor(activeAddr_);
+        if (activeEntry != 0 &&
+            controller_->functionEntryFor(addr) == activeEntry) {
+            controller_->requestDecompile(activeAddr_);
+        }
     }
-    controller_->requestDecompile(activeAddr_);
+    // The Comments dock lists every session-db row — including anchors
+    // outside every function extent — so it refreshes on every comment
+    // write, not just in-function ones.
+    refreshComments();
+}
+
+void MainWindow::onCommentActivated(dc::Addr addr) {
+    if (!controller_->hasImage() || addr == 0) return;
+    // Same split as finding activation: anchors inside a function get
+    // the full decompile path (with the disasm cursor parked on the
+    // comment row); out-of-function anchors get a bounded decode
+    // window + hex follow since there is no extent to decompile.
+    const dc::Addr entry = controller_->functionEntryFor(addr);
+    if (entry != 0) {
+        onFunctionActivated(entry);
+        // Arm the disasm cursor select for when the async listing
+        // lands (onFunctionActivated clears the pending slot itself —
+        // set it after, same ordering as follow-peer).
+        followPendingCursor_ = addr;
+    } else {
+        disasmView_->setLines(
+            controller_->disassembleRange(addr, addr + 0x400, 128));
+        hexView_->followAddress(addr);
+        statusBar()->showMessage(
+            QStringLiteral("Comment at 0x%1 (not a function)")
+                .arg(addr, 0, 16),
+            5000);
+    }
 }
 
 void MainWindow::refreshSignatureViews(dc::Addr entry) {
@@ -1126,10 +1179,13 @@ void MainWindow::onCollabRemoteEdits(
                 ++applied;
                 break;
             }
-            case dc::OpKind::SetType: {
+            case dc::OpKind::SetType:
+            case dc::OpKind::ClearType: {
                 // Name-keyed ops resolve through the inventory; the
                 // address-keyed ones go straight to the override map
                 // (setSignatureOverride resolves interior addresses).
+                // ClearType carries an empty `text`, which is exactly
+                // the override map's clear spelling.
                 dc::Addr target = addr;
                 if (!e.target.isEmpty()) {
                     target = controller_->functionEntryForName(e.target);
@@ -1426,6 +1482,7 @@ void MainWindow::onAnalysisFinished(bool ok, const QString& error) {
         // analysisReady_; re-issue the displayed function's decompile
         // so its comment layer (rendered from that db) fills in.
         if (activeAddr_ != 0) controller_->requestDecompile(activeAddr_);
+        refreshComments();
     } else {
         statusBar()->showMessage(
             QStringLiteral("Auto-analysis failed: %1").arg(error), 10000);

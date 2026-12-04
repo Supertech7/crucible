@@ -70,11 +70,10 @@ public:
     // this after a successful WorkspaceController::renameFunction.
     void submitRenameFunction(dc::Addr addr, const QString& name);
     // Broadcast a session signature override as a collab op
-    // (CollabSession::submitSetType, OpKind::SetType). `spec` is the
-    // --type grammar string; empty/`auto` clears are NOT representable
-    // (no delete-type verb) and stay session-local — the session
-    // reports that via its status note. Call after a successful
-    // WorkspaceController::setSignatureOverride.
+    // (CollabSession::submitSetType). `spec` is the --type grammar
+    // string; empty/`auto` clears stream as OpKind::ClearType (the
+    // delete-type verb sharing SetType's conflict key). Call after a
+    // successful WorkspaceController::setSignatureOverride.
     void submitSetType(dc::Addr addr, const QString& spec);
     // Broadcast a session comment as a collab op
     // (CollabSession::submitComment, OpKind::Comment). `kind` is one

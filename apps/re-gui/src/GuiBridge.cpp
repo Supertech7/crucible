@@ -872,8 +872,8 @@ private:
     // After a successful mutating op, derive the collab-streamable
     // edit from the op's result object (every mutation op already
     // reports address + payload there — no op-fn signature change).
-    // Clears (type_override with hasOverride=false) are skipped: the
-    // collab vocabulary has no delete-type verb.
+    // type_override clears (hasOverride=false) stream as an empty
+    // signature spec, which submitSetType maps onto OpKind::ClearType.
     void reportLocalEdit(const QString& op, const QJsonValue& result) {
         const QJsonObject r = result.toObject();
         const QString addrStr = r.value(QStringLiteral("address"))
@@ -886,12 +886,13 @@ private:
             if (!name.isEmpty())
                 emit localEditApplied(0, addr, name, QString());
         } else if (op == QLatin1String("type_override")) {
-            if (r.value(QStringLiteral("hasOverride")).toBool(false)) {
-                const QString sig =
-                    r.value(QStringLiteral("signature")).toString();
-                if (!sig.isEmpty())
-                    emit localEditApplied(1, addr, sig, QString());
-            }
+            // hasOverride=false is a clear: emit an empty spec so the
+            // collab stream submits OpKind::ClearType.
+            const QString sig =
+                r.value(QStringLiteral("hasOverride")).toBool(false)
+                    ? r.value(QStringLiteral("signature")).toString()
+                    : QString();
+            emit localEditApplied(1, addr, sig, QString());
         } else if (op == QLatin1String("add_comment")) {
             const QString kind =
                 r.value(QStringLiteral("kind")).toString();

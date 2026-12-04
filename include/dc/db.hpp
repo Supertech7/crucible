@@ -445,6 +445,20 @@ public:
     // Returns the resolved function/address on success.
     Result<Addr> retype(const std::string& target,
                         const std::string& sig);
+    // clearType is the delete half of retype(): it resolves `target`
+    // exactly like retype() ("0x.."/decimal address or symbol/function
+    // name) and removes the "fn_type_<hexaddr>" meta row that points at
+    // the recorded signature's types.id, so readers fall back to the
+    // functions.proto SigOverride extras / inference again. The types
+    // blob itself is left in place (types rows are shared, append-only
+    // storage — nothing else references it once the meta key is gone).
+    // The same caller/callee dependency set retype() computes is
+    // dirty-marked so the next analyze() rebuilds rows that assumed the
+    // override. Idempotent: clearing a function with no recorded
+    // signature succeeds (the meta delete is a no-op). Fails only when
+    // `target` cannot be resolved — same rule as retype(). Returns the
+    // resolved function/address on success.
+    Result<Addr> clearType(const std::string& target);
 
     // ---- comments (analyst CRUD; id-based primitives above) ----
     // setComment upserts by (addr, kind): the first existing comment at
