@@ -1164,9 +1164,13 @@ void testSecondaryVptrForeignGroupUnproven() {
 
 // RV32 thunk machine code. thunkA @0x1050: `addi a0,a0,-8` then
 // `jal x0 -> 0x1100`; wrapA @0x1060: `addi a1,a1,4` then
-// `jal x0 -> 0x1100`; the real method @0x1100 is `_ZN1A3fooEv`.
+// `jal x0 -> 0x1100`; badA @0x1070: `add a1,a1,a0` (not a self-
+// adjustment) then `jal x0 -> 0x1100`; the real method @0x1100 is
+// `_ZN1A3fooEv`. (The multi-block/jalr thunk forms live in
+// makeV4ThunkImage below.)
 //   addi a0,a0,-8 = 0xFF850513        jal @0x1054 -> 0x1100 = 0x0AC0006F
 //   addi a1,a1,4  = 0x00458593        jal @0x1064 -> 0x1100 = 0x09C0006F
+//   add a1,a1,a0  = 0x00A585B3        jal @0x1074 -> 0x1100 = 0x08C0006F
 BinaryImage makeThunkImage() {
     BinaryImage img;
     img.setArch(ArchId::RV32);
@@ -1196,6 +1200,8 @@ BinaryImage makeThunkImage() {
     put32(text, 0x054, 0x0AC0006Fu);   // 0x1054: jal x0 -> 0x1100
     put32(text, 0x060, 0x00458593u);   // 0x1060 wrapA: addi a1,a1,4
     put32(text, 0x064, 0x09C0006Fu);   // 0x1064: jal x0 -> 0x1100
+    put32(text, 0x070, 0x00A585B3u);   // 0x1070 badA: add a1,a1,a0
+    put32(text, 0x074, 0x08C0006Fu);   // 0x1074: jal x0 -> 0x1100
     put32(text, 0x100, 0x00000073u);   // 0x1100: ecall (never decoded)
     std::vector<uint8_t> ro(0x100, 0);
     std::vector<uint8_t> data(0x100, 0);
@@ -1215,6 +1221,7 @@ BinaryImage makeThunkImage() {
     };
     img.symbols.push_back(fnSym("thunkA", 0x1050, 8));
     img.symbols.push_back(fnSym("wrapA", 0x1060, 8));
+    img.symbols.push_back(fnSym("badA", 0x1070, 8));
     img.symbols.push_back(fnSym("_ZN1A3fooEv", 0x1100, 4));
     return img;
 }
@@ -1277,13 +1284,13 @@ void testThisAdjustmentThunkResolves() {
     }
 }
 
-void testNonThisThunkWriteRejected() {
+void testNonThisArgAdjustThunkResolves() {
     BinaryImage img = makeThunkImage();
     ImageProgramView view(img);
     // wrapA @0x1060 writes a1 (an argument register other than this)
-    // before tail-jumping — NOT a this-adjustment thunk, so the slot
-    // spelling must remain the positional fallback and the target must
-    // stay the slot's own address.
+    // before tail-jumping. v4: a pure `a1 = a1 +/- const` self-
+    // adjustment is a legitimate adjusting thunk — the slot still
+    // dispatches through to the real method.
     const std::vector<VtableInfo> vts = makeThunkVtables(0x1060);
     Function fn = thunkVcallFunction();
     annotate(fn, view, vts);
@@ -1291,7 +1298,278 @@ void testNonThisThunkWriteRejected() {
     CHECK(t != nullptr);
     if (t) {
         CHECK(t->proven == true);
-        CHECK(t->target == 0x1060);
+        CHECK(t->target == 0x1100);
+        CHECK(t->name == "A::foo");
+    }
+}
+
+void testNonThisArgNonSelfWriteRejected() {
+    BinaryImage img = makeThunkImage();
+    ImageProgramView view(img);
+    // badA @0x1070: `add a1, a1, a0` — an argument-register write that
+    // is NOT a self-relative constant adjustment, then tail-jump.
+    // Not a clean thunk: the slot spelling must stand.
+    const std::vector<VtableInfo> vts = makeThunkVtables(0x1070);
+    Function fn = thunkVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1070);
+        CHECK(t->name == "A::vfunc0");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v4 thunk forms: multi-block thunk bodies, jalr-terminated thunks
+// (GOT-style constant loads, this-relative virtual dispatches, and
+// the rejected shapes), and non-this argument self-adjustments.
+// ---------------------------------------------------------------------------
+
+// RV32I encoders for hand-built thunk machine code. insnLui takes the
+// 20-bit immediate FIELD (the loaded value is field << 12).
+uint32_t insnAddi(uint32_t rd, uint32_t rs1, int32_t imm) {
+    return ((static_cast<uint32_t>(imm) & 0xFFFu) << 20) |
+           (rs1 << 15) | (rd << 7) | 0x13u;
+}
+uint32_t insnAdd(uint32_t rd, uint32_t rs1, uint32_t rs2) {
+    return (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33u;
+}
+uint32_t insnLui(uint32_t rd, uint32_t imm20) {
+    return ((imm20 & 0xFFFFFu) << 12) | (rd << 7) | 0x37u;
+}
+uint32_t insnLw(uint32_t rd, uint32_t rs1, int32_t imm) {
+    return ((static_cast<uint32_t>(imm) & 0xFFFu) << 20) |
+           (rs1 << 15) | (2u << 12) | (rd << 7) | 0x03u;
+}
+uint32_t insnSw(uint32_t rs2, uint32_t rs1, int32_t imm) {
+    const uint32_t u = static_cast<uint32_t>(imm);
+    return (((u >> 7) & 0x1Fu) << 25) | (rs2 << 20) | (rs1 << 15) |
+           (2u << 12) | ((u & 0x1Fu) << 7) | 0x23u;
+}
+uint32_t insnJal(uint32_t rd, int32_t off) {
+    const uint32_t u = static_cast<uint32_t>(off);
+    return (((u >> 20) & 1u) << 31) | (((u >> 1) & 0x3FFu) << 21) |
+           (((u >> 11) & 1u) << 20) | (((u >> 12) & 0xFFu) << 12) |
+           (rd << 7) | 0x6Fu;
+}
+uint32_t insnJalr(uint32_t rd, uint32_t rs1, int32_t imm) {
+    return ((static_cast<uint32_t>(imm) & 0xFFFu) << 20) |
+           (rs1 << 15) | (rd << 7) | 0x67u;
+}
+
+// v4 thunk image. .text @0x1000 (RX, 0x200 bytes), .rodata @0x8000 (R),
+// .data @0x9000 (RW). Thunks:
+//   thunkMB    @0x1050 sz12: addi a0,a0,-8; jal +4 (0x1058);
+//                          jal -> 0x1100           (multi-block)
+//   thunkJalr  @0x1060 sz16: addi a0,a0,-8; lui t0,0x8;
+//                          lw t0,0x50(t0); jalr x0,t0  (GOT ptr ->0x1100)
+//   thunkVirt  @0x1070 sz12: lw t0,0(a0); lw t0,4(t0); jalr x0,t0
+//                          (vcall slot1 -> 0x1040)
+//   thunkBadMB @0x1080 sz16: addi a0,a0,-8; jal +4; sw a1,0(a0);
+//                          jal -> 0x1100           (store veto)
+//   thunkJThis @0x1090 sz 8: lw t0,0(a0); jalr x0,t0   (this load: no)
+//   thunkJBad  @0x10A0 sz12: lui t0,0x8; lw t0,0x60(t0);
+//                          jalr x0,t0   (word @0x8060 = 0x9000: no)
+//   _ZN1A6vfunc1Ev @0x1040: ret          _ZN1A3fooEv @0x1100: ecall
+//   GOT word @0x8050 = 0x1100; object @0x8000 vptr -> 0x8040.
+BinaryImage makeV4ThunkImage() {
+    BinaryImage img;
+    img.setArch(ArchId::RV32);
+    img.setImageBase(0x1000);
+    img.entryPoints.push_back(0x1000);
+    const auto addSeg = [&](Addr va, Perm perms,
+                            const std::vector<uint8_t>& bytes,
+                            const char* name) {
+        ImageSegment seg;
+        seg.vaddr = va;
+        seg.memsz = bytes.size();
+        seg.filesz = bytes.size();
+        seg.perms = perms;
+        seg.space = AddrSpace::Ram;
+        img.addSegment(seg, std::span<const uint8_t>(bytes.data(),
+                                                   bytes.size()));
+        ImageSection sec;
+        sec.name = name;
+        sec.addr = va;
+        sec.size = bytes.size();
+        sec.perms = perms;
+        sec.fileBacked = true;
+        img.sections.push_back(sec);
+    };
+    std::vector<uint8_t> text(0x200, 0);
+    put32(text, 0x040, insnJalr(rv::RA, rv::RA, 0));        // 0x1040 ret
+    put32(text, 0x050, insnAddi(rv::A0, rv::A0, -8));       // 0x1050
+    put32(text, 0x054, insnJal(rv::X0, 4));                 // -> 0x1058
+    put32(text, 0x058, insnJal(rv::X0, 0x1100 - 0x1058));   // -> 0x1100
+    put32(text, 0x060, insnAddi(rv::A0, rv::A0, -8));       // 0x1060
+    put32(text, 0x064, insnLui(rv::T0, 0x8));               // t0 = 0x8000
+    put32(text, 0x068, insnLw(rv::T0, rv::T0, 0x50));       // t0 = *0x8050
+    put32(text, 0x06C, insnJalr(rv::X0, rv::T0, 0));        // jalr t0
+    put32(text, 0x070, insnLw(rv::T0, rv::A0, 0));          // 0x1070
+    put32(text, 0x074, insnLw(rv::T0, rv::T0, 4));          // t0 = *(*a0+4)
+    put32(text, 0x078, insnJalr(rv::X0, rv::T0, 0));
+    put32(text, 0x080, insnAddi(rv::A0, rv::A0, -8));       // 0x1080
+    put32(text, 0x084, insnJal(rv::X0, 4));                 // -> 0x1088
+    put32(text, 0x088, insnSw(rv::A1, rv::A0, 0));          // store veto
+    put32(text, 0x08C, insnJal(rv::X0, 0x1100 - 0x108C));   // -> 0x1100
+    put32(text, 0x090, insnLw(rv::T0, rv::A0, 0));          // 0x1090
+    put32(text, 0x094, insnJalr(rv::X0, rv::T0, 0));
+    put32(text, 0x0A0, insnLui(rv::T0, 0x8));               // 0x10A0
+    put32(text, 0x0A4, insnLw(rv::T0, rv::T0, 0x60));       // t0 = *0x8060
+    put32(text, 0x0A8, insnJalr(rv::X0, rv::T0, 0));
+    put32(text, 0x100, 0x00000073u);                        // 0x1100 ecall
+    std::vector<uint8_t> ro(0x100, 0);
+    std::vector<uint8_t> data(0x100, 0);
+    put32(ro, 0x000, 0x8040);          // object @0x8000: vptr -> 0x8040
+    put32(ro, 0x050, 0x1100);          // GOT word @0x8050 -> _ZN1A3fooEv
+    put32(ro, 0x060, 0x9000);          // bad GOT word @0x8060 -> .data
+    put32(data, 0x000, 0x8040);        // .data decoy @0x9000
+    addSeg(0x1000, Perm::Read | Perm::Exec, text, ".text");
+    addSeg(0x8000, Perm::Read, ro, ".rodata");
+    addSeg(0x9000, Perm::Read | Perm::Write, data, ".data");
+    const auto fnSym = [](const char* n, Addr v, Addr sz) {
+        ImageSymbol s;
+        s.kind = SymbolKind::Function;
+        s.name = n;
+        s.value = v;
+        s.size = sz;
+        return s;
+    };
+    img.symbols.push_back(fnSym("thunkMB", 0x1050, 12));
+    img.symbols.push_back(fnSym("thunkJalr", 0x1060, 16));
+    img.symbols.push_back(fnSym("thunkVirt", 0x1070, 12));
+    img.symbols.push_back(fnSym("thunkBadMB", 0x1080, 16));
+    img.symbols.push_back(fnSym("thunkJThis", 0x1090, 8));
+    img.symbols.push_back(fnSym("thunkJBad", 0x10A0, 12));
+    img.symbols.push_back(fnSym("_ZN1A6vfunc1Ev", 0x1040, 4));
+    img.symbols.push_back(fnSym("_ZN1A3fooEv", 0x1100, 4));
+    return img;
+}
+
+void testMultiBlockThunkResolves() {
+    BinaryImage img = makeV4ThunkImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeThunkVtables(0x1050);
+
+    // thunkMB adjusts a0 in block 0x1050 then tail-jumps from block
+    // 0x1058 — a two-block thunk body. Must resolve through to
+    // _ZN1A3fooEv @ 0x1100.
+    Function fn = thunkVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1100);
+        CHECK(t->name == "A::foo");
+    }
+}
+
+void testMultiBlockThunkStoreVeto() {
+    BinaryImage img = makeV4ThunkImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeThunkVtables(0x1080);
+
+    // thunkBadMB writes memory (sw) mid-chain — a side effect the
+    // strict thunk shape forbids, so the slot spelling must stand.
+    Function fn = thunkVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1080);
+        CHECK(t->name == "A::vfunc0");
+    }
+}
+
+void testJalrGotThunkResolves() {
+    BinaryImage img = makeV4ThunkImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeThunkVtables(0x1060);
+
+    // thunkJalr ends `jalr x0, t0` with t0 = *0x8050 = 0x1100 — a
+    // constant-address function pointer (GOT style). Resolves to the
+    // discovered function _ZN1A3fooEv.
+    Function fn = thunkVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1100);
+        CHECK(t->name == "A::foo");
+    }
+}
+
+void testJalrVirtualThunkResolves() {
+    BinaryImage img = makeV4ThunkImage();
+    ImageProgramView view(img);
+    // Owner vtable: slot0 -> thunkVirt @0x1070, slot1 -> _ZN1A6vfunc1Ev.
+    // thunkVirt does `*(*(a0) + 4)` then jalr — a virtual dispatch at
+    // slot offset 4 of the primary vtable (offset-to-top 0).
+    VtableInfo vt;
+    vt.addressPoint = 0x8040;
+    vt.className = "A";
+    VtableInfo::Method m0;
+    m0.slotAddr = 0x8040;
+    m0.slot = 0;
+    m0.target = 0x1070;
+    m0.heuristic = true;
+    VtableInfo::Method m1;
+    m1.slotAddr = 0x8044;
+    m1.slot = 1;
+    m1.target = 0x1040;
+    m1.heuristic = true;
+    vt.methods = {m0, m1};
+    const std::vector<VtableInfo> vts = {vt};
+
+    Function fn = thunkVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1040);
+        CHECK(t->name == "A::vfunc1");
+    }
+}
+
+void testJalrThisLoadRejected() {
+    BinaryImage img = makeV4ThunkImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeThunkVtables(0x1090);
+
+    // thunkJThis ends `lw t0, 0(a0); jalr x0, t0` — the loaded word is
+    // a this-relative DATA load (the vptr), not a provable target.
+    // Must stay the slot spelling.
+    Function fn = thunkVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1090);
+        CHECK(t->name == "A::vfunc0");
+    }
+}
+
+void testJalrBadTargetRejected() {
+    BinaryImage img = makeV4ThunkImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeThunkVtables(0x10A0);
+
+    // thunkJBad loads *0x8060 = 0x9000 — a data address, not a
+    // discovered function or vtable slot target. Rejected.
+    Function fn = thunkVcallFunction();
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x10A0);
         CHECK(t->name == "A::vfunc0");
     }
 }
@@ -1374,6 +1652,65 @@ void testVptrStorePromotionImmObjUpgrades() {
         CHECK(t->target == 0x1040);
         CHECK(t->name == "A::vfunc1");
     }
+}
+
+// `*(a0) = *srcObj; t0 = *(a0); t1 = *(t0 + 4); call t1` — the stored
+// vptr word is itself loaded from `srcObj`. v4: when srcObj's bytes
+// are read-only image data holding the vtable address point, the
+// stored value is a must-fact and promotion applies.
+Function thisStoreLoadVcallFunction(Addr srcObj) {
+    Function fn;
+    fn.name = "ctorvcallload";
+    fn.address = 0x2000;  // not a vtable method: no this-param proof
+    fn.size = 0x40;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x1000,
+        {Stmt::makeStore(Expr::makeReg(rv::A0),
+                         Expr::makeLoad(Expr::makeImm(
+                                           static_cast<int64_t>(srcObj)),
+                                         4, true),
+                         4),
+         loadTo(rv::T0, Expr::makeReg(rv::A0)),
+         loadTo(rv::T1,
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T0),
+                              Expr::makeImm(4))),
+         Stmt::makeCall(Expr::makeReg(rv::T1), {Expr::makeReg(rv::A1)})},
+        retTerm(), {}));
+    return fn;
+}
+
+void testVptrStorePromotionRoLoadProven() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // srcObj = 0x8000 (.rodata): *(0x8000) is the constant vtable
+    // address point 0x8040 — a must-fact, so the store proves the
+    // vptr word and the site promotes to PROVEN.
+    Function fn = thisStoreLoadVcallFunction(0x8000);
+    annotate(fn, view, vts);
+    const VcallTarget* t = onlyVcall(fn);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK(t->proven == true);
+        CHECK(t->target == 0x1040);
+        CHECK(t->name == "A::vfunc1");
+    }
+}
+
+void testVptrStorePromotionRwLoadRejected() {
+    BinaryImage img = makeVcallImage();
+    ImageProgramView view(img);
+    const std::vector<VtableInfo> vts = makeVtables();
+
+    // srcObj = 0x9000 (.data): the same vptr bytes but writable — a
+    // store could have changed them, so the loaded value is only a
+    // candidate and cannot promote. No other proof applies (the vptr
+    // load goes through a0 in a non-method function): unannotated.
+    Function fn = thisStoreLoadVcallFunction(0x9000);
+    annotate(fn, view, vts);
+    CHECK(onlyVcall(fn) == nullptr);
 }
 
 void testVptrStorePromotionClobberBetween() {
@@ -1571,9 +1908,18 @@ int main() {
     testSecondaryVptrOffsetMismatchUnproven();
     testSecondaryVptrForeignGroupUnproven();
     testThisAdjustmentThunkResolves();
-    testNonThisThunkWriteRejected();
+    testNonThisArgAdjustThunkResolves();
+    testNonThisArgNonSelfWriteRejected();
+    testMultiBlockThunkResolves();
+    testMultiBlockThunkStoreVeto();
+    testJalrGotThunkResolves();
+    testJalrVirtualThunkResolves();
+    testJalrThisLoadRejected();
+    testJalrBadTargetRejected();
     testVptrStorePromotionThisProven();
     testVptrStorePromotionImmObjUpgrades();
+    testVptrStorePromotionRoLoadProven();
+    testVptrStorePromotionRwLoadRejected();
     testVptrStorePromotionClobberBetween();
     testVptrStorePromotionStoreAfterLoad();
     testVptrStorePromotionAmbiguousStores();

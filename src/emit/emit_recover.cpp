@@ -843,28 +843,44 @@ bool sameVtableGroup(const VtableInfo& a, const VtableInfo& b) {
 struct ThunkResolver {
     const ProgramView& elf;
     const ArchInfo& arch;
-    std::unordered_map<Addr, Addr> cache;  // slot target -> real target
-                                           // (0 = not a thunk)
+    // Vtable inventory for jalr-thunk proofs (virtual dispatches inside
+    // a thunk resolve against the owner vtable's group; GOT-style
+    // loaded targets may name a known slot target). Set by
+    // annotateVtableCalls before first use.
+    const std::vector<VtableInfo>* vtables = nullptr;
+    // slot target -> (owner vtable, real target); 0 = not a thunk. The
+    // owner is part of the key because a jalr thunk's virtual dispatch
+    // resolves against the class of the vtable that contained it.
+    std::unordered_map<Addr, std::unordered_map<const VtableInfo*, Addr>>
+        cache;
 
     // Returns the real method address `a` tail-jumps to through any
     // chain of thunks, or 0 when `a` is not a recognized thunk.
-    Addr resolve(Addr a) {
-        const auto it = cache.find(a);
-        if (it != cache.end()) return it->second;
-        Addr r = decodeChain(a);
-        cache.emplace(a, r);
+    // `owner` is the vtable whose slot named `a` (null when unknown) —
+    // only used by the jalr virtual-dispatch proof.
+    Addr resolve(Addr a, const VtableInfo* owner = nullptr) {
+        auto& per = cache[a];
+        const auto it = per.find(owner);
+        if (it != per.end()) return it->second;
+        Addr r = decodeChain(a, owner);
+        per.emplace(owner, r);
         return r;
     }
 
 private:
-    // One thunk step: returns the TailCall target when `a` decodes to
-    // "optional this-adjust assigns; unconditional tail jump", else 0.
+    // One thunk step: returns the tail-jump target when `a` decodes to
+    // "optional argument-adjust assigns; unconditional transfer to the
+    // real method". v4 generalizes v3's single-block shape: the body
+    // may span several basic blocks joined by unconditional Jumps
+    // (this += K in one block, the tail jump in another), and the
+    // terminal may be a jalr IndirectJump resolved by jalrThunkTarget.
     // Kept deliberately strict so ordinary functions never qualify:
-    // every statement must be an Assign, no argument register other
-    // than the this-register may be written (the tail call forwards
-    // the argument registers unchanged), and a this-register write must
-    // be `this +/- const`.
-    Addr thunkStep(Addr a) {
+    // every statement must be an Assign, argument registers other than
+    // the this-register may only be written by a pure `reg +/- const`
+    // self-adjustment (secondary-base thunks nudging a1..a7), a
+    // this-register write must be `this +/- const`, and no conditional
+    // branch, call, or store may appear anywhere on the chain.
+    Addr thunkStep(Addr a, const VtableInfo* owner) {
         if (a == 0) return 0;
         const ElfSymbol* sym = elf.functionAt(a);
         if (!sym || sym->value != a) return 0;
@@ -872,27 +888,120 @@ private:
         // real function body — skip the decode entirely.
         if (functionEnd(elf, *sym) - a > 2048) return 0;
         auto fn = buildFunction(elf, *sym);
-        if (!fn || fn->blocks.size() != 1) return 0;
-        const BasicBlock& blk = fn->blocks[0];
-        if (blk.term.kind != TermKind::TailCall || blk.term.target == 0 ||
-            !elf.isExecutableAddress(blk.term.target))
-            return 0;
+        if (!fn || fn->blocks.empty()) return 0;
         const uint32_t thisReg = arch.conv.intArgRegAt(0);
         if (thisReg == 0 || thisReg == arch.conv.zeroReg) return 0;
-        for (const Stmt& s : blk.stmts) {
-            if (s.kind != StmtKind::Assign) return 0;
-            if (s.dst == thisReg) {
-                int64_t d = 0;
-                if (!thisAdjustDelta(s.value, thisReg, d)) return 0;
-            } else if (arch.conv.isArgReg(s.dst)) {
-                return 0;
+
+        // Block lookup by start address for the unconditional-Jump
+        // chain walk.
+        std::unordered_map<Addr, int> blockAt;
+        for (int i = 0; i < static_cast<int>(fn->blocks.size()); ++i)
+            blockAt[fn->blocks[i].start] = i;
+        const auto entryIt = blockAt.find(a);
+        if (entryIt == blockAt.end()) return 0;
+        const Addr fend = functionEnd(elf, *sym);
+
+        // Recorded intra-function predecessors (succ holds block
+        // positions for buildFunction IR). A chain block must have
+        // exactly one — the previous chain block — and the entry none:
+        // a second recorded path into the body makes the reaching defs
+        // ambiguous. Edges out of blocks unreachable from the entry
+        // are recorded too, so dead code jumping into the chain is
+        // caught here as well.
+        const int nb = static_cast<int>(fn->blocks.size());
+        std::vector<int> predCount(static_cast<size_t>(nb), 0);
+        std::vector<int> pred(static_cast<size_t>(nb), -1);
+        for (int i = 0; i < nb; ++i) {
+            for (int s : fn->blocks[i].succ) {
+                if (s < 0 || s >= nb) continue;
+                ++predCount[s];
+                pred[s] = i;
             }
         }
-        return blk.term.target;
+
+        // Reaching defs along the chain for jalr target resolution.
+        // Only Assign statements survive the check below and the chain
+        // is single-path, so last-write-wins is exact.
+        std::unordered_map<uint32_t, ExprPtr> defs;
+        std::unordered_set<int> seen;
+        int bi = entryIt->second;
+        int prevBi = -1;
+        for (int steps = 0; steps < nb; ++steps) {
+            if (!seen.insert(bi).second) return 0;  // loop: not a thunk
+            if (prevBi < 0) {
+                if (predCount[bi] != 0) return 0;
+            } else if (predCount[bi] != 1 || pred[bi] != prevBi) {
+                return 0;
+            }
+            const BasicBlock& blk = fn->blocks[bi];
+            for (const Stmt& s : blk.stmts) {
+                if (s.kind != StmtKind::Assign) return 0;
+                if (s.dst == thisReg) {
+                    int64_t d = 0;
+                    if (!thisAdjustDelta(s.value, thisReg, d)) return 0;
+                } else if (arch.conv.isArgReg(s.dst)) {
+                    int64_t d = 0;
+                    if (!thisAdjustDelta(s.value, s.dst, d)) return 0;
+                }
+                // Resolve each value through the defs BEFORE storing:
+                // a reg reused as both load address and destination
+                // (`lw t0, off(t0)`) would otherwise self-reference
+                // and never reach the earlier def (e.g. the `lui`
+                // feeding a GOT-style jalr thunk).
+                if (s.dst != arch.conv.zeroReg)
+                    defs[s.dst] = resolveRegExprs(s.value, defs);
+            }
+            const Terminator& t = blk.term;
+            if (t.kind == TermKind::Jump) {
+                const auto it = blockAt.find(t.target);
+                if (it == blockAt.end()) return 0;
+                prevBi = bi;
+                bi = it->second;
+                continue;
+            }
+            if (t.kind == TermKind::Fall) {
+                // Unconditional fallthrough to the next block (the
+                // CFG keeps Fall + a single succ edge).
+                if (blk.succ.size() != 1) return 0;
+                const int nx = blk.succ[0];
+                if (nx < 0 || nx >= nb) return 0;
+                prevBi = bi;
+                bi = nx;
+                continue;
+            }
+            if (t.kind == TermKind::TailCall)
+                return (t.target != 0 &&
+                        elf.isExecutableAddress(t.target))
+                           ? t.target
+                           : 0;
+            if (t.kind == TermKind::IndirectJump && !t.cond &&
+                !t.isSwitch) {
+                const Addr r =
+                    jalrThunkTarget(t.targetExpr, defs, thisReg, owner);
+                if (r == 0) return 0;
+                if (r >= a && r < fend) {
+                    // A constant target inside the thunk's own extent
+                    // is only meaningful as a jump to another chain
+                    // block — mid-block or non-block addresses are
+                    // not thunk transfers.
+                    const auto bit = blockAt.find(r);
+                    if (bit == blockAt.end()) return 0;
+                    prevBi = bi;
+                    bi = bit->second;
+                    continue;
+                }
+                return r;
+            }
+            return 0;
+        }
+        return 0;
     }
 
     // `thisReg +/- const` as a Bin(Add|Sub) — validates (but does not
-    // use) the adjustment amount.
+    // use) the adjustment amount. Also used for non-this argument
+    // registers, where `thisReg` is the register being adjusted: the
+    // base must be that same register, so only a pure self-relative
+    // `dst = dst +/- K` qualifies.
     static bool thisAdjustDelta(const ExprPtr& e, uint32_t thisReg,
                                 int64_t& delta) {
         if (!e || e->kind != Expr::Kind::Bin) return false;
@@ -902,11 +1011,115 @@ private:
         return true;
     }
 
-    Addr decodeChain(Addr a) {
+    // v4: jalr-terminated thunk. The terminator's target expression is
+    // resolved through the chain's reaching defs, then accepted only in
+    // three provable shapes:
+    //   * Imm constant -> an executable address;
+    //   * `*(const)` — a constant image address (GOT-style function
+    //     pointer) whose word is a discovered function or a known
+    //     vtable slot target;
+    //   * `*(*(thisReg + K) + slot)` — a virtual dispatch inside the
+    //     thunk, resolved against the owner vtable's group.
+    // Every other shape (this-relative data loads, computed targets)
+    // returns 0 — the slot spelling stands.
+    Addr jalrThunkTarget(
+        const ExprPtr& targetExpr,
+        const std::unordered_map<uint32_t, ExprPtr>& defs,
+        uint32_t thisReg, const VtableInfo* owner) {
+        ExprPtr e = resolveRegExprs(targetExpr, defs);
+        if (!e) return 0;
+        const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
+        if (e->kind == Expr::Kind::Imm) {
+            const Addr t = maskAddr(static_cast<Addr>(e->imm), arch);
+            return elf.isExecutableAddress(t) ? t : 0;
+        }
+        if (e->kind != Expr::Kind::Load || e->width != wb ||
+            e->fpSize != 0)
+            return 0;
+        uint64_t obj = 0;
+        if (constAddrEval(e->lhs, arch, obj)) {
+            uint64_t w = 0;
+            if (!readAddrWord(elf, obj, wb, w)) return 0;
+            const Addr t = maskAddr(static_cast<Addr>(w), arch);
+            if (!elf.isExecutableAddress(t)) return 0;
+            const ElfSymbol* fs = elf.functionAt(t);
+            if (fs && fs->value == t) return t;
+            if (vtables) {
+                for (const VtableInfo& vt : *vtables)
+                    for (const VtableInfo::Method& m : vt.methods)
+                        if (m.target == t &&
+                            elf.isExecutableAddress(m.target))
+                            return t;
+            }
+            return 0;
+        }
+        return virtualJalrTarget(e, thisReg, owner);
+    }
+
+    // `*(*(thisReg + K) + slotOff)` virtual dispatch inside a thunk:
+    // the vptr word at (adjusted) this+K must come from a vtable in
+    // the OWNER's group whose offset-to-top is -K (K == 0 -> the
+    // primary vtable, offset-to-top 0). Exactly one matching method
+    // slot may answer — ambiguity stays unresolved.
+    Addr virtualJalrTarget(const ExprPtr& slotLoad, uint32_t thisReg,
+                           const VtableInfo* owner) {
+        if (!owner || !vtables) return 0;
+        const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
+        ExprPtr slotBase;
+        int64_t slotOff = 0;
+        if (!splitBaseOffset(slotLoad->lhs, slotBase, slotOff) ||
+            slotOff < 0 || !slotBase)
+            return 0;
+        if (slotBase->kind != Expr::Kind::Load ||
+            slotBase->width != wb || slotBase->fpSize != 0)
+            return 0;
+        int64_t k = 0;
+        if (!thisVptrOffset(slotBase->lhs, thisReg, k)) return 0;
+        Addr found = 0;
+        bool ambiguous = false;
+        for (const VtableInfo& vt : *vtables) {
+            // The owner itself always belongs to its own group even
+            // when both typeinfo links are empty (sameVtableGroup
+            // needs one non-empty key).
+            if (vt.addressPoint == 0 ||
+                (vt.addressPoint != owner->addressPoint &&
+                 !sameVtableGroup(*owner, vt)))
+                continue;
+            const auto ott = vtableOffsetToTop(elf, vt, arch);
+            if (!ott || *ott != -k) continue;
+            if (vt.typeInfoAddr != 0) {
+                uint64_t tiw = 0;
+                if (!readAddrWord(
+                        elf,
+                        vt.addressPoint - static_cast<Addr>(wb), wb,
+                        tiw) ||
+                    maskAddr(static_cast<Addr>(tiw), arch) !=
+                        vt.typeInfoAddr)
+                    continue;
+            }
+            for (const VtableInfo::Method& m : vt.methods) {
+                const int64_t delta =
+                    static_cast<int64_t>(m.slotAddr) -
+                    static_cast<int64_t>(vt.addressPoint);
+                if (delta != slotOff || m.target == 0 ||
+                    !elf.isExecutableAddress(m.target))
+                    continue;
+                if (found != 0 && found != m.target) {
+                    ambiguous = true;
+                    break;
+                }
+                found = m.target;
+            }
+            if (ambiguous) break;
+        }
+        return ambiguous ? 0 : found;
+    }
+
+    Addr decodeChain(Addr a, const VtableInfo* owner) {
         Addr cur = a;
         bool any = false;
         for (int depth = 0; depth < 8; ++depth) {
-            const Addr next = thunkStep(cur);
+            const Addr next = thunkStep(cur, owner);
             if (next == 0) break;
             if (next == cur) return 0;  // self-loop: not a thunk
             any = true;
@@ -940,7 +1153,7 @@ std::string thunkMethodName(const ProgramView& elf, Addr real) {
 void vcallMethodHit(const VtableInfo& vt, const VtableInfo::Method& m,
                     const ProgramView& elf, ThunkResolver& thunks,
                     bool proven, VcallTarget& out) {
-    const Addr real = thunks.resolve(m.target);
+    const Addr real = thunks.resolve(m.target, &vt);
     out.target = real != 0 ? real : m.target;
     out.proven = proven;
     std::string name;
@@ -1213,12 +1426,10 @@ struct VcallLoadPos {
 };
 
 // Resolves a store's value expression at its own program point
-// (same-block reaching defs plus certified cross-block defs) and
-// returns the Imm it proves, or nullopt.
-std::optional<uint64_t> resolveStoreImm(const Function& fn,
-                                        VcallFlow& flow,
-                                        const ArchInfo& arch, int b,
-                                        int i, const ExprPtr& value) {
+// (same-block reaching defs plus certified cross-block defs).
+ExprPtr resolveStoreExpr(const Function& fn, VcallFlow& flow,
+                         const ArchInfo& arch, int b, int i,
+                         const ExprPtr& value) {
     std::unordered_map<uint32_t, ExprPtr> defs;
     const auto& stmts = fn.blocks[b].stmts;
     const int pe = std::min<int>(i, static_cast<int>(stmts.size()));
@@ -1237,13 +1448,14 @@ std::optional<uint64_t> resolveStoreImm(const Function& fn,
     ExprPtr v = resolveRegExprs(value, defs);
     v = flow.substituteCertified(v, b, i);
     v = resolveRegExprs(v, defs);
-    if (!v || v->kind != Expr::Kind::Imm) return std::nullopt;
-    return maskAddr(static_cast<Addr>(v->imm), arch);
+    return v;
 }
 
 // vptr-store promotion: proves `*(*(this+K)+slot)` or
 // `*(*(obj)+slot)` by exhibiting a Store that writes the vptr word a
-// discovered vtable address point, ordered before the vptr LOAD (not
+// discovered vtable address point — an Imm constant, or (v4) a word
+// proven to load that address point from read-only image data —
+// ordered before the vptr LOAD (not
 // just the call) with a clean clobber window. On success fills `out`
 // with a PROVEN hit and returns true; the caller then supersedes any
 // candidate-tier hits (the store fact is stronger than the static
@@ -1274,9 +1486,16 @@ bool tryVptrStorePromotion(const ExprPtr& resolved, const Stmt& call,
     const VptrStoreEnt& ent = ents.front();
     const unsigned wb = static_cast<unsigned>(arch.addrBits / 8);
     if (ent.width != wb) return false;
-    const auto ap = resolveStoreImm(fn, flow, arch, ent.block, ent.stmt,
-                                     ent.value);
-    if (!ap || !apToVt.count(*ap)) return false;
+    // The stored word must be a must-fact vtable address point:
+    // proveVtablePtr applies exactly the proven-tier rules — an Imm
+    // constant, or (v4) a word loaded from read-only image data, so
+    // `*(this) = *ro_ptr` constructor copies promote too. A
+    // writable-source load stays candidate-tier and cannot promote.
+    ExprPtr stored = resolveStoreExpr(fn, flow, arch, ent.block,
+                                      ent.stmt, ent.value);
+    bool apProven = false;
+    const Addr ap = proveVtablePtr(stored, elf, apToVt, arch, apProven);
+    if (ap == 0 || !apProven) return false;
     // The vptr word must be read AFTER the store: locate the load's
     // program point through the callee's def chain.
     VcallLoadPos pos{fn,   flow, arch, bi, si, defs,  defPos,
@@ -1297,8 +1516,8 @@ bool tryVptrStorePromotion(const ExprPtr& resolved, const Stmt& call,
     // Slot lookup on the proven vtable, identical to tryVcallProof's
     // tail: slotOff bytes past the address point must land on a
     // decoded method slot.
-    const VtableInfo& vt = vtables[apToVt.at(*ap)];
-    const uint64_t slot = static_cast<uint64_t>(*ap) +
+    const VtableInfo& vt = vtables[apToVt.at(ap)];
+    const uint64_t slot = static_cast<uint64_t>(ap) +
                           static_cast<uint64_t>(va.slotOff);
     if (arch.addrBits < 64 && (slot >> arch.addrBits)) return false;
     const Addr slotAddr = maskAddr(static_cast<Addr>(slot), arch);
@@ -1468,14 +1687,22 @@ const std::unordered_map<Addr, std::vector<int>>& vtableTargetIndex(
 //      offset-to-top equals -K — still candidate tier.
 //
 //   3. Vptr-store promotion (tryVptrStorePromotion): a Store writing a
-//      discovered vtable address point into the vptr word, proven to
-//      execute before the vptr LOAD with a clean clobber window,
-//      upgrades the site to PROVEN and supersedes candidates. Covers
-//      both `this + K` and absolute-object vptr words.
+//      discovered vtable address point into the vptr word — an Imm
+//      constant, or (v4) a word proven to load that address point from
+//      read-only image data — proven to execute before the vptr LOAD
+//      with a clean clobber window, upgrades the site to PROVEN and
+//      supersedes candidates. Covers both `this + K` and
+//      absolute-object vptr words.
 //
-// Slot targets that are this-adjustment thunks (add/sub const on the
-// this-register, then tail-jump) are resolved THROUGH to the real
-// method for target/name display (ThunkResolver).
+// Slot targets that are this-adjustment thunks (arg-register
+// `reg +/- const` self-adjustments — this-pointer and, since v4, other
+// argument registers — then an unconditional transfer) are resolved
+// THROUGH to the real method for target/name display (ThunkResolver).
+// v4 thunks may span multiple basic blocks joined by unconditional
+// Jumps and may terminate in a jalr whose target is an Imm constant,
+// a constant-address loaded word naming a discovered function/vtable
+// slot, or a `*(*(this + K) + slot)` virtual dispatch resolvable
+// against the owner vtable's group.
 //
 // Register resolution combines the same-block reaching-def scan
 // (PathEmu's transfer model) with certified cross-block single
@@ -1503,6 +1730,7 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
     VcallFlow flow(fn, arch);
     flow.build();
     ThunkResolver thunks{elf, arch};
+    thunks.vtables = &vtables;
     VptrStoreIdx storeIdx;
 
     // ---- this-param attribution setup ---------------------------------
