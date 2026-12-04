@@ -235,6 +235,17 @@ Result<Function> buildFunction(const ProgramView& elf, const ElfSymbol& symbol) 
                     // sees the implicit a0 read via the canonical
                     // terminator models (collectTermReadsAll etc.).
                     block.term.kind = TermKind::Return;
+                    // When decoding stopped early this Return is
+                    // synthetic: reaching it means the machine faults
+                    // fetching the undecodable bytes at decodeHaltPc,
+                    // not a real ret. Flag it so IR walkers/validators
+                    // can tell the two apart (a real ret as the last
+                    // decoded insn also ends at decodeHaltPc, so the
+                    // address alone cannot discriminate). Only the
+                    // decode-truncated tail block can satisfy this —
+                    // no decoded insn exists past haltPc.
+                    block.term.decodeHalt =
+                        haltPc != 0 && block.end == haltPc;
                 }
                 break;
             case TermKind::Jump:

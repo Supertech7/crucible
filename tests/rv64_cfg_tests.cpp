@@ -219,6 +219,105 @@ void testRv64EmitTypes() {
     }
 }
 
+// Mid-extent decode failure (the x86 `into`/Zydis-reject scenario,
+// arch-agnostic): decoding stops at the first undecodable insn, the
+// fall-off tail block is synthesized as Return, and that Return must
+// carry Terminator::decodeHalt so IR consumers can tell it apart from
+// a real ret — the machine faults fetching the bad bytes instead of
+// returning.
+const std::vector<uint8_t> kDecodeHalt = {
+    0x33, 0x85, 0xc5, 0x00,  // add a0, a1, a2      @0x8000
+    0xff, 0xff, 0xff, 0xff,  // undecodable         @0x8004 (opcode 0x7f)
+    0x67, 0x80, 0x00, 0x00,  // jalr x0, 0(ra)=ret  @0x8008 (never decoded)
+};
+
+// Same halt, but a REAL ret is the last decoded insn: decodeHaltPc
+// still lands on the bad bytes yet the Return terminator is genuine —
+// decodeHalt must stay false (block.end == decodeHaltPc alone would
+// false-positive here).
+const std::vector<uint8_t> kDecodeHaltAfterRet = {
+    0x33, 0x85, 0xc5, 0x00,  // add a0, a1, a2      @0x8010
+    0x67, 0x80, 0x00, 0x00,  // jalr x0, 0(ra)=ret  @0x8014
+    0xff, 0xff, 0xff, 0xff,  // undecodable         @0x8018
+};
+
+// Single decodable insn, extent ends right after it: the classic
+// Fall -> Return rewrite on a FULLY decoded function — decodeHaltPc
+// is 0 and the flag must be false.
+const std::vector<uint8_t> kFallOff = {
+    0x33, 0x85, 0xc5, 0x00,  // add a0, a1, a2      @0x8020
+};
+
+void testDecodeHaltFlag() {
+    {   // Undecodable insn mid-extent.
+        BinaryImage img = makeImage(ArchId::RV64, 0x8000, kDecodeHalt);
+        ImageProgramView view(img);
+        auto fnR = buildFunction(view, fnSym("halt", 0x8000, kDecodeHalt.size()));
+        CHECK(fnR.ok);
+        if (!fnR) {
+            std::fprintf(stderr, "  buildFunction failed: %s\n",
+                         fnR.error.c_str());
+            return;
+        }
+        const Function& fn = fnR.value;
+        CHECK(fn.decodeHaltPc == 0x8004);
+        CHECK(!fn.blocks.empty());
+        if (fn.blocks.empty()) return;
+        // Decoding covered [0x8000, 0x8004) only; the tail block ends
+        // at the halt pc and its synthesized Return is flagged.
+        Addr maxEnd = 0;
+        const BasicBlock* tail = nullptr;
+        for (const auto& b : fn.blocks) {
+            if (b.end > maxEnd) { maxEnd = b.end; tail = &b; }
+        }
+        CHECK(maxEnd == 0x8004);
+        CHECK(tail != nullptr);
+        if (tail) {
+            CHECK(tail->end == 0x8004);
+            CHECK(tail->term.kind == TermKind::Return);
+            CHECK(tail->term.decodeHalt);
+        }
+        // No earlier block may carry the flag.
+        for (const auto& b : fn.blocks) {
+            if (&b != tail) CHECK(!b.term.decodeHalt);
+        }
+    }
+    {   // Real ret last decoded; halt lies past it.
+        BinaryImage img = makeImage(ArchId::RV64, 0x8010,
+                                    kDecodeHaltAfterRet);
+        ImageProgramView view(img);
+        auto fnR = buildFunction(
+            view, fnSym("haltret", 0x8010, kDecodeHaltAfterRet.size()));
+        CHECK(fnR.ok);
+        if (!fnR) return;
+        const Function& fn = fnR.value;
+        CHECK(fn.decodeHaltPc == 0x8018);
+        CHECK(!fn.blocks.empty());
+        // The single block holds add+ret; its Return is the REAL ret
+        // terminator — decodeHalt must be false even though
+        // block.end == decodeHaltPc would hold for the tail... it does
+        // not here (ret ends at 0x8018 == haltPc, but term is genuine).
+        for (const auto& b : fn.blocks) {
+            CHECK(!b.term.decodeHalt);
+            if (b.term.kind == TermKind::Return)
+                CHECK(b.term.insnAddr == 0x8014 || b.term.insnAddr == 0);
+        }
+    }
+    {   // Fully decoded extent fall-off: plain synthesized Return.
+        BinaryImage img = makeImage(ArchId::RV64, 0x8020, kFallOff);
+        ImageProgramView view(img);
+        auto fnR = buildFunction(view, fnSym("falloff", 0x8020, kFallOff.size()));
+        CHECK(fnR.ok);
+        if (!fnR) return;
+        const Function& fn = fnR.value;
+        CHECK(fn.decodeHaltPc == 0);
+        CHECK(fn.blocks.size() == 1);
+        if (fn.blocks.size() != 1) return;
+        CHECK(fn.blocks[0].term.kind == TermKind::Return);
+        CHECK(!fn.blocks[0].term.decodeHalt);
+    }
+}
+
 void testUnsupportedArch() {
     // X86 has no backend: both entry points must fail cleanly, not decode
     // garbage through the wrong ISA.
@@ -247,6 +346,7 @@ int main() {
     testRv64BranchAndCompressed();
     testRv64Discovery();
     testRv64EmitTypes();
+    testDecodeHaltFlag();
     testUnsupportedArch();
 
     if (failures == 0) {

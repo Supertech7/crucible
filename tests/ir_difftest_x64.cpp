@@ -1589,6 +1589,15 @@ IrResult runIr(const IrFuncTab& tab, int fi,
         curShadow = nullptr;
         switch (term.kind) {
             case TermKind::Return: {
+                // Synthetic decode-halt Return: buildFunction stopped
+                // decoding at fn->decodeHaltPc (e.g. an encoding Zydis
+                // rejects, like `into` in 64-bit mode), so the machine
+                // faults fetching that address. Mirror it as a fault at
+                // the halt pc — NOT a ret/pop — so the judge sees the
+                // same fault pc on both sides.
+                if (term.decodeHalt) {
+                    return faultAt(fn->decodeHaltPc);
+                }
                 // Materialize a folded return value into rax — env is
                 // shared with the caller, so it lands exactly where
                 // the machine leaves it.

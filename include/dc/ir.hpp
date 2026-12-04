@@ -562,6 +562,17 @@ struct Terminator {
     // function end, Jump -> TailCall/IndirectJump) keep the original
     // instruction's address.
     Addr insnAddr = 0;
+
+    // Decode-halt marker: set ONLY on the Return that buildFunction
+    // synthesizes when a Fall fall-off coincides with Function::
+    // decodeHaltPc — decoding stopped at an undecodable instruction, so
+    // control reaching this terminator means the machine faults fetching
+    // the next instruction, NOT a real `ret`. Distinguishes the synthetic
+    // Return from a genuine one even when a real ret is the last decoded
+    // insn before the halt (block.end == decodeHaltPc alone cannot).
+    // Real Returns and extent fall-off Returns on fully decoded
+    // functions leave this false. Only meaningful when kind == Return.
+    bool decodeHalt = false;
 };
 
 struct BasicBlock {

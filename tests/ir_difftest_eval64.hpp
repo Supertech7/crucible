@@ -488,6 +488,17 @@ const char* scanSupportedImpl(const Function& fn, bool& usesMemory,
     static thread_local std::string why;
     why.clear();
     usesMemory = false;
+    // Functions truncated by a mid-extent decode failure carry a
+    // synthetic Terminator::decodeHalt Return: the machine faults
+    // fetching the undecodable bytes while this shared scan's ports
+    // (RV64/AArch64) have no walker support for that outcome — their
+    // runIr would misreport it as Returned. Skip them honestly here;
+    // the x86-64 port keeps its own scanSupported and handles the
+    // flag as IrOutcome::Fault in its walker.
+    if (fn.decodeHaltPc != 0) {
+        why = "decode halt";
+        return why.c_str();
+    }
     for (const auto& b : fn.blocks) {
         for (const auto& s : b.stmts) {
             if (s.kind == StmtKind::Store) {
