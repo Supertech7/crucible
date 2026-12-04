@@ -4,6 +4,7 @@
 
 #include "dc/arch_backend.hpp"
 #include "dc/cfg.hpp"
+#include "dc/collab.hpp"  // OpKind (applyItemClaim opKind parameter)
 #include "dc/elf.hpp"
 #include "dc/entropy.hpp"
 #include "dc/passes.hpp"
@@ -192,10 +193,11 @@ bool WorkspaceController::openImage(const QString& path, QString* error) {
     // Per-image re-analysis state: no patches are owed against the new
     // image, no debounce timer is pending (its context-bound shot is
     // harmless anyway — startReanalysis() re-checks view_/db_), and
-    // peer xref overrides do not carry across images.
+    // peer xref overrides / item claims do not carry across images.
     analysisDirty_ = false;
     reanalysisScheduled_ = false;
     xrefOverrides_.clear();
+    itemClaims_.clear();
 
     emit imageLoaded(path);
     startAnalysis();
@@ -327,6 +329,12 @@ void WorkspaceController::stopAnalysis() {
 //     Known gap (pre-existing): the Analyzer seeds only view symbols,
 //     so collab-created functions never gain caller xref rows — they
 //     show callee rows from the lifted IR only.
+//   * MakeCode/MakeData/Undefine — itemClaims_, replayed into the
+//     fresh db BEFORE analyze() runs (see startReanalysis): analyst
+//     item rows steer the pass's seed-skip/claim rules and their
+//     dirty_functions meta, matching persisted-.reproj semantics.
+//     Unlike the post-pass comment/xref replay, claims must exist
+//     before the pass starts.
 
 void WorkspaceController::scheduleReanalysis() {
     // GUI thread only (applyBytePatch / analysisFinished deliveries).
@@ -356,8 +364,13 @@ void WorkspaceController::startReanalysis() {
     const dc::ProgramView* pview = patchedView_.get();
     const std::uint64_t gen = ++analysisGen_;
     analyzer_.reset();
+    // Item-claim snapshot (GUI thread): replayed into the fresh db
+    // BEFORE analyze() — claims steer the pass exactly like analyst
+    // items in a persisted .reproj. Captured by value so the worker
+    // never touches GUI-thread state.
+    const QVector<ItemClaim> claims = itemClaims_;
     analysisThread_ = QThread::create(
-        [this, pview, gen]() {
+        [this, pview, gen, claims]() {
             QString err;
             bool ok = false;
             std::unique_ptr<dc::ReprojDb> newDb;
@@ -365,20 +378,36 @@ void WorkspaceController::startReanalysis() {
             if (opened) {
                 newDb = std::make_unique<dc::ReprojDb>(
                     std::move(opened.value));
-                dc::AnalysisOptions opt;
-                const unsigned hw = std::thread::hardware_concurrency();
-                opt.jobs = std::min(8u, std::max(1u, hw));
-                auto rep = analyzer_.analyze(*pview, *newDb, opt);
-                // cancelledRun() reports success with rep.cancelled —
-                // treat it as a failure here: the rolled-back db is
-                // empty and must NOT be swapped in. (cancel() only
-                // comes from stopAnalysis, which also bumps
-                // analysisGen_, so this is belt-and-braces.)
-                ok = rep.has_value() && !rep->cancelled;
-                if (!ok) {
-                    err = rep.has_value()
-                              ? QStringLiteral("cancelled")
-                              : QString::fromUtf8(rep.error.c_str());
+                // Pre-pass replay: item claims must exist before
+                // analyze() — they steer seedSkipped/claimRange and
+                // seed the dirty_functions meta the pass consumes.
+                // Arrival order is the converged op order, so plain
+                // sequential application reproduces the shared state.
+                for (const ItemClaim& c : claims) {
+                    auto cr = claimToDb(*newDb, c);
+                    if (!cr) {
+                        ok = false;
+                        err = QString::fromUtf8(cr.error.c_str());
+                        break;
+                    }
+                }
+                if (err.isEmpty()) {
+                    dc::AnalysisOptions opt;
+                    const unsigned hw =
+                        std::thread::hardware_concurrency();
+                    opt.jobs = std::min(8u, std::max(1u, hw));
+                    auto rep = analyzer_.analyze(*pview, *newDb, opt);
+                    // cancelledRun() reports success with rep.cancelled —
+                    // treat it as a failure here: the rolled-back db is
+                    // empty and must NOT be swapped in. (cancel() only
+                    // comes from stopAnalysis, which also bumps
+                    // analysisGen_, so this is belt-and-braces.)
+                    ok = rep.has_value() && !rep->cancelled;
+                    if (!ok) {
+                        err = rep.has_value()
+                                  ? QStringLiteral("cancelled")
+                                  : QString::fromUtf8(rep.error.c_str());
+                    }
                 }
             } else {
                 err = QString::fromUtf8(opened.error.c_str());
@@ -880,6 +909,92 @@ bool WorkspaceController::applyFunctionEnd(dc::Addr addr, dc::Addr end,
     }
     QWriteLocker nlocker(&namesLock_);
     functionEndOverrides_[entry] = end;
+    return true;
+}
+
+dc::Result<void> WorkspaceController::claimToDb(dc::ReprojDb& db,
+                                                const ItemClaim& claim) {
+    // Mirrors SyncEngine::applyToDb's MakeCode/MakeData/Undefine arms —
+    // the itemKind stored on the claim selects the same public op so
+    // interval surgery + dirty-marking stay identical to a real
+    // .reproj apply.
+    switch (claim.itemKind) {
+        case dc::kItemCode:
+            return db.makeCode(claim.addr, claim.len);
+        case dc::kItemData:
+            return db.makeData(claim.addr, claim.len, claim.typeId,
+                               claim.count);
+        case dc::kItemUnexplored:
+            return db.undefine(claim.addr, claim.len);
+        default:
+            return dc::Result<void>::failure("bad item kind");
+    }
+}
+
+bool WorkspaceController::applyItemClaim(dc::Addr addr, quint64 len,
+                                         int opKind, qint64 typeId,
+                                         quint64 count,
+                                         QString* error) {
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return false;
+    }
+    uint8_t itemKind;
+    switch (static_cast<dc::OpKind>(opKind)) {
+        case dc::OpKind::MakeCode: itemKind = dc::kItemCode; break;
+        case dc::OpKind::MakeData: itemKind = dc::kItemData; break;
+        case dc::OpKind::Undefine: itemKind = dc::kItemUnexplored; break;
+        default:
+            if (error)
+                *error = QStringLiteral("not an item-claim op kind");
+            return false;
+    }
+    // ReprojDb item ops take a u32 length and reject 0/wrap; the op
+    // payload's u64 len must fit before it reaches the db.
+    if (len == 0 || len > 0xffffffffull ||
+        addr + static_cast<dc::Addr>(len) < addr) {
+        if (error)
+            *error = QStringLiteral("bad claim range 0x%1 len 0x%2")
+                         .arg(addr, 0, 16)
+                         .arg(len, 0, 16);
+        return false;
+    }
+    ItemClaim claim;
+    claim.addr = addr;
+    claim.len = static_cast<uint32_t>(len);
+    claim.itemKind = itemKind;
+    claim.typeId = static_cast<int32_t>(typeId);
+    claim.count = static_cast<uint32_t>(count);
+
+    // Same gate as applyXref: the session db exists only while the
+    // analyzer owns it — item claims are db rows, so they cannot land
+    // before analysisReady_ (the claim is skipped, not queued).
+    {
+        QWriteLocker locker(&queryLock_);
+        if (!db_ || !analysisReady_) {
+            if (error)
+                *error = QStringLiteral(
+                    "no session database (image analysis not ready)");
+            return false;
+        }
+        auto r = claimToDb(*db_, claim);
+        if (!r) {
+            if (error) *error = QString::fromUtf8(r.error.c_str());
+            return false;
+        }
+    }
+    // Record for re-analysis replay (arrival order = converged op
+    // order). Bounded like the patch overlay: collab sessions are
+    // long-lived and a hostile peer could otherwise grow it.
+    itemClaims_.append(claim);
+    constexpr int kMaxItemClaims = 4096;
+    while (itemClaims_.size() > kMaxItemClaims) itemClaims_.removeFirst();
+    // Item ops dirty-mark covering functions (invalidateCodeRange ->
+    // dirty_functions meta): the session db's analysis rows are stale
+    // exactly like after a byte patch, so schedule the same fresh-db
+    // re-analysis — the replayed claims steer that pass.
+    analysisDirty_ = true;
+    scheduleReanalysis();
     return true;
 }
 

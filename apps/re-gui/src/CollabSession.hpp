@@ -117,14 +117,17 @@ public:
     // The structural kinds carry their payload in the trailing fields:
     // PatchBytes -> `bytes` (+`len`); AddXref/RemoveXref ->
     // `from`/`to`/`xrefKind`; CreateFunction -> `addr`;
-    // SetFunctionEnd -> `addr`/`end`. `len`/`typeId`/`count` are kept
-    // for completeness (the view does not branch on them today).
-    // MakeCode/MakeData/Undefine are deliberately NOT surfaced: they
-    // claim intervals in the reproj item map and the GUI's
-    // disassembly/decompile read image bytes + symbol tables, so there
-    // is no view state to refresh — they still apply to real .reproj
-    // databases through re-collab edit/import/sync, re-server, and
-    // CollabSession file mode (see viewSyncKind).
+    // SetFunctionEnd -> `addr`/`end`; MakeCode/Undefine ->
+    // `addr`/`len`; MakeData -> `addr`/`len`/`typeId`/`count`.
+    // ALL twelve OpKinds are surfaced. The item-claim kinds replay
+    // into the session analysis db (WorkspaceController::
+    // applyItemClaim): they converge the db's items table and steer
+    // re-analysis like analyst items in a persisted .reproj, but the
+    // workspace views stay byte/symbol-driven — a MakeData claim does
+    // not restyle the linear disassembly listing (no item-driven view
+    // exists). They also still apply to real .reproj databases through
+    // re-collab edit/import/sync, re-server, and CollabSession file
+    // mode.
     struct RemoteEdit {
         int kind = 0;
         quint64 addr = 0;
@@ -276,13 +279,12 @@ private:
     // Inverse of commentKindName for submitComment: ""/"eol" ->
     // kCommentEol, etc. Returns -1 for unknown kinds.
     static int commentKindValue(const QString& kind);
-    // True for the OpKinds the view-sync channel carries — the kinds
-    // MainWindow::onCollabRemoteEdits can reflect in the workspace:
+    // True for every OpKind — all twelve are view-syncable now:
     // RenameFunction/SetType/ClearType/Comment plus the structural ops
-    // PatchBytes (byte overlay), AddXref/RemoveXref (session xref db)
-    // and CreateFunction/SetFunctionEnd (session function inventory).
-    // MakeCode/MakeData/Undefine stay log-only for the GUI (item-map
-    // claims with no view counterpart — see RemoteEdit docs).
+    // PatchBytes (byte overlay), AddXref/RemoveXref (session xref db),
+    // CreateFunction/SetFunctionEnd (session function inventory) and
+    // MakeCode/MakeData/Undefine (session item claims — see RemoteEdit
+    // docs for what they do and do not change in the GUI).
     static bool viewSyncKind(dc::OpKind kind);
     // Flattens an op into a RemoteEdit (payload fields only).
     static RemoteEdit remoteEditOf(const dc::Operation& op);

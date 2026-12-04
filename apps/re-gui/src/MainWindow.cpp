@@ -1280,9 +1280,25 @@ void MainWindow::onCollabRemoteEdits(
                 ++applied;
                 break;
             }
+            case dc::OpKind::MakeCode:
+            case dc::OpKind::MakeData:
+            case dc::OpKind::Undefine: {
+                // Item-claim ops land in the session analysis db and
+                // steer re-analysis (applyItemClaim); the byte-driven
+                // views do not restyle, so no per-kind view refresh —
+                // the scheduled re-analysis's analysisFinished covers
+                // xref/comment/decompile convergence.
+                if (!controller_->applyItemClaim(
+                        addr, e.len, static_cast<int>(e.kind), e.typeId,
+                        e.count, &err)) {
+                    ++skipped;
+                    break;
+                }
+                ++applied;
+                break;
+            }
             default:
-                break;  // item-claim ops stay log-only (see
-                         // CollabSession::viewSyncKind)
+                break;  // unknown/future kinds stay log-only
         }
     }
 

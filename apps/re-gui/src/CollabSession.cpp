@@ -656,14 +656,16 @@ bool CollabSession::viewSyncKind(dc::OpKind kind) {
         case dc::OpKind::RemoveXref:
         case dc::OpKind::CreateFunction:
         case dc::OpKind::SetFunctionEnd:
+        // Item-claim ops: surfaced so the workspace can replay them
+        // into the session analysis db (WorkspaceController::
+        // applyItemClaim) — they converge the db's items table and
+        // steer re-analysis like persisted-.reproj analyst items.
+        // They still do NOT restyle the byte-driven disassembly
+        // listing (see RemoteEdit docs in CollabSession.hpp).
+        case dc::OpKind::MakeCode:
+        case dc::OpKind::MakeData:
+        case dc::OpKind::Undefine:
             return true;
-        // MakeCode/MakeData/Undefine stay log-only for the GUI: they
-        // claim intervals in the reproj item map, and the workspace's
-        // disassembly/decompile read image bytes + symbol tables (no
-        // item-driven view exists to refresh). They DO apply to real
-        // .reproj databases through re-collab edit/import/sync,
-        // re-server, and file mode — only the in-GUI view replay skips
-        // them.
         default:
             return false;
     }

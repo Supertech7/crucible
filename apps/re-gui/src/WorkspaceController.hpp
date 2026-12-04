@@ -193,6 +193,25 @@ public:
     // (documented gap — buildFunction reads the view's symbols).
     bool applyFunctionEnd(dc::Addr addr, dc::Addr end,
                           QString* error = nullptr);
+    // applyItemClaim records a peer MakeCode/MakeData/Undefine op —
+    // the item-claim OpKinds — into the session analysis db via
+    // ReprojDb::makeCode/makeData/undefine (the same writes
+    // SyncEngine::applyToDb performs on a real .reproj) and into the
+    // itemClaims_ overlay replayed into every fresh re-analysis db,
+    // where the claims steer analyze()'s seed-skip/claim rules and
+    // dirty_functions invalidation exactly like persisted .reproj
+    // analyst items. `opKind` is the dc::OpKind value; `len`,
+    // `typeId` and `count` carry the op payload (len must fit u32).
+    // Requires an image and db_ && analysisReady_ (same gate as
+    // applyXref); also marks analysisDirty_ and schedules a
+    // re-analysis because the item ops dirty-mark covering functions.
+    // Honest limit: the workspace views stay byte/symbol-driven —
+    // claims converge the session db and re-analysis results, they do
+    // not restyle the linear disassembly listing (no item-driven view
+    // exists to consult them).
+    bool applyItemClaim(dc::Addr addr, quint64 len, int opKind,
+                        qint64 typeId, quint64 count,
+                        QString* error = nullptr);
 
     // Exposes the query read-write lock so off-GUI-thread callers (the
     // GuiBridge worker thread) can hold the read side across the
@@ -852,6 +871,27 @@ private:
     // (applyBytePatch/applyXref are invoked from the collab replay
     // path on the GUI thread; the swap replay runs there too).
     std::map<std::tuple<dc::Addr, dc::Addr, int>, bool> xrefOverrides_;
+    // Peer item-claim ops (collab MakeCode/MakeData/Undefine replay)
+    // in arrival order — only winning ops reach this point, so replay
+    // order IS the converged op order and ReprojDb's interval surgery
+    // reproduces the shared end state. Replayed into every fresh
+    // re-analysis db BEFORE Analyzer::analyze() runs: the claims steer
+    // seedSkipped()/claimRange()/claimGaps() and their
+    // dirty_functions meta exactly like analyst items persisted in a
+    // .reproj (analyze() never wipes the items table). GUI-thread
+    // only (same discipline as xrefOverrides_); cleared in openImage.
+    struct ItemClaim {
+        dc::Addr addr = 0;
+        uint32_t len = 0;
+        uint8_t itemKind = dc::kItemUnexplored;
+        int32_t typeId = -1;
+        uint32_t count = 0;
+    };
+    QVector<ItemClaim> itemClaims_;
+    // Shared ReprojDb write for one claim — used by applyItemClaim on
+    // the live db_ and by the re-analysis worker on the fresh db.
+    static dc::Result<void> claimToDb(dc::ReprojDb& db,
+                                      const ItemClaim& claim);
 
     // ---- async query pool ----
     // Read side is taken by worker threads for the duration of each
