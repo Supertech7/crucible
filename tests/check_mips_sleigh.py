@@ -135,6 +135,51 @@ FJJ_WORDS = [
     0x24020001, 0x03E00008, 0x24020009,
 ]
 
+# fnx.bin: variable shifts / rotates / nor / movz / movn, all summed
+# into v0 so the decompiler cannot DCE them.
+#   t1=a0 t2=a1 ; sllv t0=a0<<(a1&31) srlv t1=a0>>u(a1&31)
+#   srav t2=a0>>s(a1&31) rotr t3=rotr(a0,5) rotrv t4=rotrv(a0,a1)
+#   nor t5=~(a0|a1) movz t6=(a0==0)?a1:t6 movn t7=(a0!=0)?a1:t7
+FNX_WORDS = [
+    0x00A44004, 0x00A44806, 0x00A45007, 0x00245942, 0x00A46046, 0x00856827,
+    0x00A4700A, 0x00A4780B, 0x24020000, 0x00481021, 0x00491021, 0x004A1021,
+    0x004B1021, 0x004C1021, 0x004D1021, 0x004E1021, 0x004F1021, 0x03E00008,
+    0x00000000,
+]
+
+# fny.bin: SPECIAL2/SPECIAL3 + sign-extending loads, summed into v0.
+#   mul t0=a0*a1 clz t1 clo t2 seb t3 seh t4 wsbh t5
+#   ext t6=a0[23:8] ; ins t6[23:8]=a0[15:0]
+#   lb s0 / lh s1 / lbu s2 through 0(a0) -> sext8/sext16/zext8
+FNY_WORDS = [
+    0x70854002, 0x70804820, 0x70805021, 0x7C045C20, 0x7C046620, 0x7C0468A0,
+    0x7C8E7A00, 0x7C8EBA04, 0x80900000, 0x84910000, 0x90920000, 0x24020000,
+    0x00481021, 0x00491021, 0x004A1021, 0x004B1021, 0x004C1021, 0x004D1021,
+    0x004E1021, 0x00501021, 0x00511021, 0x00521021, 0x03E00008, 0x00000000,
+]
+
+# fnz.bin: decode-only instructions -> loud unsupported marker at lift.
+#   teq a0,a1 ; rdhwr t0,$3 ; synci 0(a0) ; tge a0,a1,7 ; teqi a0,1
+#   addiu v0,42; jr ra; nop
+FNZ_WORDS = [
+    0x00850034, 0x7C08183B, 0x049F0000, 0x008501F0, 0x048C0001,
+    0x2402002A, 0x03E00008, 0x00000000,
+]
+
+# fnlb/fnlh/fnlbu.bin: sign- vs zero-extending byte/half loads.
+FNLB_WORDS = [0x80820000, 0x03E00008, 0x00000000]   # lb v0,0(a0)
+FNLH_WORDS = [0x84820000, 0x03E00008, 0x00000000]   # lh v0,0(a0)
+FNLBU_WORDS = [0x90820000, 0x03E00008, 0x00000000]  # lbu v0,0(a0)
+
+# fnneg.bin: four architecturally-reserved encodings must FAIL to
+# decode (function discovery must skip all four and find the real
+# function at 0x10010):
+#   sllv with sa=3 ; clz with rt=3 ; seb with rs=2 ; madd (uncovered)
+FNNEG_WORDS = [
+    0x00A440C4, 0x70834020, 0x7C444420, 0x70850000, 0x24020007, 0x03E00008,
+    0x00000000,
+]
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -161,6 +206,13 @@ def main() -> int:
         fll = os.path.join(td, "fll.bin")
         fhh = os.path.join(td, "fhh.bin")
         fjj = os.path.join(td, "fjj.bin")
+        fnx = os.path.join(td, "fnx.bin")
+        fny = os.path.join(td, "fny.bin")
+        fnz = os.path.join(td, "fnz.bin")
+        fnlb = os.path.join(td, "fnlb.bin")
+        fnlh = os.path.join(td, "fnlh.bin")
+        fnlbu = os.path.join(td, "fnlbu.bin")
+        fnneg = os.path.join(td, "fnneg.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -171,6 +223,13 @@ def main() -> int:
         open(fll, "wb").write(be32(FLL_WORDS))
         open(fhh, "wb").write(be32(FHH_WORDS))
         open(fjj, "wb").write(be32(FJJ_WORDS))
+        open(fnx, "wb").write(be32(FNX_WORDS))
+        open(fny, "wb").write(be32(FNY_WORDS))
+        open(fnz, "wb").write(be32(FNZ_WORDS))
+        open(fnlb, "wb").write(be32(FNLB_WORDS))
+        open(fnlh, "wb").write(be32(FNLH_WORDS))
+        open(fnlbu, "wb").write(be32(FNLBU_WORDS))
+        open(fnneg, "wb").write(be32(FNNEG_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -298,6 +357,95 @@ def main() -> int:
         out = d.stdout.decode()
         check("return zero + 9" in out,
               "fjj: jr ra delay slot not merged:\n" + out)
+
+        # 6c. --sleigh spec lifts fnx: variable shifts / rotates / nor /
+        # movz / movn. Stable expression fragments only (tmp numbering
+        # is not stable).
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnx)
+        check(d.returncode == 0,
+              f"fnx --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("a0 << " in out and "a1 & 31" in out,
+              "fnx: variable left shift missing:\n" + out)
+        check("(uint32_t)(a0) >> " in out,
+              "fnx: variable logical right shift missing:\n" + out)
+        check("(a0 >> " in out,
+              "fnx: variable arithmetic right shift missing:\n" + out)
+        check("| a0 << 27" in out,
+              "fnx: rotr immediate missing:\n" + out)
+        check("(32 - " in out and "& 31" in out,
+              "fnx: rotrv missing:\n" + out)
+        check("~(a0 | a1)" in out, "fnx: nor missing:\n" + out)
+        check("(a0 == 0) * (a1 - " in out,
+              "fnx: movz select missing:\n" + out)
+        check("(a0 != 0) * (a1 - " in out,
+              "fnx: movn select missing:\n" + out)
+
+        # 6d. --sleigh spec lifts fny: mul/clz/clo/seb/seh/wsbh/ext/ins
+        # plus the sign-extending lb/lh vs zero-extending lbu.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fny)
+        check(d.returncode == 0,
+              f"fny --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("a0 * a1" in out, "fny: mul missing:\n" + out)
+        check("__builtin_clz" in out, "fny: clz/clo missing:\n" + out)
+        check("(a0 << 24) >> 24" in out, "fny: seb missing:\n" + out)
+        check("(a0 << 16) >> 16" in out, "fny: seh missing:\n" + out)
+        check("0xff00ff00" in out and "0xff00ff" in out,
+              "fny: wsbh missing:\n" + out)
+        check("(a0 & 0xffff) << 8" in out, "fny: ext missing:\n" + out)
+        check("-0xffff01" in out, "fny: ins missing:\n" + out)
+        check("*(uint8_t *)(intptr_t)(a0)" in out,
+              "fny: lb/lbu byte load missing:\n" + out)
+        check("*(uint16_t *)(intptr_t)(a0)" in out,
+              "fny: lh half load missing:\n" + out)
+        check("<< 24) >> 24" in out,
+              "fny: lb sign-extension missing:\n" + out)
+        check("<< 16) >> 16" in out,
+              "fny: lh sign-extension missing:\n" + out)
+
+        # 6e. Dedicated sign/zero-extend fixtures: lb/lh must surface
+        # SIGNED element types; lbu stays a plain unsigned byte read.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnlb)
+        check(d.returncode == 0, f"fnlb --all failed: {d.stderr.decode()}")
+        check("int8_t" in d.stdout.decode(),
+              "lb did not sign-extend:\n" + d.stdout.decode())
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnlh)
+        check(d.returncode == 0, f"fnlh --all failed: {d.stderr.decode()}")
+        check("int16_t" in d.stdout.decode(),
+              "lh did not sign-extend:\n" + d.stdout.decode())
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnlbu)
+        check(d.returncode == 0, f"fnlbu --all failed: {d.stderr.decode()}")
+        check("return *a0;" in d.stdout.decode(),
+              "lbu should be a plain unsigned byte read:\n"
+              + d.stdout.decode())
+
+        # 6f. Decode-only trap/sync instructions lift to loud markers.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnz)
+        check(d.returncode == 0, f"fnz --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check(out.count("ebreak") == 5,
+              f"fnz: expected 5 unsupported markers, got "
+              f"{out.count('ebreak')}:\n" + out)
+        check("return zero + 42;" in out,
+              "fnz: function body did not survive:\n" + out)
+
+        # 6g. Reserved/bad encodings must FAIL to decode: discovery
+        # skips all four bad words and finds the function at 0x10010.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnneg)
+        check(d.returncode == 0, f"fnneg --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("sub_10010" in out,
+              "fnneg: reserved encodings were not skipped:\n" + out)
+        check("sub_10000" not in out,
+              "fnneg: bogus function at 0x10000:\n" + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",

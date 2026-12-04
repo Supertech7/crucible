@@ -30,26 +30,32 @@ riscv-decomp --image --raw 0x10000 --sleigh mips32be.slaspec --dump-disasm fw.bi
 ## Instruction coverage
 
 **Fully lifted (real IR):**
-`nop` `sll` `srl` `sra` `add` `addu` `sub` `subu` `and` `or` `xor`
-`slt` `sltu` `mfhi` `mthi` `mflo` `mtlo` `mult` `multu` `div` `divu`
-`jr`(generic) `jalr` `addi` `addiu` `slti` `sltiu` `andi` `ori`
+`nop` `sll` `srl` `sra` `sllv` `srlv` `srav` `rotr` `rotrv`
+`add` `addu` `sub` `subu` `and` `or` `xor` `nor` `slt` `sltu`
+`movz` `movn` `mfhi` `mthi` `mflo` `mtlo` `mult` `multu` `div` `divu`
+`mul` `clz` `clo` (SPECIAL2) `jr`(generic) `jalr` `seb` `seh` `wsbh`
+`ext` `ins` (SPECIAL3) `addi` `addiu` `slti` `sltiu` `andi` `ori`
 `xori` `lui` `lb` `lbu` `lh` `lhu` `lw` `sb` `sh` `sw` `j` `jal`
 `beq` `bne` `blez` `bgtz` `bltz` `bgez`
 `beql` `bnel` `blezl` `bgtzl` `bltzl` `bgezl` (branch-likely)
 
 **Decode-only, no constructor (same loud marker at lift):**
-`sync` `syscall` `break`
+`sync` `syscall` `break` `teq` `tge` `tgeu` `tlt` `tltu` `tne`
+`teqi` `tgei` `tgeiu` `tlti` `tltiu` `synci` `rdhwr`
 
 **Not covered — fail to decode entirely:**
 MIPS16/micromips, all FP/COP1/COP2/CP0 (`add.s`, `mfc0`, ...),
-`lwl`/`lwr`/`swl`/`swr`, `ll`/`sc`, `madd`/`maddu`/`msub`/`msubu`,
-`movn`/`movz`, `seb`/`seh`, `wsbh`/`rotr`/`rotrv`, `sllv`/`srlv`/`srav`
-(variable shifts — easy follow-up), `mult`/`div`-family `SPECIAL2`
-(`mul`, `mulh`, `clz`, ...), the REGIMM link variants
+`lwl`/`lwr`/`swl`/`swr`, `ll`/`sc`, `madd`/`maddu`/`msub`/`msubu`
+(needs a 64-bit HI:LO accumulate the p-code subset cannot express),
+the REGIMM link variants
 (`bltzal` `bgezal` `bltzall` `bgezall` — their `ra` write happens only
-on the taken path, inexpressible per-insn), and every other encoding. Nonzero values in architecturally
-reserved fields (e.g. `rs` in `sll`, `sa` in `add`, `rt` in `blez`)
-also fail to decode rather than mis-decode.
+on the taken path, inexpressible per-insn), MIPS32r6 forms
+(`bitswap`, DSP `ext`/`ins` variants, `movci`/`seleqz`/`selez`), and
+every other encoding. Nonzero values in architecturally
+reserved fields (e.g. `rs` in `sll`, `sa` in `add`, `rt` in `blez`,
+`rt` in `clz`/`clo`, `sa` in `mul`, `rs` in `seb`/`seh`/`wsbh`/`rdhwr`,
+`sa` in the variable-shift forms) also fail to decode rather than
+mis-decode.
 
 ## Documented approximations
 
@@ -92,6 +98,25 @@ also fail to decode rather than mis-decode.
   this to the literal.
 * **`sb`/`sh`** store the low byte/half of `rt` via a narrow local so
   `STORE` picks the right width.
+* **`lb`/`lh` (and `seb`/`seh`) sign-extend via the shift idiom**
+  `(x << (32-N)) >>s (32-N)`. `INT_SEXT` cannot be used: every
+  varnode read is a 32-bit reg expr, so the extension source width
+  would be lost (pre-v12 `lb`/`lh` silently behaved like `lbu`/`lhu`
+  — fixed). Same reason `clo` is spelled `LZCOUNT(~x)`.
+* **`movz`/`movn`** are spelled `rd + (rs-rd) * (rt==0 / rt!=0)` —
+  exact mod 2^32 (the p-code subset has no select op).
+* **`sllv`/`srlv`/`srav`/`rotrv`** mask the register shift amount
+  with `& 31` (MIPS uses the low five bits).
+* **`mul`** writes only `rd` (low 32 product bits); `hi`/`lo` are
+  architecturally UNPREDICTABLE after `MUL`, so leaving them
+  untouched is a valid choice.
+* **`ext`/`ins`** compute bit positions from the immediate `msb`/`lsb`
+  fields; encodings with `pos+size > 32` (`ext`) or `msb < lsb`
+  (`ins`) are architecturally RESERVED but still decode — the emitted
+  shift counts go out of range (documented gap, never hit by valid
+  code).
+* **`sync`** now accepts any `stype` (sa field) value — all variants
+  are barriers and stay decode-only.
 
 ## Registers
 

@@ -4,19 +4,28 @@
 # mips32le.slaspec (which only differ in `define endian`).
 #
 # COVERAGE (see README.md in this directory for the full contract):
-#   R-type : nop sll srl sra add addu sub subu and or xor slt sltu
+#   R-type : nop sll srl sra sllv srlv srav rotr rotrv
+#            add addu sub subu and or xor nor slt sltu
+#            movz movn
 #            mfhi mthi mflo mtlo mult multu div divu jr jalr
-#            sync syscall break (decode-only -> unsupported marker)
+#   SPECIAL2 (op=0x1C): mul clz clo
+#   SPECIAL3 (op=0x1F): seb seh wsbh ext ins
 #   I-type : addi addiu slti sltiu andi ori xori lui
 #            lb lbu lh lhu lw sb sh sw
 #            beq bne blez bgtz bltz bgez   (pc-relative CondJump)
 #            beql bnel blezl bgtzl bltzl bgezl  (branch-likely)
+#            synci (REGIMM rt=31, decode-only)
 #   J-type : j jal
+#   Decode-only (match + disassemble, unsupported marker at lift):
+#            sync syscall break teq tge tgeu tlt tltu tne
+#            teqi tgei tgeiu tlti tltiu (REGIMM rt=8..12)
+#            rdhwr synci (REGIMM rt=31)
 #   Deliberately NOT covered: MIPS16/micromips, all FP/COP1/COP2/CP0
 #   encodings, unaligned load/store (lwl/lwr/swl/swr), ll/sc,
-#   madd/msub-family, movn/movz, seb/seh, wsbh/rotr, branch-likely
-#   link variants (bltzal/bgezal/bltzall/bgezall — taken-only ra write),
-#   SPECIAL2/SPECIAL3 (mul/mulh/clz/...), and every
+#   madd/msub/msubu/maddu (64-bit HI:LO accumulate — no p-code mulh),
+#   branch-likely link variants (bltzal/bgezal/bltzall/bgezall —
+#   taken-only ra write), MIPS32r6 ins/ext-replacement forms
+#   (bitswap/dsp EXT/INS variants), and every
 #   op>0x03 / op=0 funct not listed.  Uncovered encodings FAIL TO
 #   DECODE ("no sleigh pattern matches") — never a silent mis-decode.
 #
@@ -109,6 +118,19 @@ define token itype offset=0 size=4 {
 define token jtype offset=0 size=4 {
   op    : 6
   index : 26
+}
+
+# SPECIAL3 layout: same opcode/register fields as rtype, but the
+# rd/sa positions carry immediates (msb = pos+size-1, lsb = pos) for
+# ext/ins — NOT register indices, so they are named msb/lsb and stay
+# out of 'attach variables' (which would bind them as GPRs).
+define token stype offset=0 size=4 {
+  op    : 6
+  rs    : 5
+  rt    : 5
+  msb   : 5
+  lsb   : 5
+  funct : 6
 }
 
 # ---------------------------------------------------------------------------
@@ -348,8 +370,92 @@ define constructor sra {
   rd = INT_SRIGHT(rt, sa);
 }
 
-# NOTE: sllv/srlv/srav (funct 4/6/7) are intentionally absent — easy
-# follow-up (IR has the ops); kept out of this slice to bound review.
+# Variable shifts (funct 4/6/7): rt is the SOURCE, rd the destination,
+# rs the shift-amount register, sa the unused zero field.  MIPS uses
+# the low-order FIVE bits of the amount (mod 32) — the explicit &31
+# keeps the emitted shift count in range regardless of how the IR
+# treats oversized counts.
+define pattern sllv {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 4
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor sllv {
+  rd = INT_LEFT(rt, INT_AND(rs, 31));
+}
+define pattern srlv {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 6
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor srlv {
+  rd = INT_RIGHT(rt, INT_AND(rs, 31));
+}
+define pattern srav {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 7
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor srav {
+  rd = INT_SRIGHT(rt, INT_AND(rs, 31));
+}
+
+# Rotate-right encodings share funct with srl/srlv but carry a marker
+# in the "unused" field: rotr = funct 2 with rs=00001, rotrv = funct 6
+# with sa=000001 (MIPS32r2).  rd = (rt >> sh) | (rt << ((32-sh)&31));
+# sh=0 yields rt|rt = rt (rotate by 0 is the identity).
+define pattern rotr {
+  token = rtype
+  fix op = 0
+  fix rs = 1
+  fix funct = 2
+  field rd
+  field rt
+  field sa
+  reg rd
+  reg rt
+}
+define constructor rotr {
+  rd = INT_OR(INT_RIGHT(rt, sa), INT_LEFT(rt, INT_AND(INT_SUB(32, sa), 31)));
+}
+define pattern rotrv {
+  token = rtype
+  fix op = 0
+  fix sa = 1
+  fix funct = 6
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor rotrv {
+  local sh : 4
+  sh = INT_AND(rs, 31);
+  rd = INT_OR(INT_RIGHT(rt, sh), INT_LEFT(rt, INT_AND(INT_SUB(32, sh), 31)));
+}
 
 # Arithmetic / logic (sa is the unused zero field).
 define pattern add {
@@ -457,6 +563,23 @@ define pattern xor {
 define constructor xor {
   rd = INT_XOR(rs, rt);
 }
+# nor rd, rs, rt  ->  rd = ~(rs | rt).  INT_NEGATE is the p-code
+# bitwise-NOT spelling (maps to IR BitNot).
+define pattern nor {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 39
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor nor {
+  rd = INT_NEGATE(INT_OR(rs, rt));
+}
 define pattern slt {
   token = rtype
   fix op = 0
@@ -488,11 +611,50 @@ define constructor sltu {
   rd = INT_LESS(rs, rt);
 }
 
+# Conditional moves (funct 10/11, sa=0): rd = rs when the rt test
+# register is zero (movz) / nonzero (movn), else rd keeps its old
+# value.  No Select p-code op exists, so the move is spelled as a
+# masked add: rd + (rs-rd)*(rt==0).  The comparison yields 0/1 and the
+# multiply/add wrap mod 2^32, making the result exact for every input
+# (including rs-rd overflow, which cancels in the add).
+define pattern movz {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 10
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor movz {
+  rd = INT_ADD(INT_MULT(INT_EQUAL(rt, 0), INT_SUB(rs, rd)), rd);
+}
+define pattern movn {
+  token = rtype
+  fix op = 0
+  fix sa = 0
+  fix funct = 11
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor movn {
+  rd = INT_ADD(INT_MULT(INT_NOTEQUAL(rt, 0), INT_SUB(rs, rd)), rd);
+}
+
 # Decode-only SPECIAL instructions: they match and disassemble but
 # have no constructor, so lift produces the loud unsupported marker.
-# sync is a memory barrier the IR cannot express; syscall/break are
-# trap instructions (their 20-bit code lives in rs|rt|rd|sa, left
-# unconstrained).  funct: SYSCALL=12, BREAK=13, SYNC=15.
+# sync is a memory barrier the IR cannot express (the sa field is the
+# stype/code — unconstrained so sync variants decode too); syscall/
+# break are trap instructions (their 20-bit code lives in
+# rs|rt|rd|sa, left unconstrained).  funct: SYSCALL=12, BREAK=13,
+# SYNC=15.
 define pattern syscall {
   token = rtype
   fix op = 0
@@ -505,15 +667,235 @@ define pattern break {
   fix funct = 13
   field rs
 }
+# sync — SPECIAL funct=0x0F with rs=rt=rd=0; the stype barrier variant
+# lives in the sa field (any value is a barrier -> decode-only).
 define pattern sync {
   token = rtype
   fix op = 0
   fix rs = 0
   fix rt = 0
   fix rd = 0
-  fix sa = 0
   fix funct = 15
-  field funct
+  field sa
+}
+
+# Trap-if instructions (funct 0x30..0x36): conditional traps on GPR
+# comparisons — decode-only like the other traps above.  Their 10-bit
+# trap code spans the rd+sa fields and is left unconstrained.
+define pattern tge {
+  token = rtype
+  fix op = 0
+  fix funct = 48
+  field rs
+  field rt
+}
+define pattern tgeu {
+  token = rtype
+  fix op = 0
+  fix funct = 49
+  field rs
+  field rt
+}
+define pattern tlt {
+  token = rtype
+  fix op = 0
+  fix funct = 50
+  field rs
+  field rt
+}
+define pattern tltu {
+  token = rtype
+  fix op = 0
+  fix funct = 51
+  field rs
+  field rt
+}
+define pattern teq {
+  token = rtype
+  fix op = 0
+  fix funct = 52
+  field rs
+  field rt
+}
+define pattern tne {
+  token = rtype
+  fix op = 0
+  fix funct = 54
+  field rs
+  field rt
+}
+
+# ---------------------------------------------------------------------------
+# SPECIAL2 (op=0x1C).  MADD/MADDU/MSUB/MSUBU (funct 0/1/4/5) are NOT
+# covered: they need a signed 64-bit product accumulated into HI:LO,
+# and the p-code subset has no multiply-high op.
+# ---------------------------------------------------------------------------
+
+# mul rd, rs, rt — low 32 bits of the signed product written straight
+# to rd (same bits as the unsigned low product; HI/LO are architecturally
+# UNPREDICTABLE after MUL, so leaving our hi/lo untouched is a valid
+# choice — documented, not silent).
+define pattern mul {
+  token = rtype
+  fix op = 28
+  fix sa = 0
+  fix funct = 2
+  field rd
+  field rs
+  field rt
+  reg rd
+  reg rs
+  reg rt
+}
+define constructor mul {
+  rd = INT_MULT(rs, rt);
+}
+# clz/clo rd, rs — count leading zeros / leading ones (funct 0x20/0x21,
+# sa=0, rt=0 reserved).  CLO(x) == CLZ(~x); IR Clz(0)=32 matches MIPS.
+define pattern clz {
+  token = rtype
+  fix op = 28
+  fix rt = 0
+  fix sa = 0
+  fix funct = 32
+  field rd
+  field rs
+  reg rd
+  reg rs
+}
+define constructor clz {
+  rd = LZCOUNT(rs);
+}
+define pattern clo {
+  token = rtype
+  fix op = 28
+  fix rt = 0
+  fix sa = 0
+  fix funct = 33
+  field rd
+  field rs
+  reg rd
+  reg rs
+}
+define constructor clo {
+  rd = LZCOUNT(INT_NEGATE(rs));
+}
+
+# ---------------------------------------------------------------------------
+# SPECIAL3 (op=0x1F) — MIPS32r2 byte/halfword helpers + bitfield ops.
+# seb/seh/wsbh reuse the rtype layout (their sub-op lives in the sa
+# field under funct=0x20 BSHFL).  ext/ins need the stype token because
+# their rd/sa positions are immediates, not registers.
+# ---------------------------------------------------------------------------
+
+# seb rd, rt — sign-extend low byte.  INT_SEXT cannot express this: the
+# IR reg exprs are all 32-bit, so the extension source width would be
+# lost (same reason lb/lh use the shift idiom below).  (rt<<24)>>s24
+# keeps rt[7:0] at the top and sign-extends it — exact at 32-bit width.
+define pattern seb {
+  token = rtype
+  fix op = 31
+  fix rs = 0
+  fix sa = 16
+  fix funct = 32
+  field rd
+  field rt
+  reg rd
+  reg rt
+}
+define constructor seb {
+  rd = INT_SRIGHT(INT_LEFT(rt, 24), 24);
+}
+# seh rd, rt — sign-extend low halfword.
+define pattern seh {
+  token = rtype
+  fix op = 31
+  fix rs = 0
+  fix sa = 24
+  fix funct = 32
+  field rd
+  field rt
+  reg rd
+  reg rt
+}
+define constructor seh {
+  rd = INT_SRIGHT(INT_LEFT(rt, 16), 16);
+}
+# wsbh rd, rt — swap the bytes within each halfword:
+#   ((rt<<8) & 0xFF00FF00) | ((rt>>8) & 0x00FF00FF)
+define pattern wsbh {
+  token = rtype
+  fix op = 31
+  fix rs = 0
+  fix sa = 2
+  fix funct = 32
+  field rd
+  field rt
+  reg rd
+  reg rt
+}
+define constructor wsbh {
+  rd = INT_OR(INT_AND(INT_LEFT(rt, 8), 4278255360), INT_AND(INT_RIGHT(rt, 8), 16711935));
+}
+# ext rt, rs, pos, size-1 — zero-extended bit-field extract:
+#   rt = zext( rs[pos+size-1 : pos] ), size = msb+1, pos = lsb.
+# Shift idiom: (rs << (32-pos-size)) >>u (32-size); both counts are
+# constants (fields are immediates) and stay in [0,31] for every
+# VALID encoding.  RESERVED GAP: pos+size > 32 (lsb+msb > 31) yields a
+# negative shift count — such encodings are architecturally reserved
+# but still decode (documented, never silently wrong on valid code).
+define pattern ext {
+  token = stype
+  fix op = 31
+  fix funct = 0
+  field rs
+  field rt
+  field msb
+  field lsb
+  reg rs
+  reg rt
+}
+define constructor ext {
+  rt = INT_RIGHT(INT_LEFT(rs, INT_SUB(31, INT_ADD(lsb, msb))), INT_SUB(31, msb));
+}
+# ins rt, rs, pos, size-1 — insert the low `size` bits of rs into rt at
+# [pos+size-1 : pos] (rt is read-modify-write).  size = msb-lsb+1.
+# fld = zext low `size` bits of rs via the same shift pair; msk = `size`
+# one-bits via (-1 << (32-size)) >>u (32-size), which also handles
+# size=32 (both counts 0 -> all ones).  Everything except the rs/rt
+# register reads constant-folds at lift time.
+# RESERVED GAP: msb < lsb (size <= 0) is architecturally reserved but
+# still decodes (documented).
+define pattern ins {
+  token = stype
+  fix op = 31
+  fix funct = 4
+  field rs
+  field rt
+  field msb
+  field lsb
+  reg rs
+  reg rt
+}
+define constructor ins {
+  local sz : 4
+  local fld : 4
+  local msk : 4
+  sz = INT_SUB(INT_ADD(msb, 1), lsb);
+  fld = INT_RIGHT(INT_LEFT(rs, INT_SUB(32, sz)), INT_SUB(32, sz));
+  msk = INT_RIGHT(INT_LEFT(INT_SUB(0, 1), INT_SUB(32, sz)), INT_SUB(32, sz));
+  rt = INT_OR(INT_LEFT(fld, lsb), INT_AND(rt, INT_NEGATE(INT_LEFT(msk, lsb))));
+}
+
+# rdhwr rt, rd — read a hardware register (TLS/processor ID).  The
+# "rd" field selects the HW register, not a GPR -> decode-only.
+define pattern rdhwr {
+  token = rtype
+  fix op = 31
+  fix rs = 0
+  fix sa = 0
+  fix funct = 59
+  field rt
 }
 
 # ---------------------------------------------------------------------------
@@ -687,6 +1069,53 @@ define pattern bgezl {
 define constructor bgezl {
   CBRANCH(INT_SLESSEQUAL(0, rs), INT_ADD(INT_ADD(pc, 4), INT_LEFT(INT_SRIGHT(INT_LEFT(imm, 16), 16), 2)));
 }
+# synci offset(base) — REGIMM rt=31, an I-cache sync barrier the IR
+# cannot express -> decode-only (unsupported marker at lift).
+define pattern synci {
+  token = itype
+  fix op = 1
+  fix rt = 31
+  field rs
+  field imm
+}
+# Trap-if-immediate (REGIMM rt=8..12): conditional traps comparing a
+# GPR against a sign-extended 16-bit immediate — decode-only like the
+# register forms above.
+define pattern tgei {
+  token = itype
+  fix op = 1
+  fix rt = 8
+  field rs
+  field imm
+}
+define pattern tgeiu {
+  token = itype
+  fix op = 1
+  fix rt = 9
+  field rs
+  field imm
+}
+define pattern tlti {
+  token = itype
+  fix op = 1
+  fix rt = 10
+  field rs
+  field imm
+}
+define pattern tltiu {
+  token = itype
+  fix op = 1
+  fix rt = 11
+  field rs
+  field imm
+}
+define pattern teqi {
+  token = itype
+  fix op = 1
+  fix rt = 12
+  field rs
+  field imm
+}
 # NOTE: the REGIMM link variants bltzal/bgezal/bltzall/bgezall are NOT
 # covered — their ra=pc+8 link write happens ONLY on the taken path,
 # which the per-insn lift cannot express (an unconditional write would
@@ -801,7 +1230,13 @@ define constructor lui {
 }
 
 # ---- loads.  lb/lbu/lh/lhu load through a narrow local so LOAD picks
-# up the right access width, then ZEXT/SEXT into the 32-bit GPR.
+# up the right access width.  The narrow local does NOT carry its width
+# into later reads (every varnode read is a 32-bit reg expr), so the
+# sign extension is spelled as the shift idiom used for `simm`:
+# (t << (32-N)) >>s (32-N) sign-extends the low N bits.  (INT_SEXT
+# cannot be used here: it extends from the operand expr's own width,
+# which is always 32 — it would be an identity and lb would silently
+# behave like lbu.)
 define pattern lb {
   token = itype
   fix op = 32
@@ -816,7 +1251,7 @@ define constructor lb {
   local t : 1
   simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
   t = LOAD(INT_ADD(rs, simm));
-  rt = INT_SEXT(t);
+  rt = INT_SRIGHT(INT_LEFT(t, 24), 24);
 }
 define pattern lbu {
   token = itype
@@ -848,7 +1283,7 @@ define constructor lh {
   local t : 2
   simm = INT_SRIGHT(INT_LEFT(imm, 16), 16);
   t = LOAD(INT_ADD(rs, simm));
-  rt = INT_SEXT(t);
+  rt = INT_SRIGHT(INT_LEFT(t, 16), 16);
 }
 define pattern lhu {
   token = itype
