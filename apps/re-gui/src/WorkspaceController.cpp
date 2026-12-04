@@ -163,10 +163,16 @@ bool WorkspaceController::openImage(const QString& path, QString* error) {
         QWriteLocker locker(&queryLock_);
         ++queryGen_;
         queryPool_.clear();
+        // Drop the old decorator while its inner view is still alive;
+        // the fresh one below wraps the new backend with an empty patch
+        // set (bytePatches_ is cleared further down).
+        patchedView_.reset();
         elf_ = std::move(newElf);
         image_ = std::move(newImage);
         imageView_ = std::move(newImageView);
         view_ = newView;
+        patchedView_ =
+            std::make_unique<dc::PatchedProgramView>(*newView);
         imagePath_ = path;
         // Session rename overrides, signature overrides and the collab
         // structural-op overlays are per-image.
@@ -537,41 +543,23 @@ bool WorkspaceController::setCommentAt(dc::Addr addr,
 // session-scoped: lost when the image closes, exactly like renames on
 // non-ElfFile views.
 
-QVector<WorkspaceController::BytePatch>
-WorkspaceController::bytePatchSnapshot() const {
-    QReadLocker locker(&patchesLock_);
-    return bytePatches_;
-}
-
-bool WorkspaceController::patchSnapshotOverlaps(
-    const QVector<BytePatch>& patches, dc::Addr addr, size_t len) {
-    if (len == 0) return false;
-    const dc::Addr end = addr + static_cast<dc::Addr>(len);
-    for (const BytePatch& p : patches) {
-        if (p.bytes.isEmpty()) continue;
-        const dc::Addr pend =
-            p.addr + static_cast<dc::Addr>(p.bytes.size());
-        if (p.addr < end && addr < pend) return true;
+void WorkspaceController::syncBytePatchesToView() {
+    if (!patchedView_) return;
+    std::vector<dc::PatchedProgramView::Patch> patches;
+    {
+        QReadLocker locker(&patchesLock_);
+        patches.reserve(static_cast<size_t>(bytePatches_.size()));
+        for (const BytePatch& p : bytePatches_) {
+            const char* d = p.bytes.constData();
+            patches.push_back(
+                {p.addr,
+                 std::vector<uint8_t>(
+                     reinterpret_cast<const uint8_t*>(d),
+                     reinterpret_cast<const uint8_t*>(d) +
+                         static_cast<size_t>(p.bytes.size()))});
+        }
     }
-    return false;
-}
-
-void WorkspaceController::applyPatchSnapshot(
-    const QVector<BytePatch>& patches, dc::Addr addr, char* data,
-    size_t len) {
-    const dc::Addr end = addr + static_cast<dc::Addr>(len);
-    for (const BytePatch& p : patches) {
-        if (p.bytes.isEmpty()) continue;
-        const dc::Addr pend =
-            p.addr + static_cast<dc::Addr>(p.bytes.size());
-        if (p.addr >= end || addr >= pend) continue;  // no overlap
-        const dc::Addr lo = std::max(addr, p.addr);
-        const dc::Addr hi = std::min(end, pend);
-        const size_t off = static_cast<size_t>(lo - addr);
-        const size_t poff = static_cast<size_t>(lo - p.addr);
-        const size_t n = static_cast<size_t>(hi - lo);
-        std::memcpy(data + off, p.bytes.constData() + poff, n);
-    }
+    patchedView_->setPatches(std::move(patches));
 }
 
 bool WorkspaceController::applyBytePatch(dc::Addr addr,
@@ -604,13 +592,18 @@ bool WorkspaceController::applyBytePatch(dc::Addr addr,
                               0, 16);
         return false;
     }
-    QWriteLocker locker(&patchesLock_);
-    bytePatches_.append({addr, bytes});
-    // Bound the overlay: collab sessions are long-lived and a hostile
-    // peer could otherwise grow it without limit. 4096 patches cover
-    // any realistic session; oldest entries drop first.
-    constexpr int kMaxPatches = 4096;
-    while (bytePatches_.size() > kMaxPatches) bytePatches_.removeFirst();
+    {
+        QWriteLocker locker(&patchesLock_);
+        bytePatches_.append({addr, bytes});
+        // Bound the overlay: collab sessions are long-lived and a hostile
+        // peer could otherwise grow it without limit. 4096 patches cover
+        // any realistic session; oldest entries drop first.
+        constexpr int kMaxPatches = 4096;
+        while (bytePatches_.size() > kMaxPatches) bytePatches_.removeFirst();
+    }
+    // Publish the new set to the view decorator (immutable snapshot
+    // swap — in-flight queries keep their consistent view).
+    syncBytePatchesToView();
     return true;
 }
 
@@ -720,40 +713,25 @@ WorkspaceController::entropyRegions() const {
 // Shared linear-decode loop for disassembleFunction/disassembleRange.
 // Decodes [start, end) with the view's IArchBackend; undecodable bytes
 // resync by minInsnBytes and print as .byte lines. `guard` caps total
-// lines so a hostile extent cannot spin the UI. The session byte-patch
-// overlay (collab PatchBytes replay) is consulted per fetch window —
-// patched windows decode from a copied buffer, pristine windows keep
-// the zero-copy view span.
+// lines so a hostile extent cannot spin the UI. Reads go through
+// patchedView_ — the session byte-patch overlay (collab PatchBytes
+// replay) is applied inside the decorator, so disasm sees the same
+// patched bytes decompile/CFG do.
 QVector<WorkspaceController::DisasmLine> WorkspaceController::decodeRange(
     dc::Addr start, dc::Addr end, size_t maxLines) const {
     QVector<DisasmLine> lines;
     const dc::IArchBackend* backend = dc::backendFor(view_->arch());
     if (!backend || end <= start) return lines;
-    const QVector<BytePatch> patches = bytePatchSnapshot();
 
     const size_t fetch = std::max<size_t>(backend->maxInsnBytes(), 1);
     dc::Addr pc = start;
     size_t guard = 0;
     while (pc < end && guard++ < maxLines) {
-        auto bytes = view_->view(pc, fetch);
+        auto bytes = patchedView_->view(pc, fetch);
         if (!bytes || bytes->empty()) break;
         const size_t avail =
             std::min<size_t>(bytes->size(), static_cast<size_t>(end - pc));
-        // Fetch window -> decode input: pristine span, or a patched
-        // copy when the overlay covers any of [pc, pc+avail).
-        QByteArray patched;
-        std::span<const uint8_t> in;
-        if (patchSnapshotOverlaps(patches, pc, avail)) {
-            patched = QByteArray(
-                reinterpret_cast<const char*>(bytes->data()),
-                static_cast<int>(avail));
-            applyPatchSnapshot(patches, pc, patched.data(), avail);
-            in = std::span<const uint8_t>(
-                reinterpret_cast<const uint8_t*>(patched.constData()),
-                avail);
-        } else {
-            in = std::span<const uint8_t>(bytes->data(), avail);
-        }
+        const std::span<const uint8_t> in(bytes->data(), avail);
         auto dec = backend->decode(in, pc);
 
         WorkspaceController::DisasmLine line;
@@ -1045,17 +1023,19 @@ std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
     const std::uint32_t flags =
         decompileFlags_.load(std::memory_order_relaxed);
     const dc::ArchInfo& arch = archInfo();
-    auto fn = dc::buildFunction(*view_, sym);
+    // patchedView_ overlays the session byte-patch set, so a collab
+    // PatchBytes op decompiles exactly as the patched disasm shows.
+    auto fn = dc::buildFunction(*patchedView_, sym);
     if (!fn) {
         if (error) *error = QString::fromUtf8(fn.error.c_str());
         return std::nullopt;
     }
     if (flags & kOptResolveIndirect)
-        dc::resolveIndirectCallTargets(*fn, *view_, nullptr, arch);
-    dc::prepareCalls(*fn, *view_, arch);
+        dc::resolveIndirectCallTargets(*fn, *patchedView_, nullptr, arch);
+    dc::prepareCalls(*fn, *patchedView_, arch);
     dc::simplifyFunction(*fn, arch);
     if (flags & kOptFoldConstData)
-        dc::foldConstDataLoads(*fn, *view_, nullptr, arch);
+        dc::foldConstDataLoads(*fn, *patchedView_, nullptr, arch);
     if (flags & kOptRecoverFrame) dc::recoverFrame(*fn, arch);
 
     // Signature overrides are keyed by entry address and read by the
@@ -1072,7 +1052,7 @@ std::optional<dc::EmitDocument> WorkspaceController::decompileFunction(
         sigCopy.empty() ? nullptr : &sigCopy;
 
     dc::EmitDocument doc = dc::emitFunction(
-        *fn, *view_, (flags & kOptStructure) != 0,
+        *fn, *patchedView_, (flags & kOptStructure) != 0,
         /*callReturns=*/nullptr, /*callParams=*/nullptr,
         overrides, /*scalarObjects=*/nullptr,
         /*structOverrides=*/nullptr, /*regNames=*/nullptr,
@@ -1646,10 +1626,11 @@ WorkspaceController::xrefsFor(dc::Addr addr) const {
     // [entry,end)", so the IR is the available source).
     {
         const dc::ArchInfo& arch = archInfo();
-        auto fn = dc::buildFunction(*view_, sym);
+        auto fn = dc::buildFunction(*patchedView_, sym);
         if (fn) {
             dc::IndirectCallTargets multi;
-            dc::resolveIndirectCallTargets(*fn, *view_, &multi, arch);
+            dc::resolveIndirectCallTargets(*fn, *patchedView_, &multi,
+                                            arch);
 
             std::set<dc::Addr> blockStarts;
             for (const dc::BasicBlock& b : fn->blocks) blockStarts.insert(b.start);
@@ -1748,25 +1729,18 @@ QByteArray WorkspaceController::readBytes(dc::Addr addr,
 
     // Chunked accumulation: ProgramView::view requires the whole range
     // to be backed, so a window straddling an unmapped gap returns the
-    // backed prefix instead of nothing. The session byte-patch overlay
-    // (collab PatchBytes replay) applies per chunk.
-    const QVector<BytePatch> patches = bytePatchSnapshot();
+    // backed prefix instead of nothing. Reads go through patchedView_,
+    // so the session byte-patch overlay (collab PatchBytes replay)
+    // applies inside the decorator.
     dc::Addr cur = addr;
     quint64 left = length;
     while (left != 0) {
         const size_t chunk = static_cast<size_t>(std::min<quint64>(left, 0x400));
-        auto span = view_->view(cur, chunk);
+        auto span = patchedView_->view(cur, chunk);
         if (!span || span->empty()) break;
         const size_t n = std::min<size_t>(span->size(), chunk);
-        if (patchSnapshotOverlaps(patches, cur, n)) {
-            QByteArray buf(reinterpret_cast<const char*>(span->data()),
-                           static_cast<int>(n));
-            applyPatchSnapshot(patches, cur, buf.data(), n);
-            out.append(buf);
-        } else {
-            out.append(reinterpret_cast<const char*>(span->data()),
-                       static_cast<int>(n));
-        }
+        out.append(reinterpret_cast<const char*>(span->data()),
+                   static_cast<int>(n));
         cur = dc::maskAddr(cur + static_cast<dc::Addr>(n), archInfo());
         left -= n;
         if (n < chunk) break;  // partial backing at a boundary
@@ -1806,7 +1780,8 @@ WorkspaceController::CfgGraph WorkspaceController::cfgForFunction(
 
     // Raw lifted CFG only — no IR passes (unlike decompileFunction),
     // so this stays cheap enough to run on every function activation.
-    auto fn = dc::buildFunction(*view_, sym);
+    // patchedView_ keeps CFG edges consistent with patched disasm.
+    auto fn = dc::buildFunction(*patchedView_, sym);
     if (!fn) {
         g.error = QString::fromUtf8(fn.error.c_str());
         return g;
@@ -2737,7 +2712,7 @@ quint64 WorkspaceController::requestBsimFeatures() {
                     dc::ElfSymbol sym;
                     QString seedErr;
                     if (!functionSeed(f.addr, &sym, &seedErr)) continue;
-                    auto fn = dc::buildFunction(*view_, sym);
+                    auto fn = dc::buildFunction(*patchedView_, sym);
                     if (!fn) continue;
                     dc::FuncFeature feat =
                         dc::featureFromFunction(*fn, arch, xopt);

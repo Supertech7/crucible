@@ -155,10 +155,9 @@ public:
     // rows, not in the file.
     //
     // applyBytePatch records a peer PatchBytes op into the session
-    // byte-patch overlay consulted by disassembleFunction/
-    // disassembleRange/readBytes (later patches win on overlap). The
-    // decompile/CFG pipeline still reads pristine image bytes — a
-    // ProgramView-level patch layer is the documented follow-up.
+    // byte-patch overlay consulted by every byte read — disassemble/
+    // readBytes/decompile/CFG/xrefs all see patched bytes through the
+    // dc::PatchedProgramView decorator (later patches win on overlap).
     // Fails when no image is loaded, the patch is empty/oversized, or
     // [addr, addr+len) is not fully backed by the image.
     bool applyBytePatch(dc::Addr addr, const QByteArray& bytes,
@@ -719,6 +718,14 @@ private:
     std::unique_ptr<dc::ElfFile> elf_;
     std::unique_ptr<dc::BinaryImage> image_;
     std::unique_ptr<dc::ImageProgramView> imageView_;
+    // Patch-aware decorator over whichever backend view_ points at
+    // (ElfFile or ImageProgramView). Byte-consuming pipeline paths —
+    // decompile/CFG/xrefs/disasm/hex — read through it so collab
+    // PatchBytes ops are visible outside the pristine image; symbol,
+    // inventory and the background Analyzer keep the pristine view_.
+    // Declared after imageView_ so it is destroyed first (it holds a
+    // reference, not ownership, but teardown order stays obvious).
+    std::unique_ptr<dc::PatchedProgramView> patchedView_;
     // Non-owning view of whichever backend is active.
     dc::ProgramView* view_ = nullptr;
 
@@ -751,18 +758,15 @@ private:
         QByteArray bytes;
     };
     // Entries apply in arrival order — a later patch wins on overlap.
+    // This QVector is the source of truth; syncBytePatchesToView()
+    // republishes it to patchedView_ as an immutable dc patch set after
+    // every mutation (and on image open, which clears it).
     mutable QReadWriteLock patchesLock_;
     QVector<BytePatch> bytePatches_;
-    // Read-locked copy of the overlay for one query.
-    QVector<BytePatch> bytePatchSnapshot() const;
-    // True when [addr, addr+len) intersects a snapshot patch.
-    static bool patchSnapshotOverlaps(const QVector<BytePatch>& patches,
-                                      dc::Addr addr, size_t len);
-    // Applies snapshot patches to `data` (len bytes at `addr`) in
-    // place, in order. Callers must have verified overlap first.
-    static void applyPatchSnapshot(const QVector<BytePatch>& patches,
-                                   dc::Addr addr, char* data,
-                                   size_t len);
+    // Rebuilds the decorator's patch set from bytePatches_. Called after
+    // applyBytePatch appends (outside patchesLock_) and implicitly fresh
+    // on openImage (a new empty decorator is constructed there).
+    void syncBytePatchesToView();
 
     // ---- session rename overrides ----
     // Only populated for views with no mutation API (non-ElfFile

@@ -1232,9 +1232,9 @@ void MainWindow::onCollabRemoteEdits(
                 break;
             }
             case dc::OpKind::PatchBytes: {
-                // Session byte-patch overlay: disassembly + hex views
-                // decode through it (decompile/CFG still read pristine
-                // image bytes — documented gap).
+                // Session byte-patch overlay: disassembly, hex, decompile
+                // and CFG all read through the patch-aware ProgramView
+                // decorator, so every view agrees on the patched bytes.
                 if (e.bytes.isEmpty() ||
                     !controller_->applyBytePatch(addr, e.bytes, &err)) {
                     ++skipped;
@@ -1289,12 +1289,17 @@ void MainWindow::onCollabRemoteEdits(
     // View refreshes for the structural kinds (the text kinds refresh
     // themselves through commentChanged/functionRenamed signals).
     if (bytesPatched) {
-        // Re-decode the active function's listing through the patch
-        // overlay; reload the hex window only when the cursor sits
-        // inside a patched range (otherwise the fetched buffer is
-        // still accurate and a reload would just lose scroll position).
-        if (activeAddr_ != 0)
+        // Re-decode AND re-lift the active function through the patch-
+        // aware view — decompile/CFG read the same patched bytes disasm
+        // does now, so a patched jump target re-structures correctly.
+        // Reload the hex window only when the cursor sits inside a
+        // patched range (otherwise the fetched buffer is still accurate
+        // and a reload would just lose scroll position).
+        if (activeAddr_ != 0) {
             controller_->requestDisasmFunction(activeAddr_);
+            controller_->requestDecompile(activeAddr_);
+            cfgView_->setFunction(activeAddr_);
+        }
         const dc::Addr cur = hexCursorAddr_ != 0 ? hexCursorAddr_
                                                   : cursorAddr_;
         if (cur != 0) {

@@ -283,6 +283,133 @@ void testAnalyzerOnView(const ElfFile& elf, const BinaryImage& img,
     CHECK(it && it->has_value() && it->value().kind == kItemCode);
 }
 
+// PatchedProgramView: the collab byte-patch decorator must overlay
+// patch bytes on reads while delegating everything else — pristine
+// reads stay zero-copy-identical, overlapping patches resolve
+// later-wins, unaligned/partial windows clip correctly, and spans
+// handed out earlier stay valid after later patched reads.
+void testPatchedView(const ElfFile& elf) {
+    PatchedProgramView pv(elf);
+    const ElfSymbol* add = findFn(elf, "add");
+    CHECK(add != nullptr);
+    if (!add) return;
+    const Addr a = add->value;
+
+    // No patches: full delegation, byte-identical.
+    {
+        auto want = elf.view(a, 8);
+        auto got = pv.view(a, 8);
+        CHECK(want.has_value() == got.has_value());
+        if (want && got)
+            CHECK(std::equal(want->begin(), want->end(), got->begin()));
+        CHECK(pv.readU32(a) == elf.readU32(a));
+        CHECK(pv.readU16(a) == elf.readU16(a));
+    }
+
+    // A 4-byte patch at the function entry.
+    pv.setPatches({{a, {0xAA, 0xBB, 0xCC, 0xDD}}});
+    {
+        auto got = pv.view(a, 8);
+        CHECK(got.has_value());
+        if (got && got->size() >= 8) {
+            CHECK((*got)[0] == 0xAA);
+            CHECK((*got)[1] == 0xBB);
+            CHECK((*got)[2] == 0xCC);
+            CHECK((*got)[3] == 0xDD);
+            // Tail past the patch delegates pristine bytes.
+            auto tail = elf.view(a + 4, 4);
+            CHECK(tail.has_value());
+            if (tail)
+                CHECK(std::equal(tail->begin(), tail->end(),
+                                 got->begin() + 4));
+        }
+        CHECK(pv.readU32(a) == std::optional<uint32_t>(0xDDCCBBAAu));
+        CHECK(pv.readU16(a) == std::optional<uint16_t>(0xBBAAu));
+    }
+
+    // Unaligned window straddling the patch boundary: patched prefix,
+    // pristine suffix.
+    {
+        auto got = pv.view(a + 2, 8);
+        auto tail = elf.view(a + 4, 6);
+        CHECK(got.has_value() && tail.has_value());
+        if (got && tail && got->size() >= 8) {
+            CHECK((*got)[0] == 0xCC);
+            CHECK((*got)[1] == 0xDD);
+            CHECK(std::equal(tail->begin(), tail->end(),
+                             got->begin() + 2));
+        }
+    }
+
+    // Later patch wins on overlap (arrival order).
+    pv.setPatches({{a, {1, 2, 3, 4}}, {a + 1, {0xEE, 0xEF}}});
+    {
+        auto got = pv.view(a, 4);
+        CHECK(got.has_value());
+        if (got && got->size() >= 4) {
+            CHECK((*got)[0] == 1);
+            CHECK((*got)[1] == 0xEE);
+            CHECK((*got)[2] == 0xEF);
+            CHECK((*got)[3] == 4);
+        }
+    }
+
+    // Empty patches are ignored: reads delegate again.
+    pv.setPatches({{a, {}}});
+    {
+        auto want = elf.view(a, 4);
+        auto got = pv.view(a, 4);
+        CHECK(want.has_value() == got.has_value());
+        if (want && got)
+            CHECK(std::equal(want->begin(), want->end(), got->begin()));
+    }
+
+    // A patch cannot make unmapped bytes appear: even with coverage
+    // registered, the inner view fails first so the read fails exactly
+    // like the pristine view.
+    {
+        Addr probe = 0;
+        for (const auto& s : elf.sections())
+            probe = std::max(probe, s.addr + s.size);
+        probe += 0x1000;  // past every section — almost certainly a gap
+        const bool backed = elf.view(probe, 4).has_value();
+        pv.setPatches({{probe, {1, 2, 3, 4}}});
+        CHECK(pv.view(probe, 4).has_value() == backed);
+        if (backed) {
+            auto got = pv.view(probe, 4);
+            CHECK(got.has_value());
+            if (got && got->size() >= 4)
+                CHECK((*got)[0] == 1 && (*got)[3] == 4);
+        }
+    }
+
+    // Span stability + snapshot semantics: s1 was materialized under
+    // the previous patch set; a setPatches swap must not rewrite it,
+    // and later arena appends must not invalidate it.
+    pv.setPatches({{a, {0xAA, 0xBB, 0xCC, 0xDD}}});
+    {
+        auto s1 = pv.view(a, 4);
+        pv.setPatches({{a, {0xAA, 0xBB, 0xCC, 0xDD}}, {a, {0x55}}});
+        auto s2 = pv.view(a, 4);
+        CHECK(s1.has_value() && s2.has_value());
+        if (s1 && s2) {
+            CHECK((*s1)[0] == 0xAA);  // bytes as read under the old set
+            CHECK((*s2)[0] == 0x55);  // later patch won
+            CHECK((*s2)[1] == 0xBB);
+        }
+    }
+
+    // Non-byte queries delegate untouched.
+    CHECK(pv.symbols().size() == elf.symbols().size());
+    CHECK(pv.functions().size() == elf.functions().size());
+    CHECK(pv.sections().size() == elf.sections().size());
+    CHECK(pv.isExecutableAddress(a) == elf.isExecutableAddress(a));
+    CHECK(pv.sectionEnd(a) == elf.sectionEnd(a));
+    CHECK(pv.arch() == elf.arch());
+    CHECK(pv.entry() == elf.entry());
+    CHECK(pv.inner().symbols().size() == elf.symbols().size());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -308,6 +435,7 @@ int main(int argc, char** argv) {
     ImageProgramView view(img);
 
     testViewBasics(elf, img, view);
+    testPatchedView(elf);
     testBuildFunctionParity(elf, view);
     testDiscoverParity(elf, view);
     testEmitParity(elf, view);
