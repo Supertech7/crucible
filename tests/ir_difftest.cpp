@@ -15,7 +15,13 @@
 //      function) and TailCall (direct jump out of the function — the IR
 //      walker continues in the callee's lifted blocks with the register
 //      state carried over, exactly like the machine's pc flow; the
-//      callee must itself be in the supported set) — no calls, syscalls,
+//      callee must itself be in the supported set), plus Call stmts
+//      (jal/jalr rd=ra — args are evaluated into a0..a7/fa0.., the
+//      callee runs on the SAME env/fenv/memory like the machine's shared
+//      register file, ra is set to pc+insnLen, a continuation frame is
+//      pushed, and the callee's Return pops back to the next stmt; a
+//      nested return whose ra no longer equals the link is a foreign
+//      target, and call depth is bounded at kMaxCallDepth) — no syscalls,
 //      atomics, CSR, or masked stores),
 //   3. interprets that IR directly on random/edge inputs with a tiny CFG
 //      walker. Integer expressions are evaluated by dc::detail::evalConst
@@ -55,9 +61,15 @@
 //     current function nor the entry of a supported function (mid-block
 //     targets, foreign code, unsupported callees) cannot be followed by
 //     the IR walker; those cases are counted "skipped (foreign target)",
-//     not compared. TailCall targets are resolved statically: a function
-//     tail-calling into a non-function address or an unsupported
-//     function is rejected up front (fixpoint over the lifted set).
+//     not compared. TailCall targets and direct (Imm-callee) Call
+//     targets are resolved statically: a function tail-calling or
+//     direct-calling into a non-function address or an unsupported
+//     function is rejected up front (greatest fixpoint over the lifted
+//     set). Non-Imm Call callees (jalr ra, fn-pointer) are dynamic like
+//     IndirectJump: resolved per case, unsupported targets skip.
+//   * Call depth is bounded (kMaxCallDepth = 16 frames): deeper nesting —
+//     recursion included — is counted "skipped (unevaluable)", since the
+//     machine may still terminate where the model refuses to follow.
 //   * Memory: each case runs both sides on a FRESH copy of the ELF's
 //     initial memory image (Emulator::reset() does not restore memory,
 //     so a shared instance would leak stores across cases). Loads and
@@ -277,12 +289,16 @@ const char* termKindName(const Terminator& t) {
 
 // Returns nullptr when supported, else a short reason string. Sets
 // `usesMemory` when the function contains any Load expr or Store stmt.
-// `tailTargets` (optional) collects TailCall target addresses so the
-// driver can check them against the supported-function set; `hasIndirect`
-// (optional) reports whether any IndirectJump terminator is present.
+// `tailTargets`/`callTargets` (optional) collect TailCall and direct-Call
+// target addresses so the driver can check them against the
+// supported-function set; `hasIndirect`/`hasDynCall` (optional) report
+// whether any IndirectJump terminator or non-Imm Call callee is present
+// (dynamic edges resolved per-case at run time).
 const char* scanSupported(const Function& fn, bool& usesMemory,
                           std::vector<Addr>* tailTargets = nullptr,
-                          bool* hasIndirect = nullptr) {
+                          bool* hasIndirect = nullptr,
+                          std::vector<Addr>* callTargets = nullptr,
+                          bool* hasDynCall = nullptr) {
     static thread_local std::string why;
     why.clear();
     usesMemory = false;
@@ -313,6 +329,43 @@ const char* scanSupported(const Function& fn, bool& usesMemory,
                     return why.c_str();
                 }
                 usesMemory = true;
+                continue;
+            }
+            if (s.kind == StmtKind::Call) {
+                // jal/jalr rd=ra: callee expr + a0..a7 arg exprs; control
+                // continues at the next stmt after the callee returns.
+                // A direct jal lifts an Imm callee (statically checked
+                // against the supported set by the driver fixpoint); a
+                // jalr lifts a computed callee resolved per-case at run
+                // time — like IndirectJump, an unsupported runtime target
+                // skips the case (ForeignTarget) rather than failing.
+                if (!s.callee || !exprSupported(s.callee) ||
+                    s.args.size() > 8) {
+                    why = "stmt Call with unsupported callee/args";
+                    return why.c_str();
+                }
+                if (s.cond && !exprSupported(s.cond)) {
+                    why = "stmt Call with unsupported cond";
+                    return why.c_str();
+                }
+                for (const auto& a : s.args) {
+                    if (!a || !exprSupported(a)) {
+                        why = "stmt Call with unsupported arg";
+                        return why.c_str();
+                    }
+                }
+                if (exprHasLoad(s.callee) ||
+                    (s.cond && exprHasLoad(s.cond)))
+                    usesMemory = true;
+                for (const auto& a : s.args)
+                    if (exprHasLoad(a)) usesMemory = true;
+                if (s.callee->kind == Expr::Kind::Imm) {
+                    if (callTargets)
+                        callTargets->push_back(static_cast<Addr>(
+                            static_cast<uint32_t>(s.callee->imm)));
+                } else if (hasDynCall) {
+                    *hasDynCall = true;
+                }
                 continue;
             }
             if (s.kind != StmtKind::Assign || !s.value ||
@@ -974,21 +1027,44 @@ EvalR evalWide(const ExprPtr& e, const Env& env, FpEnv& fenv,
 // `blockAt[i]` maps block-start addresses to block ids inside fns[i].
 // TailCall and followable IndirectJump targets continue execution in the
 // callee's lifted blocks with env/fenv/memory carried over unchanged —
-// the same register state the machine's pc-flow would see.
+// the same register state the machine's pc-flow would see. Call stmts
+// push a continuation frame and interpret the callee's blocks on the
+// SAME env/fenv/memory (the machine has one register file and one
+// address space); on the callee's Return the frame pops and the caller
+// resumes at the stmt after the Call.
 struct IrFuncTab {
     std::vector<const Function*> fns;
     std::vector<std::unordered_map<Addr, int>> blockAt;
     std::unordered_map<Addr, int> entryAt;  // function entry addr -> index
 };
 
+// Call-stack bound for nested Call stmts. Recursive/mutually-recursive
+// callees exceed it and the case is counted unevaluable — the machine
+// side may still terminate (or fault on stack exhaustion), so this is
+// an honest "cannot model" skip, not a budget claim.
+constexpr size_t kMaxCallDepth = 16;
+
+// Resumption point for a Call stmt: the caller frame's function, block,
+// next stmt index, and the link value written to ra (the machine's
+// pc + insnLen). env/fenv/memory are deliberately NOT saved — they are
+// shared with the callee exactly like the machine's register file.
+struct CallFrame {
+    int fn = -1;
+    int block = -1;
+    size_t stmt = 0;
+    Addr retAddr = 0;
+};
+
 IrResult runIr(const IrFuncTab& tab, int fi,
                Env& env, FpEnv& fenv, uint64_t budget,
                const ArchInfo& arch, dc::MemAccess* mem) {
     IrResult r;
+    std::vector<CallFrame> frames;
     int curFn = fi;
     const Function* fn = tab.fns[curFn];
     const std::unordered_map<Addr, int>* blockAt = &tab.blockAt[curFn];
     int cur = fn->entry;
+    size_t si = 0;  // next stmt index inside the current block
     uint64_t steps = 0;
     // Records which lifted node faulted so the driver can compare the
     // fault point against the machine's fault pc.
@@ -1014,7 +1090,9 @@ IrResult runIr(const IrFuncTab& tab, int fi,
         const Addr indInsn = indJump ? term.insnAddr : 0;
         bool indDone = false;
         WideVal indTarget;
-        for (const Stmt& s : b.stmts) {
+        bool switchedFn = false;  // Call stmt transferred to a callee
+        for (; si < b.stmts.size(); ++si) {
+            const Stmt& s = b.stmts[si];
             if (indJump && !indDone && indInsn != 0 &&
                 s.insnAddr == indInsn) {
                 const EvalR et = evalWide(term.targetExpr, env, fenv, mem,
@@ -1087,6 +1165,99 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 }
                 continue;  // stores define no register
             }
+            if (s.kind == StmtKind::Call) {
+                // jal/jalr rd=ra lifted as a mid-block stmt: evaluate the
+                // args into the ABI arg regs, resolve the callee to a
+                // supported entry, write ra = pc + insnLen, push the
+                // caller frame, and interpret the callee on the shared
+                // env/fenv/memory. A conditional call (SLEIGH CCALL)
+                // skips everything when cond == 0.
+                if (s.cond) {
+                    WideVal cv;
+                    const EvalR ec =
+                        evalWide(s.cond, env, fenv, mem, cv, arch);
+                    if (ec == EvalR::Fault) return faultAt(s.insnAddr);
+                    if (ec == EvalR::Uneval || cv.isFp) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    if (cv.bits == 0) continue;
+                }
+                if (s.args.size() > 8) {
+                    r.outcome = IrOutcome::Unevaluable;
+                    return r;
+                }
+                for (size_t ai = 0; ai < s.args.size(); ++ai) {
+                    WideVal av;
+                    const EvalR ea =
+                        evalWide(s.args[ai], env, fenv, mem, av, arch);
+                    if (ea == EvalR::Fault) return faultAt(s.insnAddr);
+                    if (ea == EvalR::Uneval) {
+                        r.outcome = IrOutcome::Unevaluable;
+                        return r;
+                    }
+                    if (av.isFp) {
+                        if (ai >= 8) {
+                            r.outcome = IrOutcome::Unevaluable;
+                            return r;
+                        }
+                        fenv[dc::rv::fpArgRegAt(static_cast<uint32_t>(ai))] =
+                            FpSlot{av.bits, av.width};
+                    } else {
+                        env[dc::rv::A0 + ai] =
+                            static_cast<uint32_t>(av.bits);
+                    }
+                }
+                WideVal tv;
+                const EvalR et =
+                    evalWide(s.callee, env, fenv, mem, tv, arch);
+                if (et == EvalR::Fault) return faultAt(s.insnAddr);
+                if (et == EvalR::Uneval || tv.isFp) {
+                    r.outcome = IrOutcome::Unevaluable;
+                    return r;
+                }
+                // jalr's machine semantics mask the computed target to
+                // ~1 (same rule as IndirectJump); a direct jal Imm is
+                // already aligned.
+                const Addr tgt = static_cast<uint32_t>(tv.bits) & ~1u;
+                const auto cit = tab.entryAt.find(tgt);
+                if (cit == tab.entryAt.end()) {
+                    // Statically-known Imm callee missing from the table
+                    // is an IR/table inconsistency; a computed callee
+                    // landing outside the supported set is a per-case
+                    // skip, exactly like a foreign IndirectJump target.
+                    r.outcome = s.callee->kind == Expr::Kind::Imm
+                                    ? IrOutcome::NavError
+                                    : IrOutcome::ForeignTarget;
+                    return r;
+                }
+                // Link value = pc + insn length. RVC forms (c.jal,
+                // c.jalr) are 2 bytes; decode the length from the
+                // instruction halfword through the same memory the case
+                // runs on. insnAddr == 0 or an unreadable fetch means the
+                // return address cannot be modeled honestly.
+                uint32_t hw = 0;
+                if (s.insnAddr == 0 || !mem ||
+                    !mem->read(s.insnAddr, 2, hw)) {
+                    r.outcome = IrOutcome::Unevaluable;
+                    return r;
+                }
+                const Addr retAddr =
+                    s.insnAddr + ((hw & 3u) == 3u ? 4u : 2u);
+                if (frames.size() >= kMaxCallDepth) {
+                    r.outcome = IrOutcome::Unevaluable;
+                    return r;
+                }
+                env[dc::rv::RA] = retAddr;
+                frames.push_back(CallFrame{curFn, cur, si + 1, retAddr});
+                curFn = cit->second;
+                fn = tab.fns[curFn];
+                blockAt = &tab.blockAt[curFn];
+                cur = fn->entry;
+                si = 0;
+                switchedFn = true;
+                break;
+            }
             WideVal v;
             const EvalR er = evalWide(s.value, env, fenv, mem, v, arch);
             if (er == EvalR::Fault) return faultAt(s.insnAddr);
@@ -1109,6 +1280,8 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 env[s.dst] = static_cast<uint32_t>(v.bits);
             }
         }
+        if (switchedFn) continue;  // Call stmt: now executing the callee
+        si = 0;  // every terminator edge enters a new block at stmt 0
         if (steps++ > budget) {
             r.outcome = IrOutcome::Budget;
             return r;
@@ -1128,22 +1301,55 @@ IrResult runIr(const IrFuncTab& tab, int fi,
         }
         switch (term.kind) {
             case TermKind::Return: {
+                // Materialize a folded return value into the ABI result
+                // register — env/fenv are shared with the caller, so a0
+                // /fa0 land exactly where the machine leaves them. An FP
+                // return at the outermost frame stays unsupported (the
+                // top-level result channel is a0 only).
                 if (term.retVal) {
                     WideVal rv;
                     const EvalR er =
                         evalWide(term.retVal, env, fenv, mem, rv, arch);
                     if (er == EvalR::Fault) return faultAt(term.insnAddr);
-                    if (er == EvalR::Uneval || rv.isFp) {
+                    if (er == EvalR::Uneval) {
                         r.outcome = IrOutcome::Unevaluable;
                         return r;
                     }
-                    r.a0 = static_cast<uint32_t>(rv.bits);
-                } else {
+                    if (rv.isFp) {
+                        if (frames.empty()) {
+                            r.outcome = IrOutcome::Unevaluable;
+                            return r;
+                        }
+                        fenv[dc::rv::FA0] = FpSlot{rv.bits, rv.width};
+                    } else {
+                        env[dc::rv::A0] = static_cast<uint32_t>(rv.bits);
+                    }
+                }
+                if (frames.empty()) {
                     const auto it = env.find(dc::rv::A0);
                     r.a0 = it == env.end() ? 0u : it->second;
+                    r.outcome = IrOutcome::Returned;
+                    return r;
                 }
-                r.outcome = IrOutcome::Returned;
-                return r;
+                // Nested return: the machine's `ret` jumps to ra & ~1.
+                // It must equal the link the Call wrote — a callee that
+                // clobbered ra without restoring sends control somewhere
+                // the IR cannot follow (honest skip, like a foreign
+                // indirect target).
+                const CallFrame fr = frames.back();
+                frames.pop_back();
+                const auto rit = env.find(dc::rv::RA);
+                const uint32_t ra = rit == env.end() ? 0u : rit->second;
+                if ((ra & ~1u) != fr.retAddr) {
+                    r.outcome = IrOutcome::ForeignTarget;
+                    return r;
+                }
+                curFn = fr.fn;
+                fn = tab.fns[curFn];
+                blockAt = &tab.blockAt[curFn];
+                cur = fr.block;
+                si = fr.stmt;
+                break;
             }
             case TermKind::Jump: {
                 const auto it = blockAt->find(term.target);
@@ -1704,12 +1910,15 @@ int main(int argc, char** argv) {
         bool scanOk = false;
         bool ownMem = false;    // this function's own fragment touches mem
         bool hasInd = false;    // contains an IndirectJump terminator
+        bool hasDynCall = false;// contains a non-Imm Call callee
         std::vector<Addr> tailTargets;
+        std::vector<Addr> callTargets;  // Imm Call callees (direct jal)
         std::string why;        // scan rejection reason (when !scanOk)
         std::string liftErr;    // buildFunction error (when !liftOk)
         Addr badTail = 0;       // first TailCall target that failed the
                                 // supported-set fixpoint (0 = none)
-        bool memNeed = false;   // ownMem or reachable-via-tail/indirect
+        Addr badCall = 0;       // first Call target that failed it
+        bool memNeed = false;   // ownMem or reachable-via-tail/call/ind
     };
     std::vector<LiftedFn> lifted;
     lifted.reserve(fns.size());
@@ -1725,16 +1934,19 @@ int main(int argc, char** argv) {
             lf.fn = std::move(fr.value);
             lf.liftOk = true;
             bool usesMemory = false;
-            std::vector<Addr> tt;
-            bool hi = false;
-            const char* why = scanSupported(lf.fn, usesMemory, &tt, &hi);
+            std::vector<Addr> tt, ct;
+            bool hi = false, hd = false;
+            const char* why = scanSupported(lf.fn, usesMemory, &tt, &hi,
+                                            &ct, &hd);
             if (why) {
                 lf.why = why;
             } else {
                 lf.scanOk = true;
                 lf.ownMem = usesMemory;
                 lf.hasInd = hi;
+                lf.hasDynCall = hd;
                 lf.tailTargets = std::move(tt);
+                lf.callTargets = std::move(ct);
             }
             liftIndex.emplace(lf.fn.address,
                               static_cast<int>(lifted.size()));
@@ -1746,11 +1958,16 @@ int main(int argc, char** argv) {
         return it == liftIndex.end() ? -1 : it->second;
     };
 
-    // Phase 2: supported-set fixpoint. A fragment-clean function stays
-    // supported only while every TailCall target resolves to the entry
-    // of another supported function (chains like deepustash ->
-    // midustash collapse when the callee has a Call stmt). IndirectJump
-    // targets are dynamic and need no static check.
+    // Phase 2: supported-set fixpoint (greatest fixpoint: seed every
+    // fragment-clean function as supported and remove violators until
+    // stable). A function stays supported only while every TailCall and
+    // direct (Imm-callee) Call target resolves to the entry of another
+    // supported function — chains like deepustash -> midustash ->
+    // ustash collapse when any link has an unsupported edge. Self and
+    // mutual recursion satisfy the fixpoint (their targets ARE
+    // supported); the run-time call-depth bound in runIr handles them
+    // honestly. IndirectJump and non-Imm Call targets are dynamic and
+    // need no static check — they resolve per case at run time.
     std::vector<char> supported(lifted.size(), 0);
     for (size_t i = 0; i < lifted.size(); ++i)
         supported[i] = lifted[i].scanOk ? 1 : 0;
@@ -1767,34 +1984,48 @@ int main(int argc, char** argv) {
                     break;
                 }
             }
+            if (!supported[i]) continue;
+            for (Addr t : lifted[i].callTargets) {
+                const int j = entryOf(t);
+                if (j < 0 || !supported[j]) {
+                    supported[i] = 0;
+                    lifted[i].badCall = t;
+                    changed = true;
+                    break;
+                }
+            }
         }
     }
 
     // Memory need: a function needs the FlatMem path when its own
-    // fragment touches memory, when it can tail-call into one that does
-    // (transitive), or when it has an IndirectJump — the dynamic target
-    // could be the entry of ANY supported function, so if any supported
-    // function touches memory the indirect function must too. (Targets
-    // landing elsewhere are skipped per-case as ForeignTarget.)
+    // fragment touches memory, when it can tail-call or direct-call into
+    // one that does (transitive), or when it has an IndirectJump or a
+    // dynamic Call callee — the runtime target could be the entry of ANY
+    // supported function, so if any supported function touches memory
+    // the dynamic-edge function must too. (Targets landing elsewhere are
+    // skipped per-case as ForeignTarget.)
     bool anyOwnMem = false;
     for (size_t i = 0; i < lifted.size(); ++i)
         if (supported[i] && lifted[i].ownMem) anyOwnMem = true;
     for (size_t i = 0; i < lifted.size(); ++i) {
         if (!supported[i]) continue;
-        lifted[i].memNeed =
-            lifted[i].ownMem || (lifted[i].hasInd && anyOwnMem);
+        lifted[i].memNeed = lifted[i].ownMem ||
+            ((lifted[i].hasInd || lifted[i].hasDynCall) && anyOwnMem);
     }
     for (bool changed = true; changed;) {
         changed = false;
         for (size_t i = 0; i < lifted.size(); ++i) {
             if (!supported[i] || lifted[i].memNeed) continue;
-            for (Addr t : lifted[i].tailTargets) {
+            const auto reachesMem = [&](Addr t) {
                 const int j = entryOf(t);
-                if (j >= 0 && supported[j] && lifted[j].memNeed) {
-                    lifted[i].memNeed = true;
-                    changed = true;
-                    break;
-                }
+                return j >= 0 && supported[j] && lifted[j].memNeed;
+            };
+            bool hit = false;
+            for (Addr t : lifted[i].tailTargets) hit |= reachesMem(t);
+            for (Addr t : lifted[i].callTargets) hit |= reachesMem(t);
+            if (hit) {
+                lifted[i].memNeed = true;
+                changed = true;
             }
         }
     }
@@ -1835,10 +2066,15 @@ int main(int argc, char** argv) {
         }
         if (!supported[i]) {
             ++st.unsupported;
-            char buf[96];
-            std::snprintf(buf, sizeof(buf),
-                          "term TailCall to unsupported target 0x%x",
-                          static_cast<unsigned>(lf.badTail));
+            char buf[128];
+            if (lf.badCall)
+                std::snprintf(buf, sizeof(buf),
+                              "stmt Call to unsupported target 0x%x",
+                              static_cast<unsigned>(lf.badCall));
+            else
+                std::snprintf(buf, sizeof(buf),
+                              "term TailCall to unsupported target 0x%x",
+                              static_cast<unsigned>(lf.badTail));
             std::printf("%-14s unsupported (%s)\n", sym->name.c_str(), buf);
             continue;
         }
