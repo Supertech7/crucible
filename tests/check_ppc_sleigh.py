@@ -29,7 +29,11 @@ verifies disassembly/decompile output.  Covers:
     family lifts to IR Fma (fma/fmaf), indexed lfsx/lfdx/stfsx/stfdx
     forms lift as rA+rB accesses, fcfid/fctiw-family conversions lift
     as FPR<->double/int casts (fcfid is the exact int64-bits->double
-    reassembly).
+    reassembly), stfiwx stores the FPR low word as an integer, the
+    FPSCR moves (mtfsfi/mtfsf/mtfsb0/mtfsb1/mcrfs + "." record
+    variants) lift against the opaque `fpscr` register, and the
+    frin/friz/frip/frim + fres/frsqrte estimate ops and mffs/mffs.
+    stay decode-only (loud ebreak marker).
   * b (pc-relative unconditional branch) -> direct Jump/tail-call edge;
     bl -> call statement + lr link write; bc CTR-loop (bdnz-style) ->
     do-while; ba (absolute branch) -> direct Jump edge; sc ->
@@ -197,6 +201,33 @@ def fcvttype(d, s, xo):
     # the raw int64 bits, fcti* read a double) xo[10:1] rc[0]=0.
     # fcfid=846 fctiw=14 fctiwz=15 fctid=814 fctidz=815.
     return ((63 << 26) | (d << 21) | (s << 11) | (xo << 1))
+
+
+def fpscmove(x, xo, rc=0):
+    # fpsbtype token (mtfsb0/mtfsb1, op 63): bt[25:21] pad[20:11]=0
+    # xo[10:1] rc[0].  mtfsb1=38 (set), mtfsb0=70 (clear); bt is the
+    # FPSCR bit index IBM-numbered (v=0 is the MSB).
+    return (63 << 26) | (x << 21) | (xo << 1) | rc
+
+
+def mtfsf(flm, frb, l=0, w=0, rc=0):
+    # mtfsftype token (op 63 XO 711, XFL): l[25] flm[24:17] w[16]
+    # frb[15:11] xo[10:1] rc[0].  flm bit (7-i) gates FPSCR field i.
+    return ((63 << 26) | (l << 25) | ((flm & 0xFF) << 17) | (w << 16)
+            | (frb << 11) | (711 << 1) | rc)
+
+
+def mtfsfi(bf, u, rc=0):
+    # mtfsiitype token (op 63 XO 134): bf[25:23] z[22:21]=0
+    # pad[20:16]=0 u[15:12] z[11]=0 xo[10:1] rc[0].
+    return (63 << 26) | (bf << 23) | ((u & 0xF) << 12) | (134 << 1) | rc
+
+
+def mcrfs(bf, bfa):
+    # mcrfstype token (op 63 XO 64): bf[25:23] z[22:21]=0 bfa[20:18]
+    # z[17:16]=0 pad[15:11]=0 xo[10:1] z[0]=0.
+    # CR field bf <- FPSCR field bfa.
+    return (63 << 26) | (bf << 23) | (bfa << 18) | (64 << 1)
 
 
 # fn.bin: a prologue/epilogue-style function exercising the integer
@@ -703,6 +734,63 @@ FNFPCV_WORDS = [
     0x4E800020,                   # blr
 ]
 
+# fnfpscr.bin: FPSCR moves against the opaque `fpscr` register, plus
+# their "." record variants (CR1 <- FPSCR[0:3]).
+#   lfd f1,0(a0) ; lfd f2,8(a0)
+#   mtfsfi 2,5         (fpscr field2 <- 5)
+#   mtfsfi. 0,9        (fpscr field0 <- 9; CR1 <- fpscr[0:3])
+#   mtfsb1 7           (fpscr IBM bit7 set = our bit24)
+#   mtfsb0. 3          (fpscr IBM bit3 cleared = our bit28)
+#   mtfsf 0xF0,f1      (fpscr fields 0-3 <- f1 low word)
+#   mtfsf. 0x0F,f2     (fpscr fields 4-7 <- f2 low word; CR1 <- [0:3])
+#   mcrfs 1,2          (CR1 <- fpscr field2 — reads the whole chain)
+#   mfcr r4            (r4 = cr — keeps the CR chain observable)
+#   stw r3,0(r1) ; stw r4,4(r1) ; blr
+FNFPSCR_WORDS = [
+    fdtype(50, 1, 3, 0),          # lfd f1,0(a0)
+    fdtype(50, 2, 3, 8),          # lfd f2,8(a0)
+    mtfsfi(2, 5),                 # mtfsfi 2,5
+    mtfsfi(0, 9, rc=1),           # mtfsfi. 0,9
+    fpscmove(7, 38),              # mtfsb1 7
+    fpscmove(3, 70, rc=1),        # mtfsb0. 3
+    mtfsf(0xF0, 1),               # mtfsf 0xF0,f1
+    mtfsf(0x0F, 2, rc=1),         # mtfsf. 0x0F,f2
+    mcrfs(1, 2),                  # mcrfs 1,2
+    xform(31, 4, 0, 0, 19),       # mfcr r4
+    ityp(36, 3, 1, 0),            # stw r3,0(r1)
+    ityp(36, 4, 1, 4),            # stw r4,4(r1)
+    0x4E800020,                   # blr
+]
+
+# fnstf.bin: stfiwx — store the low 32 bits of the FPR as an integer
+# word at EA = rA + rB.
+#   lfd f1,0(a0) ; stfiwx f1,r5,r6 ; blr
+FNSTF_WORDS = [
+    fdtype(50, 1, 3, 0),          # lfd f1,0(a0)
+    fidxform(1, 5, 6, 983),       # stfiwx f1,r5,r6
+    0x4E800020,                   # blr
+]
+
+# fnfr.bin: decode-only FP round/estimate/move ops — each must surface
+# the loud `ebreak` unsupported marker, not a silent mis-decode.
+#   frin f1,f2 ; friz f3,f4 ; frip f5,f6 ; frim f7,f8
+#   fres f9,f10 ; frsqrtes f11,f12 ; fre f13,f14 ; frsqrte f15,f16
+#   mffs f17 ; mffs. f18        (FPR dest needs raw-bits->FPR — gap)
+#   blr
+FNFR_WORDS = [
+    fxtype(63, 1, 2, 392),        # frin f1,f2
+    fxtype(63, 3, 4, 424),        # friz f3,f4
+    fxtype(63, 5, 6, 456),        # frip f5,f6
+    fxtype(63, 7, 8, 488),        # frim f7,f8
+    fatype(59, 9, 0, 10, 0, 24),  # fres f9,f10
+    fatype(59, 11, 0, 12, 0, 26), # frsqrtes f11,f12
+    fatype(63, 13, 0, 14, 0, 24), # fre f13,f14
+    fatype(63, 15, 0, 16, 0, 26), # frsqrte f15,f16
+    fxtype(63, 17, 0, 583),       # mffs f17
+    fxtype(63, 18, 0, 583, rc=1), # mffs. f18
+    0x4E800020,                   # blr
+]
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -754,6 +842,9 @@ def main() -> int:
         fnfma = os.path.join(td, "fnfma.bin")
         fnfpx = os.path.join(td, "fnfpx.bin")
         fnfpcv = os.path.join(td, "fnfpcv.bin")
+        fnfpscr = os.path.join(td, "fnfpscr.bin")
+        fnstf = os.path.join(td, "fnstf.bin")
+        fnfr = os.path.join(td, "fnfr.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -789,6 +880,9 @@ def main() -> int:
         open(fnfma, "wb").write(be32(FNFMA_WORDS))
         open(fnfpx, "wb").write(be32(FNFPX_WORDS))
         open(fnfpcv, "wb").write(be32(FNFPCV_WORDS))
+        open(fnfpscr, "wb").write(be32(FNFPSCR_WORDS))
+        open(fnstf, "wb").write(be32(FNSTF_WORDS))
+        open(fnfr, "wb").write(be32(FNFR_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -1246,6 +1340,62 @@ def main() -> int:
               "int conversion:\n" + out)
         check("ebreak" not in out and "unsupported" not in out.lower(),
               "fnfpcv: unexpected unsupported marker:\n" + out)
+
+        # 6w. FPSCR moves: mtfsfi/mtfsf/mtfsb0/mtfsb1/mcrfs and
+        #     their "." record variants lift against the opaque
+        #     `fpscr` register — the fixture ends with mcrfs/mfcr so
+        #     the whole write chain stays observable (field/nibble
+        #     mask-insert constants must appear) and no unsupported
+        #     marker may.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnfpscr)
+        check(d.returncode == 0,
+              f"fnfpscr --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("fpscr" in out,
+              "fnfpscr: FPSCR moves did not lift against `fpscr`:\n"
+              + out)
+        # mtfsfi field2<-5 emits ~(0xF<<20)=0xFF0FFFFF (-0xF00001) with
+        # data 5<<20=0x500000; mtfsfi. field0<-9 emits keep-mask
+        # ~(0xF<<28)=0x0FFFFFFF (0xfffffff) with data 9<<28=0x90000000
+        # which prints as the int32 -0x70000000.
+        check("0x500000" in out and "-0x70000000" in out
+              and "0xfffffff" in out,
+              "fnfpscr: mtfsfi field mask/immediate missing:\n" + out)
+        # mtfsf's FRB low-word nibbles feed the field inserts — the
+        # fp-space SUBPIECE view prints as masked terms on the double
+        # registers (same raw-bits approximation as fcfid/stfiwx).
+        check("fr1 &" in out and "fr2 &" in out,
+              "fnfpscr: mtfsf did not read FRB's low word:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnfpscr: unexpected unsupported marker:\n" + out)
+
+        # 6x. stfiwx: FPR low word -> integer store at EA = rA + rB.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnstf)
+        check(d.returncode == 0,
+              f"fnstf --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        # stfiwx stores the FPR's low word as an int32 at EA=rA+rB; the
+        # fp-space SUBPIECE view is the same approximation fcfid uses
+        # (the store prints as an int32_t store of the FPR value).
+        check("*(int32_t *)" in out and "*(double *)" in out,
+              "fnstf: stfiwx did not lift as an indexed FP store:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnstf: unexpected unsupported marker:\n" + out)
+
+        # 6y. Decode-only FP round/estimate/move ops: frin/friz/
+        #     frip/frim, fres/frsqrtes/fre/frsqrte and mffs/mffs.
+        #     must each surface the loud ebreak marker (10 of them),
+        #     never a mis-decode.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnfr)
+        check(d.returncode == 0,
+              f"fnfr --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check(out.count("ebreak") >= 10,
+              "fnfr: decode-only FP ops did not all mark unsupported:\n"
+              + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",

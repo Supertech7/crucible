@@ -53,7 +53,11 @@ rounding FMA via the IR `Fma` node), `fmr` `fneg` `fabs` `frsp`
 (primary-63 X-form moves — width-generic on the full FPR),
 `fcmpu` `fcmpo` (full-FPR compares writing CR fields), `fcfid`
 (FPR->FPR: raw int64 bits -> double), `fctiw` `fctiwz` `fctid`
-`fctidz` (FPR->FPR integer conversions — see approximations)
+`fctidz` (FPR->FPR integer conversions — see approximations),
+`stfiwx` (FPR low word -> memory, indexed EA = rA + rB),
+`mtfsfi` `mtfsfi.` `mtfsf` `mtfsf.` `mtfsb0`
+`mtfsb0.` `mtfsb1` `mtfsb1.` `mcrfs` (FPSCR moves against the
+opaque `fpscr` register — `.` forms also write CR1 <- FPSCR[0:3])
 
 **Decode-only, no constructor (same loud marker at lift):**
 conditional `bclrl`/`bcctrl` forms (LK=1 needs a conditional-call form
@@ -62,17 +66,26 @@ cannot be expressed (a computed Select target would lose the
 fall-through CFG edge); `mfspr`/`mtspr` to SPRs other than
 lr/ctr/xer, `mulhw`/`mulhwu` (64-bit product-high), `tw`,
 `sync`/`lwsync`/`eieio` (memory barriers), `cntlzw`, `sc` (syscall),
+`frin`/`friz`/`frip`/`frim` (round-to-integral-double — the IR has
+no float->integral-double op; `TRUNC` is the saturating int32
+`FCvtWD`), `fres`/`frsqrtes`/`fre`/`frsqrte` (hardware-defined
+estimates — no exact semantics exist to model),
+`mffs`/`mffs.` (FPSCR->FPR raw bits — the double-valued FPR model
+has no raw-bits->FPR op),
 and other opcode-19/31 XL-form encodings not listed above.
 
 **Not covered — fail to decode entirely:**
-FP record (`.`) forms and every FPSCR instruction (`mffs`/`mtfsf`/
-`mtfsfi`/`mtfsb0`/`mtfsb1`), the `fcfids`/`fctiws`-family
-single-precision/64-bit conversion forms and `stfiwx`/`lfiwax`-class
-FPR<->GPR bit moves, `lmw`/`stm`,
+FP record (`.`) forms (CR1 <- FPSCR[0:3] reflects per-operation
+exception flags the opaque `fpscr` never receives, so modeling them
+would mis-decode), the `mtfsf` L=1/W=1 forms, `mcrfs`'s architected
+clearing of copied FPSCR exception bits, the `fcfids`/`fctiws`-family
+single-precision/64-bit conversion forms and `lfiwax`/`lwbrx`/
+`stwbrx`-class FPR<-GPR bit moves (the `stfiwx` direction IS
+covered), `lmw`/`stm`,
 `lwarx`/`stwcx.`/`lwarx`, `rlwimi`/`rlwnm`, `isel`, `extsw` and other
 ppc64-only forms, 64-bit `cmp`/`cmpl` (L=1), `dcbf`/`dcbst`/`dcbt`/
 `icbi`/`tlbie` and every other cache/TLB op, `mftb`/`mttb`, `mfsrin`/
-`mtsrin`, `mfsr`/`mtsr`, `mtmsr`/`mfmsr`, `mcrfs`, `mcrxrx`,
+`mtsrin`, `mfsr`/`mtsr`, `mtmsr`/`mfmsr`, `mcrxrx`,
 paired-single/VMX/VSX AltiVec encodings, SPE, and every other
 encoding. Nonzero values in architecturally reserved fields also fail
 to decode rather than mis-decode.
@@ -169,15 +182,26 @@ to decode rather than mis-decode.
   performs the hardware's one round-to-nearest.  The
   `fctiw`/`fctid`/`fctiwz`/`fctidz` conversions store the integer
   VALUE widened to double (hardware places raw int bits in the FPR —
-  only uncovered consumers like `stfiwx`/`mffs` or an `fcfid`
+  only uncovered consumers like `stfiwx` or an `fcfid`
   round-trip could observe the difference), use the IR's
   round-toward-zero `FCvtWD` so the `z` forms are exact while the
   plain forms approximate FPSCR RN, and saturate at the int32 range.
-  FPSCR is NOT
+  `stfiwx` stores the FPR's low 32 bits as an integer word at EA =
+  rA + rB (the same raw-bits `SUBPIECE` view `fcfid` uses — for the
+  offset-0 low word the slice-identity rule elides the `Extract`, so
+  the C output shows masked terms on the double register rather than
+  `__dc_extract`; `fcfid`'s high word does spell `__dc_extract`).
+  FPSCR exception state is NOT
   modeled: the rounding mode is assumed round-to-nearest (the C
   default), and exception flags/summary bits (`VX`/`ZX`/`XX`/...) plus
   the record (`.`) forms' CR1 writes are uncovered — those encodings
-  fail to decode rather than mis-decode.
+  fail to decode rather than mis-decode.  The `fpscr` register
+  itself IS modeled as an opaque 32-bit value: `mtfsfi`/
+  `mtfsf`/`mtfsb0`/`mtfsb1`/`mcrfs` (and their `.` record variants,
+  which write CR1 <- FPSCR[0:3]) move whole fields/bits exactly, but
+  no FP op updates its exception flags, the RN field is never
+  consulted, `mtfsf` covers only the l=0/w=0 form, and `mcrfs`'s
+  architected clearing of copied exception bits is not modeled.
 
 ## Registers
 
@@ -186,7 +210,8 @@ r2=rtoc, r3-r10=args/returns, r13=sda, r14-r31 callee-saved) plus `lr`,
 `ctr`, `cr` (32-bit condition register), and `xer` (bits 0-2 stand in
 for XER[SO]/[OV]/[CA]; `addic`/`addic.` set SO sticky and OV on
 signed overflow, `mtxer` writes all bits from a GPR, and `mcrxr`
-copies XER[0:3] into a CR field then clears them). `fr0`..`fr31` are
+copies XER[0:3] into a CR field then clears them), and `fpscr`
+(opaque 32-bit FPSCR model — see approximations). `fr0`..`fr31` are
 the 64-bit floating-point registers in the `fp` register space —
 double-valued (single-precision values are held widened, per the ISA
 FPR format). `rs`/`rt`/`ra`/`rb` operand fields are

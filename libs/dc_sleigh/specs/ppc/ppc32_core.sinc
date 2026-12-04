@@ -21,6 +21,13 @@
 #   CR/XER : cmpw cmplw cmpwi cmplwi bc-conds crand crandc creqv crnand
 #            crnor cror crorc crxor mfcr mtcrf mfxer mtxer mcrf mcrxr
 #            (see CR notes below)
+#   FPSCR   : mtfsfi mtfsfi. mtfsf mtfsf. mtfsb0 mtfsb0.
+#            mtfsb1 mtfsb1. mcrfs  (opaque 32-bit `fpscr` register —
+#            see the register model note; mffs/mffs. are decode-only
+#            — FPR destination needs a raw-bits->FPR op the
+#            double-valued FPR model lacks — and FP record "." forms
+#            plus mcrfs's FPSCR exception-bit clear stay uncovered)
+#   stfiwx  : FP store-indexed (FPR low word -> GPR-addressed memory)
 #   FP subset : lfs lfsu stfs stfsu lfd lfdu stfd stfdu (D-form loads/
 #            stores, single + double)
 #            lfsx lfsux lfdx lfdux stfsx stfsux stfdx stfdux (X-form
@@ -41,11 +48,16 @@
 #            any CR bit, so bltf/bgt/beq/bdnz-style sequences on FP
 #            compares lift as real CondJump edges.
 #   Deliberately NOT covered: FP record "." forms (they copy FPSCR
-#   exception-summary bits into CR1 — FPSCR is not modeled), the
+#   exception-summary bits into CR1 — FPSCR exception state is not
+#   modeled even though the `fpscr` register itself now is), the
 #   fcfids/fctiws/fcfid-family single-precision and 64-bit
-#   (primary-64/59-FP-int) conversion forms, indexed integer forms not
-#   listed, FPSCR ops (mffs/mtfsf/mtfsfi/mtfsb0/mtfsb1 — no FPSCR
-#   register exists), stfiwx/lfiwax-class FPR<->GPR bit moves, lmw/stmw,
+#   (primary-64/59-FP-int) conversion forms, lfiwax-class FPR<-GPR
+#   bit moves and mffs/mffs. (FPSCR->FPR raw bits — both need
+#   raw-bits->FPR which the double-valued FPR model cannot express),
+#   frin/friz/frip/frim
+#   (need a float->integral-double op), fres/frsqrtes/fre/frsqrte
+#   (hardware-defined estimates — decode-only), lwbrx/stwbrx,
+#   lmw/stmw,
 #   lwarx/stwcx, rlwimi/rlwnm, isel,
 #   extsw (ppc64), cmp/cmpl 64-bit forms, mulli-less immediate forms
 #   not listed, and every encoding whose primary opcode is not listed.
@@ -89,6 +101,16 @@
 # addic/addic. produce SO (sticky) and OV on signed overflow, and
 # mcrxr copies XER[0:3] into a CR field then clears them — XER[CA]
 # has no covered producer and the rest of XER is not modeled).
+# `fpscr` is an OPAQUE 32-bit model of the FPSCR: mtfsfi/
+# mtfsf/mtfsb0/mtfsb1/mcrfs move whole nibbles/bits/fields between
+# it and immediates/FPR-bits/CR exactly (field i sits at bits
+# [28-4i .. 31-4i],
+# same packing as `cr`), but NO floating-point instruction updates
+# its exception flags and the FPSCR rounding-mode field is never
+# consulted — so FP record (".") forms stay decode-only (their CR1
+# write reflects per-operation exception state we do not model) and
+# mcrfs's architected clearing of copied exception bits is NOT
+# modeled (documented approximation).
 # 'attach variables' binds the
 # rs/rt/ra/rb operand fields to the 32-entry GPR value table (field
 # value == register index).  fr0..fr31 are 64-bit FP registers in the
@@ -185,7 +207,7 @@ define register offset=0 size=4 [
     r0 sp rtoc a0 a1 a2 a3 a4 a5 a6 a7
     r11 r12 sda r14 r15 r16 r17 r18 r19 r20
     r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
-    lr ctr cr xer
+    lr ctr cr xer fpscr
 ];
 
 # FP register file: fr0..fr31 are the hardware 64-bit double-precision
@@ -457,6 +479,62 @@ define token fctitype offset=0 size=4 {
   op  : 6
   frt : 5
   pad : 5
+  frb : 5
+  xo  : 10
+  rc  : 1
+}
+
+# fpsbtype — mtfsb0/mtfsb1 (primary 63, XO 70/38): bt[25:21] is the
+# 5-bit FPSCR bit index (BT=v selects FPSCR[v], v=0 the MSB — our bit
+# 31-v), pad[20:11] reserved 0, xo[10:1], rc[0] record bit.  `bt` is
+# deliberately NOT one of the attach-variable field names so it decodes
+# as an immediate, not a GPR select.
+define token fpsbtype offset=0 size=4 {
+  op  : 6
+  bt  : 5
+  pad : 10
+  xo  : 10
+  rc  : 1
+}
+
+# mcrfstype — mcrfs (primary 63, XO 64): bf[25:23] CR destination
+# field, bfa[20:18] FPSCR source field, reserved zeros around them,
+# xo[10:1]=64, bit[0]=0 (no record form exists).
+define token mcrfstype offset=0 size=4 {
+  op  : 6
+  bf  : 3
+  z1  : 2
+  bfa : 3
+  z2  : 2
+  pad : 5
+  xo  : 10
+  z3  : 1
+}
+
+# mtfsiitype — mtfsfi (primary 63, XO 134): bf[25:23] FPSCR field
+# selector, u[15:12] 4-bit immediate, reserved zeros, xo[10:1]=134,
+# rc[0] record bit.
+define token mtfsiitype offset=0 size=4 {
+  op  : 6
+  bf  : 3
+  z1  : 2
+  pad : 5
+  u   : 4
+  z2  : 1
+  xo  : 10
+  rc  : 1
+}
+
+# mtfsftype — mtfsf (primary 63, XO 711, XFL form): l[25] load-control
+# bit, flm[24:17] 8-bit field mask, w[16] word-select bit, frb[15:11]
+# FPR source (its low-order 32 bits supply the field data), xo[10:1]=711,
+# rc[0] record bit.  Only l=0/w=0 is covered (the canonical ppc32 form —
+# l=1 loads all of FPSCR and w=1 selects the high FPR word).
+define token mtfsftype offset=0 size=4 {
+  op  : 6
+  l   : 1
+  flm : 8
+  w   : 1
   frb : 5
   xo  : 10
   rc  : 1
@@ -1718,6 +1796,242 @@ define constructor mcrxr {
 }
 
 # ---------------------------------------------------------------------------
+# FPSCR moves — `fpscr` is an opaque 32-bit register (see the register
+# model note).  Field i of `fpscr` sits at bits [28-4i .. 31-4i] with
+# the first FPSCR bit of the field at the nibble MSB — identical
+# packing to `cr`, so the same mask/insert idioms apply.  The "."
+# record variants copy FPSCR[0:3] (the top nibble, bits 28..31) into
+# CR1 (field 1, position 24) AFTER the data write — modeled exactly
+# for these moves since `fpscr`'s contents are tracked opaquely.
+# NOT modeled: mcrfs's architected clearing of copied exception bits
+# (the clear mask depends on which exception bits each BFA field
+# carries — documented approximation), and the L=1/W=1 mtfsf forms.
+# ---------------------------------------------------------------------------
+
+# mffs frt / mffs. frt — DECODE-ONLY.  The destination is an FPR
+# (frt[25:21], fxtype layout with frb fixed 0), and hardware places
+# the raw 32-bit FPSCR into the FPR's bit pattern — our FPR model is
+# double-VALUED with no 64-bit bit-reinterpret op, so the write
+# cannot be expressed (a numeric widening would mis-decode every
+# consumer).  fxtype's pad[20:16]+frb[15:11] cover mffs's reserved
+# bits[20:11]=0.
+define pattern mffs {
+  token = fxtype
+  fix op = 63
+  fix pad = 0
+  fix frb = 0
+  fix xo = 583
+  fix rc = 0
+  field frt
+  reg frt
+}
+define pattern mffs. {
+  token = fxtype
+  fix op = 63
+  fix pad = 0
+  fix frb = 0
+  fix xo = 583
+  fix rc = 1
+  field frt
+  reg frt
+}
+
+# mtfsfi bf,u — FPSCR field bf <- 4-bit immediate u.
+define pattern mtfsfi {
+  token = mtfsiitype
+  fix op = 63
+  fix z1 = 0
+  fix pad = 0
+  fix z2 = 0
+  fix xo = 134
+  fix rc = 0
+  field bf
+  field u
+}
+define constructor mtfsfi {
+  pos = INT_SUB(28, INT_MULT(bf, 4));
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(15, pos))), INT_LEFT(u, pos));
+}
+define pattern mtfsfi. {
+  token = mtfsiitype
+  fix op = 63
+  fix z1 = 0
+  fix pad = 0
+  fix z2 = 0
+  fix xo = 134
+  fix rc = 1
+  field bf
+  field u
+}
+define constructor mtfsfi. {
+  pos = INT_SUB(28, INT_MULT(bf, 4));
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(15, pos))), INT_LEFT(u, pos));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 24))), INT_LEFT(INT_AND(INT_RIGHT(fpscr, 28), 15), 24));
+}
+
+# mtfsf flm,frb — FPSCR <- selected 4-bit fields of FRB's low-order
+# 32 bits.  flm bit (7-i) gates field i (MSB = field 0); the source
+# nibble for field i is bits [28-4i .. 31-4i] of the low word —
+# identical layout to mtcrf, so the same eight RMW steps apply with
+# sw (the SUBPIECE'd low word of frb) as the source.  l=0/w=0 only.
+define pattern mtfsf {
+  token = mtfsftype
+  fix op = 63
+  fix l = 0
+  fix w = 0
+  fix xo = 711
+  fix rc = 0
+  field flm
+  field frb
+  reg frb
+}
+define constructor mtfsf {
+  local sw : 4
+  sw = SUBPIECE(frb, 0);
+  m0 = INT_AND(INT_RIGHT(flm, 7), 1);
+  b0 = INT_AND(INT_RIGHT(sw, 28), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m0, 15), 28))), INT_LEFT(INT_MULT(b0, m0), 28));
+  m1 = INT_AND(INT_RIGHT(flm, 6), 1);
+  b1 = INT_AND(INT_RIGHT(sw, 24), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m1, 15), 24))), INT_LEFT(INT_MULT(b1, m1), 24));
+  m2 = INT_AND(INT_RIGHT(flm, 5), 1);
+  b2 = INT_AND(INT_RIGHT(sw, 20), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m2, 15), 20))), INT_LEFT(INT_MULT(b2, m2), 20));
+  m3 = INT_AND(INT_RIGHT(flm, 4), 1);
+  b3 = INT_AND(INT_RIGHT(sw, 16), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m3, 15), 16))), INT_LEFT(INT_MULT(b3, m3), 16));
+  m4 = INT_AND(INT_RIGHT(flm, 3), 1);
+  b4 = INT_AND(INT_RIGHT(sw, 12), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m4, 15), 12))), INT_LEFT(INT_MULT(b4, m4), 12));
+  m5 = INT_AND(INT_RIGHT(flm, 2), 1);
+  b5 = INT_AND(INT_RIGHT(sw, 8), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m5, 15), 8))), INT_LEFT(INT_MULT(b5, m5), 8));
+  m6 = INT_AND(INT_RIGHT(flm, 1), 1);
+  b6 = INT_AND(INT_RIGHT(sw, 4), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m6, 15), 4))), INT_LEFT(INT_MULT(b6, m6), 4));
+  m7 = INT_AND(INT_RIGHT(flm, 0), 1);
+  b7 = INT_AND(INT_RIGHT(sw, 0), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m7, 15), 0))), INT_LEFT(INT_MULT(b7, m7), 0));
+}
+define pattern mtfsf. {
+  token = mtfsftype
+  fix op = 63
+  fix l = 0
+  fix w = 0
+  fix xo = 711
+  fix rc = 1
+  field flm
+  field frb
+  reg frb
+}
+define constructor mtfsf. {
+  local sw : 4
+  sw = SUBPIECE(frb, 0);
+  m0 = INT_AND(INT_RIGHT(flm, 7), 1);
+  b0 = INT_AND(INT_RIGHT(sw, 28), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m0, 15), 28))), INT_LEFT(INT_MULT(b0, m0), 28));
+  m1 = INT_AND(INT_RIGHT(flm, 6), 1);
+  b1 = INT_AND(INT_RIGHT(sw, 24), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m1, 15), 24))), INT_LEFT(INT_MULT(b1, m1), 24));
+  m2 = INT_AND(INT_RIGHT(flm, 5), 1);
+  b2 = INT_AND(INT_RIGHT(sw, 20), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m2, 15), 20))), INT_LEFT(INT_MULT(b2, m2), 20));
+  m3 = INT_AND(INT_RIGHT(flm, 4), 1);
+  b3 = INT_AND(INT_RIGHT(sw, 16), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m3, 15), 16))), INT_LEFT(INT_MULT(b3, m3), 16));
+  m4 = INT_AND(INT_RIGHT(flm, 3), 1);
+  b4 = INT_AND(INT_RIGHT(sw, 12), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m4, 15), 12))), INT_LEFT(INT_MULT(b4, m4), 12));
+  m5 = INT_AND(INT_RIGHT(flm, 2), 1);
+  b5 = INT_AND(INT_RIGHT(sw, 8), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m5, 15), 8))), INT_LEFT(INT_MULT(b5, m5), 8));
+  m6 = INT_AND(INT_RIGHT(flm, 1), 1);
+  b6 = INT_AND(INT_RIGHT(sw, 4), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m6, 15), 4))), INT_LEFT(INT_MULT(b6, m6), 4));
+  m7 = INT_AND(INT_RIGHT(flm, 0), 1);
+  b7 = INT_AND(INT_RIGHT(sw, 0), 15);
+  fpscr = INT_OR(INT_AND(fpscr, INT_NOT(INT_LEFT(INT_MULT(m7, 15), 0))), INT_LEFT(INT_MULT(b7, m7), 0));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 24))), INT_LEFT(INT_AND(INT_RIGHT(fpscr, 28), 15), 24));
+}
+
+# mtfsb1 bt / mtfsb0 bt — set/clear FPSCR bit BT (the [25:21] field is
+# a 5-bit immediate bit index, NOT a register: no 'reg' item and the
+# field is named `bt` so the rs/rt/ra/rb attach table does not bind
+# it).  BT=v selects FPSCR[v] with v=0 the MSB, i.e. our bit (31-v).
+define pattern mtfsb1 {
+  token = fpsbtype
+  fix op = 63
+  fix pad = 0
+  fix xo = 38
+  fix rc = 0
+  field bt
+}
+define constructor mtfsb1 {
+  pos = INT_SUB(31, bt);
+  fpscr = INT_OR(fpscr, INT_LEFT(1, pos));
+}
+define pattern mtfsb1. {
+  token = fpsbtype
+  fix op = 63
+  fix pad = 0
+  fix xo = 38
+  fix rc = 1
+  field bt
+}
+define constructor mtfsb1. {
+  pos = INT_SUB(31, bt);
+  fpscr = INT_OR(fpscr, INT_LEFT(1, pos));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 24))), INT_LEFT(INT_AND(INT_RIGHT(fpscr, 28), 15), 24));
+}
+define pattern mtfsb0 {
+  token = fpsbtype
+  fix op = 63
+  fix pad = 0
+  fix xo = 70
+  fix rc = 0
+  field bt
+}
+define constructor mtfsb0 {
+  pos = INT_SUB(31, bt);
+  fpscr = INT_AND(fpscr, INT_NOT(INT_LEFT(1, pos)));
+}
+define pattern mtfsb0. {
+  token = fpsbtype
+  fix op = 63
+  fix pad = 0
+  fix xo = 70
+  fix rc = 1
+  field bt
+}
+define constructor mtfsb0. {
+  pos = INT_SUB(31, bt);
+  fpscr = INT_AND(fpscr, INT_NOT(INT_LEFT(1, pos)));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 24))), INT_LEFT(INT_AND(INT_RIGHT(fpscr, 28), 15), 24));
+}
+
+# mcrfs bf,bfa — CR field bf <- FPSCR field bfa (positional 4-bit
+# copy).  The architecture also clears the copied exception bits in
+# FPSCR (and FX when field 0 is read); that side effect is NOT
+# modeled — `fpscr` keeps its prior value (documented approximation).
+define pattern mcrfs {
+  token = mcrfstype
+  fix op = 63
+  fix z1 = 0
+  fix z2 = 0
+  fix pad = 0
+  fix xo = 64
+  fix z3 = 0
+  field bf
+  field bfa
+}
+define constructor mcrfs {
+  sd = INT_SUB(28, INT_MULT(bfa, 4));
+  dd = INT_SUB(28, INT_MULT(bf, 4));
+  val = INT_AND(INT_RIGHT(fpscr, sd), 15);
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, dd))), INT_LEFT(val, dd));
+}
+
+# ---------------------------------------------------------------------------
 # x19 patterns — primary opcode 19 (bclr/bcctr family).  The unconditional
 # forms with BO=20, BI=0 lift (blr/blrl/bctr/bctrl); conditional LK=0
 # forms (bdnzlr, bgelr, bsoctr, ...) lift as conditional indirect branches
@@ -2350,11 +2664,15 @@ define constructor cmplwi {
 #     spells FCvtWD with nearbyint, so the emitted text reads
 #     round-to-nearest either way).
 #
-# Still NOT covered (fail to decode): FP record "." forms and all
-# FPSCR ops (mffs/mtfsf/mtfsfi/mtfsb0/mtfsb1 — FPSCR is not modeled),
-# the fcfids/fctiws/fcfid-family single-precision and 64-bit
-# conversion forms, stfiwx/lfiwax/lwbrx/stwbrx-class FPR<->GPR bit
-# moves, and every other encoding not listed above.
+# Still NOT covered: FP record "." forms (CR1 <- FPSCR[0:3] reflects
+# per-operation exception flags the opaque `fpscr` never receives —
+# modeling them would mis-decode), the mtfsf L=1/W=1 forms, mcrfs's
+# FPSCR exception-bit clear, the fcfids/fctiws/fcfid-family
+# single-precision and 64-bit conversion forms, lfiwax/lwbrx/stwbrx
+# (stfiwx IS covered — see above), mffs/mffs. (decode-only — FPR
+# destination needs raw-bits->FPR), frin/friz/frip/frim and the
+# fres/frsqrte estimate family (decode-only — see above), and every
+# other encoding not listed above.
 # ---------------------------------------------------------------------------
 
 # ---- FP loads/stores: D-form, EA = RA + sext(D) -------------------------
@@ -2968,6 +3286,130 @@ define constructor stfdux {
   ra = ea;
 }
 
+# stfiwx frt,ra,rb — store the low-order 32 bits of the FPR (the
+# hardware "store floating-point as integer" form: the FPR's low word
+# is written as a 32-bit integer word, NOT a float).  EA = rA + rB.
+# SUBPIECE(frt,0) extracts bits [0:32) of the 64-bit FPR — the same
+# raw-bits view fcfid uses; the result is an integer var so the STORE
+# is a plain 4-byte integer access (no fpSize tag).
+define pattern stfiwx {
+  token = fidxform
+  fix op = 31
+  fix xo = 983
+  fix rc = 0
+  field frt
+  field ra
+  field rb
+  reg frt
+  reg ra
+  reg rb
+}
+define constructor stfiwx {
+  local lo : 4
+  lo = SUBPIECE(frt, 0);
+  STORE(INT_ADD(ra, rb), lo);
+}
+
+# ---- FP rounding/estimate ops: decode-only ---------------------------------
+# frin/friz/frip/frim (round to integral value per FPSCR RN / toward
+# zero / toward +inf / toward -inf) need a float->integral-DOUBLE op
+# the IR lacks (TRUNC is the saturating int32 FCvtWD; FLOAT_CEIL/
+# FLOOR/ROUND are unimplemented p-code ops), and fres/frsqrtes/fre/
+# frsqrte are hardware-defined ESTIMATES with no exact semantics —
+# all stay decode-only rather than mis-decode.
+define pattern frin {
+  token = fxtype
+  fix op = 63
+  fix xo = 392
+  fix pad = 0
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define pattern friz {
+  token = fxtype
+  fix op = 63
+  fix xo = 424
+  fix pad = 0
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define pattern frip {
+  token = fxtype
+  fix op = 63
+  fix xo = 456
+  fix pad = 0
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define pattern frim {
+  token = fxtype
+  fix op = 63
+  fix xo = 488
+  fix pad = 0
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define pattern fres {
+  token = fatype
+  fix op = 59
+  fix xo = 24
+  fix fra = 0
+  fix frc = 0
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define pattern frsqrtes {
+  token = fatype
+  fix op = 59
+  fix xo = 26
+  fix fra = 0
+  fix frc = 0
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define pattern fre {
+  token = fatype
+  fix op = 63
+  fix xo = 24
+  fix fra = 0
+  fix frc = 0
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+define pattern frsqrte {
+  token = fatype
+  fix op = 63
+  fix xo = 26
+  fix fra = 0
+  fix frc = 0
+  fix rc = 0
+  field frt
+  field frb
+  reg frt
+  reg frb
+}
+
 # ---- Fused multiply-add: A-form, frt = +/-fra*frc +/- frb ----------------
 # Single rounding via the IR Fma node (dc-sleigh FLOAT_FMA extension):
 # FLOAT_FMA(fmaOp, a, b, c) -> makeFma(fmaOp, width, a, b, c) with
@@ -2996,11 +3438,9 @@ define pattern fmadds {
 define constructor fmadds {
   frt = FLOAT_FMA(0, FLOAT2FLOAT(fra, 4), FLOAT2FLOAT(frc, 4), FLOAT2FLOAT(frb, 4));
 }
-# fmsubs frt,fra,frc,frb — implemented as fmadd with a NEGATED addend
-# (fra*frc + (-frb)): the IR Fma fmaOp==1 (a*b-c) printer in
-# src/emit/emit_internal.hpp drops a closing paren, so fmaOp 1 is
-# avoided; FLOAT_SGNJN(x,x) = copysign(x,-x) = -x is the spec's fneg
-# idiom.  Semantically identical to fmsub.
+# fmsubs frt,fra,frc,frb — fmaOp 1 is the IR's a*b-c variant (the
+# ExprPrinter paren bug that motivated the FLOAT_SGNJN workaround is
+# fixed, so the direct encoding is used now).
 define pattern fmsubs {
   token = fatype
   fix op = 59
@@ -3016,7 +3456,7 @@ define pattern fmsubs {
   reg frc
 }
 define constructor fmsubs {
-  frt = FLOAT_FMA(0, FLOAT2FLOAT(fra, 4), FLOAT2FLOAT(frc, 4), FLOAT_SGNJN(FLOAT2FLOAT(frb, 4), FLOAT2FLOAT(frb, 4)));
+  frt = FLOAT_FMA(1, FLOAT2FLOAT(fra, 4), FLOAT2FLOAT(frc, 4), FLOAT2FLOAT(frb, 4));
 }
 # fnmsubs frt,fra,frc,frb
 define pattern fnmsubs {
@@ -3077,7 +3517,7 @@ define pattern fmadd {
 define constructor fmadd {
   frt = FLOAT_FMA(0, fra, frc, frb);
 }
-# fmsub frt,fra,frc,frb — fmadd with negated addend (see fmsubs).
+# fmsub frt,fra,frc,frb — fmaOp 1 (a*b-c), see fmsubs.
 define pattern fmsub {
   token = fatype
   fix op = 63
@@ -3093,7 +3533,7 @@ define pattern fmsub {
   reg frc
 }
 define constructor fmsub {
-  frt = FLOAT_FMA(0, fra, frc, FLOAT_SGNJN(frb, frb));
+  frt = FLOAT_FMA(1, fra, frc, frb);
 }
 # fnmsub frt,fra,frc,frb
 define pattern fnmsub {
