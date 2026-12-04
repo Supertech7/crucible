@@ -47,6 +47,12 @@
 //   -4  unsupported IR node or expression (FP/Intrinsic/Opaque
 //       nodes the I/M/C/A lifter never emits, masked stores,
 //       CsrAddr outside a Store address)
+// Privileged SYSTEM markers are NOT nops: wfi/sfence.vma/fence.i are
+// single-hart nops, but mret/sret/uret execute the privileged return —
+// mstatus/ustatus bit updates (MPIE->MIE, SPIE->SIE, UPIE->UIE, MPP/SPP
+// cleared, MPRV cleared) and pc = mepc/sepc/uepc — mirroring the RV32
+// Sim model in src/interp.cpp. CSR writes are traced/rewound like any
+// other CSR store.
 // lastFaultKind() refines -1/-4 for the GDB adapter's signal
 // classification (see the .cpp for the exact mapping).
 
@@ -212,8 +218,9 @@ public:
     //    1  halted (pc == haltPc, checked before fetch)
     //   -1  fault: instruction fetch/decode or data-memory failure
     //   -2  step budget exceeded
-    //   -3  exception instruction (ecall/ebreak; privileged-return
-    //       markers are NOPs)
+    //   -3  exception instruction (ecall/ebreak; wfi/sfence.vma/
+    //       fence.i markers are NOPs, mret/sret/uret execute the
+    //       privileged return)
     //   -4  unsupported IR node or expression
     int step(uint64_t stepBudget = kRv64StepBudget);
 

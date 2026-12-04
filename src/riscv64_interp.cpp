@@ -681,12 +681,68 @@ int Rv64Emu::execInsn(const DecodedInsn& d) {
                 jumped_ = true;
                 break;
             }
-            case StmtKind::Syscall:
-                // ecall(0)/ebreak(1) halt distinctly (no OS boundary);
-                // privileged-return markers (kSc* >= 2) are nops —
-                // the generator never emits them anyway.
-                if (s.syscallNum < 2) return 3;
+            case StmtKind::Syscall: {
+                // ecall(0)/ebreak(1) halt distinctly (no OS boundary).
+                // wfi/sfence.vma/fence.i (and any unknown marker) are
+                // nops in the single-hart model — no TLB, no timer.
+                // mret/sret/uret EXECUTE the privileged return, mirroring
+                // src/interp.cpp's RV32 stepInsn: status-bit updates in
+                // the CSR file plus pc = *epc. CSR writes go through
+                // noteCsrOld so trace/rewind restores them like any
+                // other CSR store. There is no privilege-level register
+                // in this model — the transition is recorded entirely in
+                // the mstatus/ustatus fields (MPP/MPRV cleared on mret,
+                // MPRV cleared on sret, per the privileged spec).
+                switch (s.syscallNum) {
+                    case 0u:
+                    case 1u:
+                        return 3;
+                    case dc::kScMret: {
+                        // pc = mepc; MIE = MPIE, MPIE = 1, MPP = 0 (U),
+                        // MPRV = 0. mstatus bits: MIE=3, MPIE=7,
+                        // MPP=11:12, MPRV=17.
+                        noteCsrOld(0x300);
+                        uint64_t& m = csr_[0x300];
+                        const uint64_t mpiE = (m >> 7) & 1;
+                        m = (m & ~((1ull << 3) | (1ull << 7) |
+                                   (3ull << 11) | (1ull << 17))) |
+                            (mpiE << 3) | (1ull << 7);
+                        pc_ = csr_[0x341];
+                        jumped_ = true;
+                        break;
+                    }
+                    case dc::kScSret: {
+                        // pc = sepc; SIE = SPIE, SPIE = 1, SPP = 0,
+                        // MPRV = 0. sstatus fields live in mstatus at
+                        // the same positions: SIE=1, SPIE=5, SPP=8.
+                        noteCsrOld(0x300);
+                        uint64_t& m = csr_[0x300];
+                        const uint64_t spie = (m >> 5) & 1;
+                        m = (m & ~((1ull << 1) | (1ull << 5) |
+                                   (1ull << 8) | (1ull << 17))) |
+                            (spie << 1) | (1ull << 5);
+                        pc_ = csr_[0x141];
+                        jumped_ = true;
+                        break;
+                    }
+                    case dc::kScUret: {
+                        // pc = uepc; ustatus.UIE = ustatus.UPIE,
+                        // UPIE = 1 (ustatus is CSR 0x000: UIE=0,
+                        // UPIE=4).
+                        noteCsrOld(0x000);
+                        uint64_t& u = csr_[0x000];
+                        const uint64_t upie = (u >> 4) & 1;
+                        u = (u & ~((1ull << 0) | (1ull << 4))) |
+                            upie | (1ull << 4);
+                        pc_ = csr_[0x041];
+                        jumped_ = true;
+                        break;
+                    }
+                    default:
+                        break;  // kScWfi/kScSfenceVma/kScFenceI: nops
+                }
                 break;
+            }
         }
         if (jumped_) break;
     }

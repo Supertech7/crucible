@@ -309,8 +309,9 @@ struct Rv64Scan : dtd64::ScanHooksBase {
                (s.atomicOp == dc::AtomicOp::Lr || s.value != nullptr);
     }
     // Every Syscall marker is machine-executable: ecall/ebreak halt
-    // the run (num < 2 -> IrOutcome::Syscall), the privileged-return
-    // markers (kSc* >= 2) are nops in Rv64Emu::execInsn.
+    // the run (num < 2 -> IrOutcome::Syscall), wfi/sfence.vma/fence.i
+    // are nops, and mret/sret/uret divert control to *epc exactly like
+    // Rv64Emu::execInsn (runIr mirrors the CSR updates + jump).
     static bool syscallOk(const Stmt&) { return true; }
     // sc.w result placeholder — paired with the following atomic
     // store, verified at run time (pendingOpaque_).
@@ -434,6 +435,7 @@ IrResult runIr(const IrFuncTab& tab, int fi,
         bool indDone = false;
         uint64_t indTarget = 0;
         bool switchedFn = false;  // Call stmt transferred to a callee
+        bool diverted = false;    // mret/sret/uret transferred control
         for (; si < b.stmts.size(); ++si) {
             const Stmt& s = b.stmts[si];
             if (indJump && !indDone && indInsn != 0 &&
@@ -656,16 +658,82 @@ IrResult runIr(const IrFuncTab& tab, int fi,
                 break;
             }
             if (s.kind == StmtKind::Syscall) {
-                // ecall(0)/ebreak(1) halt the machine run; the
-                // privileged-return markers (kSc* >= 2) are nops —
-                // Rv64Emu::execInsn.
+                // ecall(0)/ebreak(1) halt the machine run; wfi/
+                // sfence.vma/fence.i (kSc* 5/6/7) are single-hart nops.
+                // mret/sret/uret (kSc* 2/3/4) EXECUTE the privileged
+                // return — Rv64Emu::execInsn jumps to *epc after the
+                // status-bit update, so the IR side must divert control
+                // the same way (the lifted Fall terminator that follows
+                // is never reached on the machine either).
                 if (s.syscallNum < 2) {
                     const auto it = env.find(dc::rv::A0);
                     r.retval = it == env.end() ? 0ull : it->second;
                     r.outcome = IrOutcome::Syscall;
                     return r;
                 }
-                continue;
+                uint32_t epcCsr = 0;
+                switch (s.syscallNum) {
+                    case dc::kScMret: epcCsr = 0x341; break;  // mepc
+                    case dc::kScSret: epcCsr = 0x141; break;  // sepc
+                    case dc::kScUret: epcCsr = 0x041; break;  // uepc
+                    default: continue;  // wfi/sfence.vma/fence.i: nop
+                }
+                // Status updates — mirror Rv64Emu::execInsn bit-for-bit
+                // (and src/interp.cpp's RV32 model): mret MIE=MPIE,
+                // MPIE=1, MPP=0, MPRV=0; sret SIE=SPIE, SPIE=1, SPP=0,
+                // MPRV=0; uret UIE=UPIE, UPIE=1 on ustatus (csr 0x000).
+                if (s.syscallNum == dc::kScMret) {
+                    uint64_t& m = g_csr64.v[0x300];
+                    const uint64_t mpiE = (m >> 7) & 1;
+                    m = (m & ~((1ull << 3) | (1ull << 7) |
+                               (3ull << 11) | (1ull << 17))) |
+                        (mpiE << 3) | (1ull << 7);
+                } else if (s.syscallNum == dc::kScSret) {
+                    uint64_t& m = g_csr64.v[0x300];
+                    const uint64_t spie = (m >> 5) & 1;
+                    m = (m & ~((1ull << 1) | (1ull << 5) |
+                               (1ull << 8) | (1ull << 17))) |
+                        (spie << 1) | (1ull << 5);
+                } else {  // kScUret
+                    uint64_t& u = g_csr64.v[0x000];
+                    const uint64_t upie = (u >> 4) & 1;
+                    u = (u & ~((1ull << 0) | (1ull << 4))) |
+                        upie | (1ull << 4);
+                }
+                const uint64_t tgt = csrReadVal64(epcCsr);
+                // Same-fn block start?
+                const auto bit = blockAt->find(tgt);
+                if (bit != blockAt->end()) {
+                    cur = bit->second;
+                    si = 0;
+                    diverted = true;
+                    break;
+                }
+                // Entry of another supported function (indirect tail
+                // into it — same rule as IndirectJump).
+                const auto fit = tab.entryAt.find(tgt);
+                if (fit != tab.entryAt.end()) {
+                    curFn = fit->second;
+                    fn = tab.fns[curFn];
+                    blockAt = &tab.blockAt[curFn];
+                    cur = fn->entry;
+                    si = 0;
+                    switchedFn = true;
+                    break;
+                }
+                // *epc == haltPc: the machine halts cleanly (pc ==
+                // haltPc is checked before fetch) — report Returned
+                // with the live a0, matching runMachineRv64's ok path.
+                if (tgt == kHaltPc) {
+                    const auto it = env.find(dc::rv::A0);
+                    r.retval = it == env.end() ? 0ull : it->second;
+                    r.outcome = IrOutcome::Returned;
+                    return r;
+                }
+                // Anything else (odd/unmapped/foreign address): the IR
+                // cannot follow — same skip class as IndirectJump.
+                r.outcome = IrOutcome::ForeignTarget;
+                return r;
             }
             if (s.value->kind == Expr::Kind::Opaque) {
                 // sc.w result placeholder: the paired atomic store
@@ -696,7 +764,7 @@ IrResult runIr(const IrFuncTab& tab, int fi,
             // setReg so a stray one cannot poison the comparison.
             if (s.dst != 0) env[s.dst] = v;
         }
-        if (switchedFn) continue;  // Call stmt: now executing the callee
+        if (switchedFn || diverted) continue;  // control already transferred
         si = 0;  // every terminator edge enters a new block at stmt 0
         if (steps++ > budget) {
             r.outcome = IrOutcome::Budget;

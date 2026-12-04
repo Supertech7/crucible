@@ -138,6 +138,8 @@ ADD_HI = ADD_ADDR >> 12    # 0x10
 #   ('B', label, f3, rs2, rs1)  branch, pc-relative to label
 #   ('J', label, rd)         jal, pc-relative to label
 #   ('JAL', abs_addr, rd)    jal to an absolute address (cross-function)
+#   ('ABS', rd, 'name')      materialize _func_addrs['name'] into rd
+#                            (lui+addi pair; expanded in build_func_bytes)
 # asm_func() resolves labels/fixups in two passes.
 # ---------------------------------------------------------------------------
 
@@ -153,6 +155,8 @@ def asm_func(base, items):
             pc += 4
         elif t == 'h':
             pc += 2
+        elif t == 'ABS':
+            pc += 8  # lui+addi pair (expanded in build_func_bytes)
         else:  # B / J / JAL
             pc += 4
     # Pass 2: emit.
@@ -190,6 +194,12 @@ def asm_func(base, items):
                 f"JAL out of range {off} to 0x{it[1]:x}"
             out += struct.pack('<I', J(off, it[2]))
             pc += 4
+        elif t == 'ABS':
+            # Only reached by the sizing pass (build_func_bytes expands
+            # 'ABS' into concrete lui+addi words); emit padding — the
+            # byte count is what matters here.
+            out += b'\0' * 8
+            pc += 8
         else:
             raise AssertionError(it)
     return bytes(out)
@@ -412,16 +422,49 @@ FUNCS = [
         ('w', R(0, 4, T2, A0, A0, 0x33)),      # xor       a0, a0, t2
         ('w', RET),
     ]),
-    # int sysnop(int a): fence/fence.i/sfence.vma/wfi/mret/sret/uret —
-    # all single-hart nops in Rv64Emu (Syscall markers >= 2).
+    # int sysnop(int a): fence/fence.i/sfence.vma/wfi — single-hart
+    # nops on both sides. (mret/sret/uret moved to the priv* chain:
+    # they now EXECUTE the privileged return — pc = *epc — in
+    # Rv64Emu and runIr, so they can no longer sit mid-function as
+    # fall-through nops.)
     ("sysnop", [
         ('w', 0x0FF0000F),                     # fence
         ('w', 0x0000100F),                     # fence.i
         ('w', I(0x120, 0, 0, 0, 0x73)),        # sfence.vma x0, x0
         ('w', I(0x105, 0, 0, 0, 0x73)),        # wfi
-        ('w', I(0x302, 0, 0, 0, 0x73)),        # mret
-        ('w', I(0x102, 0, 0, 0, 0x73)),        # sret
-        ('w', I(0x002, 0, 0, 0, 0x73)),        # uret
+        ('w', RET),
+    ]),
+    # ------------------------------------------------------------------
+    # Privileged-return chain: privmret -> privsret -> privuret -> halt.
+    # Each *ret jumps to the NEXT function's entry through its *epc CSR
+    # (mepc/sepc/uepc), exercising Rv64Emu's mret/sret/uret execution and
+    # runIr's matching divert. The csrr mstatus reads fold the status
+    # updates into a0: initial mstatus=0 -> post-mret 0x80 (MPIE=1) ->
+    # post-sret 0xa0 (MPIE|SPIE) -> final a0 = a0_in + 0x120.
+    # ------------------------------------------------------------------
+    ("privmret", [
+        ('ABS', T0, 'privsret'),                 # t0 = &privsret
+        ('w', I(0x341, 1, T0, 0, 0x73)),         # csrw mepc, t0
+        ('w', I(0x302, 0, 0, 0, 0x73)),          # mret -> privsret
+        ('w', I(9, 0, A0, A0, 0x13)),            # dead (never reached)
+        ('w', RET),
+    ]),
+    ("privsret", [
+        ('w', I(0x300, 2, 0, T2, 0x73)),         # csrr t2, mstatus
+        ('w', R(0, 0, T2, A0, A0, 0x33)),        # add  a0, a0, t2 (+=0x80)
+        ('ABS', T0, 'privuret'),                # t0 = &privuret
+        ('w', I(0x141, 1, T0, 0, 0x73)),         # csrw sepc, t0
+        ('w', I(0x102, 0, 0, 0, 0x73)),          # sret -> privuret
+        ('w', I(9, 0, A0, A0, 0x13)),            # dead
+        ('w', RET),
+    ]),
+    ("privuret", [
+        ('w', I(0x300, 2, 0, T2, 0x73)),         # csrr t2, mstatus
+        ('w', R(0, 0, T2, A0, A0, 0x33)),        # add  a0, a0, t2 (+=0xa0)
+        ('w', U(0x7FFF0000, T0, 0x37)),          # lui  t0, 0x7fff0 = haltPc
+        ('w', I(0x041, 1, T0, 0, 0x73)),         # csrw uepc, t0
+        ('w', I(0x002, 0, 0, 0, 0x73)),          # uret -> haltPc
+        ('w', I(9, 0, A0, A0, 0x13)),            # dead
         ('w', RET),
     ]),
     # int ecallfn(int a): ecall halts the machine run (-3) and the IR
@@ -470,11 +513,26 @@ TEXT_END = _pc
 _PATCH = {"call2": "sub", "callchain": "call2"}
 
 
+def li_abs_items(rd, addr):
+    """('ABS', rd, addr) expansion: lui+addi materializing a 64-bit
+    absolute address (all fixture addresses are small positives)."""
+    hi = (addr + 0x800) >> 12
+    lo = addr - (hi << 12)
+    if lo >= 0x800:
+        lo -= 0x1000
+        hi += 1
+    assert -2048 <= lo <= 2047
+    return [('w', U((hi & 0xFFFFF) << 12, rd, 0x37)),
+            ('w', I(lo, 0, rd, rd, 0x13))]
+
+
 def build_func_bytes(name, items):
     patched = []
     for it in items:
         if it[0] == 'JAL' and it[1] is None:
             patched.append(('JAL', _func_addrs[_PATCH[name]], it[2]))
+        elif it[0] == 'ABS':
+            patched.extend(li_abs_items(it[1], _func_addrs[it[2]]))
         else:
             patched.append(it)
     return asm_func(_func_addrs[name], patched)
