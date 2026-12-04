@@ -143,6 +143,35 @@ def rlm(rs, ra, sh, mb, me, rc=0):
             | (mb << 6) | (me << 1) | rc)
 
 
+def fatype(op, frt, fra, frb, frc, xo, rc=0):
+    # fatype token (FP A-form): op[31:26] frt[25:21] fra[20:16]
+    # frb[15:11] frc[10:6] xo[5:1] rc[0].  Single-precision ops use
+    # op=59 (fadds XO=21 fsubs=20 fdivs=18 fsqrts=22 fmuls=25);
+    # fmuls takes its third operand in frc (frb=0), fsqrts is unary on
+    # frb (fra=frc=0).
+    return ((op << 26) | (frt << 21) | (fra << 16) | (frb << 11)
+            | (frc << 6) | (xo << 1) | rc)
+
+
+def fxtype(op, frt, frb, xo, rc=0):
+    # fxtype token (FP X-form unary, op 63): frt[25:21] pad[20:16]=0
+    # frb[15:11] xo[10:1] rc[0].  fmr XO=72 fneg=40 fabs=264 frsp=12.
+    return ((op << 26) | (frt << 21) | (frb << 11) | (xo << 1) | rc)
+
+
+def fcmpf(crfd, fra, frb, xo=0):
+    # fcmpform token (fcmpu/fcmpo, op 63): crfd[25:23] pad[22:21]=0
+    # fra[20:16] frb[15:11] xo[10:1] (0=fcmpu 32=fcmpo) rc[0]=0.
+    return ((63 << 26) | (crfd << 23) | (fra << 16) | (frb << 11)
+            | (xo << 1))
+
+
+def fdtype(op, frt, ra, simm):
+    # fdtype token (FP D-form): op[31:26] frt[25:21] ra[20:16]
+    # simm[15:0].  lfs=48 lfsu=49 stfs=52 stfsu=53.
+    return ((op << 26) | (frt << 21) | (ra << 16) | (simm & 0xFFFF))
+
+
 # fn.bin: a prologue/epilogue-style function exercising the integer
 # core.  r1=sp r2=rtoc r3=a0 r11/r12 scratch r14 callee-saved.
 #   stwu sp,sp,-32 ; mflr r0 ; stw r0,36(sp) ; stw r14,28(sp)
@@ -521,6 +550,52 @@ FNADDOV_WORDS = [
     ityp(14, 3, 0, 1),            # li r3,1
     liform(2, 0, 0),              # b -> join
     ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fnfp.bin: single-precision FP core — lfs loads, the full A-form
+# arithmetic set (fadds/fsubs/fdivs/fmuls/fsqrts), X-form moves
+# (fabs/fneg/fmr/frsp), stfs store.  fr regs hold raw single-precision
+# bit patterns so the decompiler wraps them in dc_u32f/dc_f2u32 helpers.
+#   lfs f1,0(a0) ; lfs f2,4(a0) ; fadds f3,f1,f2 ; fmuls f4,f3,f1
+#   fsubs f5,f4,f2 ; fdivs f6,f5,f1 ; fsqrts f7,f6
+#   fabs f8,f7 ; fneg f9,f8 ; fmr f10,f9 ; frsp f11,f10
+#   stfs f11,8(a0) ; blr
+FNFPS_WORDS = [
+    fdtype(48, 1, 3, 0),          # lfs f1,0(a0)
+    fdtype(48, 2, 3, 4),          # lfs f2,4(a0)
+    fatype(59, 3, 1, 2, 0, 21),   # fadds f3,f1,f2
+    fatype(59, 4, 3, 0, 1, 25),   # fmuls f4,f3,f1   (frc operand)
+    fatype(59, 5, 4, 2, 0, 20),   # fsubs f5,f4,f2
+    fatype(59, 6, 5, 1, 0, 18),   # fdivs f6,f5,f1
+    fatype(59, 7, 0, 6, 0, 22),   # fsqrts f7,f6     (unary on frb)
+    fxtype(63, 8, 7, 264),        # fabs f8,f7
+    fxtype(63, 9, 8, 40),         # fneg f9,f8
+    fxtype(63, 10, 9, 72),        # fmr f10,f9
+    fxtype(63, 11, 10, 12),       # frsp f11,f10
+    fdtype(52, 11, 3, 8),         # stfs f11,8(a0)
+    0x4E800020,                   # blr
+]
+
+# fnfcmp.bin: fcmpu cr0,f1,f2 + bc on cr0.EQ (BI=2) -> the FP compare
+# writes a real CR field so the CondJump condition is a data-dependent
+# float compare (unordered|lt|gt for the not-equal edge).
+#   @0x10000: fcmpu cr0,f1,f2 ; bc BO=4 BI=2 -> 0x10010 (bne)
+#   @0x10008: li r3,1 ; b -> 0x10014 ; @0x10010: li r3,0 ; @0x10014: blr
+FNFCMP_WORDS = [
+    fcmpf(0, 1, 2, 0),            # fcmpu cr0,f1,f2
+    bcform(4, 2, 3, 0, 0),        # bc -> 0x10010 when cr0.EQ == 0
+    ityp(14, 3, 0, 1),            # li r3,1
+    liform(2, 0, 0),              # b -> join
+    ityp(14, 3, 0, 0),            # li r3,0
+    0x4E800020,                   # blr
+]
+
+# fnfpd.bin: double-precision encodings are NOT covered — lfd/stfd
+# (primary 50/54) must fail to decode loudly, never mis-decode.
+FNFPD_WORDS = [
+    fdtype(50, 1, 3, 0),          # lfd f1,0(a0)  (uncovered)
+    fdtype(54, 1, 3, 0),          # stfd f1,0(a0) (uncovered)
     0x4E800020,                   # blr
 ]
 
