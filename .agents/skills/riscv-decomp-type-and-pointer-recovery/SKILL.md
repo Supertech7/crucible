@@ -9,7 +9,7 @@ description: >-
 
 # Type and Pointer Recovery Guardrails
 
-Distilled from historical type/pointer defects in [BUG_FIXES.md](../../../BUG_FIXES.md) (`#14`, `#16`–`#18`, `#25`, `#33`–`#39`, `#45`, Previous `#9`, Earlier `#21`).
+Distilled from historical type/pointer defects in [BUG_FIXES.md](../../../docs/BUG_FIXES.md) (`#14`, `#16`–`#18`, `#25`, `#33`–`#39`, `#45`, Previous `#9`, Earlier `#21`).
 
 ## 1. Pointer Candidacy & Address-Scan Invariants (`inferRegTypes`)
 

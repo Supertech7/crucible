@@ -9,7 +9,7 @@ description: >-
 
 # DWARF Debug-Info Parsing Guardrails
 
-Distilled from DWARF bring-up defects in [BUG_FIXES.md](../../../BUG_FIXES.md) (`#19`–`#22`, `#25`, `#27`, `#28`).
+Distilled from DWARF bring-up defects in [BUG_FIXES.md](../../../docs/BUG_FIXES.md) (`#19`–`#22`, `#25`, `#27`, `#28`).
 
 ## 1. DWARF5 Header and Offset Rules (`src/dwarf.cpp`)
 

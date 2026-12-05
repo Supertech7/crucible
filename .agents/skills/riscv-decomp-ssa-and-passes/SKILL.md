@@ -9,7 +9,7 @@ description: >-
 
 # SSA, Dataflow, and Interprocedural Pass Guardrails
 
-Distilled from historical miscompiles and regressions in [BUG_FIXES.md](../../../BUG_FIXES.md) (`#2`–`#4`, `#10`–`#13`, `#29`, `#31`, `#32`, `#43`, `#44`, `#47`, `#49`, `#51`–`#53`, Previous `#6`–`#8`/`#13`–`#14`, Earlier `#15`–`#20`).
+Distilled from historical miscompiles and regressions in [BUG_FIXES.md](../../../docs/BUG_FIXES.md) (`#2`–`#4`, `#10`–`#13`, `#29`, `#31`, `#32`, `#43`, `#44`, `#47`, `#49`, `#51`–`#53`, Previous `#6`–`#8`/`#13`–`#14`, Earlier `#15`–`#20`).
 
 ## 1. Mandatory Implicit ABI-Read Audit (Top Recurring Defect Class)
 

@@ -9,7 +9,7 @@ description: >-
 
 # Control-Flow Structuring and C Emitter Guardrails
 
-Distilled from structuring and emission defects in [BUG_FIXES.md](../../../BUG_FIXES.md) (`#1`, `#5`–`#8`, `#23`, `#24`, `#26`, `#30`, `#40`–`#42`, `#46`, `#48`, `#50`, `#51`, `#54`–`#56`, `#61`, `#64`–`#67`, `#83`–`#87`, `#90`–`#92`, Previous `#5`, `#10`, Earlier `#22`).
+Distilled from structuring and emission defects in [BUG_FIXES.md](../../../docs/BUG_FIXES.md) (`#1`, `#5`–`#8`, `#23`, `#24`, `#26`, `#30`, `#40`–`#42`, `#46`, `#48`, `#50`, `#51`, `#54`–`#56`, `#61`, `#64`–`#67`, `#83`–`#87`, `#90`–`#92`, Previous `#5`, `#10`, Earlier `#22`).
 
 ## 1. Control-Flow Structuring (`Structurer` in `src/emit.cpp`)
 

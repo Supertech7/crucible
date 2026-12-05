@@ -8,7 +8,7 @@ description: >-
 
 # Testing, CTest, and Differential Harness Guardrails
 
-Distilled from test-integrity and harness bugs in [BUG_FIXES.md](../../../BUG_FIXES.md) (`#5`, `#9`, `#15`, `#18`, `#28`, `#52`, Previous `#11`–`#13`, Earlier `#19`, `#23`).
+Distilled from test-integrity and harness bugs in [BUG_FIXES.md](../../../docs/BUG_FIXES.md) (`#5`, `#9`, `#15`, `#18`, `#28`, `#52`, Previous `#11`–`#13`, Earlier `#19`, `#23`).
 
 ## 1. CMake / CTest Regular Expression Pitfalls (`CMakeLists.txt`, `tests/*.cmake`)
 

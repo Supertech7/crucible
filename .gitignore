@@ -1,6 +1,13 @@
 build/
-build-msvc/
+build-*/
+dist/
+Testing/
+_wd/
 *.user
 .vs/
 CMakeUserPresets.json
-dist/
+*.obj
+*.pkl
+__pycache__/
+*.pyc
+nul

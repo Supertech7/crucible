@@ -48,7 +48,7 @@ GUI_EXCLUDES = {
     "CTestTestfile.cmake",
 }
 
-DOCS = ["USER_MANUAL.md"]
+DOCS = ["docs/USER_MANUAL.md"]
 
 
 def copy_file(src: Path, dst: Path) -> None:
@@ -109,7 +109,7 @@ def main() -> int:
     for doc in DOCS:
         src = REPO_ROOT / doc
         if src.is_file():
-            copy_file(src, out / doc)
+            copy_file(src, out / Path(doc).name)
 
     total = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
     print(f"dist assembled at {out} ({total / 1e6:.1f} MB)")
