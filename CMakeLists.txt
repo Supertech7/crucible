@@ -1216,6 +1216,7 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/reproj_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/image_tests.cmake OPTIONAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/tests/emulate_image_tests.cmake OPTIONAL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/tests/realbench_tests.cmake OPTIONAL)
 
     # Translation-validation pilot (tests/ir_difftest.cpp): for every
     # fixture function whose raw lifted IR stays inside the supported
