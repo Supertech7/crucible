@@ -171,6 +171,25 @@ constexpr uint32_t kVRegLo = 0x4000;
 constexpr uint32_t kVRegHi = 0x4020;
 constexpr Addr kHaltPc = dc::kArm64HaltPc;
 
+// True when the expr tree reads a v-window register (0x4000..0x401F).
+// Used to reject Extract windows that cross bit 63 out of v state:
+// the env tracks only each v register's low u64, while
+// Arm64Emu::evalExprDepth falls back to evalWide (which sees the real
+// high word) for loBit + width > 64 — a shape the IR side cannot
+// reproduce.
+bool containsVReg(const ExprPtr& e, int depth = 0) {
+    if (!e || depth > 64) return false;
+    if (e->kind == Expr::Kind::Reg)
+        return e->reg >= kVRegLo && e->reg < kVRegHi;
+    if (containsVReg(e->lhs, depth + 1) ||
+        containsVReg(e->rhs, depth + 1) ||
+        containsVReg(e->selElse, depth + 1))
+        return true;
+    for (const auto& a : e->args)
+        if (containsVReg(a, depth + 1)) return true;
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Supported-fragment scan
 // ---------------------------------------------------------------------------
@@ -261,19 +280,37 @@ bool exprSupported(const ExprPtr& e) {
                    exprSupported(e->selElse);
         case Expr::Kind::Load:
             return loadExprSupported(*e);
-        case Expr::Kind::Extract:
+        case Expr::Kind::Extract: {
+            // IR v2 width node the W-form ops lower through
+            // (sext32/zext32 of the low word), tbz/tbnz bit tests and
+            // int->FP convert operands. Windows crossing bit 63 out of
+            // v-register state are rejected: evalExprDepth would take
+            // the evalWide path and read the high word the env does
+            // not track. Vector values bound their extracts identically
+            // in vecValOk below.
+            if (!exprSupported(e->lhs)) return false;
+            const unsigned ew = e->bits ? e->bits : 64;
+            if (static_cast<unsigned>(e->loBit) + ew > 64 &&
+                containsVReg(e->lhs))
+                return false;
+            return true;
+        }
         case Expr::Kind::ZeroExt:
         case Expr::Kind::SignExt:
-            // IR v2 width nodes the W-form ops lower through
-            // (sext32/zext32 of the low word) plus tbz/tbnz bit tests
-            // and the int->FP convert operands. Arm64Emu::evalExpr /
-            // evalWide implement all three.
+            // IR v2 width nodes — see the Extract comment above.
             return exprSupported(e->lhs);
         case Expr::Kind::Concat:
             // hi:lo join — produced by vector/pair lowering; kept in
             // the fragment because Arm64Emu::evalExpr implements it
             // (low-64 result) and the scalar fixture may emit it via
             // select/pair paths. Both halves must be supported.
+            return exprSupported(e->lhs) && exprSupported(e->rhs);
+        case Expr::Kind::Flag:
+            // 1-bit flag results appear only inside vector
+            // saturating-op values (evaluated by evalVec64); scalar
+            // positions never produce them and evalExpr64Impl returns
+            // Uneval for Flag anyway, so admitting the node here only
+            // keeps the v-assign scan honest.
             return exprSupported(e->lhs) && exprSupported(e->rhs);
         case Expr::Kind::Fma:
             // Scalar FP fused multiply-add (fmaOp, width 4=S/8=D).
@@ -721,10 +758,132 @@ bool fpValOk(const ExprPtr& e, int depth = 0) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Vector (AdvSIMD) value support.
+//
+// Q=0 (64-bit) vector producers lower to lane-wise Extract/Concat trees
+// over the low u64 of each v register, plus Flag nodes for the
+// saturating ops. evalVec64 below is a port of Arm64Emu::evalWide that
+// supplies {env low word, 0, 0, 0} for v registers; it reproduces the
+// machine's w[0] exactly for every tree this predicate admits, because
+// no admitted node ever reads bits >= 64 of a v register (Extract
+// windows are bounded by loBit + bits <= 64 — the same bound
+// exprSupported enforces for scalar positions — and >64-bit Bin ops are
+// restricted to the limb-wise And/Or/Xor the machine also allows).
+// ---------------------------------------------------------------------------
+
+// Integer binops Arm64Emu::wideBinInt implements at lane width (the
+// >64-bit path only reaches And/Or/Xor, handled separately).
+bool vecBinIntOk(BinOp op) {
+    switch (op) {
+        case BinOp::Add: case BinOp::Sub: case BinOp::Mul:
+        case BinOp::Div: case BinOp::DivU:
+        case BinOp::Rem: case BinOp::RemU:
+        case BinOp::And: case BinOp::Or: case BinOp::Xor:
+        case BinOp::Shl: case BinOp::Shr: case BinOp::Sar:
+        case BinOp::Eq: case BinOp::Ne:
+        case BinOp::Lt: case BinOp::Le: case BinOp::Gt: case BinOp::Ge:
+        case BinOp::LtU: case BinOp::LeU: case BinOp::GtU: case BinOp::GeU:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// UnOps Arm64Emu::evalWide's Un case implements: the fp16/bf16/fp64->
+// fp32 narrow converts, the scalar-FP set routed to evalFpUn, and the
+// integer unary table.
+bool vecUnOk(UnOp op) {
+    switch (op) {
+        case UnOp::FCvtSH: case UnOp::FCvtHS:
+        case UnOp::FCvtSB: case UnOp::FCvtBS:
+        case UnOp::FCvtTO:
+        case UnOp::Neg: case UnOp::BitNot: case UnOp::LogNot:
+        case UnOp::Clz: case UnOp::Ctz: case UnOp::CPop:
+        case UnOp::Rev8:
+            return true;
+        default:
+            return fpUnOpOk(op);
+    }
+}
+
+// Value-tree predicate for v-register Assign dsts: admits exactly the
+// shapes evalVec64 evaluates. Extract windows must stay inside the low
+// u64 (mirroring exprSupported's v-read guard); bare v-register Reg
+// leaves are fine — they only ever surface through bounded extracts or
+// limb-wise ops, and evalWide's w[0] never depends on their high word.
+bool vecValOk(const ExprPtr& e, int depth = 0) {
+    if (!e || depth > 64) return false;
+    switch (e->kind) {
+        case Expr::Kind::Imm:
+        case Expr::Kind::FImm:
+        case Expr::Kind::Reg:
+            return true;
+        case Expr::Kind::Load:
+            // Lane loads are plain width-byte Loads (1/2/4/8); the
+            // address is a scalar expr checked by exprSupported.
+            return (e->width == 1 || e->width == 2 || e->width == 4 ||
+                    e->width == 8) &&
+                   exprSupported(e->lhs);
+        case Expr::Kind::Select:
+            return vecValOk(e->lhs, depth + 1) &&
+                   vecValOk(e->rhs, depth + 1) &&
+                   vecValOk(e->selElse, depth + 1);
+        case Expr::Kind::Bin: {
+            if (!vecValOk(e->lhs, depth + 1) ||
+                !vecValOk(e->rhs, depth + 1))
+                return false;
+            if (dc::isFpBinOp(e->binOp)) return true;
+            const unsigned na = exprNatBits64(e->lhs);
+            const unsigned nb = exprNatBits64(e->rhs);
+            if (na > 64 || nb > 64) {
+                // Machine evalWide: >64-bit integer binops only reach
+                // the limb-wise bitwise ops.
+                return e->binOp == BinOp::And || e->binOp == BinOp::Or ||
+                       e->binOp == BinOp::Xor;
+            }
+            return vecBinIntOk(e->binOp);
+        }
+        case Expr::Kind::Un:
+            // evalWide rejects non-BitNot unops on >64-bit operands.
+            return vecUnOk(e->unOp) && vecValOk(e->lhs, depth + 1) &&
+                   (exprNatBits64(e->lhs) <= 64 ||
+                    e->unOp == UnOp::BitNot);
+        case Expr::Kind::Fma:
+            return (e->width == 0 || e->width == 4 || e->width == 8) &&
+                   vecValOk(e->lhs, depth + 1) &&
+                   vecValOk(e->rhs, depth + 1) &&
+                   vecValOk(e->selElse, depth + 1);
+        case Expr::Kind::Extract: {
+            const unsigned ew = e->bits ? e->bits : 64;
+            return ew <= 64 &&
+                   static_cast<unsigned>(e->loBit) + ew <= 64 &&
+                   vecValOk(e->lhs, depth + 1);
+        }
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            return vecValOk(e->lhs, depth + 1);
+        case Expr::Kind::Concat:
+            // hi:lo join — w[0] of the result never depends on operand
+            // bits >= 64 (they shift past the low limb), so any widths
+            // the children produce stay sound.
+            return vecValOk(e->lhs, depth + 1) &&
+                   vecValOk(e->rhs, depth + 1);
+        case Expr::Kind::Flag:
+            return vecValOk(e->lhs, depth + 1) &&
+                   vecValOk(e->rhs, depth + 1);
+        default:
+            // Intrinsic (vector sel >= 0x1000 goes through
+            // evalVecInsn — not modeled), Ssa, Opaque.
+            return false;
+    }
+}
+
 // Scan hooks for the shared scanSupportedImpl (ir_difftest_eval64.hpp).
-// v-register Assign dsts are admitted only for scalar-FP value trees
-// (assignValueWhy -> fpValOk); everything else the old hook rejected
-// stays rejected. Call arg exprs still feed usesMemory.
+// v-register Assign dsts are admitted for scalar-FP value trees
+// (fpValOk) or bounded Q=0 vector lane trees (vecValOk); everything
+// else the old hook rejected stays rejected. Call arg exprs still
+// feed usesMemory.
 struct Arm64Scan : dtd64::ScanHooksBase {
     static bool exprOk(const ExprPtr& e) { return exprSupported(e); }
     static const char* assignDstWhy(uint32_t) {
@@ -734,8 +893,8 @@ struct Arm64Scan : dtd64::ScanHooksBase {
     }
     static const char* assignValueWhy(const Stmt& s) {
         if (s.dst >= kVRegLo && s.dst < kVRegHi &&
-            !fpValOk(s.value))
-            return "stmt Assign to v register with non-scalar-FP value";
+            !fpValOk(s.value) && !vecValOk(s.value))
+            return "stmt Assign to v register with unsupported value";
         return nullptr;
     }
     // Scalar FP stores: ldr/str s (fpSize=width=4) and d
@@ -1218,6 +1377,502 @@ EvalR evalFpVal64(const ExprPtr& e, const Env& env, const Mem* mem,
 }
 
 // ---------------------------------------------------------------------------
+// Wide-value (256-bit container) evaluation — port of
+// Arm64Emu::evalWide's w[0] result for the vector lane trees vecValOk
+// admits. V-register leaves supply {env low word, 0, 0, 0}: every
+// admitted tree keeps all architecturally-meaningful bits inside the
+// low u64 (bounded Extract windows, limb-wise >64-bit bitops), so the
+// machine's real high word can never reach w[0]. Scalar sub-evals
+// (load addresses, intrinsic args) go through evalExpr64 exactly like
+// the machine's evalExprDepth calls.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 256-bit little-endian container: w[0] is bits [63:0]. Ported
+// verbatim from arm64_interp.cpp (wide eval needs 256 bits because
+// Concat trees can reach that width even though v state is 128).
+struct W256 {
+    uint64_t w[4];
+};
+
+inline void w256zero(W256& v) { v.w[0] = v.w[1] = v.w[2] = v.w[3] = 0; }
+
+// Zero all bits at position >= `bits`.
+inline void w256mask(uint64_t w[4], unsigned bits) {
+    if (bits >= 256) return;
+    const unsigned limb = bits >> 6, off = bits & 63;
+    for (unsigned i = limb + 1; i < 4; ++i) w[i] = 0;
+    if (off == 0) {
+        if (limb < 4) w[limb] = 0;
+    } else {
+        w[limb] &= (uint64_t{1} << off) - 1;
+    }
+}
+
+inline W256 w256shl(const W256& a, unsigned s) {
+    W256 r{};
+    if (s >= 256) return r;
+    const unsigned limb = s >> 6, off = s & 63;
+    for (unsigned i = 0; i < 4; ++i) {
+        const int src = static_cast<int>(i) - static_cast<int>(limb);
+        if (src < 0) continue;
+        const uint64_t val = a.w[src];
+        if (off == 0) {
+            r.w[i] = val;
+        } else {
+            r.w[i] = val << off;
+            if (src > 0) r.w[i] |= a.w[src - 1] >> (64 - off);
+        }
+    }
+    return r;
+}
+
+// Bits [pos, pos+n) of v as a uint64 (n <= 64; reads past 256 yield 0).
+inline uint64_t w256bits(const W256& v, unsigned pos, unsigned n) {
+    if (n == 0 || pos >= 256) return 0;
+    if (n > 64) n = 64;
+    uint64_t r = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const unsigned b = pos + i;
+        if (b >= 256) break;
+        r |= ((v.w[b >> 6] >> (b & 63)) & 1ull) << i;
+    }
+    return r;
+}
+
+// fp16 bit pattern -> float (port of arm64_interp.cpp h2f).
+float h2f64(uint32_t h) {
+    const uint32_t sign = (h >> 15) & 1;
+    const uint32_t e = (h >> 10) & 0x1f;
+    const uint32_t m = h & 0x3ff;
+    float f;
+    if (e == 0) {
+        f = std::ldexp(static_cast<float>(m), -24);
+    } else if (e == 31) {
+        uint32_t b = (sign << 31) | 0x7f800000u | (m << 13);
+        std::memcpy(&f, &b, 4);
+        return f;
+    } else {
+        const uint32_t b = (sign << 31) | ((e + 112) << 23) | (m << 13);
+        std::memcpy(&f, &b, 4);
+        return f;
+    }
+    return sign ? -f : f;
+}
+
+// float -> fp16 bit pattern, round-to-nearest-even (port of f2h).
+uint32_t f2h64(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int e = static_cast<int>((x >> 23) & 0xff) - 127 + 15;
+    const uint32_t m = x & 0x7fffffu;
+    if (((x >> 23) & 0xff) == 0xff)
+        return sign | 0x7c00u | (m ? 0x200u : 0u);
+    if (e >= 31) return sign | 0x7c00u;
+    if (e <= 0) {
+        if (e < -10) return sign;
+        const uint32_t mm = m | 0x800000u;
+        const int sh = 14 - e;
+        uint32_t half = mm >> sh;
+        const uint32_t rem = mm & ((1u << sh) - 1);
+        const uint32_t halfway = 1u << (sh - 1);
+        if (rem > halfway || (rem == halfway && (half & 1))) ++half;
+        return sign | half;
+    }
+    uint32_t half = m >> 13;
+    const uint32_t rem = m & 0x1fffu;
+    if (rem > 0x1000 || (rem == 0x1000 && (half & 1))) ++half;
+    if (half & 0x400) {
+        half = 0;
+        if (++e >= 31) return sign | 0x7c00u;
+    }
+    return sign | (static_cast<uint32_t>(e) << 10) | (half & 0x3ffu);
+}
+
+// float -> bf16 bit pattern, round-to-nearest-even (port of f2bf).
+uint32_t f2bf64(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t lsb = (x >> 16) & 1;
+    return (x + 0x7fffu + lsb) >> 16;
+}
+
+// bf16 bit pattern -> float (port of bf2f).
+float bf2f64(uint32_t b) {
+    const uint32_t x = b << 16;
+    float f;
+    std::memcpy(&f, &x, 4);
+    return f;
+}
+
+// fp64 -> fp32 with round-to-odd (port of f2odd, FCVTXN).
+uint32_t f2odd64(double d) {
+    if (std::isnan(d)) return static_cast<uint32_t>(dc::fp::canonicalNan(4));
+    const uint64_t db = static_cast<uint64_t>(dc::fp::doubleToBits(d, 8));
+    const uint32_t sign = static_cast<uint32_t>(db >> 63) << 31;
+    const int e = static_cast<int>((db >> 52) & 0x7ff);
+    const uint64_t m = db & 0xfffffffffffffull;
+    if (e == 0x7ff) return sign | 0x7f800000u | (m ? 0x400000u : 0u);
+    const int ne = e - 1023 + 127;
+    if (ne <= 0 || ne >= 255)
+        return static_cast<uint32_t>(dc::fp::doubleToBits(d, 4));
+    uint32_t hm = static_cast<uint32_t>(m >> 29);
+    if (m & ((uint64_t{1} << 29) - 1)) hm |= 1;
+    return sign | (static_cast<uint32_t>(ne) << 23) | hm;
+}
+
+inline int64_t sextN64(uint64_t v, unsigned w) {
+    if (w >= 64) return static_cast<int64_t>(v);
+    const uint64_t s = uint64_t{1} << (w - 1);
+    return static_cast<int64_t>(((v & maskBits(w)) ^ s) - s);
+}
+
+uint64_t ctzN64(uint64_t v, unsigned bits) {
+    v &= maskBits(bits);
+    if (v == 0) return bits;
+    return static_cast<uint64_t>(std::countr_zero(v));
+}
+uint64_t popcN64(uint64_t v, unsigned bits) {
+    v &= maskBits(bits);
+    return static_cast<uint64_t>(std::popcount(v));
+}
+
+// Integer binop at element width `w` (1..64) — port of
+// arm64_interp.cpp wideBinInt.
+bool wideBinInt64(BinOp op, uint64_t a, uint64_t b, unsigned w,
+                  uint64_t& out) {
+    if (w == 0 || w > 64) return false;
+    const uint64_t m = maskBits(w);
+    a &= m;
+    b &= m;
+    const uint64_t s = w >= 64 ? 0 : (uint64_t{1} << (w - 1));
+    const int64_t sa = static_cast<int64_t>((a ^ s) - s);
+    const int64_t sb = static_cast<int64_t>((b ^ s) - s);
+    const unsigned sh = b & (w >= 64 ? 63u : (w - 1));
+    switch (op) {
+        case BinOp::Add: out = (a + b) & m; return true;
+        case BinOp::Sub: out = (a - b) & m; return true;
+        case BinOp::Mul: out = (a * b) & m; return true;
+        case BinOp::Div:
+            if (b == 0) { out = 0; return true; }
+            if (sa == INT64_MIN && sb == -1) { out = a; return true; }
+            out = static_cast<uint64_t>(sa / sb) & m;
+            return true;
+        case BinOp::DivU:
+            out = b == 0 ? 0 : (a / b) & m; return true;
+        case BinOp::Rem:
+            if (b == 0) { out = a; return true; }
+            if (sa == INT64_MIN && sb == -1) { out = 0; return true; }
+            out = static_cast<uint64_t>(sa % sb) & m;
+            return true;
+        case BinOp::RemU:
+            out = b == 0 ? a : (a % b) & m; return true;
+        case BinOp::And: out = a & b; return true;
+        case BinOp::Or:  out = a | b; return true;
+        case BinOp::Xor: out = a ^ b; return true;
+        case BinOp::Shl: out = (a << sh) & m; return true;
+        case BinOp::Shr: out = (a >> sh) & m; return true;
+        case BinOp::Sar: out = static_cast<uint64_t>(sa >> sh) & m;
+            return true;
+        case BinOp::Eq:  out = (a == b) ? 1 : 0; return true;
+        case BinOp::Ne:  out = (a != b) ? 1 : 0; return true;
+        case BinOp::Lt:  out = (sa < sb) ? 1 : 0; return true;
+        case BinOp::Le:  out = (sa <= sb) ? 1 : 0; return true;
+        case BinOp::Gt:  out = (sa > sb) ? 1 : 0; return true;
+        case BinOp::Ge:  out = (sa >= sb) ? 1 : 0; return true;
+        case BinOp::LtU: out = (a < b) ? 1 : 0; return true;
+        case BinOp::LeU: out = (a <= b) ? 1 : 0; return true;
+        case BinOp::GtU: out = (a > b) ? 1 : 0; return true;
+        case BinOp::GeU: out = (a >= b) ? 1 : 0; return true;
+        default:
+            return false;
+    }
+}
+
+}  // namespace
+
+template <typename Mem>
+EvalR evalVec64(const ExprPtr& e, const Env& env, const Mem* mem,
+                uint64_t out[4], int depth = 0) {
+    if (!e || depth > 128) return EvalR::Uneval;
+    out[0] = out[1] = out[2] = out[3] = 0;
+    switch (e->kind) {
+        case Expr::Kind::Imm:
+        case Expr::Kind::FImm:
+            out[0] = static_cast<uint64_t>(e->imm);
+            return EvalR::Ok;
+        case Expr::Kind::Reg: {
+            // V-window regs contribute their tracked low word only;
+            // vecValOk guarantees no admitted read ever observes the
+            // (untracked) high limbs. Scalar regs read env-or-0,
+            // matching Arm64Emu::reg.
+            const auto it = env.find(e->reg);
+            out[0] = it == env.end() ? 0ull : it->second;
+            return EvalR::Ok;
+        }
+        case Expr::Kind::Ssa:
+        case Expr::Kind::Opaque:
+            return EvalR::Uneval;
+        case Expr::Kind::Load: {
+            // Identical semantics to the shared scalar Load case
+            // (scalar addr eval + masked/sign-extended read); the
+            // machine's evalWide Load does the same.
+            return dtd64::evalExpr64Impl<Arm64EvalTr>(e, env, mem, out[0],
+                                                      depth + 1);
+        }
+        case Expr::Kind::Select: {
+            uint64_t c[4];
+            EvalR r = evalVec64(e->lhs, env, mem, c, depth + 1);
+            if (r != EvalR::Ok) return r;
+            const bool t = (c[0] | c[1] | c[2] | c[3]) != 0;
+            return evalVec64(t ? e->rhs : e->selElse, env, mem, out,
+                             depth + 1);
+        }
+        case Expr::Kind::Extract: {
+            uint64_t s[4];
+            EvalR r = evalVec64(e->lhs, env, mem, s, depth + 1);
+            if (r != EvalR::Ok) return r;
+            const unsigned n = e->bits ? e->bits : 64;
+            W256 t{};
+            std::memcpy(t.w, s, sizeof(t.w));
+            for (unsigned i = 0; i < n && i < 256; i += 64) {
+                const unsigned chunk = std::min<unsigned>(64, n - i);
+                out[i >> 6] = w256bits(t, e->loBit + i, chunk);
+            }
+            return EvalR::Ok;
+        }
+        case Expr::Kind::Concat: {
+            uint64_t hi[4], lo[4];
+            EvalR r = evalVec64(e->lhs, env, mem, hi, depth + 1);
+            if (r != EvalR::Ok) return r;
+            r = evalVec64(e->rhs, env, mem, lo, depth + 1);
+            if (r != EvalR::Ok) return r;
+            W256 rr{}, h{};
+            std::memcpy(rr.w, lo, sizeof(rr.w));
+            std::memcpy(h.w, hi, sizeof(h.w));
+            unsigned lw = exprNatBits64(e->rhs);
+            if (lw > 255) lw = 255;
+            w256mask(rr.w, lw);
+            h = w256shl(h, lw);
+            for (int i = 0; i < 4; ++i) rr.w[i] |= h.w[i];
+            std::memcpy(out, rr.w, sizeof(rr.w));
+            return EvalR::Ok;
+        }
+        case Expr::Kind::ZeroExt: {
+            uint64_t c[4];
+            EvalR r = evalVec64(e->lhs, env, mem, c, depth + 1);
+            if (r != EvalR::Ok) return r;
+            std::memcpy(out, c, sizeof(c));
+            w256mask(out, e->bits ? e->bits : 64);
+            return EvalR::Ok;
+        }
+        case Expr::Kind::SignExt: {
+            uint64_t c[4];
+            EvalR r = evalVec64(e->lhs, env, mem, c, depth + 1);
+            if (r != EvalR::Ok) return r;
+            std::memcpy(out, c, sizeof(c));
+            const unsigned sw = exprNatBits64(e->lhs);
+            const unsigned tw = e->bits ? e->bits : 64;
+            if (sw < 256 && tw > sw && sw > 0 &&
+                ((c[(sw - 1) >> 6] >> ((sw - 1) & 63)) & 1)) {
+                for (unsigned b = sw; b < std::min(tw, 256u); ++b)
+                    out[b >> 6] |= 1ull << (b & 63);
+            }
+            w256mask(out, tw);
+            return EvalR::Ok;
+        }
+        case Expr::Kind::Flag: {
+            // Lane-width flag: operand natural width drives the flag
+            // math (sqadd/sqsub lane-wise lowers use these).
+            const unsigned sw = std::max<unsigned>(
+                1, std::min<unsigned>(64,
+                    std::max(exprNatBits64(e->lhs),
+                             exprNatBits64(e->rhs))));
+            uint64_t a[4], b[4];
+            EvalR r = evalVec64(e->lhs, env, mem, a, depth + 1);
+            if (r != EvalR::Ok) return r;
+            r = evalVec64(e->rhs, env, mem, b, depth + 1);
+            if (r != EvalR::Ok) return r;
+            const uint64_t m = maskBits(sw);
+            const uint64_t av = a[0] & m, bv = b[0] & m;
+            const int64_t sa = sextN64(av, sw), sb = sextN64(bv, sw);
+            switch (static_cast<dc::FlagOp>(e->auxOp)) {
+                case dc::FlagOp::CarryAdd:
+                    out[0] = ((av + bv) & m) < av ? 1 : 0;
+                    return EvalR::Ok;
+                case dc::FlagOp::CarrySub:
+                    out[0] = av < bv ? 1 : 0;
+                    return EvalR::Ok;
+                case dc::FlagOp::OverflowAdd: {
+                    const int64_t fr = sextN64(
+                        (static_cast<uint64_t>(sa) +
+                         static_cast<uint64_t>(sb)) & m, sw);
+                    out[0] = ((sa ^ fr) & (sb ^ fr)) < 0 ? 1 : 0;
+                    return EvalR::Ok;
+                }
+                case dc::FlagOp::OverflowSub: {
+                    const int64_t fr = sextN64(
+                        (static_cast<uint64_t>(sa) -
+                         static_cast<uint64_t>(sb)) & m, sw);
+                    out[0] = ((sa ^ sb) & (sa ^ fr)) < 0 ? 1 : 0;
+                    return EvalR::Ok;
+                }
+            }
+            return EvalR::Uneval;
+        }
+        case Expr::Kind::Intrinsic:
+            // Scalar intrinsics only — vector selectors (sel >= 0x1000)
+            // are routed through evalVecInsn on the machine, which this
+            // port does not model; vecValOk rejects them anyway.
+            return evalIntrinsicImpl(e, env, mem, out[0], depth + 1);
+        case Expr::Kind::Fma: {
+            uint64_t a[4], b[4], c[4];
+            EvalR r = evalVec64(e->lhs, env, mem, a, depth + 1);
+            if (r != EvalR::Ok) return r;
+            r = evalVec64(e->rhs, env, mem, b, depth + 1);
+            if (r != EvalR::Ok) return r;
+            r = evalVec64(e->selElse, env, mem, c, depth + 1);
+            if (r != EvalR::Ok) return r;
+            const uint32_t w = e->width ? e->width : 8;
+            out[0] = static_cast<uint64_t>(dc::fp::fmaBits(
+                e->fmaOp, w, static_cast<int64_t>(a[0]),
+                static_cast<int64_t>(b[0]), static_cast<int64_t>(c[0])));
+            w256mask(out, w * 8);
+            return EvalR::Ok;
+        }
+        case Expr::Kind::Bin: {
+            uint64_t a[4], b[4];
+            EvalR r = evalVec64(e->lhs, env, mem, a, depth + 1);
+            if (r != EvalR::Ok) return r;
+            r = evalVec64(e->rhs, env, mem, b, depth + 1);
+            if (r != EvalR::Ok) return r;
+            if (dc::isFpBinOp(e->binOp)) {
+                uint64_t rr = 0;
+                if (!dtd64::evalFpBin64Impl(e->binOp, a[0], b[0], rr))
+                    return EvalR::Uneval;
+                out[0] = rr;
+                w256mask(out, dc::fpBinWidth(e->binOp) * 8);
+                return EvalR::Ok;
+            }
+            const unsigned na = exprNatBits64(e->lhs);
+            const unsigned nb = exprNatBits64(e->rhs);
+            if (na > 64 || nb > 64) {
+                // >64-bit integer binop: only bitwise ops are defined.
+                W256 rr{};
+                std::memcpy(rr.w, a, sizeof(rr.w));
+                W256 bv{};
+                std::memcpy(bv.w, b, sizeof(bv.w));
+                switch (e->binOp) {
+                    case BinOp::And:
+                        for (int i = 0; i < 4; ++i) rr.w[i] &= bv.w[i];
+                        break;
+                    case BinOp::Or:
+                        for (int i = 0; i < 4; ++i) rr.w[i] |= bv.w[i];
+                        break;
+                    case BinOp::Xor:
+                        for (int i = 0; i < 4; ++i) rr.w[i] ^= bv.w[i];
+                        break;
+                    default:
+                        return EvalR::Uneval;
+                }
+                std::memcpy(out, rr.w, sizeof(rr.w));
+                return EvalR::Ok;
+            }
+            // Shifts compute at the VALUE operand's width (see the
+            // machine's comment — the x+x -> x*2 -> x<<1 fold).
+            unsigned ow = (e->binOp == BinOp::Shl ||
+                           e->binOp == BinOp::Shr ||
+                           e->binOp == BinOp::Sar)
+                              ? na : std::max(na, nb);
+            if (ow == 0 || ow > 64) ow = 64;
+            uint64_t rr = 0;
+            if (!wideBinInt64(e->binOp, a[0], b[0], ow, rr))
+                return EvalR::Uneval;
+            out[0] = rr;
+            w256mask(out, ow);
+            return EvalR::Ok;
+        }
+        case Expr::Kind::Un: {
+            uint64_t c[4];
+            EvalR r = evalVec64(e->lhs, env, mem, c, depth + 1);
+            if (r != EvalR::Ok) return r;
+            const UnOp op = e->unOp;
+            const unsigned sw = std::min<unsigned>(64,
+                std::max<unsigned>(1, exprNatBits64(e->lhs)));
+            const unsigned rw = unResBits64(op, sw);
+            switch (op) {
+                case UnOp::FCvtSH:
+                    out[0] = static_cast<uint64_t>(
+                        dc::fp::doubleToBits(static_cast<double>(
+                            h2f64(static_cast<uint32_t>(c[0] & 0xffff))),
+                            4));
+                    return EvalR::Ok;
+                case UnOp::FCvtHS:
+                    out[0] = f2h64(h2f64(static_cast<uint32_t>(c[0])));
+                    return EvalR::Ok;
+                case UnOp::FCvtSB:
+                    out[0] = (c[0] & 0xffffull) << 16;
+                    return EvalR::Ok;
+                case UnOp::FCvtBS:
+                    out[0] = f2bf64(bf2f64(static_cast<uint32_t>(c[0])));
+                    return EvalR::Ok;
+                case UnOp::FCvtTO: {
+                    const double d = dc::fp::bitsToDouble(
+                        static_cast<int64_t>(c[0]), 8);
+                    out[0] = f2odd64(d);
+                    return EvalR::Ok;
+                }
+                default:
+                    break;
+            }
+            static const UnOp kFpUn[] = {
+                UnOp::FSqrtS, UnOp::FSqrtD, UnOp::FClassS, UnOp::FClassD,
+                UnOp::FCvtSD, UnOp::FCvtDS, UnOp::FCvtSW, UnOp::FCvtSWU,
+                UnOp::FCvtDW, UnOp::FCvtDWU, UnOp::FCvtWS, UnOp::FCvtWUS,
+                UnOp::FCvtWD, UnOp::FCvtWUD, UnOp::FMvXW, UnOp::FMvWX,
+            };
+            bool isFp = false;
+            for (UnOp u : kFpUn) if (u == op) isFp = true;
+            if (isFp) {
+                uint64_t rr = 0;
+                if (!evalFpUn64(op, c[0], rr)) return EvalR::Uneval;
+                out[0] = rr;
+                w256mask(out, rw);
+                return EvalR::Ok;
+            }
+            // Integer unary at operand width sw.
+            if (exprNatBits64(e->lhs) > 64 && op != UnOp::BitNot)
+                return EvalR::Uneval;
+            const uint64_t v = c[0] & maskBits(sw);
+            uint64_t rr = 0;
+            switch (op) {
+                case UnOp::Neg:    rr = (0 - v) & maskBits(sw); break;
+                case UnOp::BitNot: rr = ~v & maskBits(sw); break;
+                case UnOp::LogNot: rr = v == 0 ? 1 : 0; break;
+                case UnOp::Clz:    rr = clzN64(v, sw); break;
+                case UnOp::Ctz:    rr = ctzN64(v, sw); break;
+                case UnOp::CPop:   rr = popcN64(v, sw); break;
+                case UnOp::Rev8: {
+                    // Byte-reverse within sw bits.
+                    rr = 0;
+                    for (unsigned i = 0; i < sw; i += 8)
+                        rr |= ((v >> i) & 0xffull)
+                              << (sw - 8 - i);
+                    break;
+                }
+                default:
+                    return EvalR::Uneval;
+            }
+            out[0] = rr & maskBits(rw);
+            return EvalR::Ok;
+        }
+    }
+    return EvalR::Uneval;
+}
+
+// ---------------------------------------------------------------------------
 // IR interpreter (supported fragment only)
 // ---------------------------------------------------------------------------
 
@@ -1623,9 +2278,17 @@ IrResult runIr(const IrFuncTab& tab, int fi,
             EvalR er;
             // Assigns into the v-register window evaluate through the
             // wide-value view (mirrors execStmt's evalWide path) and
-            // take the producing insn's scalar-FP keep mask.
+            // take the producing insn's scalar-FP keep mask. Scalar-FP
+            // trees go through evalFpVal64; Q=0 vector lane trees
+            // (vecValOk) go through the evalWide port evalVec64 — both
+            // produce the machine's low word.
             if (s.dst >= kVRegLo && s.dst < kVRegHi) {
                 er = evalFpVal64<FlatMem64>(s.value, env, mem, v);
+                if (er == EvalR::Uneval) {
+                    uint64_t w[4];
+                    er = evalVec64(s.value, env, mem, w);
+                    v = w[0];
+                }
                 if (er == EvalR::Ok) {
                     const uint8_t keep = keepOf(curFn, cur, idx);
                     if (keep < 128) {

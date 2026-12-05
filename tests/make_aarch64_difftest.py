@@ -354,6 +354,89 @@ def fp_lit(ftype, rt, off):
         (((off >> 2) & 0x7FFFF) << 5) | (rt & 31)
 
 
+def fp_cvt_fix(sf, ftype, opc, rmode, scale, rn, rd):
+    # Fixed-point scalar FP<->int cvt: `sf 0 0 11110 ftype 0
+    #   opcode rmode scale(6) Rn Rd` (bit21=0, bit29=0).
+    # opc 0/1 = fcvtzs/fcvtzu (rmode must be 3), 2/3 = scvtf/ucvtf
+    # (rmode must be 0); fbits = 64 - scale (sf==0 needs scale >= 32).
+    return (sf << 31) | (0b11110 << 24) | ((ftype & 3) << 22) | \
+        (((rmode & 3) << 3) | (opc & 7)) << 16 | \
+        ((scale & 0x3F) << 10) | ((rn & 31) << 5) | (rd & 31)
+
+
+def adr(rd, imm):
+    # ADR: op=0, imm21 = immlo(2b @30:29) | immhi(19b @23:5); `imm` is a
+    # signed byte offset from pc.
+    u = imm & 0x1FFFFF
+    return ((u & 3) << 29) | (0b10000 << 24) | (((u >> 2) & 0x7FFFF) << 5) | \
+        (rd & 31)
+
+
+def adrp(rd, imm_bytes):
+    # ADRP: op=1, imm21 = immlo|immhi scaled by 4096; `imm_bytes` is the
+    # signed byte offset between the pc and target pages.
+    u = (imm_bytes >> 12) & 0x1FFFFF
+    return (1 << 31) | ((u & 3) << 29) | (0b10000 << 24) | \
+        (((u >> 2) & 0x7FFFF) << 5) | (rd & 31)
+
+
+# ---- AdvSIMD/NEON encoders (ported from tests/arm64_exec_difftest.py —
+# verified against libs/dc_arm/src/arm64_decode.cpp; only encodings the
+# decoder accepts are emitted below) ----
+def neon_ts(Q, U, sz, Rm, opc, Rn, Rd):
+    # 0 Q U 001110 size 1 Rm opcode 1 Rn Rd  (three same)
+    return (Q << 30) | (U << 29) | (0b01110 << 24) | (sz << 22) | \
+        (1 << 21) | ((Rm & 31) << 16) | ((opc & 31) << 11) | \
+        (1 << 10) | ((Rn & 31) << 5) | (Rd & 31)
+
+
+def neon_misc(Q, U, sz, opc, b16, Rn, Rd):
+    # 0 Q U 001110 size 1 b16 opcode 0 Rn Rd  (two-reg misc)
+    return (Q << 30) | (U << 29) | (0b01110 << 24) | (sz << 22) | \
+        (1 << 21) | ((b16 & 31) << 16) | ((opc & 31) << 11) | \
+        ((Rn & 31) << 5) | (Rd & 31)
+
+
+def neon_perm(Q, U, sz, rm, op6, Rn, Rd):
+    # 0 Q U 001110 size 0 rm op6 Rn Rd  (permute/copy; bit21=0)
+    return (Q << 30) | (U << 29) | (0b01110 << 24) | (sz << 22) | \
+        ((rm & 31) << 16) | ((op6 & 63) << 10) | ((Rn & 31) << 5) | (Rd & 31)
+
+
+def neon_idx(Q, U, sz, L, M, rm4, op5, Rn, Rd):
+    # 0 Q U 01111 size L M rm4 opcode 0 Rn Rd  (indexed element)
+    return (Q << 30) | (U << 29) | (0b01111 << 24) | (sz << 22) | \
+        (L << 21) | (M << 20) | ((rm4 & 15) << 16) | ((op5 & 31) << 11) | \
+        ((Rn & 31) << 5) | (Rd & 31)
+
+
+def neon_modimm(Q, U, imm8, cmode, b11, abc, Rd):
+    # 0 Q U 01111 0 imm8(3b:18:16) cmode b11 1 abc Rn? Rd
+    # bit10=1; abc is the low 5 immediate bits (bits[9:5]); Rd=bits[4:0].
+    return (Q << 30) | (U << 29) | (0b01111 << 24) | ((imm8 & 7) << 16) | \
+        ((cmode & 15) << 12) | (b11 << 11) | (1 << 10) | \
+        ((abc & 31) << 5) | (Rd & 31)
+
+
+def neon_shiftimm(Q, U, v, op5, Rn, Rd):
+    # 0 Q U 01111 0 v(7b:22:16) opcode 1 Rn Rd ; v in 8..127
+    return (Q << 30) | (U << 29) | (0b01111 << 24) | ((v & 0x7F) << 16) | \
+        ((op5 & 31) << 11) | (1 << 10) | ((Rn & 31) << 5) | (Rd & 31)
+
+
+def neon_ldst(Q, L, wb, R, rm, single, opc4, sz2, rn, rt):
+    # 0 Q 001100/001101 wb L R rm opc4 sz2 rn rt  (SIMD structure ld/st)
+    top = 0b001101 if single else 0b001100
+    return (Q << 30) | (top << 24) | (wb << 23) | (L << 22) | \
+        (R << 21) | ((rm & 31) << 16) | ((opc4 & 15) << 12) | \
+        ((sz2 & 3) << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def _neon_elem_imm5(esz, idx):
+    """imm5 for copy-group element ops: esize = 8 << ctz(imm5)."""
+    return ((idx & 0x1F) << (esz + 1)) | (1 << esz)
+
+
 # ---- base encodings (kept from make_aarch64_elf.py) ----
 # add x0, x0, x1 — ADD (shifted register), 64-bit: sf=1 op=0 S=0 01011
 # shift=00 imm6=0 Rn=0 Rd=0 Rm=1 -> 0x8B010000
