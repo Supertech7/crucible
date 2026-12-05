@@ -267,6 +267,93 @@ def lse(size, opc, rs, rt, rn, a=0, r=0):
         ((r & 1) << 22) | (1 << 21) | ((rs & 31) << 16) | \
         ((opc & 15) << 12) | ((rn & 31) << 5) | (rt & 31)
 
+# ---- Scalar FP encoders (ported from tests/arm64_exec_difftest.py —
+# verified vs Unicorn 2.1.4 and libs/dc_arm/src/arm64_decode.cpp) ----
+# Data-processing layout: sf|0|0|11110|ftype|1| mid[20:16] | op2[15:12]
+#   | low2[11:10] | Rn[9:5] | Rd[4:0].  ftype: 0=S 1=D.
+def fp_dp(sf, ftype, mid, op2, low2, rn, rd):
+    return ((sf & 1) << 31) | (0b11110 << 24) | ((ftype & 3) << 22) | \
+        (1 << 21) | ((mid & 31) << 16) | ((op2 & 15) << 12) | \
+        ((low2 & 3) << 10) | ((rn & 31) << 5) | (rd & 31)
+
+
+def fp_fma(ftype, o1, rm, ra, o0, rn, rd):
+    # FMADD/FMSUB/FNMADD/FNMSUB scalar: (Rn*Rm) +/- Ra.
+    #   bits[28:24]=11111, ftype=bits[23:22], o1=bit21 (neg product),
+    #   o0=bit15 (subtract addend), Rm=bits[20:16], Ra=bits[14:10].
+    return (0b11111 << 24) | ((ftype & 3) << 22) | ((o1 & 1) << 21) | \
+        ((rm & 31) << 16) | ((o0 & 1) << 15) | ((ra & 31) << 10) | \
+        ((rn & 31) << 5) | (rd & 31)
+
+
+def fp_mov_imm(ftype, imm8, rd):
+    # fmov s/d, #imm8 — imm8 spans bits[20:13]; Rn field must be 0.
+    return (0b11110 << 24) | ((ftype & 3) << 22) | (1 << 21) | \
+        ((imm8 & 0xFF) << 13) | (1 << 12) | (rd & 31)
+
+
+def fp_arith(ftype, opc, rm, rn, rd):
+    # low2=2 scalar arith: opc 0=fmul 1=fdiv 2=fadd 3=fsub 4=fmax 5=fmin.
+    return fp_dp(0, ftype, rm, opc, 2, rn, rd)
+
+
+def fp_cvt(sf, ftype, opc, rmode, rn, rd):
+    # low2=0/op2=0 conversions: opc=bits[18:16], rmode=bits[20:19].
+    # opc 0/1 = fcvt{n,p,m,z}{s,u} (FP->int, rmode = rounding 0..3),
+    # 2=scvtf 3=ucvtf (int->FP, rmode must be 0), 4/5=fcvtas/fcvtau,
+    # 6/7=fmov FP<->GPR (only sf==0,ftype==0 or sf==1,ftype==1;
+    #   opc6=rmode3+ftype1+sf0 is fjcvtzs instead).
+    return fp_dp(sf, ftype, ((rmode & 3) << 3) | (opc & 7), 0, 0,
+                 rn, rd)
+
+
+def fp_misc(ftype, grp, o, rn, rd):
+    # grp 4 = misc-A (o: 0=fmov 1=fneg 2=fcvt d->s(ftype1)
+    #   4..9=frint n/m/a/x/32z/64z), grp 12 = misc-B
+    #   (o: 0=fabs 1=fsqrt 2=fcvt s->d(ftype0) 4=frintp 5=frintz
+    #    7=frinti 8/9=frint32x/64x).
+    return fp_dp(0, ftype, o, grp, 0, rn, rd)
+
+
+def fp_cmp(ftype, rm, rn, is_imm, e):
+    # fcmp/fcmpe: op2=2 low2=0; bit3 = vs-+0.0, bit4 = fcmpe.
+    return fp_dp(0, ftype, rm, 2, 0, rn,
+                 ((e & 1) << 4) | ((is_imm & 1) << 3))
+
+
+def fp_ccmp(ftype, cond, rm, rn, nzcv, e):
+    # fccmp/fccmpe: low2=1, cond=op2, bits[4:0]=E|nzcv, Rm=mid.
+    return fp_dp(0, ftype, rm, cond, 1, rn,
+                 ((e & 1) << 4) | (nzcv & 0xF))
+
+
+def fp_csel(ftype, cond, rm, rn, rd):
+    # fcsel: low2=3, cond=op2, Rm=mid.
+    return fp_dp(0, ftype, rm, cond, 3, rn, rd)
+
+
+def fp_ldst(sz, is_load, imm12, rn, rt):
+    # Scalar FP ldr/str unsigned scaled immediate: sz=log2bytes
+    # (2=S, 3=D), opc 0=str 1=ldr, imm12 scaled by access size.
+    return (sz << 30) | (0b111101 << 24) | \
+        ((1 if is_load else 0) << 22) | ((imm12 & 0xFFF) << 10) | \
+        ((rn & 31) << 5) | (rt & 31)
+
+
+def fp_pair(opc, mode, is_load, imm7, rt2, rn, rt):
+    # FP load/store pair: opc 0=S 1=D (2=Q rejected); mode 2 = signed
+    # offset (no writeback); imm7 scaled by element width.
+    return (opc << 30) | (0b10110 << 25) | ((mode & 3) << 23) | \
+        ((1 if is_load else 0) << 22) | ((imm7 & 0x7F) << 15) | \
+        ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def fp_lit(ftype, rt, off):
+    # FP literal load: PC-relative, imm19 = off>>2 (signed, *4 bytes).
+    return (ftype << 30) | (0b011100 << 24) | \
+        (((off >> 2) & 0x7FFFF) << 5) | (rt & 31)
+
+
 # ---- base encodings (kept from make_aarch64_elf.py) ----
 # add x0, x0, x1 — ADD (shifted register), 64-bit: sf=1 op=0 S=0 01011
 # shift=00 imm6=0 Rn=0 Rd=0 Rm=1 -> 0x8B010000
@@ -358,6 +445,8 @@ COND_EQ, COND_NE, COND_VS, COND_GT, COND_LE, COND_LT, COND_GE, COND_HI = \
 #                               absolute address into x<rd> (8 bytes)
 #   ('LIT', loc, rt, off)       literal load: loc 0=w 1=x 2=ldrsw,
 #                               pc-relative byte offset `off` (mult of 4)
+#   ('FLIT', ftype, rt, name)   FP literal load: ftype 0=s 1=d, target
+#                               resolved through addr_of (e.g. 'g_val')
 # asm_func() resolves labels/fixups; function addresses are precomputed
 # in a first pass (sizes are fixup-independent).
 # ---------------------------------------------------------------------------
@@ -452,6 +541,13 @@ def asm_func(base, items, addr_of):
             assert off % 4 == 0
             out += struct.pack('<I',
                                ls_literal(it[1], off >> 2, it[2] & 31))
+            pc += 4
+        elif t == 'FLIT':
+            tgt = addr_of(it[3])
+            off = tgt - here()
+            assert off % 4 == 0, f"FLIT offset {off} not mult of 4"
+            out += struct.pack('<I',
+                               fp_lit(it[1], it[2] & 31, off))
             pc += 4
         else:
             raise AssertionError(it)
@@ -799,6 +895,153 @@ FUNCS = [
     ("dsbfn", [
         ('w', 0xD5033F9F),                          # dsb sy
         ('w', RET),                                 # unreachable
+    ]),
+    # ------------------------------------------------------------------
+    # Scalar FP coverage for the IR difftest: FpMoveImm, FpUnary (all
+    # opc classes incl. intrinsic fabs/frint*/fjcvtzs), FpArith,
+    # FpFma, FpCmp/FpCondCmp/FpCondSel, FpCvt int<->FP (UnOp and
+    # kIntrinsicA64 detail forms), and FP ldr/str/ldp/stp/literal.
+    # ------------------------------------------------------------------
+    # fmov s/d immediates, GPR<->FP bit moves, and every FP->int /
+    # int->FP convert form (UnOp-covered and intrinsic-covered).
+    ("fpimm", [
+        ('w', fp_mov_imm(0, 0x55, 0)),          # fmov s0,#imm8
+        ('w', fp_mov_imm(0, 0x81, 1)),          # fmov s1,#neg imm8
+        ('w', fp_mov_imm(1, 0x33, 2)),          # fmov d2,#imm8
+        ('w', fp_mov_imm(1, 0xC7, 3)),          # fmov d3,#neg imm8
+        ('w', fp_cvt(0, 0, 6, 0, 0, 4)),        # fmov w4,s0
+        ('w', fp_cvt(0, 0, 7, 0, 1, 5)),        # fmov s5,w1
+        ('w', fp_cvt(1, 1, 6, 0, 2, 6)),        # fmov x6,d2
+        ('w', fp_cvt(1, 1, 7, 0, 3, 7)),        # fmov d7,x3
+        ('w', fp_cvt(0, 0, 0, 3, 0, 8)),        # fcvtzs w8,s0
+        ('w', fp_cvt(0, 0, 1, 3, 0, 9)),        # fcvtzu w9,s0
+        ('w', fp_cvt(1, 1, 0, 3, 2, 10)),       # fcvtzs x10,d2
+        ('w', fp_cvt(1, 1, 1, 3, 2, 11)),       # fcvtzu x11,d2
+        ('w', fp_cvt(0, 0, 4, 0, 0, 12)),       # fcvtas w12,s0
+        ('w', fp_cvt(0, 0, 5, 0, 0, 13)),       # fcvtau w13,s0
+        ('w', fp_cvt(0, 0, 2, 0, 1, 14)),       # scvtf s14,w1
+        ('w', fp_cvt(1, 1, 3, 0, 2, 15)),       # ucvtf d15,x2
+        ('w', RET),
+    ]),
+    # Single-precision scalar arith: all six FpArith ops chained.
+    ("fparith32", [
+        ('w', fp_mov_imm(0, 0x51, 0)),          # fmov s0
+        ('w', fp_mov_imm(0, 0x62, 1)),          # fmov s1
+        ('w', fp_cvt(0, 0, 2, 0, 0, 2)),        # scvtf s2,w0
+        ('w', fp_cvt(0, 0, 3, 0, 1, 3)),        # ucvtf s3,w1
+        ('w', fp_arith(0, 2, 1, 0, 4)),         # fadd s4,s0,s1
+        ('w', fp_arith(0, 3, 2, 4, 5)),         # fsub s5,s4,s2
+        ('w', fp_arith(0, 0, 3, 5, 6)),         # fmul s6,s5,s3
+        ('w', fp_arith(0, 1, 0, 6, 7)),         # fdiv s7,s6,s0
+        ('w', fp_arith(0, 4, 1, 7, 8)),         # fmax s8,s7,s1
+        ('w', fp_arith(0, 5, 2, 8, 9)),         # fmin s9,s8,s2
+        ('w', fp_cvt(0, 0, 0, 3, 9, 0)),        # fcvtzs w0,s9 -> retval
+        ('w', RET),
+    ]),
+    # Double-precision scalar arith + the intrinsic int<->D convert
+    # paths (scvtf/ucvtf/fcvtzs/fcvtzu with sf=1).
+    ("fparith64", [
+        ('w', fp_mov_imm(1, 0x51, 10)),         # fmov d10
+        ('w', fp_mov_imm(1, 0x62, 11)),         # fmov d11
+        ('w', fp_cvt(1, 1, 2, 0, 0, 12)),       # scvtf d12,x0
+        ('w', fp_cvt(1, 1, 3, 0, 1, 13)),       # ucvtf d13,x1
+        ('w', fp_arith(1, 2, 11, 10, 14)),      # fadd d14,d10,d11
+        ('w', fp_arith(1, 3, 12, 14, 15)),      # fsub d15,d14,d12
+        ('w', fp_arith(1, 0, 13, 15, 16)),      # fmul d16,d15,d13
+        ('w', fp_arith(1, 1, 10, 16, 17)),      # fdiv d17,d16,d10
+        ('w', fp_arith(1, 4, 11, 17, 18)),      # fmax d18,d17,d11
+        ('w', fp_arith(1, 5, 12, 18, 19)),      # fmin d19,d18,d12
+        ('w', fp_cvt(1, 1, 0, 3, 19, 2)),       # fcvtzs x2,d19
+        ('w', RET),
+    ]),
+    # Fused multiply-add family: fmadd/fmsub/fnmadd/fnmsub in .s and .d.
+    ("fpfma", [
+        ('w', fp_mov_imm(0, 0x51, 0)),
+        ('w', fp_mov_imm(0, 0x62, 1)),
+        ('w', fp_mov_imm(0, 0x73, 2)),
+        ('w', fp_fma(0, 0, 1, 2, 0, 0, 3)),     # fmadd s3,s0,s1,s2
+        ('w', fp_fma(0, 0, 2, 3, 1, 3, 4)),     # fmsub s4,s3,s2,s3
+        ('w', fp_fma(0, 1, 0, 4, 1, 4, 5)),     # fnmadd s5,s4,s0,s4
+        ('w', fp_fma(0, 1, 1, 5, 0, 5, 6)),     # fnmsub s6,s5,s1,s5
+        ('w', fp_mov_imm(1, 0x44, 7)),
+        ('w', fp_mov_imm(1, 0x55, 8)),
+        ('w', fp_mov_imm(1, 0x66, 9)),
+        ('w', fp_fma(1, 0, 8, 9, 0, 7, 10)),    # fmadd d10,d7,d8,d9
+        ('w', fp_fma(1, 0, 9, 10, 1, 10, 11)),  # fmsub d11
+        ('w', fp_fma(1, 1, 7, 11, 1, 11, 12)),  # fnmadd d12
+        ('w', fp_fma(1, 1, 8, 12, 0, 12, 13)),  # fnmsub d13
+        ('w', fp_cvt(0, 1, 0, 3, 13, 0)),       # fcvtzs w0,d13
+        ('w', RET),
+    ]),
+    # Unary ops: fsqrt/fneg/fabs/fmov-reg/fcvt s<->d, the full frint*
+    # family (incl. the frint32/64 approximations), and fjcvtzs.
+    ("fpun", [
+        ('w', fp_mov_imm(0, 0x71, 0)),
+        ('w', fp_mov_imm(1, 0x72, 1)),
+        ('w', fp_cvt(0, 0, 2, 0, 0, 2)),        # scvtf s2,w0
+        ('w', fp_cvt(1, 1, 2, 0, 1, 3)),        # scvtf d3,x1
+        ('w', fp_misc(0, 12, 1, 0, 4)),         # fsqrt s4,s0
+        ('w', fp_misc(1, 12, 1, 1, 5)),         # fsqrt d5,d1
+        ('w', fp_misc(0, 4, 1, 0, 6)),          # fneg s6,s0
+        ('w', fp_misc(1, 4, 1, 1, 7)),          # fneg d7,d1
+        ('w', fp_misc(0, 12, 0, 0, 8)),         # fabs s8,s0
+        ('w', fp_misc(1, 12, 0, 1, 9)),         # fabs d9,d1
+        ('w', fp_misc(0, 4, 0, 4, 10)),         # fmov s10,s4
+        ('w', fp_misc(1, 4, 0, 5, 11)),         # fmov d11,d5
+        ('w', fp_misc(1, 4, 2, 0, 12)),         # fcvt s12,d0
+        ('w', fp_misc(0, 12, 2, 1, 13)),        # fcvt d13,s1
+        ('w', fp_misc(0, 4, 4, 10, 14)),        # frintn s14,s10
+        ('w', fp_misc(0, 4, 5, 10, 15)),        # frintm s15
+        ('w', fp_misc(0, 4, 6, 10, 16)),        # frinta s16
+        ('w', fp_misc(0, 4, 7, 10, 17)),        # frintx s17
+        ('w', fp_misc(0, 12, 4, 14, 18)),       # frintp s18,s14
+        ('w', fp_misc(0, 12, 5, 14, 19)),       # frintz s19
+        ('w', fp_misc(0, 12, 7, 14, 20)),       # frinti s20
+        ('w', fp_misc(1, 4, 8, 11, 21)),        # frint32z d21,d11
+        ('w', fp_misc(1, 4, 9, 11, 22)),        # frint64z d22,d11
+        ('w', fp_misc(1, 12, 8, 11, 23)),       # frint32x d23,d11
+        ('w', fp_misc(1, 12, 9, 11, 24)),       # frint64x d24,d11
+        ('w', fp_cvt(0, 1, 6, 3, 3, 0)),        # fjcvtzs w0,d3 -> retval
+        ('w', RET),
+    ]),
+    # FP compares + conditional compare + conditional select; the
+    # NZCV flag assigns and the fcsel Select are all dataflow.
+    ("fpcmp", [
+        ('w', fp_mov_imm(0, 0x51, 0)),
+        ('w', fp_mov_imm(0, 0x62, 1)),
+        ('w', fp_cvt(0, 0, 2, 0, 0, 2)),        # scvtf s2,w0
+        ('w', fp_cmp(0, 1, 0, 0, 0)),          # fcmp s0,s1
+        ('BC', 'L1', COND_EQ),                 # b.eq -> NZCV path
+        ('w', fp_cmp(0, 2, 0, 1, 1)),          # fcmpe s0,#+0.0
+        ('label', 'L1'),
+        ('w', fp_cmp(0, 0, 0, 1, 0)),          # fcmp s0,#+0.0
+        ('BC', 'L2', COND_NE),
+        ('w', fp_ccmp(0, COND_GT, 1, 0, 0x5, 0)),  # fccmp s0,s1,#5,gt
+        ('label', 'L2'),
+        ('w', fp_ccmp(1, COND_LE, 0, 1, 0x9, 1)),  # fccmpe d1,d0,#9,le
+        ('w', fp_csel(0, COND_LT, 0, 2, 3)),    # fcsel s3,s2,s0,lt
+        ('w', fp_csel(1, COND_GE, 1, 2, 4)),    # fcsel d4,d2,d1,ge
+        ('w', fp_cvt(0, 0, 0, 3, 3, 0)),        # fcvtzs w0,s3 -> retval
+        ('w', RET),
+    ]),
+    # FP memory: str/ldr s+d, stp/ldp d, and PC-relative literal loads
+    # from g_val — exercises fpSize stores, FP Load exprs, and pairs.
+    ("fpmem", [
+        ('w', fp_mov_imm(0, 0x55, 0)),          # fmov s0
+        ('w', fp_mov_imm(1, 0x66, 1)),          # fmov d1
+        ('w', movewide(1, 2, 1, 2, 8)),         # movz x8,#2,lsl#16 -> 0x20000
+        ('w', fp_ldst(2, 0, 2, 8, 0)),          # str s0,[x8,#8]
+        ('w', fp_ldst(3, 0, 1, 8, 1)),          # str d1,[x8,#8]
+        ('w', fp_ldst(2, 1, 2, 8, 2)),          # ldr s2,[x8,#8]
+        ('w', fp_ldst(3, 1, 1, 8, 3)),          # ldr d3,[x8,#8]
+        ('w', fp_pair(0, 2, 0, 4, 4, 8, 0)),    # stp s0,s4,[x8,#16]
+        ('w', fp_pair(0, 2, 1, 4, 4, 8, 5)),    # ldp s5,s4,[x8,#16]
+        ('w', fp_pair(1, 2, 0, 2, 6, 8, 1)),    # stp d1,d6,[x8,#16]
+        ('w', fp_pair(1, 2, 1, 2, 6, 8, 7)),    # ldp d7,d6,[x8,#16]
+        ('FLIT', 0, 8, 'g_val'),                # ldr s8,[pc->g_val]
+        ('FLIT', 1, 9, 'g_val'),                # ldr d9,[pc->g_val]
+        ('w', fp_cvt(0, 0, 0, 3, 8, 0)),        # fcvtzs w0,s8 -> retval
+        ('w', RET),
     ]),
 ]
 

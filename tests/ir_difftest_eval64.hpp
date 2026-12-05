@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -398,6 +399,121 @@ inline int64_t sext(uint64_t v, unsigned bits) {
     return static_cast<int64_t>((x ^ sign) - sign);
 }
 
+// Scalar FP binop semantics — a verbatim port of
+// Arm64Emu::evalFpBin (src/arm64_interp.cpp) so the IR walker agrees
+// with the machine on NaN canonicalization and single-precision
+// arithmetic. Width 4 = single, 8 = double; operands/results are raw
+// IEEE bit patterns. Returns false for non-FP ops (callers map that
+// to Uneval — unreachable on ports whose scans reject FP binops).
+inline bool evalFpBin64Impl(BinOp op, uint64_t a, uint64_t b,
+                            uint64_t& out) {
+    if (!dc::isFpBinOp(op)) return false;
+    const uint32_t w = dc::fpBinWidth(op);
+    const double da = dc::fp::bitsToDouble(static_cast<int64_t>(a), w);
+    const double db = dc::fp::bitsToDouble(static_cast<int64_t>(b), w);
+    const bool single = (w == 4);
+    const uint64_t nanBits =
+        static_cast<uint64_t>(dc::fp::canonicalNan(w));
+    switch (op) {
+        case BinOp::FAddS: case BinOp::FAddD: {
+            if (single) {
+                const float fr = static_cast<float>(da) +
+                                 static_cast<float>(db);
+                if (std::isnan(fr)) { out = nanBits; return true; }
+                out = static_cast<uint64_t>(dc::fp::doubleToBits(
+                    static_cast<double>(fr), 4));
+            } else {
+                const double r = da + db;
+                if (std::isnan(r)) { out = nanBits; return true; }
+                out = static_cast<uint64_t>(dc::fp::doubleToBits(r, 8));
+            }
+            return true;
+        }
+        case BinOp::FSubS: case BinOp::FSubD: {
+            if (single) {
+                const float fr = static_cast<float>(da) -
+                                 static_cast<float>(db);
+                if (std::isnan(fr)) { out = nanBits; return true; }
+                out = static_cast<uint64_t>(dc::fp::doubleToBits(
+                    static_cast<double>(fr), 4));
+            } else {
+                const double r = da - db;
+                if (std::isnan(r)) { out = nanBits; return true; }
+                out = static_cast<uint64_t>(dc::fp::doubleToBits(r, 8));
+            }
+            return true;
+        }
+        case BinOp::FMulS: case BinOp::FMulD: {
+            if (single) {
+                const float fr = static_cast<float>(da) *
+                                 static_cast<float>(db);
+                if (std::isnan(fr)) { out = nanBits; return true; }
+                out = static_cast<uint64_t>(dc::fp::doubleToBits(
+                    static_cast<double>(fr), 4));
+            } else {
+                const double r = da * db;
+                if (std::isnan(r)) { out = nanBits; return true; }
+                out = static_cast<uint64_t>(dc::fp::doubleToBits(r, 8));
+            }
+            return true;
+        }
+        case BinOp::FDivS: case BinOp::FDivD: {
+            if (single) {
+                const float fr = static_cast<float>(da) /
+                                 static_cast<float>(db);
+                if (std::isnan(fr)) { out = nanBits; return true; }
+                out = static_cast<uint64_t>(dc::fp::doubleToBits(
+                    static_cast<double>(fr), 4));
+            } else {
+                const double r = da / db;
+                if (std::isnan(r)) { out = nanBits; return true; }
+                out = static_cast<uint64_t>(dc::fp::doubleToBits(r, 8));
+            }
+            return true;
+        }
+        case BinOp::FMinS: case BinOp::FMinD:
+            out = static_cast<uint64_t>(
+                dc::fp::minMaxBits(da, db, false, w));
+            return true;
+        case BinOp::FMaxS: case BinOp::FMaxD:
+            out = static_cast<uint64_t>(
+                dc::fp::minMaxBits(da, db, true, w));
+            return true;
+        case BinOp::FSGnjS: case BinOp::FSGnjD:
+        case BinOp::FSGnjnS: case BinOp::FSGnjnD:
+        case BinOp::FSGnjxS: case BinOp::FSGnjxD: {
+            const uint64_t signMask = single ? 0x80000000ull
+                                             : 0x8000000000000000ull;
+            const uint64_t am = a & (single ? 0xffffffffull : ~0ull);
+            const uint64_t bm = b & (single ? 0xffffffffull : ~0ull);
+            const bool bs = (bm & signMask) != 0;
+            uint64_t r = am & ~signMask;
+            switch (op) {
+                case BinOp::FSGnjS: case BinOp::FSGnjD:
+                    if (bs) r |= signMask; break;
+                case BinOp::FSGnjnS: case BinOp::FSGnjnD:
+                    if (!bs) r |= signMask; break;
+                default:
+                    if (((am & signMask) != 0) != bs) r |= signMask;
+                    break;
+            }
+            out = r;
+            return true;
+        }
+        case BinOp::FEqS: case BinOp::FEqD:
+            out = (da == db) ? 1 : 0;
+            return true;
+        case BinOp::FLtS: case BinOp::FLtD:
+            out = (da < db && !std::isnan(da) && !std::isnan(db)) ? 1 : 0;
+            return true;
+        case BinOp::FLeS: case BinOp::FLeD:
+            out = (da <= db && !std::isnan(da) && !std::isnan(db)) ? 1 : 0;
+            return true;
+        default:
+            return false;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Expr-tree helpers shared by the fragment scan.
 // ---------------------------------------------------------------------------
@@ -472,6 +588,16 @@ struct ScanHooksBase {
     static bool storeMaskedOk(const Stmt&) { return false; }
     static bool syscallOk(const Stmt&) { return false; }
     static bool assignOpaqueOk(const Stmt&) { return false; }
+    // Opt-in FP-typed plain Store (s.fpSize != 0). Default: reject —
+    // keeps RV64/X64 behaviour identical. AArch64 opts in for the
+    // scalar ldr/str s/d + ldp/stp d forms (fpSize == width, 4 or 8).
+    static bool storeFpOk(const Stmt&) { return false; }
+    // Opt-in extra Assign validation receiving the whole stmt (the
+    // dst-only assignDstWhy hook cannot see the value shape). Used by
+    // AArch64 to admit v-register destinations only for scalar-FP
+    // value trees (wide vector producers stay rejected). Default:
+    // accept — identical behaviour for the other ports.
+    static const char* assignValueWhy(const Stmt&) { return nullptr; }
 };
 
 // Returns nullptr when supported, else a short reason string. Sets
@@ -538,8 +664,9 @@ const char* scanSupportedImpl(const Function& fn, bool& usesMemory,
                     continue;
                 }
                 // Non-atomic, unmasked stores only, width 1/2/4/8,
-                // fpSize == 0.
-                if (s.fpSize != 0 ||
+                // fpSize == 0 (unless the arch opts into FP-typed
+                // stores via storeFpOk — AArch64 scalar ldr/str s/d).
+                if ((s.fpSize != 0 && !Scan::storeFpOk(s)) ||
                     (s.width != 1 && s.width != 2 && s.width != 4 &&
                      s.width != 8) ||
                     !s.addr || !s.value) {
@@ -627,6 +754,12 @@ const char* scanSupportedImpl(const Function& fn, bool& usesMemory,
             // non-int-fragment ids on x86-64; RV64 accepts all).
             if (const char* dw = Scan::assignDstWhy(s.dst)) {
                 why = dw;
+                return why.c_str();
+            }
+            // Optional whole-stmt Assign validation (AArch64: v-dst
+            // assigns must carry scalar-FP value trees only).
+            if (const char* vw = Scan::assignValueWhy(s)) {
+                why = vw;
                 return why.c_str();
             }
             if (exprHasLoad(s.value)) usesMemory = true;
@@ -771,8 +904,28 @@ bool evalBin64Impl(BinOp op, uint64_t a, uint64_t b, uint64_t& out) {
         case BinOp::LeU: out = a <= b ? 1 : 0; return true;
         case BinOp::GtU: out = a > b ? 1 : 0; return true;
         case BinOp::GeU: out = a >= b ? 1 : 0; return true;
-        default: return false;  // Clmul*/FP — never produced here
+        default:
+            // FP binops — unreachable on ports whose fragment scans
+            // reject them (rv64/x64); AArch64 admits them.
+            return evalFpBin64Impl(op, a, b, out);
     }
+}
+
+// Opt-in Expr::Kind::Intrinsic evaluation: ports that model arch
+// intrinsics (AArch64's kIntrinsicA64 scalar subset) provide a static
+// Tr::evalIntrinsic(e, env, mem, out, depth); everyone else gets
+// Uneval — identical to the previous default-deny behaviour.
+template<typename Tr, typename Mem>
+auto evalIntrinsicDispatch(const ExprPtr& e, const Env& env,
+                           const Mem* mem, uint64_t& out, int depth, int)
+    -> decltype(Tr::evalIntrinsic(e, env, mem, out, depth),
+                EvalR::Ok) {
+    return Tr::evalIntrinsic(e, env, mem, out, depth);
+}
+template<typename Tr, typename Mem>
+EvalR evalIntrinsicDispatch(const ExprPtr&, const Env&, const Mem*,
+                            uint64_t&, int, long) {
+    return EvalR::Uneval;
 }
 
 template<typename Tr, typename Mem>
@@ -882,8 +1035,34 @@ EvalR evalExpr64Impl(const ExprPtr& e, const Env& env,
         }
         case Expr::Kind::Concat:
             return Tr::evalConcat(e, env, mem, out, depth);
+        case Expr::Kind::FImm:
+            // Raw IEEE bit pattern — mirrors both machine evaluators.
+            // Unreachable on ports whose scans reject FImm.
+            out = static_cast<uint64_t>(e->imm);
+            return EvalR::Ok;
+        case Expr::Kind::Fma: {
+            // Scalar (64-bit container) path — mirrors
+            // Arm64Emu::evalExprDepth's Fma case: no width mask here;
+            // v-register destinations mask via the arch's wide-value
+            // evaluator instead.
+            uint64_t a, b, c;
+            EvalR r = evalExpr64Impl<Tr>(e->lhs, env, mem, a, depth + 1);
+            if (r != EvalR::Ok) return r;
+            r = evalExpr64Impl<Tr>(e->rhs, env, mem, b, depth + 1);
+            if (r != EvalR::Ok) return r;
+            r = evalExpr64Impl<Tr>(e->selElse, env, mem, c, depth + 1);
+            if (r != EvalR::Ok) return r;
+            const uint32_t w = e->width ? e->width : 8;
+            out = static_cast<uint64_t>(dc::fp::fmaBits(
+                e->fmaOp, w, static_cast<int64_t>(a),
+                static_cast<int64_t>(b), static_cast<int64_t>(c)));
+            return EvalR::Ok;
+        }
+        case Expr::Kind::Intrinsic:
+            return evalIntrinsicDispatch<Tr, Mem>(e, env, mem, out,
+                                                  depth, 0);
         default:
-            return EvalR::Uneval;  // Ssa/Opaque/FImm/Fma/Intrinsic/Flag
+            return EvalR::Uneval;  // Ssa/Opaque/Flag
     }
 }
 
