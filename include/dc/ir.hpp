@@ -81,11 +81,20 @@ enum class UnOp {
     // Narrow results that are fp16/bf16 have no FImm width, so the
     // constant folder only folds the ops whose result is fp32/fp64.
     FCvtSH, FCvtHS, FCvtSB, FCvtBS, FCvtTO,
-    // 64-bit raw bit-reinterpret move (fmv.d.x): FMvDX takes an integer
-    // operand and reinterprets its low 64 bits as an IEEE-754 double bit
-    // pattern — NO numeric conversion. Result is FP-valued (double).
-    // (The inverse fmv.x.d / FMvXD is deliberately absent: no current
-    // producer needs FP->int64 raw bits; add it when a spec does.)
+    // 64-bit raw bit-reinterpret moves between the integer and FP
+    // register files (no numeric conversion):
+    //   FMvDX: int64 bits -> double bit pattern  (fmv.d.x); operand is an
+    //          integer value, result is FP-valued (double).
+    //   FMvXD: double bit pattern -> int64 bits  (fmv.x.d); operand is an
+    //          FP value, result is INTEGER-valued (the raw 64-bit
+    //          pattern). Needed by MIPS32 dmfc1/dmtc1/mfhc1/mthc1.
+    // FMvXD is deliberately NOT covered by isFpUnOp: that classifier
+    // feeds exprFpResult/exprFpValued, which must report its result as
+    // integer-valued (the int-result members of the FP range — FClass,
+    // FMvXW, FCvtW* — are excluded explicitly there, but detail_ssa's
+    // copy cannot be extended for a tail-appended op, so FMvXD stays
+    // outside the range entirely; every consumer then treats it as an
+    // ordinary integer unop, which is exactly its result type).
     FMvDX,
     // FP-domain round-to-integral ops (double precision only; operand
     // and result are both double-VALUED — the integral result stays in
@@ -98,6 +107,17 @@ enum class UnOp {
     //             the FPSCR RN default; specs whose rounding mode is
     //             unmodeled assume RN)
     FTruncD, FCeilD, FFloorD, FRoundD,
+    // 64-bit raw bit-reinterpret move, the FMvDX inverse (fmv.x.d):
+    // operand is an FP value (double), result is INTEGER-valued — the
+    // raw 64-bit bit pattern as an int64. Needed by MIPS32
+    // dmfc1/dmtc1/mfhc1/mthc1 (64-bit GPR<->FPR moves). Appended at the
+    // enum tail and deliberately NOT covered by isFpUnOp: that
+    // classifier feeds exprFpResult/exprFpValued, which must report the
+    // result as integer-valued, and the detail_ssa copy of the
+    // int-result exclusion list cannot be extended for a tail-appended
+    // op. Every consumer therefore treats FMvXD as an ordinary
+    // integer unop — exactly its result type.
+    FMvXD,
 };
 
 bool isFpUnOp(UnOp op);

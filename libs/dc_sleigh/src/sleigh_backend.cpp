@@ -114,17 +114,28 @@ uint32_t varRegId(TranslateCtx& cx, int32_t varIdx, const PStmt& st,
                     bad = true;
                     return 0;
                 }
-                const uint64_t idx = op->second;
-                if (idx >= v.regIndexTable.size()) {
+                // 'regpair' vars carry regIndexBias (decoded index +
+                // bias — MIPS32 dmfc1/dmtc1's GPR[rt+1] half).
+                const int64_t biased =
+                    static_cast<int64_t>(op->second) + v.regIndexBias;
+                if (biased < 0 ||
+                    static_cast<uint64_t>(biased) >=
+                        v.regIndexTable.size()) {
                     cx.fail(st, "register index " +
-                                   std::to_string(idx) + " for field '" +
-                                   v.fieldName + "' is out of range "
+                                   std::to_string(op->second) +
+                                   (v.regIndexBias != 0
+                                        ? " (+ bias " +
+                                              std::to_string(v.regIndexBias) + ")"
+                                        : "") +
+                                   " for field '" + v.fieldName +
+                                   "' is out of range "
                                    "(attach table has " +
                                    std::to_string(v.regIndexTable.size()) +
                                    " entries)");
                     bad = true;
                     return 0;
                 }
+                const uint64_t idx = static_cast<uint64_t>(biased);
                 const int32_t ri = v.regIndexTable[static_cast<size_t>(idx)];
                 if (ri < 0 ||
                     ri >= static_cast<int32_t>(spec.registers.size())) {
@@ -912,6 +923,18 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
             ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
             if (cx.failed() || !a) return nullptr;
             return Expr::makeUn(UnOp::FMvDX, std::move(a));
+        }
+        // dc-sleigh subset extension: FMV_XD(x) -> UnOp::FMvXD — raw
+        // double->int64 bit reinterpret (fmv.x.d), NO numeric convert.
+        // Unary, no width rule — mirror of FMV_DX. The result is
+        // int-valued (the 64-bit pattern), so it stays outside
+        // isFpUnOp and prints via the union pun in ExprPrinter.
+        case POp::FmvXD: {
+            if (!checkArity(cx, st, ex, 1, ex.opName.c_str()))
+                return nullptr;
+            ExprPtr a = translateArg(cx, ex.args[0], st, dstSizeBytes);
+            if (cx.failed() || !a) return nullptr;
+            return Expr::makeUn(UnOp::FMvXD, std::move(a));
         }
         // dc-sleigh subset extensions: FLOAT_RINT*/FMV-family FP-domain
         // round-to-integral -> IR *D UnOps. Double only: the IR has no

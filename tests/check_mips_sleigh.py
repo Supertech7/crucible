@@ -191,6 +191,24 @@ FPX2_WORDS = FPX_WORDS[:-3] + [
     0x4620001A, 0xF4800010, 0x03E00008, 0x00000000,
 ]
 
+# fnp2.bin: 64-bit GPR<->FPR moves (COP1 movc1 rs=1/3/5/7) via the
+# FMV_XD/FM V_DX raw bit-reinterpret pair + SUBPIECE/PIECE halves.
+#   ldc1 f0,0(a0) ; ldc1 f2,8(a0)
+#   dmfc1 t0,f0   -> t0=lo32(f0), t1=hi32(f0)   (GPR pair rt,rt+1)
+#   dmtc1 s0,f2   -> f2 = concat(s1:s0)         (GPR pair -> FPR)
+#   mfhc1 t2,f0   -> t2=hi32(f0)
+#   mthc1 t3,f0   -> f0.hi32 = t3 (low word kept)
+#   sw t0,16(a0) ; sw t1,20(a0) ; sw t2,24(a0)
+#   sdc1 f0,32(a0) ; sdc1 f2,40(a0)
+#   nop ; jr ra ; nop
+FNP2_WORDS = [
+    0xD4800000, 0xD4820008,
+    0x44280000, 0x44B01000, 0x446A0000, 0x44EB0000,
+    0xAC880010, 0xAC890014, 0xAC8A0018,
+    0xF4800020, 0xF4820028,
+    0x00000000, 0x03E00008, 0x00000000,
+]
+
 # fnm.bin: FP conditional-move/selects + rounding-to-int + int->FP .w
 # converts + indexed-unpaired load/store + COP1X prefx (decode-only hint).
 # Every result is stored so nothing is dead-code eliminated.
@@ -392,6 +410,7 @@ def main() -> int:
         fnw = os.path.join(td, "fnw.bin")
         fnc = os.path.join(td, "fnc.bin")
         fnm = os.path.join(td, "fnm.bin")
+        fnp2 = os.path.join(td, "fnp2.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -419,6 +438,7 @@ def main() -> int:
         open(fnw, "wb").write(be32(FNW_WORDS))
         open(fnc, "wb").write(be32(FNC_WORDS))
         open(fnm, "wb").write(be32(FNM_WORDS))
+        open(fnp2, "wb").write(be32(FNP2_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -888,6 +908,36 @@ def main() -> int:
                      "cmp.ne.s", "cmp.ult.s", "cmp.sle.s", "cmp.saf.s",
                      "cmp.sune.s"):
             check(mnem in dis, f"fnq disasm missing '{mnem}':\n" + dis)
+
+        # 6r. 64-bit GPR<->FPR moves (fnp2): dmfc1/dmtc1 move the full
+        # 64-bit FPR pattern to/from a GPR PAIR (rt low word, rt+1 high
+        # word via the 'regpair' pattern item); mfhc1/mthc1 move only
+        # the high word.  All go through FMV_XD (double bits -> int64,
+        # union-pun print) / FMV_DX (int64 -> double, dc_u64d) plus
+        # SUBPIECE/PIECE word extracts — exact bit moves, no numeric
+        # conversion.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnp2)
+        check(d.returncode == 0, f"fnp2 --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnp2: unexpected unsupported marker:\n" + out)
+        check("dc_u64d" in out,
+              "fnp2: dmtc1/mthc1 FMV_DX->dc_u64d widen missing:\n" + out)
+        check("uint64_t u;" in out,
+              "fnp2: FMV_XD union-pun print missing:\n" + out)
+        check(">> 32" in out,
+              "fnp2: high-word SUBPIECE extract missing:\n" + out)
+        check("<< 32" in out,
+              "fnp2: GPR-pair PIECE reassembly missing:\n" + out)
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--dump-disasm", "--func", "sub_10000",
+                fnp2)
+        check(d.returncode == 0,
+              f"fnp2 --dump-disasm failed: {d.stderr.decode()}")
+        dis = d.stdout.decode()
+        for mnem in ("dmfc1", "dmtc1", "mfhc1", "mthc1"):
+            check(mnem in dis, f"fnp2 disasm missing '{mnem}':\n" + dis)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",

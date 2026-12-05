@@ -130,6 +130,8 @@
 //   FMV_XW FMV_WX   (dc-sleigh subset extensions — see POp note)
 //   FMV_DX          (dc-sleigh subset extension — 64-bit int->double
 //                    bit move; see POp note)
+//   FMV_XD          (dc-sleigh subset extension — double->int64 bit
+//                    move; see POp note)
 //   FLOAT_RINT FLOAT_RINTZ FLOAT_RINTP FLOAT_RINTM
 //                  (dc-sleigh subset extensions — FP-domain
 //                    round-to-integral; see POp note)
@@ -549,6 +551,19 @@ struct InsnPattern {
     // Subset of operandFields marked `reg <field>`: register references
     // for the p-code lifter (synthetic reg ids) instead of immediates.
     std::vector<std::string> regFields;
+    // `regpair <name> <field> <bias>` items (subset extension): an
+    // extra register view of an already-extracted INDEXED operand
+    // field — same attach table, index = decoded value + bias. Needed
+    // for pair-register operands like MIPS32 dmfc1/dmtc1, where one
+    // constructor writes/reads GPR[rt] AND GPR[rt+1] but only rt is an
+    // encoded field. `name` becomes a second constructor variable
+    // (never a decoded operand).
+    struct RegPairOperand {
+        std::string name;    // ctor variable name
+        std::string field;   // operandFields entry to alias
+        int64_t bias = 0;    // added to the decoded index
+    };
+    std::vector<RegPairOperand> regPairs;
 };
 
 // A successful pattern match against instruction bytes.
@@ -814,6 +829,14 @@ enum class POp : uint32_t {
     // Needed by the PPC spec (mulhw/mulhwu product-high, lwbrx/stwbrx
     // byte-reversed memory accesses).
     IntMulH, IntMulHU, IntRev8,
+    // dc-sleigh SUBSET EXTENSION (appended; not a real p-code op):
+    // the FMV_DX inverse — raw IEEE-754 double bit pattern -> int64.
+    //   FMV_XD(x) -> UnOp::FMvXD  (double bits -> int64 raw reinterpret
+    //                    — NO numeric convert; result is int-valued)
+    // Unary, double-only operand (8-byte varnode), no width rule —
+    // mirrors FMV_DX. Needed by the MIPS32 spec's dmfc1/dmtc1/
+    // mfhc1/mthc1 64-bit GPR<->FPR moves.
+    FmvXD,
 };
 
 struct PExpr;
@@ -906,6 +929,11 @@ struct PCtorVar {
     // name that did not resolve to a register). Empty => fixed
     // name/attach binding via regIndex or the synthetic id.
     std::vector<int32_t> regIndexTable;
+    // OperandReg only, subset extension ('regpair' pattern items):
+    // bias added to the decoded field value before indexing
+    // regIndexTable — MIPS32 dmfc1/dmtc1's GPR[rt+1] pair half. 0 for
+    // ordinary operands.
+    int64_t regIndexBias = 0;
     // PVarKind::BitRange only: bit offset + width within the base
     // register named by regIndex.
     uint32_t bitLoBit = 0;

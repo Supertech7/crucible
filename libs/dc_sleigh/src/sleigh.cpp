@@ -674,6 +674,9 @@ POp pOpFromName(const std::string& name) {
         // dc-sleigh subset extension (NOT a real p-code op): 64-bit
         // int->double bit move — see the POp note in sleigh.hpp.
         {"FMV_DX", POp::FmvDX},
+        // dc-sleigh subset extension (NOT a real p-code op): double->
+        // int64 bit move — see the POp note in sleigh.hpp.
+        {"FMV_XD", POp::FmvXD},
         // dc-sleigh subset extensions (NOT real p-code ops):
         // FP-domain round-to-integral on double operands — see the
         // POp note in sleigh.hpp.
@@ -1291,6 +1294,24 @@ private:
                 if (!validName(ft[1]))
                     return failT(bl, "invalid field name '" + ft[1] + "'");
                 pat.regFields.push_back(ft[1]);
+            } else if (ft[0] == "regpair") {
+                // regpair <name> <field> <bias> — subset extension: a
+                // second register view of an indexed operand field
+                // (decoded index + bias). For MIPS32 dmfc1/dmtc1's
+                // GPR[rt+1] pair half.
+                if (ft.size() != 4)
+                    return failT(bl,
+                                 "expected 'regpair <name> <field> <bias>'");
+                if (!validName(ft[1]) || !validName(ft[2]))
+                    return failT(bl,
+                                 "invalid name in 'regpair " + bl.text + "'");
+                uint64_t b;
+                if (!parseUint(ft[3], b) || b > 1024)
+                    return failT(bl,
+                                 "bad regpair bias '" + ft[3] +
+                                     "' (expected a small non-negative "
+                                     "integer)");
+                pat.regPairs.push_back({ft[1], ft[2], static_cast<int64_t>(b)});
             } else if (ft[0] == "delay") {
                 // delay always|likely|none — delay-slot mode marker (v11
                 // subset extension; only meaningful when the spec sets
@@ -1312,7 +1333,8 @@ private:
             } else {
                 return failT(bl,
                              "unsupported pattern item '" + ft[0] +
-                                 "' (v2: token=, fix, field, reg, delay)");
+                                 "' (v2: token=, fix, field, reg, "
+                                 "regpair, delay)");
             }
         }
         if (!haveToken)
@@ -1326,6 +1348,27 @@ private:
                 if (!seen.insert(f).second)
                     return failT(open,
                                  "duplicate operand field '" + f + "'");
+        }
+        // regpair <name> <field> <bias>: field must be an operand field;
+        // names must not collide with operand fields or each other (the
+        // name becomes a constructor variable).
+        {
+            std::set<std::string> pairNames;
+            for (const auto& rp : pat.regPairs) {
+                if (std::find(pat.operandFields.begin(),
+                              pat.operandFields.end(),
+                              rp.field) == pat.operandFields.end())
+                    return failT(open, "regpair field '" + rp.field +
+                                         "' is not an operand field");
+                if (std::find(pat.operandFields.begin(),
+                              pat.operandFields.end(),
+                              rp.name) != pat.operandFields.end())
+                    return failT(open, "regpair name '" + rp.name +
+                                         "' collides with an operand field");
+                if (!pairNames.insert(rp.name).second)
+                    return failT(open, "duplicate regpair name '" +
+                                         rp.name + "'");
+            }
         }
         return Result<InsnPattern>::success(std::move(pat));
     }
@@ -2895,6 +2938,46 @@ private:
                     }
                 }
             }
+            auto r = addVar(std::move(v));
+            if (!r.ok) return r;
+        }
+
+        // 1b. 'regpair <name> <field> <bias>' vars (subset extension):
+        // an extra register view of an indexed operand field — same
+        // attach table, index = decoded value + bias (MIPS32 dmfc1/
+        // dmtc1's rt+1 GPR-pair half). Requires the base operand var
+        // to be an indexed OperandReg; pattern validation already
+        // checked the field name and name uniqueness.
+        for (const auto& rp : pat->regPairs) {
+            const auto bit = varIndex.find(rp.field);
+            if (bit == varIndex.end()) {
+                return Result<void>::failure(errAtLoc(
+                    ctor.file, ctor.line,
+                    "constructor '" + ctor.name + "' regpair field '" +
+                        rp.field + "' is not a constructor variable"));
+            }
+            const PCtorVar& base = ctor.vars[static_cast<size_t>(bit->second)];
+            if (base.kind != PVarKind::OperandReg ||
+                base.regIndexTable.empty()) {
+                return Result<void>::failure(errAtLoc(
+                    ctor.file, ctor.line,
+                    "constructor '" + ctor.name + "' regpair field '" +
+                        rp.field + "' is not an indexed register operand"));
+            }
+            if (varIndex.count(rp.name)) {
+                return Result<void>::failure(errAtLoc(
+                    ctor.file, ctor.line,
+                    "constructor '" + ctor.name +
+                        "' has duplicate variable '" + rp.name + "'"));
+            }
+            PCtorVar v;
+            v.name = rp.name;
+            v.kind = PVarKind::OperandReg;
+            v.fieldName = rp.field;
+            v.operandIndex = base.operandIndex;
+            v.regIndexTable = base.regIndexTable;
+            v.regIndexBias = rp.bias;
+            v.sizeBytes = base.sizeBytes;
             auto r = addVar(std::move(v));
             if (!r.ok) return r;
         }

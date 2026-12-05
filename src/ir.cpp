@@ -450,6 +450,16 @@ ExprPtr evalFpUn(UnOp op, const ExprPtr& operand) {
             if (operand->kind != Expr::Kind::Imm) return nullptr;
             return Expr::makeFImm(operand->imm, 8);
         }
+        case UnOp::FMvXD: {
+            // double bits -> int64 (raw reinterpret, fmv.x.d): the FImm
+            // double operand's 64-bit pattern becomes the Imm value.
+            // Currently unreachable — isFpUnOp excludes FMvXD (its
+            // result is integer-valued); makeUn folds it explicitly.
+            // Kept here so a future isFpUnOp extension folds correctly.
+            if (operand->kind != Expr::Kind::FImm || operand->width != 8)
+                return nullptr;
+            return Expr::makeImm(operand->imm);
+        }
         case UnOp::FTruncD: case UnOp::FCeilD:
         case UnOp::FFloorD: case UnOp::FRoundD: {
             // FP-domain round-to-integral (double -> double). NaN input
@@ -1428,6 +1438,12 @@ ExprPtr Expr::makeUn(UnOp op, ExprPtr operand) {
             if (folded) return folded;
         }
     }
+    // FMvXD (double bits -> int64) is outside isFpUnOp — its result is
+    // integer-valued — so it folds explicitly here: an FImm double
+    // operand yields its raw 64-bit pattern as an Imm.
+    if (op == UnOp::FMvXD && operand->kind == Kind::FImm &&
+        operand->width == 8)
+        return makeImm(operand->imm);
     if (operand->kind == Kind::Imm) {
         switch (op) {
             case UnOp::Neg: return makeImm(wrap32(-operand->imm));

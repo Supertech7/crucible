@@ -40,7 +40,7 @@ riscv-decomp --image --raw 0x10000 --sleigh mips32be.slaspec --dump-disasm fw.bi
 `beql` `bnel` `blezl` `bgtzl` `bltzl` `bgezl` (branch-likely)
 COP1 (`fmt=16` single / `fmt=17` double): `add` `sub` `mul` `div`
 `sqrt` `abs` `mov` `neg` `.s`/`.d`, `lwc1` `ldc1` `swc1` `sdc1`,
-`mfc1` `mtc1`, `cvt.d.s` `cvt.s.d`,
+`mfc1` `mtc1` `dmfc1` `dmtc1` `mfhc1` `mthc1`, `cvt.d.s` `cvt.s.d`,
 `c.f` `c.un` `c.eq` `c.ueq` `c.olt` `c.ult` `c.ole` `c.ule` `c.sf`
 `c.ngle` `c.seq` `c.ngl` `c.lt` `c.nge` `c.le` `c.ngt` `.s`/`.d`,
 `bc1t` `bc1f` `bc1tl` `bc1fl` `bc1any2t` `bc1any2f` `bc1any4t`
@@ -67,7 +67,7 @@ indexed FP load/store `lwxc1` `ldxc1` `swxc1` `sdxc1` `luxc1` `suxc1`;
 **Decode-only, no constructor (same loud marker at lift):**
 `sync` `syscall` `break` `teq` `tge` `tgeu` `tlt` `tltu` `tne`
 `teqi` `tgei` `tgeiu` `tlti` `tltiu` `synci` `rdhwr`
-`dmfc1` `dmtc1` `mfhc1` `mthc1` `cfc1` `ctc1` (COP1 move subops), and
+`cfc1` `ctc1` (COP1 control-register move subops), and
 every other COP1/COP1X encoding via the `cop1.unsupported` /
 `cop1x.unsupported` catch-alls: every `.l` int64 form
 (`trunc`/`round`/`ceil`/`floor`/`cvt` `.l`),
@@ -172,8 +172,18 @@ mis-decode.
     the value), `mtc1` = `FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(rt),4),8)`
     (GPR bits -> single -> widened double). Exact for the
     single-precision data path; a `.d` value moved through `mfc1`/
-    `mtc1` is an approximation (the 64-bit `dmfc1`/`dmtc1` forms are
-    decode-only).
+    `mtc1` is an approximation — the 64-bit `dmfc1`/`dmtc1`/
+    `mfhc1`/`mthc1` forms below move the real bit pattern exactly.
+  * `dmfc1`/`dmtc1` move the full 64-bit FPR pattern to/from a GPR
+    PAIR (`rt` = low word, `rt+1` = high word — the `regpair rt1 rt 1`
+    pattern item binds the second GPR). They go through the
+    `FMV_XD`/`FMV_DX` raw bit-reinterpret pair: `dmfc1` extracts the
+    two 32-bit halves with `SUBPIECE(FMV_XD(fs),0/4)`, `dmtc1`
+    reassembles with `PIECE(rt1, rt)` -> `FMV_DX`. `mfhc1`/`mthc1`
+    move only the HIGH word: `mfhc1` = `SUBPIECE(FMV_XD(fs),4)`,
+    `mthc1` preserves the low word through a local and writes
+    `FMV_DX(PIECE(rt, lo))`. Exact bit-pattern moves — no numeric
+    conversion anywhere.
   * `cvt.d.s` is the identity on widened-single data; `cvt.s.d`
     narrows via `FLOAT2FLOAT(fs,4)`.
   * `round.w`/`cvt.w` `.s`/`.d` (funct `0x0C`/`0x24`) and `trunc.w`
@@ -238,7 +248,8 @@ mis-decode.
     (`mfc1`'s single-precision view and the `sel.*` bit0 test both
     read only the low word), while the architected all-ones HIGH
     word is approximated by the widened-single NaN pattern —
-    observable only via `sdc1` (`dmfc1`/`mfhc1` are decode-only).
+    observable through `sdc1`/`dmfc1`/`mfhc1` (all now lifted — the
+    high-word approximation remains).
   * Indexed FP load/store `lwxc1`/`ldxc1`/`swxc1`/`sdxc1` (COP1X
     funct `0x00`/`0x01`/`0x08`/`0x09`) use `EA = GPR[rs] + GPR[rt]`;
     loads mirror `lwc1`/`ldc1`, stores mirror `swc1`/`sdc1`.

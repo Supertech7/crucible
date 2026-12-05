@@ -897,6 +897,15 @@ public:
                         case UnOp::FMvDX:
                             text = "dc_u64d((uint64_t)(" + arg + "))";
                             break;
+                        // 64-bit double bits -> int64 (fmv.x.d): the
+                        // INVERSE of FMvDX. Prints self-contained — no
+                        // dc_* helper exists for this direction and the
+                        // helper table lives in emit_emit.cpp — so it
+                        // uses a union pun (the same idiom dc_u64d
+                        // implements, inverted).
+                        case UnOp::FMvXD:
+                            text = fpBitsText(arg);
+                            break;
                         // FP-domain round-to-integral (double -> double):
                         // the result stays a double value in the FPR.
                         case UnOp::FTruncD: text = "trunc(" + arg + ")"; break;
@@ -1208,20 +1217,51 @@ public:
                 precedence = p;
                 break;
             }
-            // IR v2 kinds: unreachable from the RV32 lifter, rendered only
-            // so --dump-ir/formatExpr never prints an empty string if a
-            // future lifter (or a hand-built test) produces them.
-            case Expr::Kind::Extract:
-                text = "__dc_extract(" + print(expr->lhs, 0) + ", " +
-                       std::to_string(expr->loBit) + ", " +
-                       std::to_string(expr->bits) + ")";
+            // IR v2 kinds: Extract/Concat print real C when the bit
+            // window/join is statically known and fits a 64-bit value
+            // (the sleigh SUBPIECE/PIECE and bitrange paths produce
+            // these); degenerate or wider windows keep the placeholder.
+            // FP-valued operands contribute their raw bit pattern via
+            // the same union pun UnOp::FMvXD prints — a numeric cast
+            // would silently convert the double VALUE.
+            case Expr::Kind::Extract: {
+                const unsigned wb = expr->bits;
+                if (wb == 0 || wb > 64 || expr->loBit + wb > 64) {
+                    text = "__dc_extract(" + print(expr->lhs, 0) + ", " +
+                           std::to_string(expr->loBit) + ", " +
+                           std::to_string(expr->bits) + ")";
+                } else {
+                    std::string t = "((uint64_t)(" + sliceOperandText(expr->lhs) +
+                                    ") >> " + std::to_string(expr->loBit) + ")";
+                    if (wb < 64)
+                        t += " & 0x" + hexDigits((1ull << wb) - 1) + "ull";
+                    text = "(" + std::string(uintTypeForWidth(wb)) + ")(" + t + ")";
+                }
                 precedence = 100;
                 break;
-            case Expr::Kind::Concat:
-                text = "__dc_concat(" + print(expr->lhs, 0) + ", " +
-                       print(expr->rhs, 0) + ")";
+            }
+            case Expr::Kind::Concat: {
+                const unsigned whi = expr->lhs ? expr->lhs->bits : 0;
+                const unsigned wlo = expr->rhs ? expr->rhs->bits : 0;
+                // whi/wlo > 0 is implied by the <=64 sum check below only
+                // when both are nonzero; unknown widths keep the
+                // placeholder (same honesty rule as ZeroExt).
+                if (whi == 0 || wlo == 0 || whi + wlo > 64 || wlo >= 64) {
+                    text = "__dc_concat(" + print(expr->lhs, 0) + ", " +
+                           print(expr->rhs, 0) + ")";
+                } else {
+                    const std::string hiT =
+                        "((uint64_t)(" + sliceOperandText(expr->lhs) +
+                        ") & 0x" + hexDigits((1ull << whi) - 1) + "ull)";
+                    const std::string loT =
+                        "((uint64_t)(" + sliceOperandText(expr->rhs) +
+                        ") & 0x" + hexDigits((1ull << wlo) - 1) + "ull)";
+                    text = "(" + hiT + " << " + std::to_string(wlo) + " | " +
+                           loT + ")";
+                }
                 precedence = 100;
                 break;
+            }
             case Expr::Kind::ZeroExt:
                 // A provably <=32-bit source zero-extended to 64 bits
                 // prints as a real C cast chain (the sleigh FMV_DX path
@@ -1859,6 +1899,23 @@ private:
     // defined on RV64 but UB on a 32-bit C type). Keeping the (int64_t)
     // cast on those operands is always correct — only word-typed forms
     // elide it.
+
+    // Raw 64-bit bit pattern of an FP-valued expression: the union pun
+    // UnOp::FMvXD prints (double value -> uint64_t pattern). Used both
+    // for FMvXD itself and when a bit-slice operand (Extract/Concat) is
+    // FP-valued — a numeric cast would convert the double VALUE, not
+    // reinterpret its bits.
+    std::string fpBitsText(const std::string& arg) const {
+        return "((union { double d; uint64_t u; }){ (double)(" + arg +
+               ") }).u";
+    }
+
+    // Operand text for bit-slice ops: FP-valued operands contribute
+    // their raw bit pattern; integer operands print normally.
+    std::string sliceOperandText(const ExprPtr& e) const {
+        const std::string t = print(e, 0);
+        return exprFpValued(e) ? fpBitsText(t) : t;
+    }
 
     // True when the printed expression is float/double-typed. Mirrors the
     // passes.cpp exprFpResult classification (that copy is TU-private);

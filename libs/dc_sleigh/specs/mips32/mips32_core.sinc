@@ -36,7 +36,10 @@
 #            cmp.condn.d (r6, fmt=21 — 22 IEEE-754-2008 predicates
 #            each -> all-0s/all-1s mask, .d via the 32-bit FMV_WX
 #            view with a documented high-word approximation);
-#            cvt.s.w/cvt.d.w (fmt=20, 0x20/0x21)
+#            cvt.s.w/cvt.d.w (fmt=20, 0x20/0x21);
+#            dmfc1/dmtc1 (64-bit FPR<->GPR-pair moves via FMV_XD +
+#            SUBPIECE/PIECE — rt = low word, rt+1 = high word) and
+#            mfhc1/mthc1 (high-32-bit halves of the same path)
 #   COP1X (op=0x13): madd.s/.d msub.s/.d nmadd.s/.d nmsub.s/.d
 #            lwxc1/ldxc1/swxc1/sdxc1 (indexed GPR+GPR EA, funct
 #            0x00/0x01/0x08/0x09); luxc1/suxc1 (0x05/0x0D); prefx
@@ -45,7 +48,7 @@
 #            sync syscall break teq tge tgeu tlt tltu tne
 #            teqi tgei tgeiu tlti tltiu (REGIMM rt=8..12)
 #            rdhwr synci (REGIMM rt=31)
-#            dmfc1 dmtc1 mfhc1 mthc1 cfc1 ctc1 (COP1 move subops)
+#            cfc1 ctc1 (COP1 control-register move subops)
 #            every other COP1/COP1X encoding via the cop1.unsupported /
 #            cop1x.unsupported catch-alls (.l int64 forms, cvt.*.l,
 #            recip*/rsqrt* estimates, paired-single .ps, EE-only
@@ -1623,16 +1626,13 @@ define constructor jal {
 #     reinterprets GPR bits as a single widened to double
 #     (FLOAT2FLOAT(FMV_WX(rt),4)) — exact for the single-precision data
 #     path (the only path our .s ops produce), an approximation for
-#     .d values (the 64-bit dmtc1/dmfc1 forms are decode-only below).
+#     .d values — the 64-bit dmtc1/dmfc1 forms below now expose the
+#     real bit pattern via FMV_XD for exact moves).
 #
 # ceil.l/floor.l/round.l/trunc.l (.l), cvt.*.l (64-bit int-source
 # forms — the IR has no int64<->FP path),
 # frecip/frsqrt/
 # recip/rsqrt (implementation-defined accuracy estimates),
-# dmfc1/dmtc1/
-# mfhc1/mthc1 (64-bit GPR<->FPR moves needing raw bit-pattern access
-# the model lacks — FMvDX covers int64->double bits but there is no
-# FMvXD inverse and no 64-bit GPR-pair concat),
 # cfc1/ctc1 (whole FCSR/FIR/FEXR control-register
 # moves — the modeled fccN flags are bits INSIDE FCSR[23:18] and
 # cannot be composed into or split from a 32-bit control value),
@@ -2839,17 +2839,25 @@ define constructor c.ngt.d {
 #   mtc1 rt,fs : fs = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(rt), 4), 8) —
 #     GPR bits reinterpreted as a single, widened to double; exact
 #     inverse for .s data.
-# The other COP1 register-move subops are decode-only below:
-#   dmfc1/dmtc1 move the full 64-bit FPR pattern to/from a GPR PAIR
-#     (rt, rt+1) — needs raw FP->int64 bit access (no FMvXD inverse
-#     of FMV_DX) plus a GPR-pair concat the IR cannot express.
-#   mfhc1/mthc1 move the HIGH 32 bits of the FPR — same blocker
-#     (bit-level FP access).
-#   cfc1/ctc1 move whole control registers selected by fs (0=FIR,
-#     1=FCSR, 2=FEXR): the modeled fcc0..fcc7 flags are individual
-#     bits INSIDE FCSR[23:18]; there is no composed 32-bit FCSR
-#     value to move, and ctc1 write-back would have to split bits
-#     into the separate flag varnodes (no bit-insert path for this).
+# The 64-bit COP1 register moves are lifted through the FMV_XD raw
+# double->int64 bit move (the FMV_DX inverse) plus SUBPIECE/PIECE word
+# extracts — FPR bit patterns now have a real integer view:
+#   dmfc1 rt,fs : FPR[fs] low word  -> GPR[rt], high word -> GPR[rt+1]
+#     (rt1 is a 'regpair rt1 rt 1' var — the GPR after rt in the
+#     attach table; SUBPIECE(FMV_XD(fs),0/4) takes the two 32-bit
+#     halves of the 64-bit pattern).
+#   dmtc1 rt,fs : GPR[rt] -> FPR[fs] low word, GPR[rt+1] -> high word
+#     (PIECE(rt1, rt) reassembles the pair into the 64-bit pattern
+#     FMV_DX reinterprets as a double).
+#   mfhc1 rt,fs : FPR[fs] high 32 bits -> GPR[rt] (SUBPIECE(...,4)).
+#   mthc1 rt,fs : GPR[rt] -> FPR[fs] high 32 bits, low word preserved
+#     (PIECE(rt, SUBPIECE(FMV_XD(fs_old),0)) -> FMV_DX).
+# cfc1/ctc1 stay decode-only below:
+#   they move whole control registers selected by fs (0=FIR,
+#   1=FCSR, 2=FEXR): the modeled fcc0..fcc7 flags are individual
+#   bits INSIDE FCSR[23:18]; there is no composed 32-bit FCSR
+#   value to move, and ctc1 write-back would have to split bits
+#   into the separate flag varnodes (no bit-insert path for this).
 define pattern mfc1 {
   token = movc1
   fix op = 17
@@ -2879,19 +2887,9 @@ define constructor mtc1 {
   # explicit width-4 and emits FCvtDS).
   fs = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(rt), 4), 8);
 }
-# Decode-only COP1 move subops: rs=1 dmfc1, 2 cfc1, 3 mfhc1, 5 dmtc1,
-# 6 ctc1, 7 mthc1 (rs=0/4 are mfc1/mtc1 above).  See the note above
-# mfc1 for why each stays decode-only.
-define pattern dmfc1 {
-  token = movc1
-  fix op = 17
-  fix rs = 1
-  fix z = 0
-  field rt
-  field fs
-  reg rt
-  reg fs
-}
+# Decode-only COP1 move subops remaining: rs=2 cfc1, 6 ctc1 (rs=0/4
+# are mfc1/mtc1 above; rs=1/3/5/7 are the lifted 64-bit moves below).
+# See the note above mfc1 for why they stay decode-only.
 define pattern cfc1 {
   token = movc1
   fix op = 17
@@ -2902,6 +2900,25 @@ define pattern cfc1 {
   reg rt
   reg fs
 }
+# dmfc1 rt,fs: FPR[fs] low word -> GPR[rt], high word -> GPR[rt+1].
+# 'regpair rt1 rt 1' binds the second destination to the GPR after rt
+# in the shared attach table (decoded rt value + 1).
+define pattern dmfc1 {
+  token = movc1
+  fix op = 17
+  fix rs = 1
+  fix z = 0
+  field rt
+  field fs
+  reg rt
+  regpair rt1 rt 1
+  reg fs
+}
+define constructor dmfc1 {
+  rt = SUBPIECE(FMV_XD(fs), 0);
+  rt1 = SUBPIECE(FMV_XD(fs), 4);
+}
+# mfhc1 rt,fs: FPR[fs] high 32 bits -> GPR[rt].
 define pattern mfhc1 {
   token = movc1
   fix op = 17
@@ -2912,6 +2929,10 @@ define pattern mfhc1 {
   reg rt
   reg fs
 }
+define constructor mfhc1 {
+  rt = SUBPIECE(FMV_XD(fs), 4);
+}
+# dmtc1 rt,fs: GPR[rt] -> FPR[fs] low word, GPR[rt+1] -> high word.
 define pattern dmtc1 {
   token = movc1
   fix op = 17
@@ -2920,7 +2941,13 @@ define pattern dmtc1 {
   field rt
   field fs
   reg rt
+  regpair rt1 rt 1
   reg fs
+}
+define constructor dmtc1 {
+  # rt1 = GPR[rt+1] = high word, rt = low word -> 64-bit pattern ->
+  # double bits (FMV_DX raw reinterpret, NO numeric convert).
+  fs = FMV_DX(PIECE(rt1, rt));
 }
 define pattern ctc1 {
   token = movc1
@@ -2932,6 +2959,8 @@ define pattern ctc1 {
   reg rt
   reg fs
 }
+# mthc1 rt,fs: GPR[rt] -> FPR[fs] high 32 bits; the low word keeps its
+# old value (staged through a local before fs is overwritten).
 define pattern mthc1 {
   token = movc1
   fix op = 17
@@ -2941,6 +2970,11 @@ define pattern mthc1 {
   field fs
   reg rt
   reg fs
+}
+define constructor mthc1 {
+  local wlo : 4
+  wlo = SUBPIECE(FMV_XD(fs), 0);
+  fs = FMV_DX(PIECE(rt, wlo));
 }
 # ---- FP load/store -------------------------------------------------------
 # lwc1/swc1 are 32-bit single-precision accesses; ldc1/sdc1 are 64-bit
@@ -4152,9 +4186,9 @@ define constructor prefx {
 # still materialized through the 32-bit FMV_WX view — the LOW word is
 # exact (mfc1's FLOAT2FLOAT(fd,4) view and sel.*'s bit0 test read only
 # it) while the architected all-ones HIGH word is approximated by the
-# widened-single NaN pattern (observable only through sdc1, documented
-# approximation — the full 64-bit FMV path remains absent, the same
-# blocker as dmfc1/class-of-64-bits).
+# widened-single NaN pattern (the full 64-bit mask write stays
+# approximated — the FMV_WX view only sets the low word; observable
+# through sdc1/dmfc1/mfhc1, documented approximation).
 define pattern rint.s {
   token = ftype
   fix op = 17
@@ -4790,8 +4824,8 @@ define constructor cmp.sne.s {
 # LOW 32 bits are exact (mfc1's FLOAT2FLOAT(fd,4) view and sel.*'s
 # bit0 test both read only the low word), while the architected
 # all-ones HIGH word is approximated by the widened-single NaN
-# pattern — observable only through sdc1/dmfc1/mfhc1, of which only
-# sdc1 is covered (documented approximation, same family as the
+# pattern — observable through sdc1/dmfc1/mfhc1 (documented
+# approximation, same family as the
 # .s NaN-payload caveat).  Signaling variants produce the same VALUE
 # (Invalid-Operation unmodeled).  cmp.af.d/saf.d are constant-false.
 define pattern cmp.af.d {
