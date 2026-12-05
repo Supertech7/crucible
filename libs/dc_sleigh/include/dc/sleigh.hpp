@@ -135,6 +135,9 @@
 //                    round-to-integral; see POp note)
 //   FLOAT_SGNJ FLOAT_SGNJN FLOAT_SGNJX
 //                  (dc-sleigh subset extensions — copysign family)
+//   INT_MULH INT_MULHU INT_REV8
+//                  (dc-sleigh subset extensions — 32-bit product-high
+//                    and byte-reverse; see POp note)
 //   BOOL_AND BOOL_OR BOOL_XOR BOOL_NEGATE
 //   BRANCH BRANCHIND CBRANCH CALL CALLIND CCALL CCALLIND RETURN
 // Everything else parses into POp::Unknown and fails at lift time with a
@@ -803,6 +806,14 @@ enum class POp : uint32_t {
     BoolAnd, BoolOr, BoolXor, BoolNegate,
     Branch, Call, CallInd, Return,
     UserOp,
+    // dc-sleigh SUBSET EXTENSIONS (appended; not real p-code ops):
+    // 32-bit integer ops the v2 subset lacked:
+    //   INT_MULH(a,b)  -> BinOp::MulH   (signed x signed, high 32)
+    //   INT_MULHU(a,b) -> BinOp::MulHU  (unsigned x unsigned, high 32)
+    //   INT_REV8(a)    -> UnOp::Rev8    (32-bit byte reverse / bswap)
+    // Needed by the PPC spec (mulhw/mulhwu product-high, lwbrx/stwbrx
+    // byte-reversed memory accesses).
+    IntMulH, IntMulHU, IntRev8,
 };
 
 struct PExpr;

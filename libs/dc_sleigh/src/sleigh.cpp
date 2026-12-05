@@ -697,6 +697,11 @@ POp pOpFromName(const std::string& name) {
         // Statement-only forms: mapped so an expr-position use reports
         // "cannot appear in expression position" instead of Unknown.
         {"CCALL", POp::Call},          {"CCALLIND", POp::CallInd},
+        // dc-sleigh subset extensions (NOT real p-code ops): 32-bit
+        // integer product-high and byte-reverse — see the POp note in
+        // sleigh.hpp.
+        {"INT_MULH", POp::IntMulH},    {"INT_MULHU", POp::IntMulHU},
+        {"INT_REV8", POp::IntRev8},
     };
     auto it = kOps.find(u);
     return it == kOps.end() ? POp::Unknown : it->second;

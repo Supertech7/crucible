@@ -524,6 +524,14 @@ ExprPtr translateExpr(TranslateCtx& cx, const PExpr& ex, const PStmt& st,
         case POp::IntAdd: return binOrUn(cx, st, ex, BinOp::Add, UnOp::Neg, true);
         case POp::IntSub: return binOrUn(cx, st, ex, BinOp::Sub, UnOp::Neg, true);
         case POp::IntMult: return binOrUn(cx, st, ex, BinOp::Mul, UnOp::Neg, true);
+        // dc-sleigh subset extensions: 32-bit product-high multiplies
+        // (PPC mulhw/mulhwu) and byte reverse (PPC lwbrx/stwbrx).
+        case POp::IntMulH:
+            return binOrUn(cx, st, ex, BinOp::MulH, UnOp::Neg, true);
+        case POp::IntMulHU:
+            return binOrUn(cx, st, ex, BinOp::MulHU, UnOp::Neg, true);
+        case POp::IntRev8:
+            return binOrUn(cx, st, ex, BinOp::Add, UnOp::Rev8, false);
         case POp::IntDiv:  // p-code INT_DIV = unsigned
             return binOrUn(cx, st, ex, BinOp::DivU, UnOp::Neg, true);
         case POp::IntSDiv: // p-code INT_SDIV = signed

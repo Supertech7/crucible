@@ -54,9 +54,12 @@ COP1 (`fmt=16` single / `fmt=17` double): `add` `sub` `mul` `div`
 `sel`/`seleqz`/`selnez` `.s`/`.d` (r6, funct `0x10`/`0x14`/`0x17` —
 bit0-of-FPR-pattern selects via `SELECT`),
 `ceil.w`/`floor.w` `.s`/`.d` (funct `0x0E`/`0x0F`),
-`rint.s` (r6, funct `0x1A` on fmt=16),
+`rint.s` (r6, funct `0x1A` on fmt=16) and `rint.d` (fmt=17 —
+`FLOAT_RINT` -> `FRoundD`),
 `cmp.*.s` (r6, fmt=20 — 22 IEEE-754-2008 predicates -> all-0s/all-1s
-mask), `cvt.s.w`/`cvt.d.w` (fmt=20, funct `0x20`/`0x21`)
+mask) and `cmp.*.d` (fmt=21 — same predicates; the 64-bit mask's low
+word is exact via the `FMV_WX` view, the high word is a documented
+approximation), `cvt.s.w`/`cvt.d.w` (fmt=20, funct `0x20`/`0x21`)
 COP1X fused multiply-add: `madd` `msub` `nmadd` `nmsub` `.s`/`.d`;
 indexed FP load/store `lwxc1` `ldxc1` `swxc1` `sdxc1` `luxc1` `suxc1`;
 `prefx` (prefetch hint — nop-equivalent)
@@ -66,8 +69,7 @@ indexed FP load/store `lwxc1` `ldxc1` `swxc1` `sdxc1` `luxc1` `suxc1`;
 `teqi` `tgei` `tgeiu` `tlti` `tltiu` `synci` `rdhwr`
 `dmfc1` `dmtc1` `mfhc1` `mthc1` `cfc1` `ctc1` (COP1 move subops), and
 every other COP1/COP1X encoding via the `cop1.unsupported` /
-`cop1x.unsupported` catch-alls: `rint.d`, `cmp.*.d` (64-bit mask
-forms — no 64-bit FMV path), every `.l` int64 form
+`cop1x.unsupported` catch-alls: every `.l` int64 form
 (`trunc`/`round`/`ceil`/`floor`/`cvt` `.l`),
 `cvt.s.l`/`cvt.d.l`/`cvt.l.*` (64-bit int forms), `frecip*`/`frsqrt*`
 estimates, paired-single `.ps`/`.w`/`.l` fmts and `alnv.ps`, and
@@ -194,7 +196,9 @@ mis-decode.
     bit pattern via the same `FMV_WX` view.  `rint.s` (r6, funct
     `0x1A`) computes round-to-nearest-integral in the FP domain as a
     magnitude-guarded `TRUNC` roundtrip (`|x| >= 2^23` is already
-    integral) plus a `FLOAT_SGNJ` sign restore for `-0`.  The `.l`
+    integral) plus a `FLOAT_SGNJ` sign restore for `-0`; `rint.d`
+    (fmt=17) uses the `FLOAT_RINT` extension -> `FRoundD` directly.
+    The `.l`
     int64 forms and `cvt.*.l` stay decode-only (no 64-bit int<->FP
     path).
   * `fmin`/`fmax` `.s`/`.d` (MIPS32r6, funct `0x1C`/`0x1E`) map to the
@@ -228,9 +232,13 @@ mis-decode.
     pattern stored through the `FMV_WX` int->float-bits view (the
     all-ones mask becomes an f32 NaN widened to double — `mfc1`
     recovers the low word; same NaN-payload caveat as `class.s`).
-    `rint.d` and `cmp.*.d` stay decode-only: no FP-domain
-    round-to-integral IR op exists and the 64-bit mask cannot be
-    materialized through the FMV view.
+    `cmp.*.d` (fmt=21) applies the same predicates to the raw double
+    operands and stores the mask through the identical `FMV_WX`
+    idiom: the LOW 32 bits are exact for every covered consumer
+    (`mfc1`'s single-precision view and the `sel.*` bit0 test both
+    read only the low word), while the architected all-ones HIGH
+    word is approximated by the widened-single NaN pattern —
+    observable only via `sdc1` (`dmfc1`/`mfhc1` are decode-only).
   * Indexed FP load/store `lwxc1`/`ldxc1`/`swxc1`/`sdxc1` (COP1X
     funct `0x00`/`0x01`/`0x08`/`0x09`) use `EA = GPR[rs] + GPR[rt]`;
     loads mirror `lwc1`/`ldc1`, stores mirror `swc1`/`sdc1`.

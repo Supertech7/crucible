@@ -31,8 +31,11 @@
 #            conditional FP moves via SELECT; sel.s/d (r6, 0x10) and
 #            seleqz/selnez (r6, 0x14/0x17) — bit0-of-FPR selects;
 #            ceil.w/floor.w (0x0E/0x0F); rint.s (r6, 0x1A, fmt=16 —
-#            magnitude-guarded TRUNC roundtrip); cmp.condn.s (r6,
-#            fmt=20 — 22 IEEE-754-2008 predicates -> 32-bit mask);
+#            magnitude-guarded TRUNC roundtrip) and rint.d (fmt=17 —
+#            FLOAT_RINT -> FRoundD); cmp.condn.s (r6, fmt=20) and
+#            cmp.condn.d (r6, fmt=21 — 22 IEEE-754-2008 predicates
+#            each -> all-0s/all-1s mask, .d via the 32-bit FMV_WX
+#            view with a documented high-word approximation);
 #            cvt.s.w/cvt.d.w (fmt=20, 0x20/0x21)
 #   COP1X (op=0x13): madd.s/.d msub.s/.d nmadd.s/.d nmsub.s/.d
 #            lwxc1/ldxc1/swxc1/sdxc1 (indexed GPR+GPR EA, funct
@@ -45,8 +48,8 @@
 #            dmfc1 dmtc1 mfhc1 mthc1 cfc1 ctc1 (COP1 move subops)
 #            every other COP1/COP1X encoding via the cop1.unsupported /
 #            cop1x.unsupported catch-alls (.l int64 forms, cvt.*.l,
-#            rint.d, recip*/rsqrt* estimates, cmp.condn.d 64-bit
-#            masks, paired-single .ps, EE-only min.s/max.s, reserved)
+#            recip*/rsqrt* estimates, paired-single .ps, EE-only
+#            min.s/max.s, reserved)
 #   Deliberately NOT covered: MIPS16/micromips, all COP2/CP0 encodings,
 #   unaligned load/store (lwl/lwr/swl/swr), ll/sc,
 #   madd/msub/msubu/maddu (64-bit HI:LO accumulate — no p-code mulh),
@@ -1623,16 +1626,14 @@ define constructor jal {
 #     .d values (the 64-bit dmtc1/dmfc1 forms are decode-only below).
 #
 # ceil.l/floor.l/round.l/trunc.l (.l), cvt.*.l (64-bit int-source
-# forms), rint.d (doubles stay fractional up to 2^52 — the TRUNC
-# roundtrip saturates at int32 and the IR has no FP-domain
-# round-to-integral op; rint.s IS lifted via a magnitude guard),
+# forms — the IR has no int64<->FP path),
 # frecip/frsqrt/
-# recip/rsqrt (implementation-defined accuracy estimates), fcmp.d.*
-# (r6 compare writing an all-0s/all-1s 64-bit BIT MASK into the FPR —
-# no 64-bit FMV path can materialize it; the .s form IS lifted via
-# the 32-bit FMV_WX view, see cmp.*.s below), dmfc1/dmtc1/
-# mfhc1/mthc1 (64-bit GPR<->FPR moves needing bit-pattern access the
-# model lacks), cfc1/ctc1 (whole FCSR/FIR/FEXR control-register
+# recip/rsqrt (implementation-defined accuracy estimates),
+# dmfc1/dmtc1/
+# mfhc1/mthc1 (64-bit GPR<->FPR moves needing raw bit-pattern access
+# the model lacks — FMvDX covers int64->double bits but there is no
+# FMvXD inverse and no 64-bit GPR-pair concat),
+# cfc1/ctc1 (whole FCSR/FIR/FEXR control-register
 # moves — the modeled fccN flags are bits INSIDE FCSR[23:18] and
 # cannot be composed into or split from a 32-bit control value),
 # sel.d's raw-bit condition (see sel.d below), and the EE-only
@@ -1656,12 +1657,15 @@ define constructor jal {
 #   * rint.s (r6, funct 0x1A, fmt=16): round-to-integral single via
 #     a |x|<2^23 magnitude guard + TRUNC/INT2FLOAT roundtrip +
 #     copysign for the signed-zero case (every |f32|>=2^23 is already
-#     integral).  rint.d stays decode-only (see the note above).
+#     integral).  rint.d (fmt=17) lifts directly via FLOAT_RINT ->
+#     UnOp::FRoundD (FP-domain round-to-nearest-ties-to-even).
 #   * cmp.condn.s (r6, fmt=20, funct=condn): the 22 IEEE-754-2008
 #     compare predicates -> all-0s/all-1s 32-bit mask in the FPR low
 #     word via the FMV_WX bit-pattern view (same idiom as class.s).
-#     cmp.condn.d stays decode-only (64-bit mask needs a 64-bit FMV
-#     path that does not exist).
+#     cmp.condn.d (fmt=21) lifts the same predicates on the raw
+#     double operands; the 64-bit mask's low word is exact through
+#     the same FMV_WX view while the high word is a documented
+#     approximation (see the cmp.*.d section comment).
 #   * ceil.w/floor.w (.s/.d, funct 0x0E/0x0F): toward-zero via the
 #     same nearest-even + overshoot correction as trunc.w.*, then a
 #     guarded +/-1 adjustment (t < x for ceil, x < t for floor).
@@ -2837,10 +2841,10 @@ define constructor c.ngt.d {
 #     inverse for .s data.
 # The other COP1 register-move subops are decode-only below:
 #   dmfc1/dmtc1 move the full 64-bit FPR pattern to/from a GPR PAIR
-#     (rt, rt+1) — needs raw 64-bit FP bit-pattern access the
-#     double-valued FPR model does not have (no FMv for >32 bits, and
-#     FLOAT2FLOAT is a VALUE conversion, not a bit view).
-#   mfhc1/mthc1 move the HIGH 32 bits of the FPR — same blocker.
+#     (rt, rt+1) — needs raw FP->int64 bit access (no FMvXD inverse
+#     of FMV_DX) plus a GPR-pair concat the IR cannot express.
+#   mfhc1/mthc1 move the HIGH 32 bits of the FPR — same blocker
+#     (bit-level FP access).
 #   cfc1/ctc1 move whole control registers selected by fs (0=FIR,
 #     1=FCSR, 2=FEXR): the modeled fcc0..fcc7 flags are individual
 #     bits INSIDE FCSR[23:18]; there is no composed 32-bit FCSR
@@ -4124,9 +4128,8 @@ define constructor prefx {
 #   TRUNC -> INT2FLOAT roundtrip is exact (result <= 2^23 fits int32
 #   and every int32 <= 2^24 is representable in f32).  FLOAT_SGNJ
 #   restores the sign of a zero result (rint(-0.4) = -0.0, not +0.0).
-# rint.d stays decode-only: doubles stay fractional up to 2^52 while
-# TRUNC saturates at int32, and no FP-domain round-to-integral IR op
-# exists (the IR has FSqrt/FClass/F*Cv*/FMv only).
+# rint.d (fmt=17) is lifted separately via FLOAT_RINT -> FRoundD —
+# the FP-domain round-to-integral op the .s form could not use.
 # cmp.condn.s (fmt=20 'w', funct=condn 0..15,17..19,25..27): r6
 # floating-point compare SETTING MASK — FPR[fd] receives an all-0s or
 # all-1s 32-bit mask (manual CMP.condn.fmt: "true is all 1s and false
@@ -4145,9 +4148,13 @@ define constructor prefx {
 # through FLOAT2FLOAT(fd,4) and recovers the payload on IEEE
 # cvtss2sd/cvtsd2ss hardware (documented NaN-payload caveat, same
 # family as class.s).
-# cmp.condn.d (fmt=21) stays decode-only: the mask is 64 bits wide and
-# there is no 64-bit FMV path to materialize all-ones/all-zeros bit
-# patterns (the same blocker as dmfc1/class-of-64-bits).
+# cmp.condn.d (fmt=21) is lifted in the .d section below: the mask is
+# still materialized through the 32-bit FMV_WX view — the LOW word is
+# exact (mfc1's FLOAT2FLOAT(fd,4) view and sel.*'s bit0 test read only
+# it) while the architected all-ones HIGH word is approximated by the
+# widened-single NaN pattern (observable only through sdc1, documented
+# approximation — the full 64-bit FMV path remains absent, the same
+# blocker as dmfc1/class-of-64-bits).
 define pattern rint.s {
   token = ftype
   fix op = 17
@@ -4178,6 +4185,26 @@ define constructor rint.s {
   rf = INT2FLOAT(n);
   rs = FLOAT_SGNJ(rf, xs);
   fd = SELECT(c, rs, xs);
+}
+# rint.d (funct 0x1A, fmt=17): round FS to an integral DOUBLE value.
+# Now lifted via the FLOAT_RINT extension -> UnOp::FRoundD (round to
+# nearest, ties-to-even = C nearbyint), the FCSR RM=nearest-even
+# default — the same unmodeled-RM assumption as rint.s.  Exact where
+# rint.s needed the magnitude-guarded TRUNC roundtrip: the IR has a
+# real FP-domain round op for doubles.
+define pattern rint.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 17
+  fix ft = 0
+  fix funct = 26
+  field fs
+  field fd
+  reg fs
+  reg fd
+}
+define constructor rint.d {
+  fd = FLOAT_RINT(fs);
 }
 # ---- CMP.condn.s shared predicate shapes -------------------------------
 # Each condition fixes funct = condn; the constructor computes the
@@ -4754,15 +4781,509 @@ define constructor cmp.sne.s {
   m = INT_SUB(0, r);
   fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
 }
+# ---- CMP.condn.d shared predicate shapes (MIPS32r6, fmt=21) -------------
+# The .d twins of cmp.*.s above: same condn funct values and the same
+# IEEE-754-2008 predicate formula, but the operands are the raw
+# double-valued FPRs (fs/ft used directly -> *D FLOAT_* ops) and the
+# hardware writes an all-0s/all-1s 64-bit mask.  The mask is still
+# materialized through the 32-bit FMV_WX int->float-bits view: the
+# LOW 32 bits are exact (mfc1's FLOAT2FLOAT(fd,4) view and sel.*'s
+# bit0 test both read only the low word), while the architected
+# all-ones HIGH word is approximated by the widened-single NaN
+# pattern — observable only through sdc1/dmfc1/mfhc1, of which only
+# sdc1 is covered (documented approximation, same family as the
+# .s NaN-payload caveat).  Signaling variants produce the same VALUE
+# (Invalid-Operation unmodeled).  cmp.af.d/saf.d are constant-false.
+define pattern cmp.af.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 0
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.af.d {
+  # cond4..cond0 all clear -> condition is constant false.
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(0), 4), 8);
+}
+define pattern cmp.un.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 1
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.un.d {
+  local n1 : 4
+  local n2 : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  r = BOOL_OR(n1, n2);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.eq.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 2
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.eq.d {
+  local r : 4
+  local m : 4
+  r = FLOAT_EQUAL(fs, ft);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.ueq.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 3
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.ueq.d {
+  local n1 : 4
+  local n2 : 4
+  local e : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  e = FLOAT_EQUAL(fs, ft);
+  r = BOOL_OR(BOOL_OR(n1, n2), e);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.lt.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 4
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.lt.d {
+  local l : 4
+  local r : 4
+  local m : 4
+  r = FLOAT_LESS(fs, ft);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.ult.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 5
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.ult.d {
+  local n1 : 4
+  local n2 : 4
+  local l : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  l = FLOAT_LESS(fs, ft);
+  r = BOOL_OR(BOOL_OR(n1, n2), l);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.le.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 6
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.le.d {
+  local l : 4
+  local r : 4
+  local m : 4
+  r = FLOAT_LESSEQUAL(fs, ft);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.ule.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 7
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.ule.d {
+  local n1 : 4
+  local n2 : 4
+  local l : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  l = FLOAT_LESSEQUAL(fs, ft);
+  r = BOOL_OR(BOOL_OR(n1, n2), l);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.saf.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 8
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.saf.d {
+  # cond4..cond0 all clear -> condition is constant false.
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(0), 4), 8);
+}
+define pattern cmp.sun.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 9
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.sun.d {
+  local n1 : 4
+  local n2 : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  r = BOOL_OR(n1, n2);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.seq.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 10
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.seq.d {
+  local r : 4
+  local m : 4
+  r = FLOAT_EQUAL(fs, ft);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.sueq.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 11
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.sueq.d {
+  local n1 : 4
+  local n2 : 4
+  local e : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  e = FLOAT_EQUAL(fs, ft);
+  r = BOOL_OR(BOOL_OR(n1, n2), e);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.slt.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 12
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.slt.d {
+  local l : 4
+  local r : 4
+  local m : 4
+  r = FLOAT_LESS(fs, ft);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.sult.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 13
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.sult.d {
+  local n1 : 4
+  local n2 : 4
+  local l : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  l = FLOAT_LESS(fs, ft);
+  r = BOOL_OR(BOOL_OR(n1, n2), l);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.sle.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 14
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.sle.d {
+  local l : 4
+  local r : 4
+  local m : 4
+  r = FLOAT_LESSEQUAL(fs, ft);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.sule.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 15
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.sule.d {
+  local n1 : 4
+  local n2 : 4
+  local l : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  l = FLOAT_LESSEQUAL(fs, ft);
+  r = BOOL_OR(BOOL_OR(n1, n2), l);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.or.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 17
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.or.d {
+  local n1 : 4
+  local n2 : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  r = BOOL_NEGATE(BOOL_OR(n1, n2));
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.une.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 18
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.une.d {
+  local e : 4
+  local r : 4
+  local m : 4
+  e = FLOAT_EQUAL(fs, ft);
+  r = BOOL_NEGATE(e);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.ne.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 19
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.ne.d {
+  local n1 : 4
+  local n2 : 4
+  local e : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  e = FLOAT_EQUAL(fs, ft);
+  r = BOOL_NEGATE(BOOL_OR(BOOL_OR(n1, n2), e));
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.sor.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 25
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.sor.d {
+  local n1 : 4
+  local n2 : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  r = BOOL_NEGATE(BOOL_OR(n1, n2));
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.sune.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 26
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.sune.d {
+  local e : 4
+  local r : 4
+  local m : 4
+  e = FLOAT_EQUAL(fs, ft);
+  r = BOOL_NEGATE(e);
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
+define pattern cmp.sne.d {
+  token = ftype
+  fix op = 17
+  fix fmt = 21
+  fix funct = 27
+  field ft
+  field fs
+  field fd
+  reg ft
+  reg fs
+  reg fd
+}
+define constructor cmp.sne.d {
+  local n1 : 4
+  local n2 : 4
+  local e : 4
+  local r : 4
+  local m : 4
+  n1 = FLOAT_NAN(fs);
+  n2 = FLOAT_NAN(ft);
+  e = FLOAT_EQUAL(fs, ft);
+  r = BOOL_NEGATE(BOOL_OR(BOOL_OR(n1, n2), e));
+  m = INT_SUB(0, r);
+  fd = FLOAT2FLOAT(FLOAT2FLOAT(FMV_WX(m), 4), 8);
+}
 # ---- decode-only catch-alls ----------------------------------------------
 # Every remaining COP1 (op=17) encoding — ceil.l/floor.l/round.l/
-# trunc.l and cvt.*.l (64-bit integer forms), rint.d (the .s form is
-# lifted above; .d needs an FP-domain round-to-integral the IR lacks
-# AND a >32-bit int path), recip/frsqrt/recip1/recip2/rsqrt*/frecip
+# trunc.l and cvt.*.l (64-bit integer forms), recip/frsqrt/recip1/
+# recip2/rsqrt*/frecip
 # (implementation-defined accuracy estimates — no exact semantics to
-# model), cmp.condn.d (r6: writes an all-0s/all-1s 64-bit BIT MASK —
-# the .s form is lifted above via the 32-bit FMV_WX view; the 64-bit
-# mask has no FMV path), paired-single
+# model), paired-single
 # fmt=22, the EE-only min.s/max.s funct 0x29/0x28 (unallocated in
 # standard MIPS32 and part of the non-IEEE R5900 FPU — kept
 # decode-only rather than guessed), reserved

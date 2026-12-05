@@ -181,15 +181,14 @@ FNC_WORDS = [
     0x00000000, 0x03E00008, 0x00000000,
 ]
 
-# fpx2.bin: fpx.bin tail + decode-only COP1 (rint.d, funct=0x1A on
-# fmt=17 — rint.s is now implemented but the .d mask/result path has
-# no 64-bit FMV route, same blocker as class.d/cmp.*.d) which must
-# produce a loud unsupported marker, not a mis-decode.  (funct=0x1A
-# on fmt=16 is rint.s — implemented; 0x0D trunc.w.s, 0x0E/0x0F
+# fpx2.bin: fpx.bin tail + rint.d (funct=0x1A on fmt=17), now LIFTED
+# via FLOAT_RINT -> FRoundD (nearbyint), with the result stored via
+# sdc1 so it is observable.  (funct=0x1A on fmt=16 is rint.s —
+# implemented; 0x0D trunc.w.s, 0x0E/0x0F
 # ceil.w/floor.w and 0x20/0x21 cvt.*.w are implemented too — see
 # FNW_WORDS/FNM_WORDS.)
 FPX2_WORDS = FPX_WORDS[:-3] + [
-    0x4620001A, 0x03E00008, 0x00000000,
+    0x4620001A, 0xF4800010, 0x03E00008, 0x00000000,
 ]
 
 # fnm.bin: FP conditional-move/selects + rounding-to-int + int->FP .w
@@ -733,15 +732,17 @@ def main() -> int:
               "fpx3: fused Fma node leaked — r2 madd.* must be unfused:\n"
               + out)
 
-        # 6l. Decode-only COP1 (rint.d, funct=0x1A on fmt=17) must
-        # produce a loud ebreak marker inside the branch delay slot —
-        # not a mis-decode.
+        # 6l. rint.d (funct=0x1A on fmt=17, fpx2) lifts via
+        # FLOAT_RINT -> FRoundD: the stored result must show
+        # nearbyint() and no unsupported marker may appear.
         d = run(args.decomp, "--image", "--raw", "0x10000",
                 "--sleigh", be, "--all", fpx2)
         check(d.returncode == 0, f"fpx2 --all failed: {d.stderr.decode()}")
         out = d.stdout.decode()
-        check("ebreak" in out,
-              "fpx2: decode-only COP1 did not produce a marker:\n" + out)
+        check("nearbyint(" in out,
+              "fpx2: rint.d did not produce nearbyint:\n" + out)
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fpx2: unexpected unsupported marker:\n" + out)
 
         # 6m. FP unary ops + bc1tl (fpu): sqrt/abs/neg/mov in both
         # precisions, observable through sdc1/swc1 stores.

@@ -40,7 +40,10 @@ riscv-decomp --image --raw 0x10000 --sleigh ppc32be.slaspec --dump-disasm fw.bin
 `bctr` `bctrl` `nop` `cmpw` `cmplw` `cmpwi` `cmplwi`
 `crand` `crandc` `creqv` `crnand` `crnor` `cror` `crorc` `crxor`
 (single-bit CR ops) `mfcr` `mtcrf` `mfxer` `mtxer` `mcrf` `mcrxr`
-`rlwinm` `rlwinm.`
+`rlwinm` `rlwinm.` `mulhw` `mulhwu` (product-high via the
+`INT_MULH`/`INT_MULHU` extensions — see approximations), `cntlzw`
+(leading-zero count), `lwbrx` `stwbrx` `lhbrx` (byte-reversed
+indexed word/halfword accesses via `INT_REV8`/shift-mask idioms)
 (the `.`-suffixed record forms also write CR0 — see approximations)
 FP: `lfs` `lfsu` `lfd` `lfdu` `stfs` `stfsu` `stfd` `stfdu`
 (single+double D-form loads/stores), `lfsx` `lfsux` `lfdx` `lfdux`
@@ -58,10 +61,15 @@ takes `frb` and `-0` counts as `>= 0`, exactly the hardware rule),
 `FLOAT_RINT*` extensions; `frin` assumes the FPSCR RN default,
 round-to-nearest-ties-to-even),
 `fcmpu` `fcmpo` (full-FPR compares writing CR fields), `fcfid`
-(FPR->FPR: raw int64 bits -> double), `fctiw` `fctiwz` `fctid`
+`fcfidu` (FPR->FPR: raw int64 bits -> double, signed/unsigned),
+`fcfids` `fcfidus` (same -> single precision, ISA 2.06+ —
+double-rounding approximation, see approximations),
+`fctiw` `fctiwz` `fctid`
 `fctidz` (FPR->FPR integer conversions — see approximations),
 `stfiwx` (FPR low word -> memory, indexed EA = rA + rB),
-`mtfsfi` `mtfsfi.` `mtfsf` `mtfsf.` `mtfsb0`
+`mtfsfi` `mtfsfi.` `mtfsf` `mtfsf.` `mtfsfW`/`mtfsfL`/`mtfsfLW`
+(+`.` forms — all l/w combinations of the FPSCR field write)
+`mtfsb0`
 `mtfsb0.` `mtfsb1` `mtfsb1.` `mcrfs` `mffs` `mffs.` (FPSCR moves
 against the opaque `fpscr` register — `.` forms also write CR1 <-
 FPSCR[0:3]; `mffs`/`mffs.` place FPSCR into the FPR's low word via
@@ -73,8 +81,9 @@ conditional `bclrl`/`bcctrl` forms (LK=1 needs a conditional-call form
 the IR lacks) and `isync` — `if (cond) { lr = pc+4; goto lr/ctr }`
 cannot be expressed (a computed Select target would lose the
 fall-through CFG edge); `mfspr`/`mtspr` to SPRs other than
-lr/ctr/xer, `mulhw`/`mulhwu` (64-bit product-high), `tw`,
-`sync`/`lwsync`/`eieio` (memory barriers), `cntlzw`, `sc` (syscall),
+lr/ctr/xer, the record (rc=1) forms of `mulhw`/`mulhwu`/`cntlzw`/
+`lwbrx`, `tw`,
+`sync`/`lwsync`/`eieio` (memory barriers), `sc` (syscall),
 `fres`/`frsqrtes`/`fre`/`frsqrte` (hardware-
 defined estimates with implementation-dependent accuracy — no exact
 semantics exist to model),
@@ -84,11 +93,10 @@ and other opcode-19/31 XL-form encodings not listed above.
 FP record (`.`) forms (CR1 <- FPSCR[0:3] reflects per-operation
 exception flags the opaque `fpscr` never receives; lifting only the
 data op would leave CR1 stale and silently mis-decode conditions on
-it, so these stay decode-only), the `mtfsf` L=1/W=1 forms, `mcrfs`'s architected
-clearing of copied FPSCR exception bits, the `fcfids`/`fctiws`-family
-single-precision/64-bit conversion forms and `lfiwax`/`lwbrx`/
-`stwbrx`-class FPR<-GPR bit moves (the `stfiwx` direction IS
-covered), `lmw`/`stm`,
+it, so these stay decode-only), `mcrfs`'s architected
+clearing of copied FPSCR exception bits, the `lfiwax`/`lfiwzx`
+FPR<-GPR bit moves (the `stfiwx`/`lwbrx`/`stwbrx`/`lhbrx`
+directions ARE covered), `lmw`/`stm`,
 `lwarx`/`stwcx.`/`lwarx`, `rlwimi`/`rlwnm`, `isel`, `extsw` and other
 ppc64-only forms, 64-bit `cmp`/`cmpl` (L=1), `dcbf`/`dcbst`/`dcbt`/
 `icbi`/`tlbie` and every other cache/TLB op, `mftb`/`mttb`, `mfsrin`/
@@ -159,7 +167,11 @@ to decode rather than mis-decode.
 * **`rlwinm`/`rlwinm.`** are exact: rotate via
   `(x<<n)|(x>>((32-n)&31))` and mask via `rotl32((1<<len)-1, 31-ME)`
   with `len=(ME-MB+1)&31` — all immediate-folded.
-* **`mulhw`/`mulhwu`** are decode-only (need 64-bit product-high).
+* **`mulhw`/`mulhwu`** lift via the `INT_MULH`/`INT_MULHU`
+  extensions to the IR `MulH`/`MulHU` BinOps (high 32 bits of the
+  64-bit product, signed/unsigned — the IR defines them on
+  int32-normalized operands producing `wrap32((a*b)>>32)`, exactly
+  the PPC result). Their rc=1 record encodings stay decode-only.
 * **Load/store with RA=0** treats `r0` as a normal register; the
   architecture's "RA=0 means literal 0" absolute-addressing rule is
   not modeled.
@@ -193,6 +205,12 @@ to decode rather than mis-decode.
   round-trip could observe the difference), use the IR's
   round-toward-zero `FCvtWD` so the `z` forms are exact while the
   plain forms approximate FPSCR RN, and saturate at the int32 range.
+  `fcfid`/`fcfidu` are exact in the same reassembly style
+  (signed/unsigned int64 -> double, one round-to-nearest);
+  `fcfids`/`fcfidus` reuse that double result then narrow through
+  single precision — the double rounding can differ from the
+  hardware's direct int->single conversion by 1 ulp in rare cases
+  (documented approximation).
   `stfiwx` stores the FPR's low 32 bits as an integer word at EA =
   rA + rB (the same raw-bits `SUBPIECE` view `fcfid` uses — for the
   offset-0 low word the slice-identity rule elides the `Extract`, so
@@ -207,7 +225,9 @@ to decode rather than mis-decode.
   `mtfsf`/`mtfsb0`/`mtfsb1`/`mcrfs` (and their `.` record variants,
   which write CR1 <- FPSCR[0:3]) move whole fields/bits exactly, but
   no FP op updates its exception flags, the RN field is never
-  consulted, `mtfsf` covers only the l=0/w=0 form, and `mcrfs`'s
+  consulted, `mtfsf` covers all l/w combinations (l=1 copies all
+  eight fields ignoring FLM; w=1 reads the FPR's high word via
+  `SUBPIECE`), and `mcrfs`'s
   architected clearing of copied exception bits is not modeled.
 
 ## Registers
