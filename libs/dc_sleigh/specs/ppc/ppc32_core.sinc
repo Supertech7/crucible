@@ -13,15 +13,17 @@
 #            lwbrx stwbrx
 #            mflr mfctr mtlr mtctr  (mfspr/mtspr decode-only)
 #            sync lwsync eieio tw  (decode-only)
-#   M-form : rlwinm rlwinm.             (rotate+mask; "." writes CR0)
+#   M-form : rlwinm rlwinm. rlwimi rlwimi. rlwnm rlwnm.
+#            (rotate+mask; "." writes CR0)
 #   B/XL   : b bl ba bla  (b/bl pc-relative since v10 — real edges)
 #            bc bcl                    (BO/BI conditional branches)
 #            blr blrl bctr bctrl        (unconditional ind. branches)
 #            bclr bcctr                (conditional ind. branches, LK=0)
-#            bclrl bcctrl isync         (decode-only — see below)
+#            bclrl bcctrl               (conditional calls via CCALLIND)
+#            isync                      (decode-only — memory barrier)
 #   CR/XER : cmpw cmplw cmpwi cmplwi bc-conds crand crandc creqv crnand
 #            crnor cror crorc crxor mfcr mtcrf mfxer mtxer mcrf mcrxr
-#            (see CR notes below)
+#            mcrxrx                     (see CR notes below)
 #   FPSCR   : mtfsfi mtfsfi. mtfsf mtfsf. mtfsfW/L/LW (+"." forms)
 #            mtfsb0 mtfsb0.
 #            mtfsb1 mtfsb1. mcrfs mffs mffs.
@@ -34,6 +36,8 @@
 #            stores, single + double)
 #            lfsx lfsux lfdx lfdux stfsx stfsux stfdx stfdux (X-form
 #            indexed loads/stores, EA = rA + rB)
+#            lfiwax lfiwzx                     (indexed word -> FPR raw
+#            bits, sign/zero-extended via FMV_DX)
 #            fadds fsubs fdivs fmuls fsqrts   (A-form single, primary 59)
 #            fadd fsub fdiv fmul fsqrt       (A-form double, primary 63)
 #            fsel                              (A-form select, primary 63 XO 23)
@@ -55,21 +59,29 @@
 #            fields and the existing bc/bclr/bcctr BO/BI decode tests
 #            any CR bit, so bltf/bgt/beq/bdnz-style sequences on FP
 #            compares lift as real CondJump edges.
-#   Deliberately NOT covered: FP record "." forms (they copy FPSCR
-#   exception-summary bits into CR1 — FPSCR exception state is not
-#   modeled even though the `fpscr` register itself now is),
-#   lfiwax/lfiwzx-class FPR<-GPR
-#   bit moves (mffs/mffs. ARE covered — FPSCR->FPR raw bits via the
-#   FMV_DX bit reinterpret; lfiwax needs a 64-bit sign-extended int
-#   the 32-bit IR int domain cannot build),
-#   fres/frsqrtes/fre/frsqrte
-#   (hardware-defined estimates — decode-only),
-#   lmw/stmw,
-#   lwarx/stwcx, rlwimi/rlwnm, isel,
-#   extsw (ppc64), cmp/cmpl 64-bit forms, mulli-less immediate forms
-#   not listed, and every encoding whose primary opcode is not listed.
-#   Uncovered encodings FAIL TO DECODE ("no sleigh pattern matches") —
-#   never a silent mis-decode.
+#   isel    : integer select (CR-bit ? rA : rB via SELECT)
+#   mftb    : timebase read (opaque tbl/tbu registers)
+#   mcrxrx  : XER[0:3] -> CR field copy (no clear, unlike mcrxr)
+#   cache   : dcbf dcbst dcbi dcbt dcbtst dcba icbi icbt ici iccci
+#            icbtls tlbie tlbiel (nop-equivalent maintenance ops);
+#            dcbz tlbsync mbar stay decode-only
+#   Decode-only (pattern matches, no constructor -> loud unsupported
+#   marker at lift): tw + the opcode-3 trap-immediate family, sync
+#   lwsync eieio isync mbar tlbsync (memory/TLB barriers the IR cannot
+#   express), dcbz (implementation-defined cache-line zero fill),
+#   lwarx/stwcx. (reservation atomics — IR has AtomicOp::Lr/Sc but no
+#   spec-level spelling), lmw/stmw (register-range block moves),
+#   mfspr/mtspr to unmodeled SPRs, sc, the FP record "." forms, the
+#   fres/frsqrtes/fre/frsqrte hardware estimates, and every other
+#   encoding not listed.
+#   Deliberately NOT covered (fail to decode entirely): extsw (ppc64),
+#   cmp/cmpl 64-bit forms (L=1), mfsr/mtsr/mfsrin/mtsrin/mtmsr/mfmsr/
+#   mfdcr/mtdcr (privileged register moves — expressible via opaque
+#   registers like tbl/tbu but deferred: ~zero user-code presence),
+#   paired-single/VMX/VSX AltiVec encodings, SPE, and every encoding
+#   whose primary opcode is not listed.  Nonzero values in
+#   architecturally reserved fields also fail to decode rather than
+#   mis-decode.
 #
 # Field conventions (all tokens are 32-bit, offset=0; fields MSB-first):
 #   itype  : op[31:26] rt[25:21] ra[20:16] sx[15:0]
@@ -216,7 +228,7 @@ define register offset=0 size=4 [
     r0 sp rtoc a0 a1 a2 a3 a4 a5 a6 a7
     r11 r12 sda r14 r15 r16 r17 r18 r19 r20
     r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
-    lr ctr cr xer fpscr
+    lr ctr cr xer fpscr tbl tbu
 ];
 
 # FP register file: fr0..fr31 are the hardware 64-bit double-precision
@@ -334,6 +346,35 @@ define token rmtype offset=0 size=4 {
   mb : 5
   me : 5
   rc : 1
+}
+
+# rwnmtype — rlwnm/rlwnm. (opcode 23): identical bit layout to rmtype
+# but the rotate-count field at [15:11] is the RB *register* (masked
+# &31), not an immediate.  rs[25:21] source, ra[20:16] dest, mb[10:6]
+# me[5:1] mask bounds, rc[0] record bit.
+define token rwnmtype offset=0 size=4 {
+  op : 6
+  rs : 5
+  ra : 5
+  rb : 5
+  mb : 5
+  me : 5
+  rc : 1
+}
+
+# iseltype — isel (opcode 31, XO[5:1]=15): rt[25:21] dest, ra[20:16]
+# and rb[15:11] the two select sources, crb[10:6] the 5-bit CR *bit*
+# index (4*field+bitpos, same numbering as bc's BI / the cr-logical
+# operands — bitpos 0=LT 1=GT 2=EQ 3=SO), xo[5:1]=15, bit[0] reserved
+# 0.  If CR[crb] is set rt <- ra else rt <- rb.
+define token iseltype offset=0 size=4 {
+  op  : 6
+  rt  : 5
+  ra  : 5
+  rb  : 5
+  crb : 5
+  xo  : 5
+  z   : 1
 }
 
 define token scform offset=0 size=4 {
@@ -1524,10 +1565,8 @@ define constructor mullw {
 # via the dc-sleigh INT_MULH/INT_MULHU extensions -> IR BinOp::MulH
 # (signed x signed) / MulHU (unsigned x unsigned): the IR defines
 # them on int32-normalized operands producing wrap32((a*b)>>32),
-# exactly the PPC result.  Only rc=0 is covered; the record (".")
-# encodings keep matching the decode-only patterns below (no
-# architected mulhw./mulhwu. record forms are relied on — a loud
-# marker beats a guessed CR0 write).
+# exactly the PPC result.  The rc=1 record encodings (mulhw./mulhwu.)
+# are covered by dedicated patterns below that additionally write CR0.
 define pattern mulhw {
   token = xtype
   fix op = 31
@@ -1641,11 +1680,12 @@ define constructor lhbrx {
   rt = INT_ZEXT(INT_OR(INT_AND(INT_LEFT(t, 8), 65280), INT_AND(INT_RIGHT(t, 8), 255)));
 }
 
-# Decode-only X-form instructions (no constructor -> loud unsupported
-# marker at lift): tw is a trap; the record (rc=1) encodings of
-# mulhw/mulhwu/cntlzw/lhbrx still land here; sync/lwsync/eieio are
-# memory barriers.
-define pattern mulhw.r {
+# Record (rc=1) forms of the multiply-high / count / byte-reverse
+# ops: besides the data result they write CR0 = signed-compare(result,
+# 0) with the same SO=xer-bit-0 treatment as every other record form
+# (fv packs SO|EQ<<1|GT<<2|LT<<3 at the field's LSB, cr bit 28).
+# stwbrx has no record encoding (Rc is reserved 0 for stores).
+define pattern mulhw. {
   token = xtype
   fix op = 31
   fix xo = 75
@@ -1657,7 +1697,16 @@ define pattern mulhw.r {
   reg ra
   reg rb
 }
-define pattern mulhwu.r {
+define constructor mulhw. {
+  local t : 4
+  t = INT_MULH(ra, rb);
+  rt = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern mulhwu. {
   token = xtype
   fix op = 31
   fix xo = 11
@@ -1669,17 +1718,16 @@ define pattern mulhwu.r {
   reg ra
   reg rb
 }
-define pattern tw {
-  token = xtype
-  fix op = 31
-  fix xo = 4
-  field rt
-  field ra
-  field rb
-  reg ra
-  reg rb
+define constructor mulhwu. {
+  local t : 4
+  t = INT_MULHU(ra, rb);
+  rt = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
 }
-define pattern cntlzw.r {
+define pattern cntlzw. {
   token = xtype
   fix op = 31
   fix xo = 26
@@ -1689,7 +1737,16 @@ define pattern cntlzw.r {
   reg rt
   reg ra
 }
-define pattern lhbrx.r {
+define constructor cntlzw. {
+  local t : 4
+  t = LZCOUNT(ra);
+  rt = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern lhbrx. {
   token = xtype
   fix op = 31
   fix xo = 790
@@ -1701,7 +1758,18 @@ define pattern lhbrx.r {
   reg ra
   reg rb
 }
-define pattern lwbrx.r {
+define constructor lhbrx. {
+  local t : 2
+  local v : 4
+  t = LOAD(INT_ADD(ra, rb));
+  v = INT_ZEXT(INT_OR(INT_AND(INT_LEFT(t, 8), 65280), INT_AND(INT_RIGHT(t, 8), 255)));
+  rt = v;
+  fv = INT_OR(INT_LEFT(INT_SLESS(v, 0), 3), INT_LEFT(INT_SLESS(0, v), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(v, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern lwbrx. {
   token = xtype
   fix op = 31
   fix xo = 534
@@ -1710,6 +1778,33 @@ define pattern lwbrx.r {
   field ra
   field rb
   reg rt
+  reg ra
+  reg rb
+}
+define constructor lwbrx. {
+  local t : 4
+  local v : 4
+  t = LOAD(INT_ADD(ra, rb));
+  v = INT_REV8(t);
+  rt = v;
+  fv = INT_OR(INT_LEFT(INT_SLESS(v, 0), 3), INT_LEFT(INT_SLESS(0, v), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(v, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+
+# Decode-only X-form instructions (no constructor -> loud unsupported
+# marker at lift): tw is a conditional trap — the IR has no
+# trap/exception statement kind, so it stays decode-only (the opcode-3
+# trap-immediate family twi/twgti/... is covered by trap_imm below);
+# sync/lwsync/eieio are memory barriers.
+define pattern tw {
+  token = xtype
+  fix op = 31
+  fix xo = 4
+  field rt
+  field ra
+  field rb
   reg ra
   reg rb
 }
@@ -1739,6 +1834,276 @@ define pattern eieio {
   fix ra = 0
   fix rb = 0
   field xo
+}
+
+# ---------------------------------------------------------------------------
+# iseltype — isel rt,ra,rb,crb (opcode 31, XO[5:1]=15).  If CR[crb] is
+# set rt <- ra else rt <- rb.  crb is a 5-bit CR *bit* index
+# (4*field+bitpos; bitpos 0=LT 1=GT 2=EQ 3=SO) — the same numbering
+# bc's BI and the cr-logical operands use, so the test is a single
+# bit extract on `cr` (bit crb sits at bit 31-crb) feeding the IR
+# Select node via the dc-sleigh SELECT extension.
+# ---------------------------------------------------------------------------
+
+define pattern isel {
+  token = iseltype
+  fix op = 31
+  fix xo = 15
+  fix z = 0
+  field rt
+  field ra
+  field rb
+  field crb
+  reg rt
+  reg ra
+  reg rb
+}
+define constructor isel {
+  rt = SELECT(INT_EQUAL(INT_AND(INT_RIGHT(cr, INT_SUB(31, crb)), 1), 1), ra, rb);
+}
+
+# ---------------------------------------------------------------------------
+# Cache/TLB maintenance ops (opcode 31 X-form).  The data-cache and
+# instruction-cache maintenance instructions have NO architectural
+# effect on the memory/register state this IR models (a coherent
+# cache makes dcbf/dcbst/dcbi/dcbt/dcbtst/dcba/icbi/icbt/ici/iccci/
+# icbtls architecturally invisible; tlbie/tlbiel only invalidate TLB
+# entries, which are not modeled) — they lift as nops, the same
+# convention the MIPS spec uses for prefx.  The operand/hint fields
+# (dcbt's TH, icbt's CT, the reserved rt-position bits) are left
+# unconstrained so all encodings of each XO decode.
+# dcbz is NOT a nop (it zero-fills a cache block whose line size is
+# implementation-defined) and stays decode-only below, as do the
+# barrier-class ops (tlbsync, mbar).
+# ---------------------------------------------------------------------------
+
+define pattern dcbf {
+  token = xtype
+  fix op = 31
+  fix xo = 86
+  fix rc = 0
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define constructor dcbf {
+}
+define pattern dcbst {
+  token = xtype
+  fix op = 31
+  fix xo = 54
+  fix rc = 0
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define constructor dcbst {
+}
+define pattern dcbi {
+  token = xtype
+  fix op = 31
+  fix xo = 470
+  fix rc = 0
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define constructor dcbi {
+}
+define pattern dcbt {
+  token = xtype
+  fix op = 31
+  fix xo = 278
+  fix rc = 0
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define constructor dcbt {
+}
+define pattern dcbtst {
+  token = xtype
+  fix op = 31
+  fix xo = 246
+  fix rc = 0
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define constructor dcbtst {
+}
+define pattern dcba {
+  token = xtype
+  fix op = 31
+  fix xo = 758
+  fix rc = 0
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define constructor dcba {
+}
+define pattern icbi {
+  token = xtype
+  fix op = 31
+  fix xo = 982
+  fix rc = 0
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define constructor icbi {
+}
+define pattern icbt {
+  token = xtype
+  fix op = 31
+  fix xo = 22
+  fix rc = 0
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define constructor icbt {
+}
+define pattern ici {
+  token = xtype
+  fix op = 31
+  fix xo = 966
+  fix rc = 0
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define constructor ici {
+}
+define pattern icbtls {
+  token = xtype
+  fix op = 31
+  fix xo = 486
+  fix rc = 0
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define constructor icbtls {
+}
+define pattern tlbie {
+  token = xtype
+  fix op = 31
+  fix xo = 306
+  fix rc = 0
+  field ra
+  field rb
+}
+define constructor tlbie {
+}
+define pattern tlbiel {
+  token = xtype
+  fix op = 31
+  fix xo = 274
+  fix rc = 0
+  field ra
+  field rb
+}
+define constructor tlbiel {
+}
+
+# Decode-only cache/TLB/barrier/atomic/block-move instructions (no
+# constructor -> loud unsupported marker at lift):
+#   dcbz     — zeroes an implementation-defined-size cache block; the
+#              IR has no cache-line memset and the line size is not
+#              architecturally fixed, so it stays decode-only.
+#   tlbsync  — TLB synchronize barrier (same class as sync/eieio).
+#   mbar     — e200 memory barrier; shares XO 854 with eieio, whose
+#              all-zero-fields pattern above wins by declaration order.
+#   lwarx    — load-word-and-reserve: the IR HAS AtomicOp::Lr/Sc
+#              (Stmt::makeAtomicStore) but the spec grammar has no
+#              p-code op spelling for an atomic load/store, so the
+#              reservation pair cannot be expressed — backend-blocked.
+#   stwcx.   — store-word-conditional: same atomic blocker, plus its
+#              CR0 write reflects the reservation success flag.
+#   lmw/stmw — load/store multiple: register range rt..r31 is
+#              data-dependent; this spec subset has no loop/varnode-
+#              table construct to enumerate it — spec-blocked.
+#   trap_imm — opcode 3 (twi/twgti/tlwi/twle*/...): conditional
+#              traps, same class as tw (no IR trap kind).
+define pattern dcbz {
+  token = xtype
+  fix op = 31
+  fix xo = 1014
+  fix rc = 0
+  field ra
+  field rb
+}
+define pattern tlbsync {
+  token = xtype
+  fix op = 31
+  fix xo = 566
+  fix rc = 0
+  field ra
+  field rb
+}
+define pattern mbar {
+  token = xtype
+  fix op = 31
+  fix xo = 854
+  fix rc = 0
+  field rt
+  field ra
+  field rb
+}
+define pattern lwarx {
+  token = xtype
+  fix op = 31
+  fix xo = 20
+  fix rc = 0
+  field rt
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define pattern stwcx. {
+  token = xtype
+  fix op = 31
+  fix xo = 150
+  fix rc = 1
+  field rt
+  field ra
+  field rb
+  reg ra
+  reg rb
+}
+define pattern lmw {
+  token = itype
+  fix op = 46
+  field rt
+  field ra
+  field simm
+}
+define pattern stmw {
+  token = itype
+  fix op = 47
+  field rt
+  field ra
+  field simm
+}
+define pattern trap_imm {
+  token = itype
+  fix op = 3
+  field rt
+  field ra
+  field simm
 }
 
 # ---------------------------------------------------------------------------
@@ -1855,6 +2220,28 @@ define pattern mtspr {
   field sprlo
   field sprhi
 }
+
+# mftb rt,tbr (opcode 31, XO=371) — read the 32-bit timebase register.
+# Only TBL (TBR 268) and TBU (TBR 269) are architecturally defined;
+# they live in the same sprlo:sprhi field layout as SPRs.  `tbl`/`tbu`
+# are opaque 32-bit registers in the register space (same model as
+# `xer`/`fpscr`): reads produce an opaque input, and mftb to any other
+# TBR value yields 0 — architecturally undefined anyway (documented).
+# sprv folds to a constant since sprlo/sprhi are immediate fields.
+define pattern mftb {
+  token = sprtype
+  fix op = 31
+  fix xo = 371
+  fix rc = 0
+  field rt
+  field sprlo
+  field sprhi
+  reg rt
+}
+define constructor mftb {
+  sprv = INT_ADD(INT_LEFT(sprhi, 5), sprlo);
+  rt = SELECT(INT_EQUAL(sprv, 268), tbl, SELECT(INT_EQUAL(sprv, 269), tbu, 0));
+}
 # mtcrf FXM,RS (opcode 31 XO 144): writes the CR fields selected by
 # the immediate FXM mask from the corresponding nibbles of RS.  FXM
 # bit (7-i) gates CR field i (FXM MSB = CR0).  Field i sits at cr
@@ -1952,6 +2339,27 @@ define constructor mcrxr {
   cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, pos))), INT_LEFT(fv, pos));
   # XER[0:3] <- 0: clear xer bits 0..3 (SO/OV/CA/reserved).
   xer = INT_AND(xer, INT_NOT(15));
+}
+
+# mcrxrx crfD (opcode 31, XO=576) — same XER[0:3] -> CR field copy as
+# mcrxr but WITHOUT the architected XER clear (mcrxr is the
+# copy-and-clear form).  Identical mcrxrtype layout, different XO.
+define pattern mcrxrx {
+  token = mcrxrtype
+  fix op = 31
+  fix pad = 0
+  fix xo = 576
+  fix lk = 0
+  field crfd
+}
+define constructor mcrxrx {
+  pos = INT_SUB(28, INT_MULT(crfd, 4));
+  # Same positional nibble as mcrxr: LT<-XER[0]=xer bit0 (SO),
+  # GT<-XER[1]=xer bit1 (OV), EQ<-XER[2]=xer bit2 (CA), SO<-XER[3].
+  fv = INT_OR(INT_LEFT(INT_AND(xer, 1), 3), INT_LEFT(INT_AND(INT_RIGHT(xer, 1), 1), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_AND(INT_RIGHT(xer, 2), 1), 1));
+  fv = INT_OR(fv, INT_AND(INT_RIGHT(xer, 3), 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, pos))), INT_LEFT(fv, pos));
 }
 
 # ---------------------------------------------------------------------------
@@ -2408,7 +2816,8 @@ define constructor mcrfs {
 # forms with BO=20, BI=0 lift (blr/blrl/bctr/bctrl); conditional LK=0
 # forms (bdnzlr, bgelr, bsoctr, ...) lift as conditional indirect branches
 # through the shared BO/BI decode; conditional LK=1 forms (bclrl/bcctrl)
-# and isync stay decode-only (see the header notes).
+# lift as conditional calls via CCALLIND; isync stays decode-only
+# (memory barrier — see the header notes).
 # ---------------------------------------------------------------------------
 
 define pattern blr {
@@ -2850,6 +3259,113 @@ define constructor rlwinm {
   ra = INT_AND(rot, mask);
 }
 
+# rlwimi/rlwimi. (opcode 20) — rotate rs left by the immediate SH,
+# mask with MB..ME, and INSERT the masked bits into ra (the unmasked
+# ra bits are preserved): ra = (rot & mask) | (ra & ~mask).  Same
+# rotate/mask idiom as rlwinm; rlwimi. (rc=1) additionally writes CR0.
+define pattern rlwimi. {
+  token = rmtype
+  fix op = 20
+  fix rc = 1
+  field rs
+  field ra
+  field sh
+  field mb
+  field me
+  reg rs
+  reg ra
+}
+define constructor rlwimi. {
+  rot = INT_OR(INT_LEFT(rs, sh), INT_RIGHT(rs, INT_AND(INT_SUB(32, sh), 31)));
+  len = INT_AND(INT_ADD(INT_SUB(me, mb), 1), 31);
+  base = INT_SUB(INT_LEFT(1, len), 1);
+  sft = INT_SUB(31, me);
+  mrot = INT_OR(INT_LEFT(base, sft), INT_RIGHT(base, INT_AND(INT_SUB(32, sft), 31)));
+  mask = INT_OR(mrot, INT_MULT(INT_EQUAL(len, 0), INT_SUB(0, 1)));
+  t = INT_OR(INT_AND(rot, mask), INT_AND(ra, INT_NOT(mask)));
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern rlwimi {
+  token = rmtype
+  fix op = 20
+  fix rc = 0
+  field rs
+  field ra
+  field sh
+  field mb
+  field me
+  reg rs
+  reg ra
+}
+define constructor rlwimi {
+  rot = INT_OR(INT_LEFT(rs, sh), INT_RIGHT(rs, INT_AND(INT_SUB(32, sh), 31)));
+  len = INT_AND(INT_ADD(INT_SUB(me, mb), 1), 31);
+  base = INT_SUB(INT_LEFT(1, len), 1);
+  sft = INT_SUB(31, me);
+  mrot = INT_OR(INT_LEFT(base, sft), INT_RIGHT(base, INT_AND(INT_SUB(32, sft), 31)));
+  mask = INT_OR(mrot, INT_MULT(INT_EQUAL(len, 0), INT_SUB(0, 1)));
+  ra = INT_OR(INT_AND(rot, mask), INT_AND(ra, INT_NOT(mask)));
+}
+
+# rlwnm/rlwnm. (opcode 23) — rotate-and-mask with a REGISTER count:
+# rotl32(rs, rb & 31) masked by MB..ME (same mask idiom; the rotate is
+# the variable-count form used by slw/srw/sraw).  rlwnm. writes CR0.
+define pattern rlwnm. {
+  token = rwnmtype
+  fix op = 23
+  fix rc = 1
+  field rs
+  field ra
+  field rb
+  field mb
+  field me
+  reg rs
+  reg ra
+  reg rb
+}
+define constructor rlwnm. {
+  n = INT_AND(rb, 31);
+  rot = INT_OR(INT_LEFT(rs, n), INT_RIGHT(rs, INT_AND(INT_SUB(32, n), 31)));
+  len = INT_AND(INT_ADD(INT_SUB(me, mb), 1), 31);
+  base = INT_SUB(INT_LEFT(1, len), 1);
+  sft = INT_SUB(31, me);
+  mrot = INT_OR(INT_LEFT(base, sft), INT_RIGHT(base, INT_AND(INT_SUB(32, sft), 31)));
+  mask = INT_OR(mrot, INT_MULT(INT_EQUAL(len, 0), INT_SUB(0, 1)));
+  t = INT_AND(rot, mask);
+  ra = t;
+  fv = INT_OR(INT_LEFT(INT_SLESS(t, 0), 3), INT_LEFT(INT_SLESS(0, t), 2));
+  fv = INT_OR(fv, INT_LEFT(INT_EQUAL(t, 0), 1));
+  fv = INT_OR(fv, INT_AND(xer, 1));
+  cr = INT_OR(INT_AND(cr, INT_NOT(INT_LEFT(15, 28))), INT_LEFT(fv, 28));
+}
+define pattern rlwnm {
+  token = rwnmtype
+  fix op = 23
+  fix rc = 0
+  field rs
+  field ra
+  field rb
+  field mb
+  field me
+  reg rs
+  reg ra
+  reg rb
+}
+define constructor rlwnm {
+  n = INT_AND(rb, 31);
+  rot = INT_OR(INT_LEFT(rs, n), INT_RIGHT(rs, INT_AND(INT_SUB(32, n), 31)));
+  len = INT_AND(INT_ADD(INT_SUB(me, mb), 1), 31);
+  base = INT_SUB(INT_LEFT(1, len), 1);
+  sft = INT_SUB(31, me);
+  mrot = INT_OR(INT_LEFT(base, sft), INT_RIGHT(base, INT_AND(INT_SUB(32, sft), 31)));
+  mask = INT_OR(mrot, INT_MULT(INT_EQUAL(len, 0), INT_SUB(0, 1)));
+  ra = INT_AND(rot, mask);
+}
+
 # ---------------------------------------------------------------------------
 # scform — sc (primary opcode 17).  Decode-only -> syscall marker.
 # ---------------------------------------------------------------------------
@@ -3042,13 +3558,11 @@ define constructor cmplwi {
 # mis-decode any bc/bclr condition on it, so decode-only is kept),
 # the mtfsf L=1/W=1 forms ARE covered (mtfsfW/mtfsfL/mtfsfLW patterns
 # above), mcrfs's
-# FPSCR exception-bit clear, the lfiwax/lfiwzx
-# FPR<-GPR bit moves (fcfids/fcfidus/fcfidu ARE
-# covered — see above; stfiwx/lwbrx/stwbrx/lhbrx ARE covered too), the
+# FPSCR exception-bit clear, the
 # fres/frsqrte estimate family (decode-only — see above), and every
-# other encoding not listed above.  (mffs/mffs. and
-# frin/friz/frip/frim ARE covered — see the FPSCR-move and
-# round-to-integral sections.)
+# other encoding not listed above.  (mffs/mffs., lfiwax/lfiwzx,
+# frin/friz/frip/frim, fcfids/fcfidus/fcfidu, stfiwx/lwbrx/stwbrx/
+# lhbrx ARE covered — see above.)
 # ---------------------------------------------------------------------------
 
 # ---- FP loads/stores: D-form, EA = RA + sext(D) -------------------------
@@ -3697,6 +4211,54 @@ define constructor stfdux {
 }
 
 # stfiwx frt,ra,rb — store the low-order 32 bits of the FPR (the
+# lfiwax/lfiwzx frt,ra,rb (opcode 31 XO 855/887) — load a 32-bit word
+# at EA = rA + rB into the FPR as RAW BITS: lfiwax sign-extends,
+# lfiwzx zero-extends to the FPR's 64 bits (FPR[63:32] = extension,
+# FPR[31:0] = the memory word).  Modeled exactly like mffs with the
+# dc-sleigh FMV_DX raw bit reinterpret: the 4-byte LOAD is widened by
+# INT_SEXT/INT_ZEXT to the 8-byte FMV_DX operand (dstSizeBytes=8 ->
+# 64-bit extend), producing the architected 64-bit pattern as the
+# FPR's double bits — round-trips through stfiwx/SUBPIECE low-word
+# reads and fcfid exactly.
+define pattern lfiwax {
+  token = fidxform
+  fix op = 31
+  fix xo = 855
+  fix rc = 0
+  field frt
+  field ra
+  field rb
+  reg frt
+  reg ra
+  reg rb
+}
+define constructor lfiwax {
+  local t : 4
+  local ea : 4
+  ea = INT_ADD(ra, rb);
+  t = LOAD(ea);
+  frt = FMV_DX(INT_SEXT(t));
+}
+define pattern lfiwzx {
+  token = fidxform
+  fix op = 31
+  fix xo = 887
+  fix rc = 0
+  field frt
+  field ra
+  field rb
+  reg frt
+  reg ra
+  reg rb
+}
+define constructor lfiwzx {
+  local t : 4
+  local ea : 4
+  ea = INT_ADD(ra, rb);
+  t = LOAD(ea);
+  frt = FMV_DX(INT_ZEXT(t));
+}
+
 # hardware "store floating-point as integer" form: the FPR's low word
 # is written as a 32-bit integer word, NOT a float).  EA = rA + rB.
 # SUBPIECE(frt,0) extracts bits [0:32) of the 64-bit FPR — the same

@@ -149,11 +149,27 @@ def mcrxr(crfd):
     return (31 << 26) | (crfd << 23) | (512 << 1)
 
 
-def rlm(rs, ra, sh, mb, me, rc=0):
-    # rmtype token (op 21 rlwinm): rs[25:21] ra[20:16] sh[15:11]
-    # mb[10:6] me[5:1] rc[0]
-    return ((21 << 26) | (rs << 21) | (ra << 16) | (sh << 11)
+def rlm(rs, ra, sh, mb, me, rc=0, op=21):
+    # rmtype token (op 21 rlwinm / op 20 rlwimi): rs[25:21] ra[20:16]
+    # sh[15:11] mb[10:6] me[5:1] rc[0]
+    return ((op << 26) | (rs << 21) | (ra << 16) | (sh << 11)
             | (mb << 6) | (me << 1) | rc)
+
+
+def rwnm(rs, ra, rb, mb, me, rc=0):
+    # rwnmtype token (op 23 rlwnm): rs[25:21] ra[20:16] rb[15:11]
+    # mb[10:6] me[5:1] rc[0] — same layout as rlm but the rotate
+    # count is the RB register (&31), not an immediate.
+    return ((23 << 26) | (rs << 21) | (ra << 16) | (rb << 11)
+            | (mb << 6) | (me << 1) | rc)
+
+
+def iseltype(rt, ra, rb, crb):
+    # iseltype token (op 31 XO[5:1]=15): rt[25:21] ra[20:16]
+    # rb[15:11] crb[10:6] xo[5:1] z[0]=0.  crb is a 5-bit CR bit
+    # index (4*field+bitpos; bitpos 0=LT 1=GT 2=EQ 3=SO).
+    return ((31 << 26) | (rt << 21) | (ra << 16) | (rb << 11)
+            | (crb << 6) | (15 << 1))
 
 
 def fatype(op, frt, fra, frb, frc, xo, rc=0):
@@ -820,6 +836,59 @@ FNFR_WORDS = [
 ]
 
 
+# fnnew.bin: newly-lifted ops — isel, rlwimi/rlwnm(+.), lfiwax/lfiwzx,
+# mftb, the mulhw./lwbrx. record forms, and a dcbf nop.  Stores keep
+# every result observable; mfcr captures the record-form CR0 writes.
+#   isel r3,r4,r5,cr0.LT (crb=0) -> r3 = (cr>>31)&1 ? r4 : r5
+#   rlwimi r6,r7,4,8,27          -> insert masked rotl into r6
+#   rlwnm. r8,r9,r10,4,27        -> rotl(r9,r10&31)&mask + CR0
+#   lfiwax f11,r12,r13 ; lfiwzx f14,r15,r16 ; stfd both
+#   mftb r17,TBL ; stw r17
+#   mulhw. r18,r19,r20 ; mfcr r21 ; stw r21  (CR0 = mulhw. result cmp)
+#   dcbf r0,r0 (nop) ; blr
+FNNEW_WORDS = [
+    iseltype(3, 4, 5, 0),        # isel r3,r4,r5,cr0
+    rlm(6, 6, 4, 8, 27, op=20),   # rlwimi r6,r6,4,8,27
+    rwnm(9, 8, 10, 4, 27, rc=1),  # rlwnm. r8,r9,r10,4,27
+    fidxform(11, 12, 13, 855),   # lfiwax f11,r12,r13
+    fidxform(14, 15, 16, 887),   # lfiwzx f14,r15,r16
+    fdtype(54, 11, 3, 0),        # stfd f11,0(r3)
+    fdtype(54, 14, 3, 8),        # stfd f14,8(r3)
+    spr(31, 17, 268, 371),       # mftb r17,TBL
+    xform(31, 18, 19, 20, 75, 1),  # mulhw. r18,r19,r20
+    spr(31, 21, 0, 19),          # mfcr r21
+    xform(31, 0, 0, 0, 86),      # dcbf r0,r0 (nop)
+    ityp(36, 3, 1, 0),           # stw r3,0(r1)
+    ityp(36, 6, 1, 4),           # stw r6,4(r1)
+    ityp(36, 8, 1, 8),           # stw r8,8(r1)
+    ityp(36, 17, 1, 12),         # stw r17,12(r1)
+    ityp(36, 18, 1, 16),         # stw r18,16(r1)
+    ityp(36, 21, 1, 20),         # stw r21,20(r1)
+    0x4E800020,                   # blr
+]
+
+# fndec.bin: decode-only markers — lwarx/stwcx. (IR-blocked atomics),
+# lmw/stmw (spec-blocked block moves), dcbz (impl-defined line size),
+# tw + opcode-3 trap-immediate, isync/tlbsync/mbar barriers.  Each must
+# surface exactly one loud ebreak and nothing may mis-decode.
+#   lwarx r3,0(r4) ; stwcx. r5,0(r6) ; lmw r7,0(r8) ; stmw r9,0(r10)
+#   dcbz r0,r11 ; tw r0,r0,0(eq) ; twi r0,0,1 ; isync ; tlbsync ; mbar 1
+#   blr
+FNDEC_WORDS = [
+    xform(31, 3, 4, 0, 20),      # lwarx r3,0(r4)
+    xform(31, 5, 6, 0, 150, 1),  # stwcx. r5,0(r6)
+    ityp(46, 7, 8, 0),           # lmw r7,0(r8)
+    ityp(47, 9, 10, 0),          # stmw r9,0(r10)
+    xform(31, 0, 11, 0, 1014),   # dcbz r0,0(r11)
+    xform(31, 12, 13, 0, 4),     # tw r12,r13,TO=0
+    ityp(3, 0, 0, 1),            # twi r0,0,1 (opcode-3 trap family)
+    x19form(0, 0, 150),          # isync
+    xform(31, 0, 0, 0, 566),     # tlbsync
+    xform(31, 1, 0, 0, 854),     # mbar (rt!=0 -> not eieio)
+    0x4E800020,                   # blr
+]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--decomp", required=True)
@@ -874,6 +943,8 @@ def main() -> int:
         fnfpscr = os.path.join(td, "fnfpscr.bin")
         fnstf = os.path.join(td, "fnstf.bin")
         fnfr = os.path.join(td, "fnfr.bin")
+        fnnew = os.path.join(td, "fnnew.bin")
+        fndec = os.path.join(td, "fndec.bin")
         open(fn_be, "wb").write(be32(FN_WORDS))
         open(fn_le, "wb").write(le32(FN_WORDS))
         open(fn2, "wb").write(be32(FN2_WORDS))
@@ -913,6 +984,8 @@ def main() -> int:
         open(fnfpscr, "wb").write(be32(FNFPSCR_WORDS))
         open(fnstf, "wb").write(be32(FNSTF_WORDS))
         open(fnfr, "wb").write(be32(FNFR_WORDS))
+        open(fnnew, "wb").write(be32(FNNEW_WORDS))
+        open(fndec, "wb").write(be32(FNDEC_WORDS))
 
         # 1. Big-endian core function: discovery + decompile.
         d = run(args.decomp, "--image", "--raw", "0x10000",
@@ -1451,6 +1524,51 @@ def main() -> int:
         check("dc_u64d" in out and "fpscr" in out,
               "fnfr: mffs/mffs. did not lift as the raw FPSCR->FPR "
               "bit move:\n" + out)
+
+        # 6z. Newly-lifted ops: isel (CR-bit select), rlwimi/rlwnm.
+        #     (rotate+mask insert/select + CR0), lfiwax/lfiwzx (raw
+        #     sign/zero-extended word -> FPR bits via FMV_DX), mftb
+        #     (opaque tbl), mulhw. record form (CR0 write observed via
+        #     mfcr), and a dcbf nop — none may mark unsupported.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fnnew)
+        check(d.returncode == 0,
+              f"fnnew --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check("ebreak" not in out and "unsupported" not in out.lower(),
+              "fnnew: unexpected unsupported marker:\n" + out)
+        check("? " in out and ": " in out,
+              "fnnew: isel did not produce a select ternary:\n" + out)
+        check("cr" in out,
+              "fnnew: isel condition does not read the cr register:\n"
+              + out)
+        check("& 31" in out,
+              "fnnew: rlwnm register rotate count missing:\n" + out)
+        check("*(double *)" in out or "->f_" in out,
+              "fnnew: lfiwax/lfiwzx + stfd did not lift as double "
+              "stores:\n" + out)
+        check("dc_u64d" in out,
+              "fnnew: lfiwax/lfiwzx did not lift as the raw FMV_DX "
+              "bit move:\n" + out)
+        check("tbl" in out,
+              "fnnew: mftb did not read the opaque tbl register:\n"
+              + out)
+        check("(int64_t)" in out or "int64_t)" in out,
+              "fnnew: mulhw. product-high missing:\n" + out)
+
+        # 6z2. Decode-only markers: lwarx/stwcx. (atomics), lmw/stmw
+        #      (block moves), dcbz, tw + opcode-3 trap-immediates, and
+        #      the barrier family (isync/tlbsync/mbar) must each surface
+        #      exactly one loud ebreak — 10 total.
+        d = run(args.decomp, "--image", "--raw", "0x10000",
+                "--sleigh", be, "--all", fndec)
+        check(d.returncode == 0,
+              f"fndec --all failed: {d.stderr.decode()}")
+        out = d.stdout.decode()
+        check(out.count("ebreak") == 10,
+              "fndec: expected 10 decode-only markers "
+              "(lwarx/stwcx./lmw/stmw/dcbz/tw/twi/isync/tlbsync/mbar):\n"
+              + out)
 
         # 7. .ldefs path: default variant is BE, littleendian is LE.
         d = run(args.decomp, "--image", "--raw", "0x10000",

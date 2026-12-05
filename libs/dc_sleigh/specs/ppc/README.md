@@ -40,10 +40,20 @@ riscv-decomp --image --raw 0x10000 --sleigh ppc32be.slaspec --dump-disasm fw.bin
 `bctr` `bctrl` `nop` `cmpw` `cmplw` `cmpwi` `cmplwi`
 `crand` `crandc` `creqv` `crnand` `crnor` `cror` `crorc` `crxor`
 (single-bit CR ops) `mfcr` `mtcrf` `mfxer` `mtxer` `mcrf` `mcrxr`
-`rlwinm` `rlwinm.` `mulhw` `mulhwu` (product-high via the
-`INT_MULH`/`INT_MULHU` extensions — see approximations), `cntlzw`
-(leading-zero count), `lwbrx` `stwbrx` `lhbrx` (byte-reversed
+`rlwinm` `rlwinm.` `rlwimi` `rlwimi.` `rlwnm` `rlwnm.` (rotate+mask
+insert/select; `.` forms write CR0)
+`mulhw` `mulhwu` (product-high via the
+`INT_MULH`/`INT_MULHU` extensions — see approximations), `mulhw.`
+`mulhwu.` `cntlzw` `cntlzw.` (the record forms also write CR0),
+`lwbrx` `stwbrx` `lhbrx` `lwbrx.` `lhbrx.` (byte-reversed
 indexed word/halfword accesses via `INT_REV8`/shift-mask idioms)
+`isel` (integer select — `rt = CR[crb] ? ra : rb` via the IR
+`Select` node), `mftb` (timebase read into the opaque `tbl`/`tbu`
+registers; other TBR values yield 0 — architecturally undefined),
+`mcrxrx` (XER[0:3] -> CR field copy, no clear — unlike `mcrxr`),
+cache/TLB maintenance `dcbf` `dcbst` `dcbi` `dcbt` `dcbtst` `dcba`
+`icbi` `icbt` `ici` `iccci` `icbtls` `tlbie` `tlbiel` (nop-equivalent:
+no architectural data effect — the `prefx` convention)
 (the `.`-suffixed record forms also write CR0 — see approximations)
 FP: `lfs` `lfsu` `lfd` `lfdu` `stfs` `stfsu` `stfd` `stfdu`
 (single+double D-form loads/stores), `lfsx` `lfsux` `lfdx` `lfdux`
@@ -77,16 +87,29 @@ the `FMV_DX` raw bit reinterpret — high word is 0, an approximation
 of the architecturally-undefined upper half)
 
 **Decode-only, no constructor (same loud marker at lift):**
-conditional `bclrl`/`bcctrl` forms (LK=1 needs a conditional-call form
-the IR lacks) and `isync` — `if (cond) { lr = pc+4; goto lr/ctr }`
-cannot be expressed (a computed Select target would lose the
-fall-through CFG edge); `mfspr`/`mtspr` to SPRs other than
-lr/ctr/xer, the record (rc=1) forms of `mulhw`/`mulhwu`/`cntlzw`/
-`lwbrx`, `tw`,
-`sync`/`lwsync`/`eieio` (memory barriers), `sc` (syscall),
+conditional `bclrl`/`bcctrl` forms are LIFTED (conditional calls via
+`CCALLIND`); `isync` stays decode-only — `if (cond) { lr = pc+4;
+goto lr/ctr }` cannot be expressed (a computed Select target would
+lose the fall-through CFG edge) and it is a memory barrier anyway;
+`mfspr`/`mtspr` to SPRs other than
+lr/ctr/xer, `tw` + the opcode-3 trap-immediate family
+(`twi`/`twgti`/`tlwi`/`twle*`/... — conditional traps; the IR has no
+trap/exception statement kind),
+`sync`/`lwsync`/`eieio`/`tlbsync`/`mbar` (memory/TLB barriers),
+`dcbz` (zero-fills an implementation-defined-size cache block —
+not a nop, and the IR has no cache-line memset),
+`lwarx`/`stwcx.` (load-reserve/store-conditional: the IR has
+`AtomicOp::Lr`/`Sc` but the spec grammar has no p-code spelling for
+an atomic access, and `stwcx.`'s CR0 write reflects the reservation
+result — backend-blocked), `lmw`/`stmw` (register-range block moves —
+the rt..r31 range is data-dependent and this spec subset has no
+loop/varnode-table construct to enumerate it — spec-blocked),
+`sc` (syscall),
 `fres`/`frsqrtes`/`fre`/`frsqrte` (hardware-
 defined estimates with implementation-dependent accuracy — no exact
 semantics exist to model),
+TLB search/read/write ops (`tlbsx`/`tlbwe`/`tlbre` — `tlbsx` writes a
+GPR result the nop model cannot express),
 and other opcode-19/31 XL-form encodings not listed above.
 
 **Not covered — fail to decode entirely:**
@@ -94,13 +117,13 @@ FP record (`.`) forms (CR1 <- FPSCR[0:3] reflects per-operation
 exception flags the opaque `fpscr` never receives; lifting only the
 data op would leave CR1 stale and silently mis-decode conditions on
 it, so these stay decode-only), `mcrfs`'s architected
-clearing of copied FPSCR exception bits, the `lfiwax`/`lfiwzx`
-FPR<-GPR bit moves (the `stfiwx`/`lwbrx`/`stwbrx`/`lhbrx`
-directions ARE covered), `lmw`/`stm`,
-`lwarx`/`stwcx.`/`lwarx`, `rlwimi`/`rlwnm`, `isel`, `extsw` and other
-ppc64-only forms, 64-bit `cmp`/`cmpl` (L=1), `dcbf`/`dcbst`/`dcbt`/
-`icbi`/`tlbie` and every other cache/TLB op, `mftb`/`mttb`, `mfsrin`/
-`mtsrin`, `mfsr`/`mtsr`, `mtmsr`/`mfmsr`, `mcrxrx`,
+clearing of copied FPSCR exception bits, `rlwimi`/`rlwnm` and
+`isel` ARE covered, `extsw` and other
+ppc64-only forms, 64-bit `cmp`/`cmpl` (L=1), `mfsr`/`mtsr`/`mfsrin`/
+`mtsrin`/`mtmsr`/`mfmsr`/`mfdcr`/`mtdcr` (privileged register moves —
+expressible via opaque registers like `tbl`/`tbu` but deferred:
+~zero user-code presence), `mttb`/`mtspr` to TBRs (timebase writes —
+the `mftb` read side is covered),
 paired-single/VMX/VSX AltiVec encodings, SPE, and every other
 encoding. Nonzero values in architecturally reserved fields also fail
 to decode rather than mis-decode.
@@ -164,14 +187,36 @@ to decode rather than mis-decode.
   against 0); the SO bit is `xer` bit 0 after any XER update the
   instruction performs (only `addic.` produces one among covered
   record forms).
-* **`rlwinm`/`rlwinm.`** are exact: rotate via
-  `(x<<n)|(x>>((32-n)&31))` and mask via `rotl32((1<<len)-1, 31-ME)`
-  with `len=(ME-MB+1)&31` — all immediate-folded.
+* **`rlwinm`/`rlwinm.`/`rlwimi`/`rlwimi.`/`rlwnm`/`rlwnm.`** are
+  exact: rotate via `(x<<n)|(x>>((32-n)&31))` (immediate `sh` for the
+  `i` forms, register `rb & 31` for `rlwnm`) and mask via
+  `rotl32((1<<len)-1, 31-ME)` with `len=(ME-MB+1)&31` — the mask terms
+  fold to constants; `rlwimi` ORs the masked rotate into the
+  unmasked bits of `ra` (`(rot & mask) | (ra & ~mask)`).
 * **`mulhw`/`mulhwu`** lift via the `INT_MULH`/`INT_MULHU`
   extensions to the IR `MulH`/`MulHU` BinOps (high 32 bits of the
   64-bit product, signed/unsigned — the IR defines them on
   int32-normalized operands producing `wrap32((a*b)>>32)`, exactly
-  the PPC result). Their rc=1 record encodings stay decode-only.
+  the PPC result).  Their `.` record forms (`mulhw.`/`mulhwu.`),
+  `cntlzw.`/`lwbrx.`/`lhbrx.`, and every other covered `Rc=1` X-form
+  write CR0 = signed-compare(result, 0) with the same SO=xer-bit-0
+  treatment as the rest of the record family.
+* **`isel`** is exact: `rt = SELECT(CR[crb], ra, rb)` — the 5-bit
+  `crb` field uses the same CR-bit numbering as `bc`'s BI.
+* **`lfiwax`/`lfiwzx`** place the sign/zero-extended 64-bit pattern
+  of the loaded word into the FPR via `FMV_DX` (the same raw-bits
+  reinterpret `mffs` uses) — exact as raw bits; like every raw-bits
+  FPR resident, only bit-level consumers (`stfiwx`, `SUBPIECE`,
+  `fcfid`) see the architected pattern.
+* **`mftb`** reads the opaque `tbl`/`tbu` registers (TBR 268/269);
+  other TBR values yield 0 — architecturally undefined.  Timebase
+  writes (`mttb`/`mtspr` to TBRs) stay decode-only.
+* **Cache/TLB maintenance ops** (`dcbf` `dcbst` `dcbi` `dcbt`
+  `dcbtst` `dcba` `icbi` `icbt` `ici` `iccci` `icbtls` `tlbie`
+  `tlbiel`) lift as nops — they have no architectural effect on the
+  memory/register state the IR models (the `prefx` convention).
+  `dcbz` is the exception: it zero-fills a cache block of
+  implementation-defined size, so it stays decode-only.
 * **Load/store with RA=0** treats `r0` as a normal register; the
   architecture's "RA=0 means literal 0" absolute-addressing rule is
   not modeled.
@@ -236,8 +281,10 @@ to decode rather than mis-decode.
 r2=rtoc, r3-r10=args/returns, r13=sda, r14-r31 callee-saved) plus `lr`,
 `ctr`, `cr` (32-bit condition register), and `xer` (bits 0-2 stand in
 for XER[SO]/[OV]/[CA]; `addic`/`addic.` set SO sticky and OV on
-signed overflow, `mtxer` writes all bits from a GPR, and `mcrxr`
-copies XER[0:3] into a CR field then clears them), and `fpscr`
+signed overflow, `mtxer` writes all bits from a GPR, `mcrxr`
+copies XER[0:3] into a CR field then clears them, `mcrxrx` copies
+without clearing, and `mftb` reads the opaque `tbl`/`tbu` timebase
+registers), and `fpscr`
 (opaque 32-bit FPSCR model — see approximations). `fr0`..`fr31` are
 the 64-bit floating-point registers in the `fp` register space —
 double-valued (single-precision values are held widened, per the ISA
