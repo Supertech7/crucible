@@ -2,6 +2,7 @@
 
 #include "dc/db.hpp"
 #include "dc/image.hpp"
+#include "dc/search.hpp"
 
 #include <cctype>
 #include <cerrno>
@@ -73,50 +74,42 @@ bool parseImmValue(const std::string& s, int32_t& out) {
     return true;
 }
 
-// Character that may not border a rendered immediate inside disasmText:
-// alphanumerics, '_', '.', and the sign characters (so "5" does not match
-// inside "-5" or "a5").
-bool isImmBoundaryBlocker(char c) {
-    const unsigned char u = static_cast<unsigned char>(c);
-    return std::isalnum(u) != 0 || c == '_' || c == '.' || c == '-' ||
-           c == '+';
-}
-
-bool textHasToken(const std::string& text, const std::string& tok) {
-    if (tok.empty()) return false;
-    for (size_t p = text.find(tok); p != std::string::npos;
-         p = text.find(tok, p + 1)) {
-        const size_t e = p + tok.size();
-        const bool leftOk = p == 0 || !isImmBoundaryBlocker(text[p - 1]);
-        const bool rightOk =
-            e >= text.size() || !isImmBoundaryBlocker(text[e]);
-        if (leftOk && rightOk) return true;
+bool instructionMatches(const SearchSpec& spec,
+                        const IArchBackend& backend,
+                        const SearchInstruction& hit) {
+    switch (spec.kind) {
+        case SearchKind::Imm: {
+            const bool nativeImm = backend.archId() == ArchId::RV32 ||
+                                   backend.archId() == ArchId::RV64;
+            if (nativeImm && hit.decoded.insn.imm == spec.imm) return true;
+            return searchTextHasImmediate(hit.text, spec.imm);
+        }
+        case SearchKind::Mn: {
+            const bool riscv = backend.archId() == ArchId::RV32 ||
+                               backend.archId() == ArchId::RV64;
+            const std::string mnemonic =
+                riscv ? dc::insnName(hit.decoded.insn.id)
+                      : searchFormattedMnemonic(hit.text);
+            return spec.mnPrefix
+                       ? mnemonic.compare(0, spec.text.size(), spec.text) == 0
+                       : mnemonic == spec.text;
+        }
+        case SearchKind::Re:
+            return std::regex_search(hit.text, spec.re);
+        default:
+            return false;
     }
-    return false;
-}
-
-// imm: match semantics — the decoded Insn::imm field equals the operand,
-// OR the operand's decimal/hex rendering appears as a standalone token in
-// disasmText (covers immediates printed inside operands that Insn::imm
-// does not carry verbatim, e.g. absolute jump/branch targets).
-bool immMatches(const dc::Insn& insn, int32_t want,
-                const std::string& text) {
-    if (insn.imm == want) return true;
-    if (textHasToken(text, std::to_string(want))) return true;
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "0x%x",
-                  static_cast<uint32_t>(want));
-    return textHasToken(text, buf);
 }
 
 // Resolves a byte-search hit address to (name, symbol-addr) using the
 // same order as --xrefs: function, named object, discovered string.
-std::pair<std::string, Addr> elfHitSymbol(const dc::ElfFile& elf, Addr addr) {
-    if (const dc::ElfSymbol* sym = elf.functionAt(addr))
+std::pair<std::string, Addr> elfHitSymbol(const dc::ProgramView& view,
+                                           Addr addr) {
+    if (const dc::ElfSymbol* sym = view.functionAt(addr))
         return {sym->name, sym->value};
-    if (const dc::ElfSymbol* obj = elf.objectAt(addr))
+    if (const dc::ElfSymbol* obj = view.objectAt(addr))
         return {obj->name, obj->value};
-    if (const dc::ElfString* str = elf.stringAt(addr))
+    if (const dc::ElfString* str = view.stringAt(addr))
         return {"str_" + hexPlain(str->addr), str->addr};
     return {"", 0};
 }
@@ -158,45 +151,6 @@ void forEachStrMatch(std::span<const uint8_t> data,
     const size_t last = data.size() - nlen;
     for (size_t i = 0; i <= last; ++i) {
         if (std::memcmp(d + i, needle.data(), nlen) == 0) fn(i);
-    }
-}
-
-// Linear RV32C-aware instruction scan over `bytes` mapped at `base`.
-// RV32-ONLY by construction: inputs are dc::ElfFile (arch() == RV32
-// always) and the insn:/mn:/re: modes decode with the RV32 decodeInsn/
-// disasmText/insnName helpers; non-RV32 images have no CLI path here.
-// Feeds decodeInsn a 4-byte little-endian word when >=4 bytes remain (the
-// decoder itself recognizes RVC halfwords via the low two bits and sets
-// insn.length = 2), otherwise the trailing 2 bytes zero-extended. On
-// decode failure the scan resyncs two bytes later (halfword step); on
-// success it advances by insn.length.
-template <typename F>
-void scanInsnBytes(Addr base, std::span<const uint8_t> bytes, F&& emit) {
-    const size_t n = bytes.size();
-    size_t pos = 0;
-    while (pos + 2 <= n) {
-        const size_t avail = n - pos;
-        uint32_t word = 0;
-        if (avail >= 4) {
-            word = static_cast<uint32_t>(bytes[pos]) |
-                   (static_cast<uint32_t>(bytes[pos + 1]) << 8) |
-                   (static_cast<uint32_t>(bytes[pos + 2]) << 16) |
-                   (static_cast<uint32_t>(bytes[pos + 3]) << 24);
-        } else {
-            word = static_cast<uint32_t>(bytes[pos]) |
-                   (static_cast<uint32_t>(bytes[pos + 1]) << 8);
-        }
-        // A 32-bit insn needs all four bytes; a truncated tail is not one.
-        if ((word & 3u) == 3u && avail < 4) break;
-        dc::Insn insn;
-        const bool ok = dc::decodeInsn(base + pos, word, insn).ok &&
-                        insn.length != 0 && insn.length <= avail;
-        if (!ok) {
-            pos += 2;
-            continue;
-        }
-        emit(insn);
-        pos += insn.length;
     }
 }
 
@@ -417,6 +371,7 @@ void runInsnSearch(const dc::ElfFile& elf, const SearchSpec& spec,
                    const std::optional<std::string>& onlySection) {
     uint64_t hits = 0;
     size_t printed = 0;
+    const IArchBackend& backend = rv32Backend();
     for (const auto& sec : elf.sections()) {
         if (onlySection) {
             if (sec.name != *onlySection) continue;
@@ -425,38 +380,19 @@ void runInsnSearch(const dc::ElfFile& elf, const SearchSpec& spec,
         }
         auto bytes = elf.sectionImage(sec);
         if (!bytes || bytes->size() < 2) continue;
-        scanInsnBytes(sec.addr, *bytes, [&](const dc::Insn& insn) {
-            const std::string text = dc::disasmText(insn);
-            bool match = false;
-            switch (spec.kind) {
-                case SearchKind::Imm:
-                    match = immMatches(insn, spec.imm, text);
-                    break;
-                case SearchKind::Mn: {
-                    const char* nm = dc::insnName(insn.id);
-                    const size_t nl = spec.text.size();
-                    match = spec.mnPrefix
-                                ? std::strncmp(nm, spec.text.c_str(), nl) == 0
-                                : std::strcmp(nm, spec.text.c_str()) == 0;
-                    break;
-                }
-                case SearchKind::Re:
-                    match = std::regex_search(text, spec.re);
-                    break;
-                default:
-                    break;
-            }
-            if (!match) return;
-            ++hits;
-            if (printed >= kSearchHitCap) return;
-            ++printed;
-            const Addr addr = insn.pc;
-            const auto [symName, symAddr] = elfHitSymbol(elf, addr);
-            std::cout << hexAddr(addr) << ": " << text << " [" << sec.name
-                      << ']';
-            printHitSymbol(std::cout, symName, symAddr, addr);
-            std::cout << "\n";
-        });
+        scanSearchInstructions(
+            backend, sec.addr, *bytes, [&](const SearchInstruction& hit) {
+                if (!instructionMatches(spec, backend, hit)) return;
+                ++hits;
+                if (printed >= kSearchHitCap) return;
+                ++printed;
+                const Addr addr = hit.decoded.insn.pc;
+                const auto [symName, symAddr] = elfHitSymbol(elf, addr);
+                std::cout << hexAddr(addr) << ": " << hit.text << " [" << sec.name
+                          << ']';
+                printHitSymbol(std::cout, symName, symAddr, addr);
+                std::cout << "\n";
+            });
     }
     printMoreTrailer(hits, printed);
 }
@@ -476,6 +412,180 @@ void runSearch(const dc::ElfFile& elf, const SearchSpec& spec,
             runInsnSearch(elf, spec, onlySection);
             break;
     }
+}
+
+namespace {
+
+// File-backed bytes for an allocated image section. BinaryImage::view()
+// includes a segment's zero-filled memsz tail, so clamp the result to filesz
+// to preserve ElfFile::sectionImage() search semantics.
+std::optional<std::span<const uint8_t>> imageSectionBytes(
+    const BinaryImage& img, const ImageSection& sec) {
+    if (!sec.fileBacked || sec.perms == static_cast<Perm>(0) || sec.size == 0)
+        return std::nullopt;
+    const ImageSegment* seg = img.segmentAt(sec.addr);
+    if (!seg || sec.addr < seg->vaddr) return std::nullopt;
+    const Addr offset = sec.addr - seg->vaddr;
+    if (offset > seg->filesz) return std::nullopt;
+    const uint64_t length = std::min<uint64_t>(sec.size, seg->filesz - offset);
+    if (length > static_cast<uint64_t>(SIZE_MAX)) return std::nullopt;
+    return img.view(sec.addr, static_cast<size_t>(length));
+}
+
+void runImageByteSearch(const BinaryImage& img, const ImageProgramView& view,
+                        const SearchPattern& pat,
+                        const std::optional<std::string>& onlySection) {
+    const size_t len = pat.value.size();
+    uint64_t hits = 0;
+    size_t printed = 0;
+    for (const auto& sec : img.sections) {
+        if (onlySection && sec.name != *onlySection) continue;
+        auto bytes = imageSectionBytes(img, sec);
+        if (!bytes) continue;
+        forEachByteMatch(*bytes, pat, [&](size_t i) {
+            ++hits;
+            if (printed >= kSearchHitCap) return;
+            ++printed;
+            const Addr addr = sec.addr + i;
+            std::cout << hexAddr(addr) << ": ";
+            for (size_t j = 0; j < len; ++j) {
+                char buf[4];
+                std::snprintf(buf, sizeof(buf), "%02x ", (*bytes)[i + j]);
+                std::cout << buf;
+            }
+            const auto [symName, symAddr] = elfHitSymbol(view, addr);
+            std::cout << " [" << sec.name << ']';
+            printHitSymbol(std::cout, symName, symAddr, addr);
+            std::cout << "\n";
+        });
+    }
+    printMoreTrailer(hits, printed);
+}
+
+void runImageStrSearch(const BinaryImage& img, const ImageProgramView& view,
+                       const std::string& needle,
+                       const std::optional<std::string>& onlySection) {
+    uint64_t hits = 0;
+    size_t printed = 0;
+    const size_t nlen = needle.size();
+    for (const auto& sec : img.sections) {
+        if (onlySection && sec.name != *onlySection) continue;
+        auto bytes = imageSectionBytes(img, sec);
+        if (!bytes || bytes->size() < nlen) continue;
+        const uint8_t* data = bytes->data();
+        const size_t size = bytes->size();
+        forEachStrMatch(*bytes, needle, [&](size_t i) {
+            ++hits;
+            if (printed >= kSearchHitCap) return;
+            ++printed;
+            const Addr addr = sec.addr + i;
+            size_t ctxLo = i;
+            size_t back = 0;
+            while (ctxLo > 0 && back < 16 &&
+                   data[ctxLo - 1] >= 0x20 && data[ctxLo - 1] <= 0x7e) {
+                --ctxLo;
+                ++back;
+            }
+            size_t ctxHi = i + nlen;
+            size_t fwd = 0;
+            while (ctxHi < size && fwd < 16 &&
+                   data[ctxHi] >= 0x20 && data[ctxHi] <= 0x7e) {
+                ++ctxHi;
+                ++fwd;
+            }
+            std::cout << hexAddr(addr) << ": \"";
+            for (size_t j = ctxLo; j < ctxHi; ++j) {
+                const uint8_t c = data[j];
+                if (c == '"' || c == '\\') {
+                    std::cout << '\\' << static_cast<char>(c);
+                } else {
+                    std::cout << static_cast<char>(c);
+                }
+            }
+            std::cout << "\" [" << sec.name << ']';
+            const auto [symName, symAddr] = elfHitSymbol(view, addr);
+            printHitSymbol(std::cout, symName, symAddr, addr);
+            std::cout << "\n";
+        });
+    }
+    printMoreTrailer(hits, printed);
+}
+
+void runImageInsnSearch(const BinaryImage& img, const ImageProgramView& view,
+                        const IArchBackend& backend, const SearchSpec& spec,
+                        const std::optional<std::string>& onlySection) {
+    uint64_t hits = 0;
+    size_t printed = 0;
+    for (const auto& sec : img.sections) {
+        if (onlySection) {
+            if (sec.name != *onlySection) continue;
+        } else if (!hasPerm(sec.perms, Perm::Exec)) {
+            continue;
+        }
+        auto bytes = imageSectionBytes(img, sec);
+        if (!bytes || bytes->size() < backend.minInsnBytes()) continue;
+        scanSearchInstructions(
+            backend, sec.addr, *bytes, [&](const SearchInstruction& hit) {
+                if (!instructionMatches(spec, backend, hit)) return;
+                ++hits;
+                if (printed >= kSearchHitCap) return;
+                ++printed;
+                const Addr addr = hit.decoded.insn.pc;
+                const auto [symName, symAddr] = elfHitSymbol(view, addr);
+                std::cout << hexAddr(addr) << ": " << hit.text << " [" << sec.name
+                          << ']';
+                printHitSymbol(std::cout, symName, symAddr, addr);
+                std::cout << "\n";
+            });
+    }
+    printMoreTrailer(hits, printed);
+}
+
+}  // namespace
+
+int runImageSearch(const BinaryImage& img, const ImageProgramView& view,
+                   const SearchSpec& spec,
+                   const std::optional<std::string>& onlySection) {
+    if (onlySection) {
+        const auto it = std::find_if(
+            img.sections.begin(), img.sections.end(), [&](const ImageSection& sec) {
+                return sec.name == *onlySection;
+            });
+        if (it == img.sections.end()) {
+            std::cerr << "error: --search-in: no such section '" << *onlySection
+                      << "'\n";
+            return 2;
+        }
+    }
+
+    const bool insnKind = spec.kind == SearchKind::Imm ||
+                          spec.kind == SearchKind::Mn ||
+                          spec.kind == SearchKind::Re;
+    const IArchBackend* backend = nullptr;
+    if (insnKind) {
+        backend = backendFor(img.arch());
+        if (!backend) {
+            std::cerr << "error: --search: no instruction backend for --image "
+                         "architecture (arch id "
+                      << static_cast<int>(img.arch()) << ")\n";
+            return 1;
+        }
+    }
+
+    switch (spec.kind) {
+        case SearchKind::Bytes:
+            runImageByteSearch(img, view, spec.bytes, onlySection);
+            break;
+        case SearchKind::Str:
+            runImageStrSearch(img, view, spec.text, onlySection);
+            break;
+        case SearchKind::Imm:
+        case SearchKind::Mn:
+        case SearchKind::Re:
+            runImageInsnSearch(img, view, *backend, spec, onlySection);
+            break;
+    }
+    return 0;
 }
 
 // ---- .reproj database search -------------------------------------------
@@ -651,38 +761,20 @@ int runReprojSearch(const CliOptions& opt) {
             continue;
         }
 
-        scanInsnBytes(base, buf, [&](const dc::Insn& insn) {
-            const std::string text = dc::disasmText(insn);
-            bool match = false;
-            switch (spec.kind) {
-                case SearchKind::Imm:
-                    match = immMatches(insn, spec.imm, text);
-                    break;
-                case SearchKind::Mn: {
-                    const char* nm = dc::insnName(insn.id);
-                    const size_t nl = spec.text.size();
-                    match = spec.mnPrefix
-                                ? std::strncmp(nm, spec.text.c_str(), nl) == 0
-                                : std::strcmp(nm, spec.text.c_str()) == 0;
-                    break;
-                }
-                case SearchKind::Re:
-                    match = std::regex_search(text, spec.re);
-                    break;
-                default:
-                    break;
-            }
-            if (!match) return;
-            const Addr addr = insn.pc;
-            if (!inRange(addr, insn.length)) return;
-            ++hits;
-            if (printed >= kSearchHitCap) return;
-            ++printed;
-            std::cout << hexAddr(addr) << ": " << text << " [db]";
-            const std::string nm = dbHitName(db, *fns, addr);
-            if (!nm.empty()) std::cout << ' ' << nm;
-            std::cout << "\n";
-        });
+        const IArchBackend& backend = rv32Backend();
+        scanSearchInstructions(
+            backend, base, buf, [&](const SearchInstruction& hit) {
+                if (!instructionMatches(spec, backend, hit)) return;
+                const Addr addr = hit.decoded.insn.pc;
+                if (!inRange(addr, hit.length)) return;
+                ++hits;
+                if (printed >= kSearchHitCap) return;
+                ++printed;
+                std::cout << hexAddr(addr) << ": " << hit.text << " [db]";
+                const std::string nm = dbHitName(db, *fns, addr);
+                if (!nm.empty()) std::cout << ' ' << nm;
+                std::cout << "\n";
+            });
     }
     printMoreTrailer(hits, printed);
     if (auto r = db.close(); !r) {

@@ -154,6 +154,11 @@ bool parseSearchSpec(const std::string& spec, SearchSpec& out,
                      std::string& error);
 void runSearch(const dc::ElfFile& elf, const SearchSpec& spec,
                const std::optional<std::string>& onlySection);
+// --image counterpart. Returns a process-style exit code; byte/string kinds
+// do not require an instruction backend, while imm:/mn:/re: do.
+int runImageSearch(const dc::BinaryImage& img,
+                   const dc::ImageProgramView& view, const SearchSpec& spec,
+                   const std::optional<std::string>& onlySection);
 
 struct CliOptions;  // fwd: defined below
 // --reproj-search FILE PAT: same SearchSpec kinds over a .reproj
