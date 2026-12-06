@@ -20598,6 +20598,51 @@ void testVector128Emission() {
     CHECK(eqout.find("dc_pcmpeq8x128(") != std::string::npos);
 }
 
+void testExtractPrintCompaction() {
+    using namespace dc;
+    // Width-exact slices print the idiomatic C form: no zero shift, no
+    // redundant mask (the outer cast truncates to the same bits), and no
+    // container conversion when no shift remains. Non-exact bitfield
+    // widths must keep their mask — dropping it would widen the value.
+    Function fn;
+    fn.name = "extracts";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock block;
+    block.id = 0;
+    block.start = 0x1000;
+    block.end = 0x1010;
+    const auto reg3 = [] { return Expr::makeReg(3); };  // rdx
+    const auto addr = [] { return Expr::makeReg(8); };  // rdi
+    // Stores are side effects: the extracts must survive to the printer.
+    block.stmts.push_back(Stmt::makeStore(
+        addr(), Expr::makeExtract(reg3(), 0, 8), 1));  // exact, lo == 0
+    block.stmts.push_back(Stmt::makeStore(
+        addr(), Expr::makeExtract(reg3(), 8, 8), 1));  // exact, shifted
+    block.stmts.push_back(Stmt::makeStore(
+        addr(), Expr::makeExtract(reg3(), 0, 3), 1));  // bitfield, lo == 0
+    block.stmts.push_back(Stmt::makeStore(
+        addr(), Expr::makeExtract(reg3(), 5, 3), 1));  // bitfield, shifted
+    block.term.kind = TermKind::Return;
+    fn.blocks.push_back(block);
+
+    ElfFile emptyElf;
+    const std::string out = emitFunction(
+        fn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, x64Arch());
+    // Exact-width compaction: the canonical `(uint8_t)(rdx)` form.
+    CHECK(out.find("(uint8_t)(rdx)") != std::string::npos);
+    // Shifted exact width drops only the mask — shift and container stay.
+    CHECK(out.find("(uint8_t)(((uint64_t)(rdx) >> 8))") != std::string::npos);
+    CHECK(out.find(">> 8) & 0xffull") == std::string::npos);
+    // Negative controls: bitfield widths keep their masks in both forms.
+    CHECK(out.find("& 0x7ull") != std::string::npos);
+    CHECK(out.find(">> 5) & 0x7ull") != std::string::npos);
+    // The zero shift is gone everywhere.
+    CHECK(out.find(">> 0)") == std::string::npos);
+}
+
 int main() {
     // Solver-backed passes cap each Z3 check() at ~100ms wall-clock; on an
     // oversubscribed machine (ctest -j) a trivially-provable query can
@@ -20737,6 +20782,7 @@ int main() {
     testEmitAuditFixes();
     testFpAbi();
     testVector128Emission();
+    testExtractPrintCompaction();
     testFpCallSignatures();
     testBitfieldRecovery();
     testStringObjectNotScalarCollapsed();

@@ -1319,12 +1319,35 @@ public:
             // would silently convert the double VALUE.
             case Expr::Kind::Extract: {
                 const unsigned wb = expr->bits;
+                // Width-exactness rule shared by every slice print below:
+                // the final cast truncates to uintTypeForWidth(wb) bits, so
+                // when that width IS the slice width (8/16/32/64) the mask
+                // keeps exactly the bits the cast would keep anyway — drop
+                // it. A zero shift is identity — drop it. And when no shift
+                // remains the container conversion is redundant too:
+                // conversion through any unsigned integer width preserves
+                // low bits exactly, so `(uint8_t)((uint64_t)x >> 0) & 0xff`
+                // collapses to `(uint8_t)(x)` — the idiomatic C form.
+                // Non-exact widths (bitfield slices) keep their mask.
+                const bool exactW =
+                    wb == 8 || wb == 16 || wb == 32 || wb == 64;
                 if (wb != 0 && wb <= 64 && expr->loBit + wb <= 64) {
-                    std::string t = "((uint64_t)(" + sliceOperandText(expr->lhs) +
-                                    ") >> " + std::to_string(expr->loBit) + ")";
-                    if (wb < 64)
-                        t += " & 0x" + hexDigits((1ull << wb) - 1) + "ull";
-                    text = "(" + std::string(uintTypeForWidth(wb)) + ")(" + t + ")";
+                    if (expr->loBit == 0) {
+                        if (exactW) {
+                            text = "(" + std::string(uintTypeForWidth(wb)) + ")(" +
+                                   sliceOperandText(expr->lhs) + ")";
+                        } else {
+                            text = "(" + std::string(uintTypeForWidth(wb)) + ")((" +
+                                   sliceOperandText(expr->lhs) + ") & 0x" +
+                                   hexDigits((1ull << wb) - 1) + "ull)";
+                        }
+                    } else {
+                        std::string t = "((uint64_t)(" + sliceOperandText(expr->lhs) +
+                                        ") >> " + std::to_string(expr->loBit) + ")";
+                        if (wb < 64 && !exactW)
+                            t += " & 0x" + hexDigits((1ull << wb) - 1) + "ull";
+                        text = "(" + std::string(uintTypeForWidth(wb)) + ")(" + t + ")";
+                    }
                 } else if (wb != 0 && wb <= 128 && expr->loBit + wb <= 128) {
                     // 128-bit vector slices use GCC's unsigned __int128 in
                     // emitted pseudocode. The source is coerced through the
@@ -1337,21 +1360,41 @@ public:
                         // High-half lanes come directly from the companion
                         // uint64_t local; expanding the whole 128-bit vector
                         // for every byte lane is exact but needlessly enormous.
-                        std::string t = "((uint64_t)(" +
-                                        vectorHighName(expr->lhs->reg) + ") >> " +
-                                        std::to_string(expr->loBit - 64) + ")";
-                        if (wb < 64)
-                            t += " & 0x" + hexDigits((1ull << wb) - 1) + "ull";
-                        text = "(" + std::string(uintTypeForWidth(wb)) + ")(" + t + ")";
+                        const unsigned hiLo = expr->loBit - 64;
+                        if (hiLo == 0 && exactW) {
+                            text = "(" + std::string(uintTypeForWidth(wb)) + ")(" +
+                                   vectorHighName(expr->lhs->reg) + ")";
+                        } else if (hiLo == 0) {
+                            text = "(" + std::string(uintTypeForWidth(wb)) + ")((" +
+                                   vectorHighName(expr->lhs->reg) + ") & 0x" +
+                                   hexDigits((1ull << wb) - 1) + "ull)";
+                        } else {
+                            std::string t = "((uint64_t)(" +
+                                            vectorHighName(expr->lhs->reg) + ") >> " +
+                                            std::to_string(hiLo) + ")";
+                            if (wb < 64 && !exactW)
+                                t += " & 0x" + hexDigits((1ull << wb) - 1) + "ull";
+                            text = "(" + std::string(uintTypeForWidth(wb)) + ")(" + t + ")";
+                        }
                     } else {
                         std::string src = sliceOperandText(expr->lhs);
                         if (vectorBase) src = vectorReg128Text(expr->lhs->reg);
-                        std::string t = "(((unsigned __int128)(" + src + ")) >> " +
-                                        std::to_string(expr->loBit) + ")";
-                        if (wb < 128) t += " & " + u128MaskText(wb);
                         const std::string rt = wb <= 64 ? std::string(uintTypeForWidth(wb))
                                                         : "unsigned __int128";
-                        text = "(" + rt + ")(" + t + ")";
+                        const bool exact128 = exactW || wb == 128;
+                        if (expr->loBit == 0 && exactW) {
+                            // Low-end slice of a 128-bit container: the cast
+                            // chain collapses exactly like the 64-bit path.
+                            text = "(" + rt + ")(" + src + ")";
+                        } else {
+                            std::string t = "(((unsigned __int128)(" + src + "))";
+                            if (expr->loBit != 0)
+                                t += " >> " + std::to_string(expr->loBit);
+                            t += ")";
+                            if (wb < 128 && !exact128)
+                                t += " & " + u128MaskText(wb);
+                            text = "(" + rt + ")(" + t + ")";
+                        }
                     }
                 } else {
                     text = "__dc_extract(" + print(expr->lhs, 0) + ", " +
