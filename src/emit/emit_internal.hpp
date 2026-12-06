@@ -1527,6 +1527,24 @@ public:
                     // reinterpretation of the same container.
                     text = "(" + std::string(intTypeForWidth(expr->bits)) + ")(" +
                            print(expr->lhs, 0) + ")";
+                } else if (expr->bits == 64 && expr->lhs &&
+                           lowBitsWidthOf(expr->lhs) > 0 &&
+                           lowBitsWidthOf(expr->lhs) < 64) {
+                    // Operand provably zero in every bit at or above k —
+                    // through an explicit low-mask, a zero-extension, or a
+                    // width-carrying Extract — so the sign extension the
+                    // lifter intends is from bit k-1 (the node width is
+                    // inaccurate metadata: Imm/And width propagation
+                    // inflates it). Standard C expresses sign extension
+                    // from ANY width via the shift idiom: bits above k-1
+                    // shift out on the left shift, and the arithmetic
+                    // right shift (C++20 guarantees arithmetic; Sar
+                    // printing already relies on it) replicates the sign
+                    // bit back down.
+                    const std::string s =
+                        std::to_string(64 - lowBitsWidthOf(expr->lhs));
+                    text = "((int64_t)((uint64_t)(" + print(expr->lhs, 0) +
+                           ") << " + s + ") >> " + s + ")";
                 } else {
                     text = "__dc_sext(" + print(expr->lhs, 0) + ", " +
                            std::to_string(expr->bits) + ")";
@@ -2553,6 +2571,37 @@ private:
             default:
                 return false;
         }
+    }
+
+    // Width in bits of the value-carrying low bits of `e`, when `e` is
+    // structurally guaranteed to be zero in every bit at or above that
+    // width: explicit low-masks (`x & (2^k - 1)`), zero extensions, and
+    // width-carrying Extracts all cap the value. Returns 0 when no such
+    // guarantee is visible. Used by the SignExt printer to recover the
+    // machine width that inaccurate node-width metadata inflates away.
+    static int lowBitsWidthOf(const ExprPtr& e, int depth = 0) {
+        if (!e || depth > 8) return 0;
+        if (e->kind == Expr::Kind::Extract) return e->bits;
+        if (e->kind == Expr::Kind::ZeroExt)
+            return lowBitsWidthOf(e->lhs, depth + 1);
+        if (e->kind == Expr::Kind::Bin && e->binOp == BinOp::And) {
+            int w = 0;
+            for (const ExprPtr& side : {e->lhs, e->rhs}) {
+                if (side && side->kind == Expr::Kind::Imm && side->imm > 0) {
+                    const uint64_t m = static_cast<uint64_t>(side->imm);
+                    if ((m & (m + 1)) == 0) {  // contiguous low bits set
+                        int k = 0;
+                        for (uint64_t v = m; v; v >>= 1) ++k;
+                        if (w == 0 || k < w) w = k;
+                    }
+                } else {
+                    const int k = lowBitsWidthOf(side, depth + 1);
+                    if (k != 0 && (w == 0 || k < w)) w = k;
+                }
+            }
+            return w;
+        }
+        return 0;
     }
 
     // Integer lane operations whose operands are raw bit patterns. Vector

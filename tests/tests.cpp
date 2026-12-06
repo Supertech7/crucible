@@ -20630,6 +20630,17 @@ void testSignExtHonestPrint() {
         addr(), Expr::makeSignExt(w32(), 64), 8));
     block.stmts.push_back(Stmt::makeStore(
         addr(), Expr::makeSignExt(w8(), 64), 8));
+    // Masked-width operand: `x & (2^24 - 1)` carries only 24 low bits, so
+    // the intended sign extension is from bit 23 — honest C renders it
+    // with the shift idiom rather than the (zero-extending) placeholder.
+    block.stmts.push_back(Stmt::makeStore(
+        addr(),
+        Expr::makeSignExt(
+            Expr::makeBin(BinOp::And,
+                          Expr::makeExtract(Expr::makeReg(3), 0, 64),
+                          Expr::makeImm(0xFFFFFF)),
+            64),
+        8));
     block.term.kind = TermKind::Return;
     fn.blocks.push_back(block);
 
@@ -20640,7 +20651,11 @@ void testSignExtHonestPrint() {
         nullptr, nullptr, nullptr, x64Arch());
     CHECK(out.find("(int64_t)(int32_t)") != std::string::npos);
     CHECK(out.find("(int64_t)(int8_t)") != std::string::npos);
-    // Negative control: no placeholder for standard-width sources.
+    // 24-bit masked operand: sign extension from bit 23 via the shift
+    // idiom — `(int64_t)((uint64_t)(v) << 40) >> 40`.
+    CHECK(out.find("<< 40) >> 40") != std::string::npos);
+    // Negative control: no placeholder for standard-width or
+    // masked-width sources.
     CHECK(out.find("__dc_sext") == std::string::npos);
 }
 
