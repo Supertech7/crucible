@@ -1,18 +1,171 @@
 #include "emit/emit_internal.hpp"
+#include "dc/perf.hpp"
 
 #include "dc/ir_path_emu.hpp"
 #include "passes/passes_internal.hpp"
 
+#include <chrono>
+#include <cstdio>
+
 namespace dc {
 using namespace detail;
 
-void prepareCalls(Function& fn, const ProgramView& elf, const ArchInfo& arch) {
-    annotateCallArgs(fn, arch);
-    std::unordered_map<Addr, std::pair<int, int>> cache;
-    refineCallArgCounts(fn, elf, cache, arch);
-    markCallResults(fn, arch);
-    recoverSwitches(fn, elf, arch);
-    foldTwoArmSwitches(fn, arch);
+
+namespace {
+
+void fpPush(std::vector<uint64_t>& out, uint64_t v) { out.push_back(v); }
+
+// Exact sequence of inputs refineCallArgCounts consumes plus the mutation-
+// relevant arg-vector sizes. If two scans produce the same sequence, the
+// second scan is the same deterministic refinement over the same immutable
+// program view; skipping it cannot change the function.
+std::vector<uint64_t> refineFingerprint(const Function& fn) {
+    std::unordered_map<Addr, int> blockAt;
+    for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
+    std::vector<uint64_t> out;
+    // Bind the sequence to this function's identity/extent. Aliased or
+    // empty functions can otherwise have indistinguishable call streams.
+    fpPush(out, 0x465052415449454dull);  // "FPRATIEM" sentinel
+    fpPush(out, static_cast<uint64_t>(fn.address));
+    fpPush(out, static_cast<uint64_t>(static_cast<int64_t>(fn.entry)));
+    fpPush(out, static_cast<uint64_t>(fn.name.size()));
+    for (const unsigned char c : fn.name) fpPush(out, c);
+    for (const auto& block : fn.blocks) {
+        for (const auto& stmt : block.stmts) {
+            if (stmt.kind != StmtKind::Call) continue;
+            fpPush(out, 1);
+            const bool direct = stmt.callee && stmt.callee->kind == Expr::Kind::Imm;
+            fpPush(out, direct ? 1 : 0);
+            fpPush(out, direct ? static_cast<uint64_t>(static_cast<int64_t>(stmt.callee->imm)) : 0);
+            fpPush(out, static_cast<uint64_t>(static_cast<int64_t>(stmt.argCount)));
+            fpPush(out, static_cast<uint64_t>(static_cast<int64_t>(stmt.fpArgCount)));
+            fpPush(out, static_cast<uint64_t>(stmt.args.size()));
+        }
+        if ((block.term.kind == TermKind::TailCall || block.term.kind == TermKind::CondJump) &&
+            !blockAt.count(block.term.target)) {
+            fpPush(out, 2);
+            fpPush(out, static_cast<uint64_t>(block.term.kind));
+            fpPush(out, static_cast<uint64_t>(block.term.target));
+            fpPush(out, static_cast<uint64_t>(static_cast<int64_t>(block.term.argCount)));
+            fpPush(out, static_cast<uint64_t>(static_cast<int64_t>(block.term.fpArgCount)));
+            fpPush(out, 0);  // fixed-width record: same size as a Call record
+        }
+    }
+    return out;
+}
+
+
+// Final arity mutations in exactly the same site order refineFingerprint
+// uses. This is the deterministic output contract of refineCallArgCounts;
+// recursive scan memos are intentionally not part of it.
+std::vector<std::pair<int, int>> refineSiteArities(const Function& fn) {
+    std::unordered_map<Addr, int> blockAt;
+    for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
+    std::vector<std::pair<int, int>> out;
+    for (const auto& block : fn.blocks) {
+        for (const auto& stmt : block.stmts)
+            if (stmt.kind == StmtKind::Call)
+                out.emplace_back(stmt.argCount, stmt.fpArgCount);
+        if ((block.term.kind == TermKind::TailCall || block.term.kind == TermKind::CondJump) &&
+            !blockAt.count(block.term.target))
+            out.emplace_back(block.term.argCount, block.term.fpArgCount);
+    }
+    return out;
+}
+
+// Replay a previously recorded refinement outcome. Returns false when the
+// site's shape does not match exactly; callers must fall back to the real
+// scan rather than approximating.
+bool applyRefineOutcome(Function& fn, const CallArityCache::RefineOutcome& outcome) {
+    std::unordered_map<Addr, int> blockAt;
+    for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
+    size_t site = 0;
+    const auto next = [&](int& ia, int& fa) {
+        if (site >= outcome.siteArities.size()) return false;
+        ia = outcome.siteArities[site].first;
+        fa = outcome.siteArities[site].second;
+        ++site;
+        return true;
+    };
+    for (auto& block : fn.blocks) {
+        for (auto& stmt : block.stmts) {
+            if (stmt.kind != StmtKind::Call) continue;
+            int ia = 0, fa = 0;
+            if (!next(ia, fa)) return false;
+            stmt.argCount = ia;
+            stmt.fpArgCount = fa;
+            const size_t count = static_cast<size_t>(std::clamp(stmt.argCount, 0, 8));
+            if (stmt.args.size() > count) stmt.args.resize(count);
+        }
+        if ((block.term.kind == TermKind::TailCall || block.term.kind == TermKind::CondJump) &&
+            !blockAt.count(block.term.target)) {
+            int ia = 0, fa = 0;
+            if (!next(ia, fa)) return false;
+            block.term.argCount = ia;
+            block.term.fpArgCount = fa;
+        }
+    }
+    return site == outcome.siteArities.size();
+}
+
+}  // namespace
+
+void detail::prepareCallsWithCache(Function& fn, const ProgramView& elf,
+                           CallArityCache& cache, const ArchInfo& arch) {
+    static const bool dbg = [] {
+        const char* v = std::getenv("DC_PREPARE_DEBUG");
+        return v && v[0] != 0 && v[0] != '0';
+    }();
+    const auto stage = [&](const char* name, const auto& run) {
+        if (!dbg) {
+            run();
+            return;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        run();
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+        std::fprintf(stderr, "[prepare] fn=%s stage=%s ms=%.3f\n",
+                     fn.name.c_str(), name, ms);
+    };
+    stage("annotate-call-args", [&] { annotateCallArgs(fn, arch); });
+    const std::vector<uint64_t> before = refineFingerprint(fn);
+    CallArityCache::RefineOutcome outcome;
+    bool haveOutcome = false;
+    {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        if (const auto it = cache.refineOutcomes.find(before);
+            it != cache.refineOutcomes.end()) {
+            outcome = it->second;
+            haveOutcome = true;
+        }
+    }
+    if (haveOutcome) {
+        bool applied = false;
+        stage("refine-call-args-replay", [&] { applied = applyRefineOutcome(fn, outcome); });
+        if (!applied) {
+            // A mismatch means the caller's scan-order assumption was wrong;
+            // never approximate — run the authoritative refinement instead.
+            haveOutcome = false;
+        }
+    }
+    if (!haveOutcome) {
+        ArityMemo scanCache;
+        stage("refine-call-args", [&] { PERF_SCOPE(dc::perf::refineArity); refineCallArgCounts(fn, elf, scanCache, cache, arch); });
+        outcome.siteArities = refineSiteArities(fn);
+        std::lock_guard<std::mutex> lock(cache.mu);
+        cache.refineOutcomes.emplace(before, std::move(outcome));
+    }
+    stage("mark-call-results", [&] { markCallResults(fn, arch); });
+    stage("recover-switches", [&] { recoverSwitches(fn, elf, arch); });
+    stage("fold-two-arm-switches", [&] { foldTwoArmSwitches(fn, arch); });
+}
+
+void prepareCalls(Function& fn, const ProgramView& elf, const ArchInfo& arch,
+                 CallArityCache* sharedCache) {
+    CallArityCache local;
+    detail::prepareCallsWithCache(fn, elf,
+                                  sharedCache ? *sharedCache : local, arch);
 }
 
 namespace {

@@ -8,7 +8,7 @@
 //     signExt=true/false (the Load node's extension target is the
 //     architectural register width — 64 on RV64).
 //   * W-suffix ops (addw/subw/sllw/srlw/sraw/mulw/divw/divuw/remw/remuw
-//     and addiw/slli.uw/add.uw/shNadd.uw) compute on the low 32 bits and
+//     addiw/slliw/srliw/sraiw and slli.uw/add.uw/shNadd.uw) compute on the low 32 bits and
 //     sign-extend (or zero-extend, for the .uw forms) the result to 64.
 //     They are expressed with the IR v2 Extract/SignExt/ZeroExt nodes:
 //         sext32(e) = SignExt(Extract(e, 0, 32), 64)
@@ -254,6 +254,20 @@ LiftedInsn liftInsnRv64(const Insn& insn) {
             // sign-extended int32.
             assign(insn.rd, wresult(Expr::makeBin(BinOp::Add, reg(insn.rs1),
                                                   imm(insn.imm))));
+            break;
+        case InsnId::Slliw:
+            // Like sllw with an immediate amount: only the low 32 input
+            // bits can influence the low 32 result.
+            assign(insn.rd, wresult(Expr::makeBin(
+                BinOp::Shl, reg(insn.rs1), imm(insn.imm))));
+            break;
+        case InsnId::Srliw:
+            assign(insn.rd, wresult(Expr::makeBin(
+                BinOp::Shr, zext32(reg(insn.rs1)), imm(insn.imm))));
+            break;
+        case InsnId::Sraiw:
+            assign(insn.rd, wresult(Expr::makeBin(
+                BinOp::Sar, sext32(reg(insn.rs1)), imm(insn.imm))));
             break;
         case InsnId::Addw:
             assign(insn.rd, wresult(Expr::makeBin(BinOp::Add, reg(insn.rs1), reg(insn.rs2))));
@@ -523,6 +537,165 @@ LiftedInsn liftInsnRv64(const Insn& insn) {
             }
             break;
         }
+        case InsnId::Flw:
+            out.stmts.push_back(Stmt::makeAssign(rv::fpRegAt(insn.rd),
+                Expr::makeLoad(addr(insn.rs1, insn.imm), 4, true, 4)));
+            break;
+        case InsnId::Fld:
+            out.stmts.push_back(Stmt::makeAssign(rv::fpRegAt(insn.rd),
+                Expr::makeLoad(addr(insn.rs1, insn.imm), 8, true, 8)));
+            break;
+        case InsnId::Fsw:
+            out.stmts.push_back(Stmt::makeStore(addr(insn.rs1, insn.imm),
+                Expr::makeReg(rv::fpRegAt(insn.rs2)), 4, 4));
+            break;
+        case InsnId::Fsd:
+            out.stmts.push_back(Stmt::makeStore(addr(insn.rs1, insn.imm),
+                Expr::makeReg(rv::fpRegAt(insn.rs2)), 8, 8));
+            break;
+        case InsnId::FpArith: {
+            const uint32_t f7 = insn.funct7;
+            const uint32_t fmt = f7 & 3;
+            const uint32_t f5 = f7 >> 2;
+            const auto freg = [](uint32_t r) { return Expr::makeReg(rv::fpRegAt(r)); };
+            const auto fassign = [&](ExprPtr v) {
+                out.stmts.push_back(Stmt::makeAssign(rv::fpRegAt(insn.rd), std::move(v)));
+            };
+            auto fpBin = [&](BinOp sOp, BinOp dOp) {
+                fassign(Expr::makeBin(fmt ? dOp : sOp, freg(insn.rs1), freg(insn.rs2)));
+            };
+            int sel = -1;
+            switch (f5) {
+                case 0x00: case 0x01: case 0x02: case 0x03: sel = static_cast<int>(f5); break;
+                case 0x0b: sel = 4; break;
+                case 0x04: sel = 5; break;
+                case 0x05: sel = 6; break;
+                case 0x14: sel = 7; break;
+                case 0x18: sel = 8; break;
+                case 0x1a: sel = 9; break;
+                case 0x08: sel = 10; break;
+                case 0x1c: sel = 11; break;
+                case 0x1e: sel = insn.rs2 == 1 ? 13 : 12; break;
+                default: break;
+            }
+            switch (sel) {
+                case 0: fpBin(BinOp::FAddS, BinOp::FAddD); break;
+                case 1: fpBin(BinOp::FSubS, BinOp::FSubD); break;
+                case 2: fpBin(BinOp::FMulS, BinOp::FMulD); break;
+                case 3: fpBin(BinOp::FDivS, BinOp::FDivD); break;
+                case 4:
+                    fassign(Expr::makeUn(fmt ? UnOp::FSqrtD : UnOp::FSqrtS,
+                                         freg(insn.rs1)));
+                    break;
+                case 5: {
+                    const BinOp ops[2][3] = {
+                        {BinOp::FSGnjS, BinOp::FSGnjnS, BinOp::FSGnjxS},
+                        {BinOp::FSGnjD, BinOp::FSGnjnD, BinOp::FSGnjxD}};
+                    fpBin(ops[0][insn.funct3], ops[1][insn.funct3]);
+                    break;
+                }
+                case 6:
+                    fpBin(insn.funct3 == 0 ? BinOp::FMinS : BinOp::FMaxS,
+                          insn.funct3 == 0 ? BinOp::FMinD : BinOp::FMaxD);
+                    break;
+                case 7: {
+                    const BinOp ops[2][3] = {
+                        {BinOp::FLeS, BinOp::FLtS, BinOp::FEqS},
+                        {BinOp::FLeD, BinOp::FLtD, BinOp::FEqD}};
+                    assign(insn.rd, Expr::makeBin(ops[fmt][insn.funct3],
+                                                  freg(insn.rs1), freg(insn.rs2)));
+                    break;
+                }
+                case 8: {
+                    const UnOp ops[2][2] = {
+                        {UnOp::FCvtWS, UnOp::FCvtWUS},
+                        {UnOp::FCvtWD, UnOp::FCvtWUD}};
+                    assign(insn.rd, Expr::makeUn(ops[fmt][insn.rs2],
+                                                 freg(insn.rs1)));
+                    break;
+                }
+                case 9: {
+                    const UnOp ops[2][2] = {
+                        {UnOp::FCvtSW, UnOp::FCvtSWU},
+                        {UnOp::FCvtDW, UnOp::FCvtDWU}};
+                    fassign(Expr::makeUn(ops[fmt][insn.rs2], reg(insn.rs1)));
+                    break;
+                }
+                case 10:
+                    fassign(Expr::makeUn(fmt == 0 ? UnOp::FCvtSD : UnOp::FCvtDS,
+                                         freg(insn.rs1)));
+                    break;
+                case 11:
+                    if (insn.funct3 == 0) {
+                        assign(insn.rd, Expr::makeUn(fmt ? UnOp::FMvXD : UnOp::FMvXW,
+                                                     freg(insn.rs1)));
+                    } else {
+                        assign(insn.rd, Expr::makeUn(fmt ? UnOp::FClassD : UnOp::FClassS,
+                                                     freg(insn.rs1)));
+                    }
+                    break;
+                case 12:
+                    fassign(Expr::makeUn(fmt ? UnOp::FMvDX : UnOp::FMvWX,
+                                         reg(insn.rs1)));
+                    break;
+                case 13: {
+                    static const double kFli[32] = {
+                        -1.0, std::numeric_limits<double>::min(),
+                        0x1p-16, 0x1p-15, 0x1p-8, 0x1p-7, 0x1p-4, 0x1p-3,
+                        0x1p-2, 0x1.4p-2, 0x1.8p-2, 0x1.cp-2,
+                        0x1p-1, 0x1.4p-1, 0x1.8p-1, 0x1.cp-1,
+                        0x1p+0, 0x1.4p+0, 0x1.8p+0, 0x1.cp+0,
+                        0x1p+1, 0x1.4p+1, 0x1.8p+1, 0x1p+2,
+                        0x1p+3, 0x1p+4, 0x1p+7, 0x1p+8,
+                        0x1p+15, 0x1p+16,
+                        std::numeric_limits<double>::infinity(),
+                        std::numeric_limits<double>::quiet_NaN(),
+                    };
+                    const uint32_t width = fmt ? 8u : 4u;
+                    const int64_t bits = insn.rs1 == 31
+                        ? fp::canonicalNan(width)
+                        : fp::doubleToBits(kFli[insn.rs1 & 31], width);
+                    fassign(Expr::makeFImm(bits, width));
+                    break;
+                }
+                default:
+                    break;
+            }
+            break;
+        }
+        case InsnId::FpFma: {
+            static const uint32_t kFmaOpc[4] = {0x43, 0x47, 0x4b, 0x4f};
+            uint32_t variant = 0;
+            for (uint32_t i = 0; i < 4; ++i)
+                if ((insn.word & 0x7f) == kFmaOpc[i]) variant = i;
+            const uint32_t width = (insn.funct7 & 3) == 0 ? 4 : 8;
+            const uint32_t rs3 = insn.funct7 >> 2;
+            out.stmts.push_back(Stmt::makeAssign(rv::fpRegAt(insn.rd),
+                Expr::makeFma(variant, width,
+                    Expr::makeReg(rv::fpRegAt(insn.rs1)),
+                    Expr::makeReg(rv::fpRegAt(insn.rs2)),
+                    Expr::makeReg(rv::fpRegAt(rs3)))));
+            break;
+        }
+        case InsnId::Vector:
+            // vsetvli/vsetivli/vsetvl (funct3 == 7) write the selected VL
+            // to a scalar rd. VLMAX is implementation-dependent, so the
+            // exact value cannot be recovered statically; keep it opaque
+            // rather than inventing zero. Every vector instruction also
+            // gets an opaque side-effect marker so unmodeled vector memory
+            // operations cannot silently vanish from the emitted CFG.
+            out.stmts.push_back(Stmt::makeSyscall(kScVector));
+            if (insn.funct3 == 7 && insn.rd != rv::X0)
+                assign(insn.rd, Expr::makeOpaque());
+            break;
+        case InsnId::Unsupported:
+            // Valid but unmodeled instruction. Preserve a conservative side
+            // effect and make the architectural destination opaque rather
+            // than silently truncating the containing CFG at decode time.
+            out.stmts.push_back(Stmt::makeSyscall(kScUnsupported));
+            if (insn.rd != rv::X0)
+                assign(insn.rd, Expr::makeOpaque());
+            break;
         case InsnId::Csr: {
             // Zicsr — same structure as the RV32 lifter, except the CSR
             // store is width 8 (CSRs are XLEN=64 bits on RV64).

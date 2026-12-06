@@ -552,6 +552,8 @@ constexpr uint32_t kScUret = 4;
 constexpr uint32_t kScWfi = 5;
 constexpr uint32_t kScSfenceVma = 6;
 constexpr uint32_t kScFenceI = 7;
+constexpr uint32_t kScVector = 8;
+constexpr uint32_t kScUnsupported = 9;
 
 enum class TermKind {
     Fall,

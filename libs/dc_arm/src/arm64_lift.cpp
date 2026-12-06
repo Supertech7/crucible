@@ -1622,12 +1622,36 @@ LiftedInsn liftInsn(const Insn& in) {
                 // destination/source is v register 0x4000+n (never xzr —
                 // field 31 is v31 here).
                 const uint32_t vreg = 0x4000u + in.rd;
-                if (in.isLoad) {
+                if (width == 16) {
+                    // ldr/str q is an AdvSIMD vector-container access, not a
+                    // scalar quad-float value. Keep the same little-endian
+                    // lo:hi 128-bit representation as AdvSIMD structure
+                    // loads/stores and the x64 vector lifter.
+                    if (in.isLoad) {
+                        ExprPtr lo = Expr::makeLoad(addrE, 8, false, 0);
+                        ExprPtr hi = Expr::makeLoad(
+                            Expr::makeBin(BinOp::Add, addrE, immE(8)),
+                            8, false, 0);
+                        out.stmts.push_back(Stmt::makeAssign(
+                            vreg, Expr::makeConcat(std::move(hi), std::move(lo))));
+                    } else {
+                        const ExprPtr v = Expr::makeReg(vreg);
+                        out.stmts.push_back(Stmt::makeStore(
+                            addrE, Expr::makeExtract(v, 0, 64), 8, 0));
+                        out.stmts.push_back(Stmt::makeStore(
+                            Expr::makeBin(BinOp::Add, addrE, immE(8)),
+                            Expr::makeExtract(v, 64, 64), 8, 0));
+                    }
+                } else if (in.isLoad) {
+                    // B/H forms are raw SIMD element bit containers; only
+                    // S/D are scalar FP-typed accesses in the IR.
+                    const uint32_t fpWidth = (width == 4 || width == 8) ? width : 0;
                     out.stmts.push_back(Stmt::makeAssign(vreg,
-                        Expr::makeLoad(addrE, width, false, width)));
+                        Expr::makeLoad(addrE, width, false, fpWidth)));
                 } else {
+                    const uint32_t fpWidth = (width == 4 || width == 8) ? width : 0;
                     out.stmts.push_back(Stmt::makeStore(
-                        addrE, Expr::makeReg(vreg), width, width));
+                        addrE, Expr::makeReg(vreg), width, fpWidth));
                 }
             } else if (!prfm) {
                 if (in.isLoad) {
@@ -1685,15 +1709,39 @@ LiftedInsn liftInsn(const Insn& in) {
                 // FP pair: regs are v0..v31 (0x4000+n); field 31 = v31.
                 const uint32_t v1 = 0x4000u + in.rd;
                 const uint32_t v2 = 0x4000u + in.rt2;
+                // Q pairs are 128-bit AdvSIMD vector-container accesses.
+                // Keep the same little-endian lo:hi representation as scalar
+                // ldr/str q and structure load/store: Concat(high64, low64).
+                const auto load128 = [&](const ExprPtr& a) {
+                    ExprPtr lo = Expr::makeLoad(a, 8, false, 0);
+                    ExprPtr hi = Expr::makeLoad(
+                        Expr::makeBin(BinOp::Add, a, imm(8)), 8, false, 0);
+                    return Expr::makeConcat(std::move(hi), std::move(lo));
+                };
+                const auto store128 = [&](const ExprPtr& a, uint32_t v) {
+                    const ExprPtr value = Expr::makeReg(v);
+                    out.stmts.push_back(Stmt::makeStore(
+                        a, Expr::makeExtract(value, 0, 64), 8, 0));
+                    out.stmts.push_back(Stmt::makeStore(
+                        Expr::makeBin(BinOp::Add, a, imm(8)),
+                        Expr::makeExtract(value, 64, 64), 8, 0));
+                };
                 if (in.isLoad) {
-                    ExprPtr a = Expr::makeLoad(addrE, width, false, width);
-                    ExprPtr b = Expr::makeLoad(
-                        Expr::makeBin(BinOp::Add, addrE, imm(width)),
-                        width, false, width);
+                    ExprPtr a = width == 16
+                        ? load128(addrE)
+                        : Expr::makeLoad(addrE, width, false, width);
+                    ExprPtr b = width == 16
+                        ? load128(Expr::makeBin(BinOp::Add, addrE, imm(width)))
+                        : Expr::makeLoad(
+                              Expr::makeBin(BinOp::Add, addrE, imm(width)),
+                              width, false, width);
                     // Emit the second half FIRST so a rt==rt2 pair keeps
                     // the FIRST (lower-address) value, matching hw.
                     out.stmts.push_back(Stmt::makeAssign(v2, std::move(b)));
                     out.stmts.push_back(Stmt::makeAssign(v1, std::move(a)));
+                } else if (width == 16) {
+                    store128(addrE, v1);
+                    store128(Expr::makeBin(BinOp::Add, addrE, imm(width)), v2);
                 } else {
                     out.stmts.push_back(Stmt::makeStore(
                         addrE, Expr::makeReg(v1), width, width));
@@ -2448,6 +2496,150 @@ LiftedInsn liftInsn(const Insn& in) {
             out.stmts.push_back(Stmt::makeStore(addrE, std::move(nw), width, 0));
             // Ordering (A/R bits) + atomicity: opaque marker.
             out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
+            break;
+        }
+
+        // ---- FEAT_MOPS memory copy/set ------------------------------------
+        case Op::Mops: {
+            // Each stage performs an implementation-defined amount of memory
+            // work and carries internal state in the writeback registers and
+            // PSTATE.C. Do not invent a fixed memory expansion: preserve an
+            // explicit side effect and conservatively invalidate exactly the
+            // architectural writeback state.
+            out.stmts.push_back(Stmt::makeSyscall(kScUnsupported));
+            assign(in.rd, Expr::makeOpaque());
+            assign(in.rn, Expr::makeOpaque());   // byte count writeback
+            if (in.aux <= 6)
+                assign(in.rm, Expr::makeOpaque());   // copy source writeback
+            out.stmts.push_back(Stmt::makeAssign(kFlagC, Expr::makeOpaque()));
+            break;
+        }
+
+        // ---- scalar AdvSIMD forms ------------------------------------------
+        case Op::VecScalar: {
+            const ExprPtr src = vreg(in.rn);
+            ExprPtr result;
+            if (in.aux == 1) {
+                // ADDP Dd, Vn.2D: exact integer sum of the two 64-bit lanes.
+                result = Expr::makeBin(BinOp::Add, vLane(src, 0, 64),
+                                       vLane(src, 1, 64));
+            } else {
+                // CMGE Dd, Dn, #0: signed comparison, producing an all-ones
+                // or zero 64-bit scalar mask. This is integer comparison, not
+                // a PSTATE flag update.
+                ExprPtr cond = Expr::makeBin(BinOp::Ge, vLane(src, 0, 64),
+                                             vZero(64));
+                result = Expr::makeSelect(std::move(cond), vOnes(64),
+                                          vZero(64));
+            }
+            // Scalar D writes zero the upper half of the containing V register.
+            std::vector<ExprPtr> lanes;
+            lanes.push_back(std::move(result));
+            lanes.push_back(vZero(64));
+            out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
+                                                 vJoin(std::move(lanes))));
+            break;
+        }
+
+        // ---- Memory Tagging Extension -------------------------------------
+        case Op::Mte: {
+            if (in.aux == 7) {
+                // GMI is exact integer arithmetic: insert the allocation
+                // tag index from Xn/SP[59:56] into the 16-bit mask Xm.
+                ExprPtr tag = Expr::makeZeroExt(
+                    Expr::makeExtract(base(in.rn), 56, 4), 64);
+                ExprPtr bit = Expr::makeBin(BinOp::Shl, imm(1),
+                                            std::move(tag));
+                assign(in.rd, Expr::makeBin(BinOp::Or, dreg(in.rm),
+                                            std::move(bit)));
+                break;
+            }
+
+            // Tag memory and random tag generation are outside the IR.
+            // Preserve an explicit side effect; model architectural data
+            // zeroing/writeback exactly where the instruction has one.
+            out.stmts.push_back(Stmt::makeSyscall(kScUnsupported));
+
+            if (in.aux == 1) {          // ldg: tag-loaded pointer result
+                assign(in.rd, Expr::makeOpaque());
+                break;
+            }
+            if (in.aux == 6) {          // irg: random-tagged pointer result
+                if (in.rd == 31)
+                    out.stmts.push_back(Stmt::makeAssign(33u,
+                                                         Expr::makeOpaque()));
+                else
+                    assign(in.rd, Expr::makeOpaque());
+                break;
+            }
+
+            const ExprPtr oldBase = base(in.rn);
+            ExprPtr access = oldBase;
+            if (in.mode != 1 && in.imm != 0)
+                access = Expr::makeBin(BinOp::Add, oldBase, imm(in.imm));
+
+            // STZG/STZ2G zero one/two 16-byte granules. The allocation-tag
+            // write itself is represented by the unsupported marker above;
+            // these are the exact architecturally visible data stores.
+            if (in.aux == 3 || in.aux == 5) {
+                const int stores = (in.aux == 3) ? 2 : 4;
+                for (int i = 0; i < stores; ++i) {
+                    ExprPtr a = access;
+                    if (i)
+                        a = Expr::makeBin(BinOp::Add, access, imm(i * 8));
+                    out.stmts.push_back(Stmt::makeStore(
+                        std::move(a), imm(0), 8, 0));
+                }
+            }
+
+            // Post- and pre-index forms write base+imm after the access.
+            if (in.mode == 1 || in.mode == 3) {
+                ExprPtr wb = oldBase;
+                if (in.imm != 0)
+                    wb = Expr::makeBin(BinOp::Add, oldBase, imm(in.imm));
+                out.stmts.push_back(Stmt::makeAssign(
+                    in.rn == 31 ? 33u : in.rn + 1u, std::move(wb)));
+            }
+            break;
+        }
+
+        // ---- scalable-vector boundary -------------------------------------
+        case Op::Sve: {
+            if (in.aux == 3) {
+                // DUP/mov z.<elem>, w/xn: the replicated element is exact
+                // in every lane, so the modeled low 128 bits of the
+                // scalable vector are exact even though the full VL is not.
+                const int eb = 8 << (in.size & 3);
+                const int lanes = 128 / eb;
+                const ExprPtr lane = Expr::makeExtract(dreg(in.rn), 0,
+                                                       static_cast<uint32_t>(eb));
+                std::vector<ExprPtr> xs(static_cast<size_t>(lanes), lane);
+                out.stmts.push_back(Stmt::makeAssign(
+                    0x4000u + in.rd, vJoin(std::move(xs))));
+                break;
+            }
+            // VL-dependent scalar counts/addends and predicate state are
+            // implementation-dependent or outside the current register
+            // model. Keep an explicit side-effect marker and make any
+            // scalar destination opaque rather than truncating the CFG.
+            out.stmts.push_back(Stmt::makeSyscall(kScVector));
+            if (in.aux == 1) {
+                assign(in.rd, Expr::makeOpaque());
+            } else if (in.aux == 2) {
+                if (in.rd == 31)
+                    out.stmts.push_back(Stmt::makeAssign(33u,
+                                                         Expr::makeOpaque()));
+                else
+                    assign(in.rd, Expr::makeOpaque());
+            } else if (in.aux == 7) {
+                // WHILELO writes predicate state outside the model and sets
+                // First/None/!Last flags; V is architecturally zero. Avoid
+                // leaving stale integer-condition flags visible to later code.
+                out.stmts.push_back(Stmt::makeAssign(kFlagN, Expr::makeOpaque()));
+                out.stmts.push_back(Stmt::makeAssign(kFlagZ, Expr::makeOpaque()));
+                out.stmts.push_back(Stmt::makeAssign(kFlagC, Expr::makeOpaque()));
+                out.stmts.push_back(Stmt::makeAssign(kFlagV, imm(0)));
+            }
             break;
         }
 

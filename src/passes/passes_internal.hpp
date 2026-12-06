@@ -557,6 +557,33 @@ void collectConstRegions(const Function& fn, const ConstDomInfo& dom,
                          std::vector<ConstCand>& elems,
                          std::vector<ConstInitRegion>& out, const ArchInfo& arch = rv32Arch());
 
+// Runtime escape hatch for controlled performance comparisons and for
+// especially oversubscribed machines. The filter is semantics-preserving,
+// so the default is enabled (bitmask 3). DC_SMT_SAMPLE_FILTER=0 restores
+// the original always-ask-Z3 cost model; bits 1/2 select arithmetic and
+// opaque-predicate filtering.
+inline bool concreteSampleFilterEnabled(unsigned part) {
+    static const unsigned mask = [] {
+        const char* s = std::getenv("DC_SMT_SAMPLE_FILTER");
+        if (!s || !*s) return 3u;
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(s, &end, 10);
+        return (end && *end == 0) ? static_cast<unsigned>(v) : 3u;
+    }();
+    return (mask & part) != 0;
+}
+
+// Concrete-sample refutation for the uniform-width bitvector fragment
+// used by solverDeobfuscateFunction. Returns true only when concrete
+// inputs satisfying every path predicate (with its edge polarity) were
+// found for both truth values of `cond`; such witnesses make every
+// constant-value proof impossible. Unsupported expressions or insufficient
+// samples return false and leave the solver path unchanged.
+bool concreteBoolBothSatisfiable(
+    const ExprPtr& cond,
+    const std::vector<std::pair<ExprPtr, bool>>& path = {},
+    unsigned word = 32);
+
 // DC_SMT_TIMEOUT_MS overrides every solver pass's per-check wall-clock
 // budget (each pass keeps its own k*TimeoutMs fallback, ~100ms). The
 // override exists so oversubscribed machines — e.g. ctest -j on a busy

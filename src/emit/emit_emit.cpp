@@ -1,9 +1,12 @@
 #include "emit_internal.hpp"
+#include "dc/perf.hpp"
 
 #include "dc/ehframe.hpp"
 #include "dc/vtable.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 
@@ -60,6 +63,18 @@ struct LoopRegion {
 // that emits a lone `return <expr>;` is inherently tiny).
 constexpr int kMaxSpecDepth = 8;
 constexpr size_t kMaxTernaryRegion = 32;
+
+// Detailed emitter internals are diagnostic-only and can dwarf the cost of
+// normal --progress output on thousand-function static binaries. Keep the
+// stable phase/per-function lines always available; gate per-block and
+// per-statement instrumentation behind DC_PROGRESS_DETAIL=1.
+bool emitDetailProgressEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("DC_PROGRESS_DETAIL");
+        return v && v[0] != 0 && v[0] != '0';
+    }();
+    return enabled;
+}
 
 
 // Last line-program mark at or before `addr` (marks are address-sorted),
@@ -356,6 +371,17 @@ bool isSingleIfStmt(const std::string& t) {
 
 
 class Structurer {
+    struct ScopedTimer {
+        explicit ScopedTimer(double& out) : out(out) {}
+        ~ScopedTimer() {
+            out += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+        }
+        double& out;
+        const std::chrono::steady_clock::time_point start =
+            std::chrono::steady_clock::now();
+    };
+
 public:
     Structurer(Function& fn, const ProgramView& elf, bool returnsValue,
                const TypeMap* types = nullptr, CalleeTypes* calleeTypes = nullptr,
@@ -368,11 +394,12 @@ public:
                const ConstInitPlan* constInit = nullptr,
                const ArchInfo& arch = rv32Arch(),
                const std::vector<InlineMark>* inlineMarks = nullptr,
-               const EhFde* ehFde = nullptr)
+               const EhFde* ehFde = nullptr,
+               std::function<void(std::string_view)> progress = nullptr)
         : fn_(fn), elf_(elf), returnsValue_(returnsValue), types_(types),
           calleeTypes_(calleeTypes), structs_(structs), scalarObjs_(scalarObjs),
           names_(names), slots_(slots), lineMarks_(lineMarks),
-          inlineMarks_(inlineMarks), ehFde_(ehFde),
+          inlineMarks_(inlineMarks), ehFde_(ehFde), progress_(progress),
           fpReturn_(fpReturn), cip_(constInit), arch_(arch) {
         const int n = static_cast<int>(fn_.blocks.size());
         virtualExit_ = n;
@@ -435,9 +462,26 @@ public:
         specBudget_ = 4096 + 32L * n;
     }
 
+    void setExpectedRetType(std::string t) { expectedRetType_ = std::move(t); }
+
     std::string emit() {
+        const auto detail = [&](const std::string& stage) {
+            if (progress_ && emitDetailProgressEnabled())
+                progress_("emit detail " + fn_.name + " structurer-" + stage);
+        };
         for (int b : rpo_) {
-            if (!consumed_[b]) emitSeq(b, {});
+            if (!consumed_[b]) {
+                const std::string tag = "emit-block-" + std::to_string(b) +
+                    "-0x" + hexDigits(fn_.blocks[b].start);
+                detail(tag);
+                const auto startedAt = std::chrono::steady_clock::now();
+                emitSeq(b, {});
+                if (progress_ && emitDetailProgressEnabled()) {
+                    const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - startedAt).count();
+                    detail(tag + " done ms=" + std::to_string(ms));
+                }
+            }
         }
         // With an indirect jump, buildFunction keeps every block because
         // reachability is unknowable — but blocks with no static
@@ -482,6 +526,20 @@ public:
                 if (pos <= m.offset) shift += text.size();
             m.offset += shift;
         }
+        detail("summary emitSeq=" + std::to_string(emitSeqEntries_) +
+               " specSeq=" + std::to_string(specSeqEntries_) +
+               " specBudget=" + std::to_string(specBudget_) +
+               " reachCalls=" + std::to_string(reachCalls_) +
+               " reachSteps=" + std::to_string(reachSteps_) +
+               " elseIf=" + std::to_string(elseIfCommits_) + "/" + std::to_string(elseIfAttempts_) +
+               " retProbe=" + std::to_string(retProbeHits_) + "/" + std::to_string(retProbeAttempts_) +
+               " ifGoto=" + std::to_string(ifGotoCommits_) + "/" + std::to_string(ifGotoAttempts_) +
+               " msStmt=" + std::to_string(emitStmtsMs_) +
+               " msReach=" + std::to_string(reachMs_) +
+               " msGuardedWhile=" + std::to_string(guardedWhileMs_) +
+               " msCond=" + std::to_string(emitCondMs_) +
+               " msLoop=" + std::to_string(emitLoopMs_) +
+               " outBytes=" + std::to_string(out_.size()));
         return out_;
     }
 
@@ -779,10 +837,12 @@ private:
     const std::vector<LineMark>* lineMarks_ = nullptr;
     const std::vector<InlineMark>* inlineMarks_ = nullptr;
     const EhFde* ehFde_ = nullptr;
+    std::function<void(std::string_view)> progress_;
     // Per-statement source marks (byte offsets into out_, pre-insert
     // coordinates until emit() retrofits labels). See stmtMarks().
     std::vector<SourceSpan> stmtMarks_;
     bool fpReturn_ = false;
+    std::string expectedRetType_;
     int virtualExit_ = 0;
     std::unordered_map<Addr, int> blockAt_;
     std::vector<std::vector<int>> rsucc_, rpreds_, fsucc_;
@@ -796,6 +856,22 @@ private:
     // initialized in the constructor. Committed emission is never charged.
     int specDepth_ = 0;
     long specBudget_ = 0;
+    // Structural profiling counters (reported only through progress_).
+    long emitSeqEntries_ = 0;
+    long specSeqEntries_ = 0;
+    long reachCalls_ = 0;
+    long reachSteps_ = 0;
+    long elseIfAttempts_ = 0;
+    long elseIfCommits_ = 0;
+    long retProbeAttempts_ = 0;
+    long retProbeHits_ = 0;
+    long ifGotoAttempts_ = 0;
+    long ifGotoCommits_ = 0;
+    double emitStmtsMs_ = 0;
+    double reachMs_ = 0;
+    double guardedWhileMs_ = 0;
+    double emitCondMs_ = 0;
+    double emitLoopMs_ = 0;
     std::set<int> needLabel_;
     std::unordered_map<int, size_t> blockPos_;
     // Loop header -> decl-init exprs to fold into the `for` init clause
@@ -1333,6 +1409,7 @@ private:
     // prints a block's stmt list must go through here so covered statements
     // cannot leak into the output twice (once as payload, once as stmts).
     void emitStmts(int blockId) {
+        ScopedTimer timer(emitStmtsMs_);
         const BasicBlock& block = fn_.blocks[blockId];
         for (size_t i = 0; i < block.stmts.size(); ++i) {
             if (cip_) {
@@ -1344,9 +1421,21 @@ private:
                 if (cip_->skips(blockId, i)) continue;
             }
             const Stmt& st = block.stmts[i];
+            const auto stmtStart = std::chrono::steady_clock::now();
             std::string stText = stmtText(st, elf_, types_, calleeTypes_,
                                           structs_, scalarObjs_, names_,
                                           slots_, arch_);
+            if (progress_ && emitDetailProgressEnabled()) {
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - stmtStart).count();
+                if (ms >= 20.0) {
+                    progress_("emit detail " + fn_.name + " slow-stmt b" +
+                              std::to_string(blockId) + ":" + std::to_string(i) +
+                              " kind=" + std::to_string(static_cast<int>(st.kind)) +
+                              " ms=" + std::to_string(ms) +
+                              " len=" + std::to_string(stText.size()));
+                }
+            }
             if (st.kind == StmtKind::Call)
                 stText += ehCallSiteSuffix(ehFde_, st.insnAddr);
             line(stText, st.insnAddr);
@@ -1379,10 +1468,14 @@ private:
     // Emits starting at cur (which the caller guarantees is fresh). Returns
     // the stop block reached, or -1 when every path ended explicitly.
     int emitSeq(int cur, const std::set<int>& stop) {
+        ++emitSeqEntries_;
         // Charge transactional probes against the shared budget; once it
         // is spent the probes refuse to start, so speculation degenerates
         // to the ordinary (always-correct) structured paths.
-        if (specDepth_ > 0) --specBudget_;
+        if (specDepth_ > 0) {
+            --specBudget_;
+            ++specSeqEntries_;
+        }
         // Skip pre-headers of unconsumed structurable loops that have a clean
         // for-loop shape: emitLoop will consume the init and emit a `for`.
         for (auto& [h, L] : loops_) {
@@ -1420,14 +1513,14 @@ private:
         switch (term.kind) {
             case TermKind::Return:
                 if (!returnsViaCall(block, elf_, calleeTypes_))
-                    line(returnStmt(term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_),
+                    line(returnStmt(term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_, expectedRetType_),
                          term.insnAddr);
                 return -1;
             case TermKind::TailCall:
                 line(retCallText(elf_, calleeTypes_, term.target, term.argCount,
                                  term.fpArgCount, types_,
                                  term.tailArgs.empty() ? nullptr : &term.tailArgs,
-                                 structs_, scalarObjs_, names_, slots_, fpReturn_, arch_),
+                                 structs_, scalarObjs_, names_, slots_, fpReturn_, arch_, expectedRetType_),
                      term.insnAddr);
                 return -1;
             case TermKind::IndirectJump: {
@@ -2175,7 +2268,7 @@ private:
                         line(retCallText(elf_, calleeTypes_, term.fallthrough,
                                          term.argCount, term.fpArgCount, types_,
                                          nullptr, structs_, scalarObjs_, names_,
-                                         slots_, fpReturn_, arch_),
+                                         slots_, fpReturn_, arch_, expectedRetType_),
                              term.insnAddr);
                         return -1;
                     }
@@ -2193,7 +2286,7 @@ private:
             case TermKind::Fall: {
                 auto it = blockAt_.find(block.end);
                 if (it == blockAt_.end()) {
-                    line(returnStmt(block.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_),
+                    line(returnStmt(block.term, returnsValue_, types_, &elf_, structs_, scalarObjs_, names_, slots_, fpReturn_, arch_, expectedRetType_),
                          term.insnAddr);
                     return -1;
                 }
@@ -2325,6 +2418,8 @@ private:
     }
 
     Region reach(int start, int J, const std::set<int>& stop, int cur) {
+        ScopedTimer timer(reachMs_);
+        ++reachCalls_;
         Region r;
         if (start == J) return r;
         const int n = static_cast<int>(fn_.blocks.size());
@@ -2335,6 +2430,7 @@ private:
             !ctx_.empty() ? ctx_.back().exits : nullptr;
         std::vector<int> stack{start};
         while (!stack.empty()) {
+            ++reachSteps_;
             const int x = stack.back();
             stack.pop_back();
             if (x == J || r.set.count(x) ||
@@ -2409,6 +2505,7 @@ private:
     // emitSeq-style next block, or -2 when the shape does not match.
     int emitGuardedWhile(int cur, int h, int exitBlk, const ExprPtr& enterCond,
                          const std::set<int>& stop) {
+        ScopedTimer timer(guardedWhileMs_);
         auto lit = loops_.find(h);
         if (lit == loops_.end()) return -2;
         const LoopRegion& L = lit->second;
@@ -2532,6 +2629,7 @@ private:
         // Transactional probe (rolls back on failure): charge it against
         // the shared speculation budget like probeRet.
         if (F < 0 || consumed_[F] || specBudget_ <= 0) return false;
+        ++elseIfAttempts_;
         const std::string savedOut = out_;
         const auto savedPos = blockPos_;
         const auto savedNeed = needLabel_;
@@ -2613,10 +2711,12 @@ private:
             if (pos > prefixEnd) pos -= indent;
         for (SourceSpan& m : stmtMarks_)
             if (m.offset > prefixEnd) m.offset -= indent;
+        ++elseIfCommits_;
         return true;
     }
 
     int emitCond(int cur, const std::set<int>& stop) {
+        ScopedTimer timer(emitCondMs_);
         const Terminator& term = fn_.blocks[cur].term;
         ExprPrinter printer(types_, &elf_, structs_, scalarObjs_, names_, slots_, arch_);
         auto trueIt = blockAt_.find(term.target);
@@ -2631,11 +2731,11 @@ private:
             line("if (" + cond + ") " +
                  condCallText(elf_, calleeTypes_, term.target, term.argCount,
                               term.fpArgCount, types_, structs_, scalarObjs_,
-                              names_, slots_, fpReturn_, arch_),
+                              names_, slots_, fpReturn_, arch_, expectedRetType_),
                  term.insnAddr);
             line(retCallText(elf_, calleeTypes_, term.fallthrough,
                              term.argCount, term.fpArgCount, types_, nullptr,
-                             structs_, scalarObjs_, names_, slots_, fpReturn_, arch_),
+                             structs_, scalarObjs_, names_, slots_, fpReturn_, arch_, expectedRetType_),
                  term.insnAddr);
             return -1;
         }
@@ -2643,7 +2743,7 @@ private:
             line("if (" + cond + ") " +
                  condCallText(elf_, calleeTypes_, term.target, term.argCount,
                               term.fpArgCount, types_, structs_, scalarObjs_,
-                              names_, slots_, fpReturn_, arch_),
+                              names_, slots_, fpReturn_, arch_, expectedRetType_),
                  term.insnAddr);
             return advance(F, stop, term.insnAddr);
         }
@@ -2651,7 +2751,7 @@ private:
             line("if (" + ncond + ") " +
                  condCallText(elf_, calleeTypes_, term.fallthrough,
                               term.argCount, term.fpArgCount, types_, structs_,
-                              scalarObjs_, names_, slots_, fpReturn_, arch_),
+                              scalarObjs_, names_, slots_, fpReturn_, arch_, expectedRetType_),
                  term.insnAddr);
             return advance(T, stop, term.insnAddr);
         }
@@ -2838,6 +2938,7 @@ private:
                     specBudget_ <= 0) {
                     return false;
                 }
+                ++retProbeAttempts_;
                 const std::string savedOut = out_;
                 const auto savedPos = blockPos_;
                 const auto savedNeed = needLabel_;
@@ -2871,6 +2972,7 @@ private:
                     stmtMarks_.resize(savedMarks);
                     // Keep consumed_/guardMerged_ — the ternary covers every
                     // block the probe emitted.
+                    ++retProbeHits_;
                     return true;
                 }
                 out_ = savedOut;
@@ -3072,6 +3174,7 @@ private:
             const Region freach = reach(F, T, stop, cur);
             if (freach.valid && !freach.set.empty() &&
                 freach.set.size() <= kMaxIfGotoRegion) {
+                ++ifGotoAttempts_;
                 const std::string savedOut = out_;
                 const auto savedPos = blockPos_;
                 const auto savedNeed = needLabel_;
@@ -3111,6 +3214,7 @@ private:
                 // for-clause during the probe.
                 if ((r == T || r == -1) && !consumed_[T]) {
                     line("}");
+                    ++ifGotoCommits_;
                     return advance(T, stop, term.insnAddr);
                 }
                 rollback();
@@ -3227,6 +3331,7 @@ private:
     }
 
     int emitLoop(int h, const LoopRegion& L, const std::set<int>& stop) {
+        ScopedTimer timer(emitLoopMs_);
         const BasicBlock& header = fn_.blocks[h];
         std::set<int> innerStop = stop;
         innerStop.insert(h);
@@ -3596,6 +3701,25 @@ private:
 };
 
 
+// Count the integer/FP ABI parameter slots a non-variadic callee prototype
+// occupies. This mirrors callText's consistency clamp: regTypes is the
+// authoritative register-keyed shape, while override/legacy entries that only
+// carry the flat params vector still count as integer parameters.
+static void calleeAbiParamCounts(const CalleeTypes::Info& info,
+                                 const ArchInfo& arch,
+                                 size_t& intParams, size_t& fpParams) {
+    intParams = 0;
+    fpParams = 0;
+    for (const auto& kv : info.regTypes) {
+        if (arch.regs.isFp(kv.first))
+            ++fpParams;
+        else
+            ++intParams;
+    }
+    if (intParams == 0 && info.regTypes.empty() && !info.params.empty())
+        intParams = info.params.size();
+}
+
 class Emitter {
 public:
     Emitter(Function& fn, const ProgramView& elf, bool structure,
@@ -3613,9 +3737,13 @@ public:
             const FnInlineMarks* inlineMarks = nullptr,
             const RustFingerprint* rustFp = nullptr,
             const DwarfTypes* dwarfTypes = nullptr,
-            const EhFrameInfo* ehInfo = nullptr)
+            const EhFrameInfo* ehInfo = nullptr,
+            std::function<void(std::string_view)> progress = nullptr,
+            const CalleeTypes* sharedCalleeTypes = nullptr,
+            CallArityCache* arityCache = nullptr)
         : fn_(fn), elf_(elf), structure_(structure), scalarObjs_(scalarObjs),
-          arch_(arch), rustFp_(rustFp), dwarfTypes_(dwarfTypes) {
+          arch_(arch), rustFp_(rustFp), dwarfTypes_(dwarfTypes),
+          progress_(progress) {
         if (comments) {
             const auto cit = comments->find(fn_.address);
             if (cit != comments->end()) fnComments_ = &cit->second;
@@ -3641,14 +3769,128 @@ public:
             if (iit != inlineMarks->end()) inlineMarks_ = &iit->second;
         }
         if (ehInfo) ehFde_ = ehInfo->fdeFor(fn_.address);
-        prepareCalls(fn_, elf_, arch_);
+        const auto ctorStage = [&](const char* name, const auto& run) {
+            if (!progress_ || !emitDetailProgressEnabled()) {
+                run();
+                return;
+            }
+            const auto started = std::chrono::steady_clock::now();
+            run();
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started).count();
+            progress_("emit detail " + fn_.name + " ctor-" + name +
+                      " ms=" + std::to_string(ms));
+        };
+        if (arityCache)
+            detail::prepareCallsWithCache(fn_, elf_, *arityCache, arch_);
+        else
+            prepareCalls(fn_, elf_, arch_);
         for (const auto& block : fn_.blocks) blockAt_[block.start] = block.id;
         // Call-site argument casts must honor the same --type/DWARF
         // overrides the program-wide prototype pass applies, or callers
         // can cast to a different signature than the callee declares.
         calleeTypes_.overrides = typeOverrides;
         calleeTypes_.arch = &arch_;
-        sig_ = analyzeSignature(fn_, arch_);
+        calleeTypes_.rustFp = rustFp;
+        calleeTypes_.arityCache = arityCache;
+        // emitProgram resolves direct callees while building its shared
+        // interprocedural feedback maps, before emitter construction becomes
+        // parallel. Seed the entries this function can call into the local
+        // cache. Do not expose sharedCalleeTypes->programFunctions to the
+        // local lazy cache here: those pointers refer to functions other
+        // emitter workers are still mutating. The serially recovered entries
+        // are safe to copy; a rare newly exposed target may stay unknown
+        // until final program adoption, which is conservative and race-free.
+        if (sharedCalleeTypes) {
+            const auto seed = [&](Addr addr) {
+                // Never seed this function's own entry: the shared cache was
+                // computed before constructor-time canonicalization. The
+                // constructor publishes its final self-signature below.
+                if (addr == fn_.address) return;
+                const auto it = sharedCalleeTypes->infos.find(addr);
+                if (it != sharedCalleeTypes->infos.end())
+                    calleeTypes_.infos.emplace(addr, it->second);
+            };
+            if (callReturns)
+                for (const auto& [addr, type] : *callReturns) seed(addr);
+            if (callParams)
+                for (const auto& [addr, types] : *callParams) seed(addr);
+            std::unordered_set<Addr> blockStarts;
+            for (const auto& b : fn_.blocks) blockStarts.insert(b.start);
+            const auto seedTarget = [&](Addr target, bool leaves) {
+                if (leaves) seed(target);
+            };
+            for (const auto& b : fn_.blocks) {
+                for (const auto& st : b.stmts)
+                    if (st.kind == StmtKind::Call && st.callee &&
+                        st.callee->kind == Expr::Kind::Imm)
+                        seed(static_cast<Addr>(st.callee->imm));
+                const Terminator& t = b.term;
+                if (t.kind == TermKind::TailCall)
+                    seedTarget(t.target, true);
+                if ((t.kind == TermKind::Jump || t.kind == TermKind::CondJump) &&
+                    !blockStarts.count(t.target))
+                    seedTarget(t.target, true);
+                if (t.kind == TermKind::CondJump &&
+                    !blockStarts.count(t.fallthrough))
+                    seedTarget(t.fallthrough, true);
+            }
+            // Frozen snapshot fallback for targets the serial scan recovered
+            // but the seeds above did not copy (the constructor's transforms
+            // can expose new direct targets, and seeded resolutions recurse
+            // into transitive callees). emitProgram never mutates the shared
+            // cache once emitter construction becomes parallel, so concurrent
+            // reads are race-free. The emitter's own entry is excluded: its
+            // shared entry predates constructor-time canonicalization.
+            calleeTypes_.sharedInfos = &sharedCalleeTypes->infos;
+            calleeTypes_.sharedExclude = fn_.address;
+        }
+        // Before signature recovery, make direct call sites agree with the
+        // best callee prototype information available to this emitter. The
+        // printer already treats a non-variadic prototype as authoritative;
+        // reflecting that shape in the IR is what lets analyzeSignature see
+        // padded/missing argument slots as live-in ABI reads (rather than
+        // printing undeclared ABI registers or losing a true parameter).
+        // Unknown and variadic callees intentionally keep prepareCalls'
+        // conservative watermark.
+        const auto clampDirectCallToPrototype = [&](Addr target, int& intArgs,
+                                                    int& fpArgs,
+                                                    std::vector<ExprPtr>* args) {
+            const CalleeTypes::Info* info = calleeTypes_.info(elf_, target);
+            if (!info || !info->ok || info->variadic) return;
+            size_t intParams = 0, fpParams = 0;
+            calleeAbiParamCounts(*info, arch_, intParams, fpParams);
+            intArgs = static_cast<int>(std::min<int>(
+                static_cast<int>(intParams), 8));
+            fpArgs = static_cast<int>(std::min<int>(
+                static_cast<int>(fpParams), 8));
+            if (args) {
+                const size_t count = static_cast<size_t>(
+                    std::clamp(intArgs, 0, 8));
+                if (args->size() > count) args->resize(count);
+            }
+        };
+        for (auto& b : fn_.blocks) {
+            for (auto& s : b.stmts) {
+                if (s.kind == StmtKind::Call && s.callee &&
+                    s.callee->kind == Expr::Kind::Imm)
+                    clampDirectCallToPrototype(static_cast<Addr>(s.callee->imm),
+                                               s.argCount, s.fpArgCount,
+                                               &s.args);
+            }
+            Terminator& t = b.term;
+            if (t.kind == TermKind::TailCall)
+                clampDirectCallToPrototype(t.target, t.argCount, t.fpArgCount,
+                                           nullptr);
+            if ((t.kind == TermKind::Jump || t.kind == TermKind::CondJump) &&
+                !blockAt_.count(t.target))
+                clampDirectCallToPrototype(t.target, t.argCount, t.fpArgCount,
+                                           nullptr);
+            if (t.kind == TermKind::CondJump && !blockAt_.count(t.fallthrough))
+                clampDirectCallToPrototype(t.fallthrough, t.argCount,
+                                           t.fpArgCount, nullptr);
+        }
+        ctorStage("analyze-signature", [&] { sig_ = analyzeSignature(fn_, arch_); });
         override_ = findOverride(typeOverrides, fn_.address);
         // A `void` override flips the whole emission path to the void
         // convention (bare `return;`, void prototype) just like an
@@ -3692,7 +3934,72 @@ public:
                 }
             }
         }
-        types_ = inferRegTypes(fn_, callReturns, callParams, nullptr, arch_, rustFp_);
+        // Known direct-callee prototypes are authoritative at call sites:
+        // emit's consistency layer pads missing argument slots with the ABI
+        // register the callee would observe. Those padded registers may have
+        // no other use in the caller (arity refinement originally under-
+        // approximated the watermark), so declare them as locals here.
+        const auto declarePrototypeArgs = [&](Addr calleeAddr,
+                                               int observedIntArgs,
+                                               int observedFpArgs) {
+            const auto* info = calleeTypes_.info(elf_, calleeAddr);
+            size_t intParams = 0;
+            size_t fpParams = 0;
+            if (!info || !info->ok || info->variadic) {
+                intParams = static_cast<size_t>(
+                    std::max(0, observedIntArgs));
+                fpParams = static_cast<size_t>(
+                    std::max(0, observedFpArgs));
+            } else if (!info->variadic) {
+            for (const auto& kv : info->regTypes)
+                if (!arch_.regs.isFp(kv.first)) ++intParams;
+            if (intParams == 0 && info->regTypes.empty() &&
+                !info->params.empty())
+                intParams = info->params.size();
+            }
+            for (size_t i = 0; i < intParams && i < 8; ++i) {
+                const uint32_t r = arch_.conv.intArgRegAt(static_cast<int>(i));
+                if (std::find(sig_.params.begin(), sig_.params.end(), r) ==
+                        sig_.params.end() &&
+                    std::find(sig_.locals.begin(), sig_.locals.end(), r) ==
+                        sig_.locals.end())
+                    sig_.locals.push_back(r);
+            }
+            if (info && info->ok && !info->variadic) {
+                for (const auto& kv : info->regTypes)
+                    if (arch_.regs.isFp(kv.first)) ++fpParams;
+            }
+            for (size_t i = 0; i < fpParams && i < 8; ++i) {
+                const uint32_t r = arch_.conv.fpArgRegAt(static_cast<int>(i));
+                if (std::find(sig_.params.begin(), sig_.params.end(), r) ==
+                        sig_.params.end() &&
+                    std::find(sig_.locals.begin(), sig_.locals.end(), r) ==
+                        sig_.locals.end())
+                    sig_.locals.push_back(r);
+            }
+        };
+        std::unordered_set<Addr> blockStarts;
+        for (const auto& b : fn_.blocks) blockStarts.insert(b.start);
+        for (const auto& b : fn_.blocks) {
+            for (const auto& s : b.stmts) {
+                if (s.kind == StmtKind::Call && s.callee &&
+                    s.callee->kind == Expr::Kind::Imm)
+                    declarePrototypeArgs(static_cast<Addr>(s.callee->imm),
+                                           s.argCount, s.fpArgCount);
+            }
+            const Terminator& t = b.term;
+            if (t.kind == TermKind::TailCall)
+                declarePrototypeArgs(t.target, t.argCount, t.fpArgCount);
+            if ((t.kind == TermKind::Jump || t.kind == TermKind::CondJump) &&
+                !blockStarts.count(t.target))
+                declarePrototypeArgs(t.target, t.argCount, t.fpArgCount);
+            if (t.kind == TermKind::CondJump &&
+                !blockStarts.count(t.fallthrough))
+                declarePrototypeArgs(t.fallthrough, t.argCount, t.fpArgCount);
+        }
+        ctorStage("infer-reg-types", [&] {
+            types_ = inferRegTypes(fn_, callReturns, callParams, nullptr, arch_, rustFp_);
+        });
         // Authoritative param types (--type / DWARF) also type the ABI
         // registers in the body: the signature already declares them, so
         // dereference forms and p[i] indexing must agree with it.
@@ -3717,18 +4024,62 @@ public:
                 ownNames_[arch_.conv.intArgRegAt(0)] = "sret";
             names_ = &ownNames_;
         }
+        // Recursive tail calls query the callee cache while the body is
+        // emitted. The generic recursion guard intentionally reports an
+        // in-progress SCC as unknown, but at this point the constructor has
+        // already recovered the exact final signature/types used by the
+        // definition. Publish that final self-signature locally so direct
+        // recursive calls are clamped/cast against the same prototype the
+        // file emits instead of against a stale pre-transform analysis.
+        {
+            CalleeTypes::Info self;
+            self.ok = true;
+            self.returnsValue = override_ ? override_->returnsValue
+                                          : sig_.returnsValue;
+            self.variadic = override_ ? override_->variadic : sig_.variadic;
+            self.retType = self.returnsValue
+                ? (sig_.fpReturn ? std::string("double")
+                                 : scalarType(typeName(
+                                       &types_, arch_.conv.retReg, arch_)))
+                : std::string("void");
+            if (override_ && override_->hasRetType)
+                self.retType = scalarType(dwarfTypeSpelling(
+                    dwarfTypes_, override_->retType));
+            if (override_ && override_->hasParams) {
+                for (size_t pi = 0; pi < override_->params.size() && pi < 8; ++pi) {
+                    const uint32_t r = arch_.conv.intArgRegAt(static_cast<int>(pi));
+                    const std::string pt = dwarfTypeSpelling(
+                        dwarfTypes_, override_->params[pi]);
+                    self.params.push_back(pt);
+                    self.regTypes[r] = pt;
+                }
+            } else {
+                for (uint32_t r : sig_.params) {
+                    const std::string pt = arch_.regs.isFp(r)
+                        ? std::string("double")
+                        : typeName(&types_, r, arch_);
+                    self.params.push_back(pt);
+                    self.regTypes[r] = pt;
+                }
+            }
+            calleeTypes_.infos[fn_.address] = std::move(self);
+        }
         const std::unordered_map<uint32_t, StructOverride>* fnStructs = nullptr;
         if (structOverrides) {
             const auto sit = structOverrides->find(fn_.address);
             if (sit != structOverrides->end()) fnStructs = &sit->second;
         }
-        structs_ = recoverStructs(fn_, &types_, fnStructs, arch_);
-        recoverBitfields(fn_, structs_, slots_, arch_);
-        recoverFrameStructs();
-        computeOrder();
+        ctorStage("recover-structs", [&] {
+            structs_ = recoverStructs(fn_, &types_, fnStructs, arch_);
+        });
+        ctorStage("recover-bitfields", [&] {
+            recoverBitfields(fn_, structs_, slots_, arch_);
+        });
+        ctorStage("recover-frame-structs", [&] { recoverFrameStructs(); });
+        ctorStage("compute-order", [&] { computeOrder(); });
         // Dense-switch enum recovery runs last: prepareCalls above has
         // finalized the switch case lists this scans.
-        switchEnums_ = recoverSwitchEnums(fn_);
+        ctorStage("recover-switch-enums", [&] { switchEnums_ = recoverSwitchEnums(fn_); });
     }
 
     // Groups promoted frame-slot pseudo-registers (0x100 + depth, printed
@@ -4004,7 +4355,7 @@ public:
                 }
                 lit += '"';
                 constPlan_.payloads[ConstInitPlan::key(r.block, r.firstStmt)]
-                    .push_back("memcpy((void *)(" + base + "), " + lit + ", " +
+                    .push_back("dc_memcpy((void *)(" + base + "), " + lit + ", " +
                                std::to_string(r.bytes.size()) + ");");
             }
             constPlan_.covered[r.block].push_back(
@@ -4013,6 +4364,11 @@ public:
     }
 
     std::string emit() {
+        const auto detail = [&](const char* stage) {
+            if (progress_ && emitDetailProgressEnabled())
+                progress_("emit detail " + fn_.name + " " + stage);
+        };
+        detail("fold-entry-const-inits");
         foldEntryConstInits();
         // Constant-store-sequence recovery runs on the final IR: this is
         // the last point where statement indices are stable (nothing below
@@ -4044,7 +4400,32 @@ public:
                 out += "\n";
             }
         }
-        out += signatureText(sig_, &types_, override_, sanitizeName(fn_.name),
+        const ElfSymbol* fnSym = elf_.functionAt(fn_.address);
+        std::string emittedName = sanitizeName(fn_.name);
+        if (fnSym && fnSym->value == fn_.address) {
+            // Canonicalization handles duplicate symbol names in static
+            // binaries. An explicitly renamed Function (ScriptContext,
+            // database replay, caller-supplied IR) has a different sanitized
+            // local name and is authoritative; otherwise use the canonical
+            // collision-safe spelling.
+            const std::string localName = sanitizeName(fn_.name);
+            emittedName = !localName.empty() &&
+                                  localName != sanitizeName(fnSym->name)
+                              ? localName
+                              : canonicalFunctionName(elf_, *fnSym);
+        }
+        if (override_ && !override_->returnsValue) {
+            expectedRetType_ = "void";
+        } else if (!sig_.returnsValue) {
+            expectedRetType_ = "void";
+        } else if (override_ && override_->hasRetType) {
+            expectedRetType_ = scalarType(dwarfTypeSpelling(
+                dwarfTypes_, override_->retType));
+        } else {
+            expectedRetType_ = returnTypeName(
+                fn_, &types_, true, &elf_, sig_.fpReturn, &calleeTypes_, arch_);
+        }
+        out += signatureText(sig_, &types_, override_, emittedName,
                              &fn_, names_, &elf_, &calleeTypes_, arch_,
                              dwarfTypes_) + " {\n";
 
@@ -4121,16 +4502,20 @@ public:
         std::unique_ptr<Structurer> structurer;
         std::unordered_set<uint32_t> forInitRegs, zeroDropRegs;
         if (structure_) {
+            detail("structurer-construct");
             structurer = std::make_unique<Structurer>(fn_, elf_, sig_.returnsValue,
                                                       &types_, &calleeTypes_,
                                                       &structs_, scalarObjs_, names_, slots_,
                                                       lineMarks_, sig_.fpReturn,
                                                       &constPlan_, arch_,
-                                                      inlineMarks_, ehFde_);
+                                                      inlineMarks_, ehFde_, progress_);
+            structurer->setExpectedRetType(expectedRetType_);
+            detail("structurer-plan-for-inits");
             forInitRegs = structurer->planForInits(declInitExprs_, sig_.locals,
                                                    &zeroDropRegs);
         }
 
+        detail("local-declarations");
         if (!sig_.locals.empty()) {
             static const std::unordered_set<uint32_t> emptyDeclRegs;
             ExprPrinter printer{&types_, &elf_, &structs_, scalarObjs_, names_, slots_, arch_};
@@ -4156,6 +4541,10 @@ public:
                     init = printer.print(it->second, 0);
                     init = ptrObjAssignRhs(it->second, init, &types_, reg, arch_);
                     init = ptrArithIntDstRhs(it->second, init, printer, &types_, reg, arch_);
+                    init = reconcilePtrScalarRhs(it->second, init, printer,
+                                                 &types_, reg, arch_);
+                    init = fpBitcastAssignRhs(it->second, init, printer,
+                                              typeName(&types_, reg, arch_));
                 }
                 out += "  " + typeName(&types_, reg, arch_) + " " + nameOfReg(reg, names_, arch_) + " = " + init + ";";
                 if (reg == arch_.conv.stackPointer) out += "  /* stack pointer */";
@@ -4164,6 +4553,24 @@ public:
                 out += "\n";
             }
             out += "\n";
+        }
+
+        // High halves of architectural 128-bit vector registers. The low
+        // lane remains the historical float/double-typed local (or scalar
+        // parameter), while this companion carries bits [127:64]. It is
+        // declared even for vector parameters because the C prototype can
+        // only express the scalar low lane.
+        {
+            std::unordered_set<uint32_t> vecSeen;
+            ExprPrinter printer{&types_, &elf_, &structs_, scalarObjs_, names_, slots_, arch_};
+            const auto emitHigh = [&](uint32_t reg) {
+                if (!printer.vector128Reg(reg) || !vecSeen.insert(reg).second)
+                    return;
+                out += "  uint64_t " + printer.vectorHighName(reg) + " = 0;\n";
+            };
+            for (uint32_t reg : sig_.params) emitHigh(reg);
+            for (uint32_t reg : sig_.locals) emitHigh(reg);
+            if (!vecSeen.empty()) out += "\n";
         }
 
         // DWARF-named stack slots: `type name;` declarations for local
@@ -4303,6 +4710,7 @@ public:
         out += switchEnumDeclText(switchEnums_);
 
         if (structure_) {
+            detail("structurer-emit");
             const std::string body = structurer->emit();
             const size_t bodyBase = out.size();
             out += body;
@@ -4314,6 +4722,7 @@ public:
                 stmtMarks_.push_back(std::move(sp));
             }
         } else {
+            detail("flat-emit");
             for (size_t pos = 0; pos < order_.size(); ++pos) {
                 const int id = order_[pos];
                 BasicBlock& block = fn_.blocks[id];
@@ -4403,6 +4812,77 @@ public:
             programStructRegs_.insert(reg);
         }
     }
+    // Replace pre-transform callee cache entries with the exact signatures
+    // emitProgram finally emitted. Constructor seeding is a performance
+    // approximation; call-site clamping must agree with the final prototypes.
+    void adoptProgramCalleeTypes(
+        const std::unordered_map<Addr, CalleeTypes::Info>& infos) {
+        for (const auto& [addr, info] : infos)
+            calleeTypes_.infos[addr] = info;
+
+        // Constructor-time callee queries are sometimes still unknown: the
+        // authoritative whole-program prototypes are fixed only after every
+        // emitter has been constructed. Once those final entries are adopted,
+        // callText may pad a missing integer slot with the ABI register the
+        // callee observes (and FP arguments always print as ABI registers).
+        // Those fallback reads were not visible to analyzeSignature or the
+        // constructor's declaration scan, so declare the needed registers
+        // here before body emission. They remain zero-initialized locals
+        // under the emitter's machine-register model; leaving them
+        // undeclared would make otherwise valid pseudo-C fail to compile.
+        std::unordered_set<Addr> blockStarts;
+        for (const auto& b : fn_.blocks) blockStarts.insert(b.start);
+        const auto declareLocal = [&](uint32_t r) {
+            if (std::find(sig_.params.begin(), sig_.params.end(), r) ==
+                    sig_.params.end() &&
+                std::find(sig_.locals.begin(), sig_.locals.end(), r) ==
+                    sig_.locals.end())
+                sig_.locals.push_back(r);
+        };
+        const auto declareCalleeFallbacks = [&](Addr target,
+                                                size_t explicitIntArgs) {
+            const CalleeTypes::Info* info = calleeTypes_.info(elf_, target);
+            if (!info || !info->ok || info->variadic) return;
+            size_t intParams = 0, fpParams = 0;
+            calleeAbiParamCounts(*info, arch_, intParams, fpParams);
+            for (size_t i = 0; i < intParams && i < 8; ++i) {
+                // Explicit non-null IR argument expressions print instead of
+                // the ABI fallback. Null/missing slots are the ones that read
+                // the register at the call site.
+                if (i < explicitIntArgs) continue;
+                declareLocal(arch_.conv.intArgRegAt(static_cast<int>(i)));
+            }
+            for (size_t i = 0; i < fpParams &&
+                                i < arch_.conv.fpArgRegs.size(); ++i)
+                declareLocal(arch_.conv.fpArgRegAt(static_cast<int>(i)));
+        };
+        for (const auto& b : fn_.blocks) {
+            for (const auto& s : b.stmts) {
+                if (s.kind != StmtKind::Call || !s.callee ||
+                    s.callee->kind != Expr::Kind::Imm)
+                    continue;
+                // A null hole still falls back to its ABI register. Because
+                // a hole can occur before a later explicit expression, use
+                // the first uncovered position rather than the total
+                // non-null count when deciding which slots need declarations.
+                size_t firstUncovered = 0;
+                while (firstUncovered < s.args.size() &&
+                       s.args[firstUncovered])
+                    ++firstUncovered;
+                declareCalleeFallbacks(static_cast<Addr>(s.callee->imm),
+                                       firstUncovered);
+            }
+            const Terminator& t = b.term;
+            if (t.kind == TermKind::TailCall)
+                declareCalleeFallbacks(t.target, 0);
+            if ((t.kind == TermKind::Jump || t.kind == TermKind::CondJump) &&
+                !blockStarts.count(t.target))
+                declareCalleeFallbacks(t.target, 0);
+            if (t.kind == TermKind::CondJump &&
+                !blockStarts.count(t.fallthrough))
+                declareCalleeFallbacks(t.fallthrough, 0);
+        }
+    }
     // Read-only recovery views for emitProgram's dedup pass; valid after
     // construction, before emit().
     const StructMap& structDefs() const { return structs_; }
@@ -4416,6 +4896,7 @@ private:
     bool structure_;
     const ArchInfo& arch_;
     Signature sig_;
+    std::string expectedRetType_;
     const SigOverride* override_ = nullptr;
     TypeMap types_;
     StructMap structs_;
@@ -4440,6 +4921,7 @@ private:
     // (dwarfTypeSpelling); nullptr prints override/member spellings
     // verbatim.
     const DwarfTypes* dwarfTypes_ = nullptr;
+    std::function<void(std::string_view)> progress_;
     const std::vector<std::string>* fnComments_ = nullptr;
     // Statement-level source marks in emit() output coordinates: structurer
     // marks rebased onto the function text plus flat-path marks recorded
@@ -4604,7 +5086,7 @@ private:
                     return "  " + returnStmt(block.term, sig_.returnsValue,
                                              &types_, &elf_, &structs_,
                                              scalarObjs_, names_, slots_,
-                                             sig_.fpReturn, arch_) + "\n";
+                                             sig_.fpReturn, arch_, expectedRetType_) + "\n";
                 }
                 return gotoIfNotNext(it->second, pos);
             }
@@ -4616,7 +5098,7 @@ private:
                                    block.term.argCount, block.term.fpArgCount,
                                    &types_, nullptr,
                                    &structs_, scalarObjs_, names_, slots_,
-                                   sig_.fpReturn, arch_) +
+                                   sig_.fpReturn, arch_, expectedRetType_) +
                        "\n";
             }
             case TermKind::TailCall:
@@ -4628,11 +5110,11 @@ private:
                                        ? nullptr
                                        : &block.term.tailArgs,
                                    &structs_, scalarObjs_, names_, slots_,
-                                   sig_.fpReturn, arch_) +
+                                   sig_.fpReturn, arch_, expectedRetType_) +
                        "\n";
             case TermKind::Return:
                 if (returnsViaCall(block, elf_, &calleeTypes_)) return {};
-                return "  " + returnStmt(block.term, sig_.returnsValue, &types_, &elf_, &structs_, scalarObjs_, names_, slots_, sig_.fpReturn, arch_) + "\n";
+                return "  " + returnStmt(block.term, sig_.returnsValue, &types_, &elf_, &structs_, scalarObjs_, names_, slots_, sig_.fpReturn, arch_, expectedRetType_) + "\n";
             case TermKind::IndirectJump: {
                 if (block.term.cond) {
                     // `if (cond) goto *expr;` then the static fall-through.
@@ -4707,7 +5189,7 @@ private:
                                        block.term.argCount, block.term.fpArgCount,
                                        &types_, nullptr,
                                        &structs_, scalarObjs_, names_, slots_,
-                                       sig_.fpReturn, arch_) +
+                                       sig_.fpReturn, arch_, expectedRetType_) +
                            "\n";
                     return out;
                 }
@@ -4718,7 +5200,7 @@ private:
                                        block.term.argCount, block.term.fpArgCount,
                                        &types_, nullptr,
                                        &structs_, scalarObjs_, names_, slots_,
-                                       sig_.fpReturn, arch_) +
+                                       sig_.fpReturn, arch_, expectedRetType_) +
                            "\n";
                     return out;
                 }
@@ -4726,13 +5208,13 @@ private:
                        condCallText(elf_, &calleeTypes_, block.term.target,
                                     block.term.argCount, block.term.fpArgCount,
                                     &types_, &structs_,
-                                    scalarObjs_, names_, slots_, sig_.fpReturn, arch_) + "\n";
+                                    scalarObjs_, names_, slots_, sig_.fpReturn, arch_, expectedRetType_) + "\n";
                 out += "  " +
                        retCallText(elf_, &calleeTypes_, block.term.fallthrough,
                                    block.term.argCount, block.term.fpArgCount,
                                    &types_, nullptr,
                                    &structs_, scalarObjs_, names_, slots_,
-                                   sig_.fpReturn, arch_) +
+                                   sig_.fpReturn, arch_, expectedRetType_) +
                        "\n";
                 return out;
             }
@@ -4782,7 +5264,8 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     splitLoopSteps(fn, arch);
     // Finalize call arities before the SSA probe: implicit a0..aN argument
     // reads depend on argCount (the Emitter re-runs this idempotently).
-    prepareCalls(fn, elf, arch);
+    CallArityCache arityCache;
+    detail::prepareCallsWithCache(fn, elf, arityCache, arch);
     // SSA-version splitting for dual-use registers — speculative: keep the
     // split only when it recovers more pointer types (idempotent — a fn
     // already split by emitProgram compares equal and is kept as-is).
@@ -4834,7 +5317,7 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     Emitter emitter(fn, elf, structure, callReturns, callParams, typeOverrides,
                     scalarObjects, structOverrides, regNames, frameSlots,
                     sourceLocs, lineMarks, arch, comments, inlineMarks, rustFp,
-                    dwarfTypes, ehInfo);
+                    dwarfTypes, ehInfo, nullptr, nullptr, &arityCache);
     const std::string text = emitter.emit();
     std::unordered_set<Addr> addrs;
     collectEmitAddrs(fn, elf, addrs);
@@ -4857,17 +5340,220 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         const EhFrameInfo* ehInfo,
                         unsigned jobs,
                         AliasStats* aliasStats,
-                        const std::vector<VtableInfo>* vtables) {
+                        const std::vector<VtableInfo>* vtables,
+                        std::function<void(std::string_view)> progress,
+                        CallArityCache* externalArityCache) {
     const ArchInfo& arch = emitViewArch(elf, archIn);
+    std::string activePhase;
+    std::chrono::steady_clock::time_point phaseStarted;
+    const auto closePhase = [&] {
+        if (activePhase.empty()) return;
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - phaseStarted).count();
+        if (progress)
+            progress("emit phase " + activePhase + " done ms=" +
+                     std::to_string(ms));
+        activePhase.clear();
+    };
+    const auto note = [&](const std::string& msg) {
+        constexpr std::string_view prefix = "emit phase ";
+        if (msg.rfind(std::string(prefix), 0) == 0) {
+            closePhase();
+            activePhase = msg.substr(prefix.size());
+            phaseStarted = std::chrono::steady_clock::now();
+        }
+        if (progress) progress(msg);
+    };
     std::string out;
     // Statement-source marks merged across functions: each emitFunction
     // document's SourceSpans are rebased onto the concatenated text before
     // the program-wide finalize pass derives their line/col spans.
     std::vector<SourceSpan> allSources;
+    // Per-function emission work is independent once the whole-program
+    // passes have prepared the IR: workers write disjoint indexed slots and
+    // results are consumed in index order, so --jobs N output is
+    // byte-identical to --jobs 1. Shared inputs (the elf view, override
+    // maps, scalar objects, DWARF data, and call-type maps) are read-only
+    // inside the pool; progress callbacks are serialized by the caller.
+    const bool parEmit = jobs > 1 && functions.size() > 1;
+    const unsigned emitWorkers =
+        parEmit ? std::min<unsigned>(jobs, static_cast<unsigned>(functions.size())) : 1;
+    const auto runEmitPool = [&](const auto& fn) {
+        if (!parEmit) {
+            for (size_t i = 0; i < functions.size(); ++i) fn(i);
+            return;
+        }
+        std::atomic<size_t> next{0};
+        auto worker = [&]() {
+            for (;;) {
+                const size_t i = next.fetch_add(1);
+                if (i >= functions.size()) break;
+                fn(i);
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(emitWorkers);
+        for (unsigned t = 0; t < emitWorkers; ++t)
+            threads.emplace_back(worker);
+        for (auto& thread : threads) thread.join();
+    };
+    // Demand-scan the final IR for pseudo-op helpers before writing the
+    // prelude. These definitions are type-agnostic macros, so emitting the
+    // full x64/AArch64/IR-v2 helper battery into every tiny RV32 function is
+    // noisy and can even trip consumer-side lint/tests. Only helpers whose
+    // corresponding IR nodes survive to emission are defined.
+    bool anyWidthIrv2 = false;
+    bool anyFlagIrv2 = false;
+    std::set<uint32_t> usedIntrinsics;
+    std::unordered_set<const Expr*> helperScanSeen;
+    const auto scanHelperExpr = [&](const ExprPtr& e, auto&& self) -> void {
+        if (!e || !helperScanSeen.insert(e.get()).second) return;
+        switch (e->kind) {
+        case Expr::Kind::Extract:
+        case Expr::Kind::Concat:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            anyWidthIrv2 = true;
+            break;
+        case Expr::Kind::Flag:
+            anyFlagIrv2 = true;
+            break;
+        case Expr::Kind::Intrinsic:
+            usedIntrinsics.insert(e->auxOp);
+            break;
+        default:
+            break;
+        }
+        for (const auto& arg : e->args) self(arg, self);
+        self(e->lhs, self);
+        self(e->rhs, self);
+        self(e->selElse, self);
+    };
+    const auto scanHelpers = [&](const ExprPtr& e) {
+        scanHelperExpr(e, scanHelperExpr);
+    };
+    for (const auto& fn : functions) {
+        for (const auto& b : fn.blocks) {
+            for (const auto& st : b.stmts) {
+                scanHelpers(st.value);
+                scanHelpers(st.addr);
+                scanHelpers(st.mask);
+                scanHelpers(st.callee);
+                scanHelpers(st.cond);
+                for (const auto& arg : st.args) scanHelpers(arg);
+            }
+            scanHelpers(b.term.cond);
+            scanHelpers(b.term.targetExpr);
+            scanHelpers(b.term.retVal);
+            scanHelpers(b.term.switchIndex);
+            for (const auto& arg : b.term.tailArgs) scanHelpers(arg);
+        }
+    }
+
     out += "/* Generated by riscv-decomp (" +
            std::string(arch.id == ArchId::RV32 ? "RV32I" : "RV64I") +
            "). Pseudocode, not guaranteed to recompile. */\n";
-    out += "#include <stdint.h>\n#include <math.h>\n#include <string.h>\n\n";
+    out += "#include <stdint.h>\n#include <math.h>\n\n";
+    out += "static inline void dc_memcpy(void *d, const void *s, uint64_t n){"
+           "unsigned char *dd=(unsigned char *)d;const unsigned char *ss=(const unsigned char *)s;"
+           "for(uint64_t i=0;i<n;++i)dd[i]=ss[i];}\n\n";
+    if (arch.id == ArchId::X64 || arch.id == ArchId::AARCH64) {
+        out += "static inline unsigned __int128 dc_load128(uintptr_t a){"
+               "uint64_t lo,hi;dc_memcpy(&lo,(const void *)a,8);"
+               "dc_memcpy(&hi,(const void *)(a+8),8);"
+               "return ((unsigned __int128)hi<<64)|(unsigned __int128)lo;}\n";
+        out += "static inline void dc_store128(uintptr_t a,unsigned __int128 v){"
+               "uint64_t lo=(uint64_t)v,hi=(uint64_t)(v>>64);"
+               "dc_memcpy((void *)a,&lo,8);dc_memcpy((void *)(a+8),&hi,8);}\n\n";
+        out += "static inline unsigned __int128 dc_splat8(uint64_t x){"
+               "unsigned __int128 v=(uint8_t)x;v|=v<<8;v|=v<<16;v|=v<<32;v|=v<<64;return v;}\n";
+        out += "static inline unsigned __int128 dc_splat16(uint64_t x){"
+               "unsigned __int128 v=(uint16_t)x;v|=v<<16;v|=v<<32;v|=v<<64;return v;}\n";
+        out += "static inline unsigned __int128 dc_splat32(uint64_t x){"
+               "unsigned __int128 v=(uint32_t)x;v|=v<<32;v|=v<<64;return v;}\n";
+        out += "static inline unsigned __int128 dc_splat64(uint64_t x){"
+               "unsigned __int128 v=x;return v|(v<<64);}\n";
+        out += "static inline unsigned __int128 dc_pcmpeq8x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<16;++i){"
+               "unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;"
+               "unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;"
+               "r|=((x==y)?(unsigned __int128)0xff:(unsigned __int128)0)<<(i*8);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pcmpeq16x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<8;++i){"
+               "unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;"
+               "unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;"
+               "r|=((x==y)?(unsigned __int128)0xffff:(unsigned __int128)0)<<(i*16);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pcmpeq32x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<4;++i){"
+               "unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffff;"
+               "unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffff;"
+               "r|=((x==y)?(unsigned __int128)0xffffffff:(unsigned __int128)0)<<(i*32);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pcmpeq64x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<2;++i){"
+               "unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;"
+               "unsigned __int128 y=(b>>(i*64))&(unsigned __int128)0xffffffffffffffffull;"
+               "r|=((x==y)?(unsigned __int128)0xffffffffffffffffull:(unsigned __int128)0)<<(i*64);}return r;}\n";
+    }
+    // Width/vector placeholders: exact arbitrary-width semantics cannot be
+    // represented in portable scalar C. These definitions keep the emitted
+    // pseudocode syntactically self-contained; narrow cases are printed as
+    // exact native bit operations whenever their widths are known.
+    if (anyWidthIrv2) {
+        out += "#define __dc_zext(x,b) ((uint64_t)(uintptr_t)(x) & ((b)>=64?~(uint64_t)0:((1ull<<(b))-1ull)))\n";
+        out += "#define __dc_sext(x,b) ((uint64_t)(uintptr_t)(x))\n";
+        out += "#define __dc_extract(x,lo,b) (((uint64_t)(uintptr_t)(x)>>(lo))&((b)>=64?~(uint64_t)0:((1ull<<(b))-1ull)))\n";
+        out += "#define __dc_concat(hi,lo) ((uint64_t)(uintptr_t)(hi)|(uint64_t)(uintptr_t)(lo))\n";
+        out += "#define __dc_wide_vector() (0 /* wide vector expression not recovered */)\n";
+    }
+    if (anyFlagIrv2) {
+        out += "#define __dc_flag_carry_add(a,b) (((uint64_t)(uintptr_t)(a)+(uint64_t)(uintptr_t)(b))<(uint64_t)(uintptr_t)(a))\n";
+        out += "#define __dc_flag_carry_sub(a,b) ((uint64_t)(uintptr_t)(a)<(uint64_t)(uintptr_t)(b))\n";
+        out += "#define __dc_flag_overflow_add(a,b) ((((uint64_t)(uintptr_t)(a)^((uint64_t)(uintptr_t)(a)+(uint64_t)(uintptr_t)(b)))&((uint64_t)(uintptr_t)(b)^((uint64_t)(uintptr_t)(a)+(uint64_t)(uintptr_t)(b))))>>63)\n";
+        out += "#define __dc_flag_overflow_sub(a,b) ((((uint64_t)(uintptr_t)(a)^(uint64_t)(uintptr_t)(b))&((uint64_t)(uintptr_t)(a)^((uint64_t)(uintptr_t)(a)-(uint64_t)(uintptr_t)(b))))>>63)\n";
+    }
+    if (anyWidthIrv2 || anyFlagIrv2) out += "\n";
+    // x64 widening multiply/divide intrinsics. The 128-bit forms use GCC's
+    // integer extension in emitted pseudocode; narrow div inputs are already
+    // sign/zero-extended by the lifter, with overflow/fault behavior remaining
+    // an interpreter concern rather than a host-C concern. Each definition is
+    // emitted only when that intrinsic survives in the final IR.
+    if (usedIntrinsics.count(1))
+        out += "#define __dc_intrinsic_1(a,b) ((uint64_t)((((__int128)(int64_t)(a))*((__int128)(int64_t)(b)))>>64))\n";
+    if (usedIntrinsics.count(2))
+        out += "#define __dc_intrinsic_2(a,b) ((uint64_t)((((unsigned __int128)(uint64_t)(a))*((unsigned __int128)(uint64_t)(b)))>>64))\n";
+    if (usedIntrinsics.count(3))
+        out += "#define __dc_intrinsic_3(lo,hi,d) ((uint64_t)(((((unsigned __int128)(uint64_t)(hi))<<64)|(uint64_t)(lo))/(uint64_t)(d)))\n";
+    if (usedIntrinsics.count(4))
+        out += "#define __dc_intrinsic_4(lo,hi,d) ((uint64_t)(((((unsigned __int128)(uint64_t)(hi))<<64)|(uint64_t)(lo))%(uint64_t)(d)))\n";
+    if (usedIntrinsics.count(5))
+        out += "#define __dc_intrinsic_5(lo,hi,d) ((uint64_t)(((__int128)((((unsigned __int128)(uint64_t)(hi))<<64)|(uint64_t)(lo)))/(__int128)(int64_t)(d)))\n";
+    if (usedIntrinsics.count(6))
+        out += "#define __dc_intrinsic_6(lo,hi,d) ((uint64_t)(((__int128)((((unsigned __int128)(uint64_t)(hi))<<64)|(uint64_t)(lo)))%(__int128)(int64_t)(d)))\n";
+    if (usedIntrinsics.count(19))
+        out += "#define __dc_intrinsic_19(v,d,w,s) ((s)?(uint64_t)((int64_t)(v)/(int64_t)(d)):(uint64_t)((uint64_t)(v)/(uint64_t)(d)))\n";
+    if (usedIntrinsics.count(20))
+        out += "#define __dc_intrinsic_20(v,d,w,s) ((s)?(uint64_t)((int64_t)(v)%(int64_t)(d)):(uint64_t)((uint64_t)(v)%(uint64_t)(d)))\n";
+    // x64 conversion intrinsics whose input IR value is already represented
+    // as a C floating value. These are exact for finite in-range inputs;
+    // x86's invalid-input indefinite value remains pseudocode-only.
+    if (usedIntrinsics.count(7))
+        out += "#define __dc_intrinsic_7(x) ((int32_t)(float)(x))\n";
+    if (usedIntrinsics.count(8))
+        out += "#define __dc_intrinsic_8(x) ((int32_t)(double)(x))\n";
+    if (usedIntrinsics.count(9))
+        out += "#define __dc_intrinsic_9(x) ((int64_t)(float)(x))\n";
+    if (usedIntrinsics.count(10))
+        out += "#define __dc_intrinsic_10(x) ((int64_t)(double)(x))\n";
+    if (usedIntrinsics.count(11))
+        out += "#define __dc_intrinsic_11(x) ((float)(int64_t)(x))\n";
+    if (usedIntrinsics.count(12))
+        out += "#define __dc_intrinsic_12(x) ((double)(int64_t)(x))\n";
+    // AArch64 packed vector/bit intrinsics are architecture-specific pseudo-ops.
+    // Preserve the first input as an opaque value so emitted pseudocode stays
+    // syntactically self-contained even when no scalar expansion exists yet.
+    if (usedIntrinsics.count(512))
+        out += "#define __dc_intrinsic_512(x,...) ((uint64_t)(uintptr_t)(x))\n";
+    if (!usedIntrinsics.empty()) out += "\n";
 
     // DWARF enum declarations: only enums actually named by a recovered
     // type spelling are emitted (demand-driven like the FP/atomic
@@ -5011,15 +5697,15 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     }
     if (anyFp) {
         // FP helpers used by RV32F/D codegen: raw bit moves and fclass.
-        out += "static inline uint32_t dc_f2u32(float f){uint32_t u;memcpy(&u,&f,4);return u;}\n";
-        out += "static inline float dc_u32f(uint32_t u){float f;memcpy(&f,&u,4);return f;}\n";
-        out += "static inline double dc_u64d(uint64_t u){double d;memcpy(&d,&u,8);return d;}\n";
+        out += "static inline uint32_t dc_f2u32(float f){uint32_t u;dc_memcpy(&u,&f,4);return u;}\n";
+        out += "static inline float dc_u32f(uint32_t u){float f;dc_memcpy(&f,&u,4);return f;}\n";
+        out += "static inline double dc_u64d(uint64_t u){double d;dc_memcpy(&d,&u,8);return d;}\n";
         out += "static inline int dc_fclass_s(float f){uint32_t u=dc_f2u32(f);"
                "uint32_t e=(u>>23)&0xff,fr=u&0x7fffff;int s=u>>31;"
                "if(e==0xff){if(fr)return (fr&0x400000)?512:256;return s?1:128;}"
                "if(e==0){if(!fr)return s?8:16;return s?4:32;}"
                "return s?2:64;}\n";
-        out += "static inline int dc_fclass_d(double d){uint64_t u;memcpy(&u,&d,8);"
+        out += "static inline int dc_fclass_d(double d){uint64_t u;dc_memcpy(&u,&d,8);"
                "uint64_t e=(u>>52)&0x7ff,fr=u&0xfffffffffffffull;int s=(int)(u>>63);"
                "if(e==0x7ff){if(fr)return (fr&0x8000000000000ull)?512:256;return s?1:128;}"
                "if(e==0){if(!fr)return s?8:16;return s?4:32;}"
@@ -5155,14 +5841,17 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     // arity finalization and signature analysis so every consumer sees
     // the specialized IR; the pass verifies whole-program coverage and
     // keeps each callee's signature stable (partial exports are skipped).
+    note("emit phase propagate-call-constants");
     propagateCallConstants(functions, arch, &elf);
 
     // Mirror for return values: callees proven to return one constant on
     // every path let callers fold uses of the call result (the call
     // itself stays — it may have side effects). Runs after argument
     // seeding so return facts already reflect propagated constants.
+    note("emit phase propagate-return-constants");
     propagateReturnConstants(functions, arch, &elf);
 
+    note("emit phase alias-lite");
     // Bounded alias-lite must-analysis + resolved-alias load dedup. Runs
     // after whole-program constant propagation (the IR is final for these
     // functions) and before arity finalization/CSE/type inference so every
@@ -5179,30 +5868,71 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         }
     }
 
+    CallArityCache localArityCache;
+    CallArityCache& sharedArityCache =
+        externalArityCache ? *externalArityCache : localArityCache;
+    note("emit phase arity-precompute");
+    // Serial fixed-order whole-program arity facts. Cyclic (context-dependent)
+    // callees are otherwise re-analyzed on every per-function scan — a static
+    // binary recomputes each function dozens of times. This pass analyzes
+    // every program function once in address order and publishes completed
+    // entries as cross-scan facts, so the parallel refinement below degrades
+    // to table lookups. Runs serially before the parallel phase: deterministic
+    // by construction, race-free.
+    {
+        std::vector<Addr> arityAddrs;
+        arityAddrs.reserve(functions.size());
+        for (const auto& fn : functions) {
+            if (elf.pltExternAt(fn.address)) continue;
+            arityAddrs.push_back(fn.address);
+        }
+        detail::precomputeProgramArities(arityAddrs, elf, sharedArityCache, arch);
+    }
+
+    note("emit phase call-arity-cse");
     // Finalize call arities everywhere first, so prototypes and the bodies
     // emitted below are derived from identical argument counts. CSE runs
     // after it so extracted temps can never disturb argument setup.
-    for (auto& fn : functions) {
-        prepareCalls(fn, elf, arch);
+    const auto arityOne = [&](size_t fnIndex) {
+        auto& fn = functions[fnIndex];
+        const auto startedAt = std::chrono::steady_clock::now();
+        if (progress) {
+            progress("emit arity [" + std::to_string(fnIndex + 1) + "] " +
+                     fn.name + " start");
+        }
+        detail::prepareCallsWithCache(fn, elf, sharedArityCache, arch);
         eliminateCommonSubexprs(fn, arch);
         eliminateCrossBlockCse(fn, arch);
         // Fold tail-call arg setup before signature/type analysis so every
         // consumer sees the same IR (tailArgs are scanned like other
         // terminator expressions).
         foldTailCallArgs(fn, arch);
-    }
+        if (progress) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - startedAt).count();
+            progress("emit arity [" + std::to_string(fnIndex + 1) + "] " +
+                     fn.name + " done ms=" + std::to_string(ms));
+        }
+    };
+    runEmitPool(arityOne);
 
+    note("emit phase scalar-object-types");
     // Objects accessed only as a single scalar width emit as scalars; the
     // map is shared by the global declarations and every function body.
     const ScalarObjectMap scalarObjs =
         scalarObjectTypes(functions, elf, preFoldAccesses, arch);
 
+    note("emit phase callee-types");
     // Interprocedural return types: resolve every direct-call target once
     // (shared callee cache) so prototypes and bodies agree on a0's type.
     CalleeTypes callTypes;
+    std::unordered_map<Addr, const Function*> programFunctions;
+    for (const auto& fn : functions) programFunctions[fn.address] = &fn;
     callTypes.overrides = typeOverrides;
     callTypes.arch = &arch;
     callTypes.rustFp = rustFp;
+    callTypes.programFunctions = &programFunctions;
+    callTypes.arityCache = &sharedArityCache;
     std::unordered_map<Addr, std::unordered_map<Addr, std::string>> fnCallReturns;
     std::unordered_map<Addr, std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>> fnCallParams;
     for (auto& fn : functions) {
@@ -5217,11 +5947,16 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     // types; otherwise the extra versions are pure noise (and can break
     // comparison-anchor evidence). Runs before signature analysis so
     // prototypes and bodies agree.
+    note("emit phase speculative-split");
     for (auto& fn : functions) {
         speculativeSplitRegVersions(fn, elf, &fnCallReturns[fn.address],
                                     &fnCallParams[fn.address], arch, rustFp);
     }
 
+    note("emit phase prototypes");
+    std::unordered_map<Addr, CalleeTypes::Info> finalCalleeInfos;
+    const auto prototypesText = [&] {
+        std::string protoOut;
     for (auto& fn : functions) {
         // PLT stubs that resolve to undefined symbols emit as the extern
         // name at call sites; the stub body itself is not real code.
@@ -5246,150 +5981,264 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                 sretNames[arch.conv.intArgRegAt(0)] = "sret";
             fnNames = &sretNames;
         }
-        out += signatureText(sig, &types, ov,
-                             sanitizeName(fn.name), &fn, fnNames, &elf,
-                             &callTypes, arch, dwarfTypes) + ";\n";
-    }
-
-    std::unordered_set<Addr> selected;
-    for (const auto& fn : functions) selected.insert(fn.address);
-
-    std::set<Addr> externals;
-    for (const auto& fn : functions) {
-        for (const auto& block : fn.blocks) {
-            for (const auto& stmt : block.stmts) {
-                if (stmt.kind == StmtKind::Call && stmt.callee && stmt.callee->kind == Expr::Kind::Imm) {
-                    const Addr target =
-                        static_cast<Addr>(stmt.callee->imm);
-                    if (!selected.count(target)) externals.insert(target);
-                }
-            }
-            if (block.term.kind == TermKind::TailCall) {
-                if (!selected.count(block.term.target)) externals.insert(block.term.target);
-            } else if (block.term.kind == TermKind::CondJump) {
-                // Either edge can leave the function (conditional tail-call
-                // idiom) — a branch at the extent end has fallthrough ==
-                // fn.address + fn.size, outside the range check.
-                const uint64_t lo = fn.address;
-                const uint64_t hi = static_cast<uint64_t>(fn.address) + fn.size;
-                for (const Addr edge : {block.term.target, block.term.fallthrough}) {
-                    if ((edge < lo || edge >= hi) && !selected.count(edge))
-                        externals.insert(edge);
-                }
-            } else if (block.term.kind == TermKind::IndirectJump &&
-                       block.term.cond) {
-                // Conditional indirect: only the fall-through edge is
-                // static; when it leaves the function it is emitted as a
-                // tail call and needs an extern declaration like a
-                // CondJump edge.
-                const uint64_t lo = fn.address;
-                const uint64_t hi = static_cast<uint64_t>(fn.address) + fn.size;
-                const Addr edge = block.term.fallthrough;
-                if ((edge < lo || edge >= hi) && !selected.count(edge))
-                    externals.insert(edge);
-            }
-        }
-    }
-
-    std::set<std::string> declarations;
-    for (Addr addr : externals) {
-        // PLT-stub targets print the undefined symbol's name instead; the
-        // extern decl emitted below is their prototype.
-        if (elf.pltExternAt(addr)) continue;
-        std::string name = "sub_" + hexDigits(addr);
-        int arity = -1;
-        bool returnsValue = true;
-        bool variadic = false;
-        std::string retType = wordIntType(arch);
-        std::vector<std::string> paramTypes;
-        // Parameter registers in signature order: integer a0..a7 first,
-        // then FP fa0..fa7 (ascending ids match sig.params' sort order).
-        std::vector<uint32_t> paramRegs;
-        if (const ElfSymbol* sym = elf.functionAt(addr)) {
-            if (sym->value == addr) {
-                name = sanitizeName(sym->name);
-                const CalleeTypes::Info* callee = callTypes.info(elf, addr);
-                if (callee->ok) {
-                    arity = static_cast<int>(callee->params.size());
-                    returnsValue = callee->returnsValue;
-                    retType = callee->retType;
-                    paramTypes = callee->params;
-                    variadic = callee->variadic;
-                    for (const auto& kv : callee->regTypes)
-                        paramRegs.push_back(kv.first);
-                    std::sort(paramRegs.begin(), paramRegs.end());
-                }
-            }
-        }
-
-        std::string declaration =
-            (returnsValue
-                 ? dwarfTypeSpelling(dwarfTypes, retType) + " "
-                 : "void ") +
-            name + "(";
-        if (arity < 0) {
-            declaration += ");";
-        } else if (arity == 0) {
-            declaration += variadic ? "...);" : "void);";
+        const std::string emittedName =
+            elf.functionAt(fn.address) &&
+                    elf.functionAt(fn.address)->value == fn.address
+                ? canonicalFunctionName(elf, *elf.functionAt(fn.address))
+                : sanitizeName(fn.name);
+        // Record the exact interface this prototype emits. The lazy callee
+        // cache was populated before constructor-time canonicalization and can
+        // otherwise disagree with the final body/prototype pair.
+        CalleeTypes::Info finalInfo;
+        finalInfo.ok = true;
+        finalInfo.returnsValue = ov ? ov->returnsValue : sig.returnsValue;
+        finalInfo.variadic =
+            (ov && ov->hasParams) ? ov->variadic
+                                  : (sig.variadic || (ov && ov->variadic));
+        if (finalInfo.returnsValue) {
+            if (ov && ov->hasRetType)
+                finalInfo.retType = scalarType(dwarfTypeSpelling(
+                    dwarfTypes, ov->retType));
+            else
+                finalInfo.retType = returnTypeName(
+                    fn, &types, true, &elf, sig.fpReturn, &callTypes, arch);
         } else {
-            for (int i = 0; i < arity && i < 16; ++i) {
-                if (i != 0) declaration += ", ";
-                const std::string pt = dwarfTypeSpelling(
-                    dwarfTypes,
-                    i < static_cast<int>(paramTypes.size())
-                        ? paramTypes[i]
-                        : std::string(wordIntType(arch)));
-                const uint32_t reg = i < static_cast<int>(paramRegs.size())
-                                         ? paramRegs[i]
-                                         : arch.conv.intArgRegAt(i);
-                declaration += pt + " " + regName(reg, arch);
-            }
-            if (variadic) declaration += ", ...";
-            declaration += ");";
+            finalInfo.retType = "void";
         }
-        declarations.insert(declaration);
+        if (ov && ov->hasParams) {
+            for (size_t pi = 0; pi < ov->params.size(); ++pi) {
+                const std::string pt =
+                    dwarfTypeSpelling(dwarfTypes, ov->params[pi]);
+                finalInfo.params.push_back(pt);
+                finalInfo.regTypes[arch.conv.intArgRegAt(
+                    static_cast<int>(pi))] = pt;
+            }
+        } else {
+            for (uint32_t r : sig.params) {
+                const std::string pt = typeName(&types, r, arch);
+                finalInfo.params.push_back(pt);
+                finalInfo.regTypes[r] = pt;
+            }
+        }
+        finalCalleeInfos[fn.address] = std::move(finalInfo);
+        protoOut += signatureText(sig, &types, ov,
+                                  emittedName, &fn, fnNames, &elf,
+                                  &callTypes, arch, dwarfTypes) + ";\n";
     }
-    for (const auto& declaration : declarations) out += declaration + "\n";
-    // Undefined dynamic symbols referenced by applied relocations: file-
-    // scope extern decls so call sites (`name(...)`) and data refs
-    // (`&name` / `(intptr_t)name`) have a declaration to bind to. Unprototyped
-    // `()` mirrors the existing external-prototype style.
-    for (const auto& ext : elf.externals()) {
-        const std::string name = sanitizeName(ext.name);
-        out += ext.function
-                   ? "extern " + std::string(wordIntType(arch)) + " " + name +
-                         "();\n"
-                   : "extern " + std::string(wordIntType(arch)) + " " + name +
-                         ";\n";
-    }
+        return protoOut;
+    };
+    const std::string protoSentinel = "/*__DC_PROTOTYPE_INSERT__*/";
+    out += protoSentinel + "\n";
+
+    const std::string externProtoSentinel = "/*__DC_EXTERNAL_PROTOTYPE_INSERT__*/";
+    out += externProtoSentinel + "\n";
+
+    // External/out-of-range prototype emission is deferred until after
+    // emitter construction: constructor-time canonicalization can change
+    // the final call-site watermarks. Unknown machine entry points have no
+    // truthful fixed C signature, and modern C no longer treats `f()` as an
+    // arity-erased declaration. Use the maximum observed per-target
+    // watermark as one consistent pseudo-prototype; call-site adoption below
+    // pads/clamps every use to that same shape, so the output remains
+    // compilable and internally consistent even when the target is only a
+    // jump-in/unknown address such as sub_0.
+    std::unordered_map<Addr, CalleeTypes::Info> externalCalleeInfos;
+    const auto externalPrototypesText = [&] {
+        std::string externOut;
+        std::unordered_set<Addr> selected;
+        for (const auto& fn : functions) selected.insert(fn.address);
+
+        struct ExternalShape {
+            int intArgs = 0;
+            int fpArgs = 0;
+        };
+        std::set<Addr> externals;
+        std::unordered_map<Addr, ExternalShape> shapes;
+        const auto noteExternal = [&](Addr target, int intArgs, int fpArgs) {
+            if (selected.count(target)) return;
+            externals.insert(target);
+            ExternalShape& shape = shapes[target];
+            shape.intArgs = std::max(shape.intArgs,
+                                     std::clamp(intArgs, 0, 8));
+            shape.fpArgs = std::max(shape.fpArgs,
+                                    std::clamp(fpArgs, 0, 8));
+        };
+        for (const auto& fn : functions) {
+            std::unordered_set<Addr> blockStarts;
+            for (const auto& block : fn.blocks) blockStarts.insert(block.start);
+            for (const auto& block : fn.blocks) {
+                for (const auto& stmt : block.stmts) {
+                    if (stmt.kind == StmtKind::Call && stmt.callee &&
+                        stmt.callee->kind == Expr::Kind::Imm)
+                        noteExternal(static_cast<Addr>(stmt.callee->imm),
+                                     stmt.argCount, stmt.fpArgCount);
+                }
+                if (block.term.kind == TermKind::TailCall) {
+                    noteExternal(block.term.target, block.term.argCount,
+                                 block.term.fpArgCount);
+                } else if (block.term.kind == TermKind::Jump ||
+                           block.term.kind == TermKind::CondJump) {
+                    // A direct edge with no target block in the final CFG is
+                    // printed as a tail call whether the address is outside the
+                    // extent or merely inside bytes omitted by a decode halt.
+                    // Declare that opaque target too; otherwise static binaries
+                    // with partial instruction coverage produce implicit C
+                    // declarations for sub_<addr> continuations.
+                    if (!blockStarts.count(block.term.target))
+                        noteExternal(block.term.target, block.term.argCount,
+                                     block.term.fpArgCount);
+                    if (block.term.kind == TermKind::CondJump &&
+                        !blockStarts.count(block.term.fallthrough))
+                        noteExternal(block.term.fallthrough, block.term.argCount,
+                                     block.term.fpArgCount);
+                } else if (block.term.kind == TermKind::IndirectJump &&
+                           block.term.cond) {
+                    // Conditional indirect: only the fall-through edge is
+                    // static; when it leaves the function it is emitted as a
+                    // tail call and needs an extern declaration like a
+                    // CondJump edge.
+                    const uint64_t lo = fn.address;
+                    const uint64_t hi = static_cast<uint64_t>(fn.address) + fn.size;
+                    const Addr edge = block.term.fallthrough;
+                    if (edge < lo || edge >= hi)
+                        noteExternal(edge, block.term.argCount,
+                                     block.term.fpArgCount);
+                }
+            }
+        }
+
+        std::set<std::string> declarations;
+        std::set<std::string> declaredNames;
+        for (Addr addr : externals) {
+            // PLT-stub targets print the undefined symbol's name instead; the
+            // extern decl emitted below is their prototype.
+            if (elf.pltExternAt(addr)) continue;
+            std::string name = "sub_" + hexDigits(addr);
+            bool returnsValue = true;
+            bool variadic = false;
+            std::string retType = wordIntType(arch);
+            std::vector<std::string> paramTypes;
+            std::vector<uint32_t> paramRegs;
+            bool recovered = false;
+            if (const ElfSymbol* sym = elf.functionAt(addr)) {
+                if (sym->value == addr) {
+                    name = canonicalFunctionName(elf, *sym);
+                    const CalleeTypes::Info* callee = callTypes.info(elf, addr);
+                    if (callee->ok) {
+                        recovered = true;
+                        returnsValue = callee->returnsValue;
+                        retType = callee->retType;
+                        paramTypes = callee->params;
+                        variadic = callee->variadic;
+                        // Parameter names follow ABI argument order, matching
+                        // analyzeSignature's integer-then-FP ordering (numeric
+                        // register ids are not the ABI order on x64).
+                        std::unordered_set<uint32_t> usedRegs;
+                        const auto addAbiRegs = [&](const std::vector<uint32_t>& regs) {
+                            for (uint32_t r : regs) {
+                                if (callee->regTypes.count(r) &&
+                                    usedRegs.insert(r).second)
+                                    paramRegs.push_back(r);
+                            }
+                        };
+                        addAbiRegs(arch.conv.intArgRegs);
+                        addAbiRegs(arch.conv.fpArgRegs);
+                        for (const auto& kv : callee->regTypes)
+                            if (usedRegs.insert(kv.first).second)
+                                paramRegs.push_back(kv.first);
+                    }
+                }
+            }
+            if (!recovered) {
+                const ExternalShape shape = shapes[addr];
+                returnsValue = true;
+                variadic = false;
+                retType = wordIntType(arch);
+                paramTypes.clear();
+                paramRegs.clear();
+                for (int i = 0; i < shape.intArgs; ++i) {
+                    const uint32_t r = arch.conv.intArgRegAt(i);
+                    paramTypes.push_back(wordIntType(arch));
+                    paramRegs.push_back(r);
+                }
+                for (int i = 0; i < shape.fpArgs; ++i) {
+                    const uint32_t r = arch.conv.fpArgRegAt(i);
+                    paramTypes.push_back("double");
+                    paramRegs.push_back(r);
+                }
+            }
+
+            CalleeTypes::Info externalInfo;
+            externalInfo.ok = true;
+            externalInfo.returnsValue = returnsValue;
+            externalInfo.retType = retType;
+            externalInfo.params = paramTypes;
+            externalInfo.variadic = variadic;
+            for (size_t i = 0; i < paramTypes.size() && i < paramRegs.size(); ++i)
+                externalInfo.regTypes[paramRegs[i]] = paramTypes[i];
+            externalCalleeInfos[addr] = externalInfo;
+
+            const int arity = static_cast<int>(paramTypes.size());
+            std::string declaration =
+                (returnsValue
+                     ? dwarfTypeSpelling(dwarfTypes, retType) + " "
+                     : "void ") +
+                name + "(";
+            if (arity == 0) {
+                declaration += variadic ? "...);" : "void);";
+            } else {
+                for (int i = 0; i < arity && i < 16; ++i) {
+                    if (i != 0) declaration += ", ";
+                    const std::string pt = dwarfTypeSpelling(
+                        dwarfTypes,
+                        i < static_cast<int>(paramTypes.size())
+                            ? paramTypes[i]
+                            : std::string(wordIntType(arch)));
+                    const uint32_t reg = i < static_cast<int>(paramRegs.size())
+                                             ? paramRegs[i]
+                                             : arch.conv.intArgRegAt(i);
+                    declaration += pt + " " + regName(reg, arch);
+                }
+                if (variadic) declaration += ", ...";
+                declaration += ");";
+            }
+            declarations.insert(declaration);
+            declaredNames.insert(name);
+        }
+        for (const auto& declaration : declarations) externOut += declaration + "\n";
+        // Undefined dynamic symbols referenced by applied relocations: file-
+        // scope extern decls so call sites (`name(...)`) and data refs
+        // (`&name` / `(intptr_t)name`) have a declaration to bind to. Unprototyped
+        // `()` mirrors the existing external-prototype style.
+        for (const auto& ext : elf.externals()) {
+            const std::string name = sanitizeName(ext.name);
+            // A resolved call-target declaration already supplies this symbol's
+            // prototype; repeating it as an unprototyped extern is both noisy and
+            // can conflict with the recovered fixed arity.
+            if (declaredNames.count(name)) continue;
+            externOut += ext.function
+                       ? "extern " + std::string(wordIntType(arch)) + " " + name +
+                             "();\n"
+                       : "extern " + std::string(wordIntType(arch)) + " " + name +
+                             ";\n";
+        }
+        return externOut;
+    };
+
     // Named data objects referenced by absolute accesses get a byte-array
     // definition so the output links when recompiled. File-backed contents
     // are emitted as an initializer (NOBITS/bss and oversized objects stay
     // zero-initialized, matching their semantics). Objects that look like
     // strings become `char name[] = "..."` instead of a byte list.
     constexpr uint32_t kMaxObjectInit = 4096;
-    const auto looksLikeString = [](std::span<const uint8_t> b) {
-        if (b.size() < 4) return false;
-        size_t printable = 0;
-        for (const uint8_t c : b) {
-            if (c == 0) continue;
-            if (c == '\n' || c == '\t' || c == '\r' ||
-                (c >= 0x20 && c <= 0x7e)) {
-                ++printable;
-                continue;
-            }
-            return false;
-        }
-        return printable * 2 >= b.size();
-    };
     for (const auto& obj : elf.objects()) {
-        const std::string name = sanitizeName(obj.name);
+        const std::string name = canonicalObjectName(elf, obj);
         const uint32_t size = static_cast<uint32_t>(obj.size != 0 ? obj.size : 1);
         std::optional<std::span<const uint8_t>> bytes;
         if (obj.size != 0 && obj.size <= kMaxObjectInit) {
             bytes = elf.view(obj.value, obj.size);
         }
-        if (bytes && looksLikeString(*bytes)) {
+        if (objectLooksLikeString(elf, obj)) {
             // The literal's implicit NUL needs one slot beyond the emitted
             // text: a trailing-NUL object fits in `size`, a NUL-less one
             // needs `size + 1` or the initializer overflows the array.
@@ -5402,7 +6251,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
             out += "\";\n";
             continue;
         }
-        if (const auto sit = scalarObjs.find(obj.value); sit != scalarObjs.end()) {
+        if (const auto sit = scalarObjs.find(obj.value);
+        sit != scalarObjs.end() && !sit->second.type.empty()) {
             const ScalarObject& so = sit->second;
             if (so.isArray) {
                 out += so.type + " " + name + "[" +
@@ -5467,7 +6317,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         appendCStringBody(out, str.text);
         out += "\";\n";
     }
-    if (!functions.empty() || !externals.empty() || !elf.objects().empty() ||
+    if (!functions.empty() || !elf.objects().empty() ||
         !elf.strings().empty() || !elf.externals().empty()) out += "\n";
 
     // Program-scope aggregate dedup: run emitFunction's IR preamble and
@@ -5482,73 +6332,102 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     // above have run: each Emitter binds one Function, owns its signature
     // types and lazy CalleeTypes cache, and every shared input (the elf
     // view, override maps, scalar objects, DWARF data, call-type maps) is
-    // read-only from here on. Workers write disjoint emitters[i] /
-    // fnDocs[i] slots; results are consumed in index order, so --jobs N
-    // output is byte-identical to --jobs 1. The whole-program passes
+    // read-only from here on. The whole-program passes
     // (constant propagation, callee-type resolution, prototype/extern
     // emission, program-scope aggregate dedup) deliberately stay serial.
-    const bool parEmit = jobs > 1 && functions.size() > 1;
-    const unsigned emitWorkers =
-        parEmit ? std::min<unsigned>(jobs, static_cast<unsigned>(functions.size())) : 1;
-    const auto runEmitPool = [&](const auto& fn) {
-        if (!parEmit) {
-            for (size_t i = 0; i < functions.size(); ++i) fn(i);
-            return;
-        }
-        std::atomic<size_t> next{0};
-        auto worker = [&]() {
-            for (;;) {
-                const size_t i = next.fetch_add(1);
-                if (i >= functions.size()) break;
-                fn(i);
-            }
-        };
-        std::vector<std::thread> threads;
-        threads.reserve(emitWorkers);
-        for (unsigned t = 0; t < emitWorkers; ++t)
-            threads.emplace_back(worker);
-        for (auto& thread : threads) thread.join();
-    };
 
+    note("emit phase emitter-construction");
     std::vector<std::unique_ptr<Emitter>> emitters(functions.size());
+    std::mutex stageTotalMu;
+    std::map<std::string, double> stageTotals;
     const auto buildEmitter = [&](size_t i) {
+        const auto startedAt = std::chrono::steady_clock::now();
         Function& fn = functions[i];
         // Skip PLT stubs bound to undefined symbols (see the prototype
         // loop): their calls print the extern name.
         if (elf.pltExternAt(fn.address)) return;
+        const auto stage = [&](const char* name, const auto& run) {
+            const auto st = std::chrono::steady_clock::now();
+            run();
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - st).count();
+            {
+                std::lock_guard<std::mutex> lock(stageTotalMu);
+                stageTotals[name] += ms;
+            }
+            if (progress && emitDetailProgressEnabled()) {
+                progress("emit detail " + fn.name + " build-stage-" + name +
+                         " ms=" + std::to_string(ms));
+            }
+        };
         // Same transform chain emitFunction runs before constructing its
         // Emitter — kept in lockstep so bodies stay byte-identical.
-        foldTailCallArgs(fn, arch);
-        splitLoopSteps(fn, arch);
-        prepareCalls(fn, elf, arch);
-        speculativeSplitRegVersions(fn, elf, &fnCallReturns[fn.address],
-                                    &fnCallParams[fn.address], arch, rustFp);
-        recoverArithIdioms(fn, arch);
-        recoverIrPathSwitches(fn, elf, arch);
-        recoverCompareSwitches(fn, arch);
-        annotateIndirectCallTargets(fn, elf, arch);
+        stage("tail-call-args", [&] { foldTailCallArgs(fn, arch); });
+        stage("split-loop-steps", [&] { splitLoopSteps(fn, arch); });
+        stage("prepare-calls", [&] { detail::prepareCallsWithCache(fn, elf, sharedArityCache, arch); });
+        stage("speculative-split-repeat", [&] {
+            speculativeSplitRegVersions(fn, elf, &fnCallReturns[fn.address],
+                                        &fnCallParams[fn.address], arch, rustFp);
+        });
+        stage("arith-idioms", [&] { recoverArithIdioms(fn, arch); });
+        stage("irpath-switches", [&] { recoverIrPathSwitches(fn, elf, arch); });
+        stage("compare-switches", [&] { recoverCompareSwitches(fn, arch); });
+        stage("indirect-targets", [&] { annotateIndirectCallTargets(fn, elf, arch); });
         // Same vtable devirtualization annotation emitFunction runs —
         // kept in lockstep so bodies stay byte-identical. Runs
         // unconditionally so stale vcall sets are cleared on re-emission.
         static const std::vector<VtableInfo> kNoVtables;
-        annotateVtableCalls(fn, elf, vtables ? *vtables : kNoVtables, arch);
-        if (structure) splitIrreducibleEntries(fn, arch);
+        stage("vtable-calls", [&] { annotateVtableCalls(fn, elf, vtables ? *vtables : kNoVtables, arch); });
+        stage("irreducible-entries", [&] { if (structure) splitIrreducibleEntries(fn, arch); });
         // Same final expression cleanup emitFunction runs — kept in
         // lockstep so bodies stay byte-identical.
-        foldRedundantMasks(fn, arch);
+        stage("redundant-masks", [&] { foldRedundantMasks(fn, arch); });
         // Same opaque-predicate fold emitFunction runs — kept in lockstep.
-        foldOpaquePredicates(fn, arch);
+        stage("opaque-predicates", [&] { foldOpaquePredicates(fn, arch); });
         // Same control-flow deobfuscation emitFunction runs — kept in
         // lockstep so bodies stay byte-identical.
-        deobfuscateControlFlow(fn, arch);
-        emitters[i] = std::make_unique<Emitter>(
-            fn, elf, structure, &fnCallReturns[fn.address],
-            &fnCallParams[fn.address], typeOverrides, &scalarObjs,
-            structOverrides, regNames, frameSlots, sourceLocs, lineMarks,
-            arch, comments, inlineMarks, rustFp, dwarfTypes, ehInfo);
+        stage("deobfuscate-cfg", [&] { deobfuscateControlFlow(fn, arch); });
+        stage("emitter-ctor", [&] {
+            emitters[i] = std::make_unique<Emitter>(
+                fn, elf, structure, &fnCallReturns[fn.address],
+                &fnCallParams[fn.address], typeOverrides, &scalarObjs,
+                structOverrides, regNames, frameSlots, sourceLocs, lineMarks,
+                arch, comments, inlineMarks, rustFp, dwarfTypes, ehInfo,
+                progress, &callTypes, &sharedArityCache);
+        });
+        if (progress) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - startedAt).count();
+            progress("emit build [" + std::to_string(i + 1) + "] " + fn.name +
+                     " done ms=" + std::to_string(ms));
+        }
     };
     runEmitPool(buildEmitter);
+    if (progress) {
+        for (const auto& [name, ms] : stageTotals)
+            progress("emit stage-total " + name + " ms=" + std::to_string(ms));
+    }
 
+    // Constructor-time canonicalization/deobfuscation can expose pointer
+    // uses that were invisible when the early whole-program type pass ran.
+    // Prototypes are part of the C interface of the emitted bodies, so
+    // compute them only after every function has reached its final emitted
+    // IR; otherwise definitions and declarations can disagree.
+    {
+        const std::string protos = prototypesText();
+        const size_t pos = out.find(protoSentinel);
+        if (pos != std::string::npos) out.replace(pos, protoSentinel.size(), protos);
+        const std::string externProtos = externalPrototypesText();
+        const size_t epos = out.find(externProtoSentinel);
+        if (epos != std::string::npos)
+            out.replace(epos, externProtoSentinel.size(), externProtos);
+        for (const auto& [addr, info] : externalCalleeInfos)
+            finalCalleeInfos.emplace(addr, info);
+    }
+    for (auto& emitter : emitters)
+        if (emitter) emitter->adoptProgramCalleeTypes(finalCalleeInfos);
+
+    note("emit phase struct-dedup");
     struct StructInst {
         Addr fn;
         uint32_t reg;
@@ -5679,22 +6558,35 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         out += "\n";
     }
 
+    note("emit phase body-emission");
     // Body emission + per-function finalize: same per-index independence
     // as the construction pool above (each Emitter's emit() touches only
     // its own Function and its own lazy CalleeTypes cache).
     std::vector<EmitDocument> fnDocs(functions.size());
     const auto emitOne = [&](size_t i) {
+        const auto startedAt = std::chrono::steady_clock::now();
         // Skip PLT stubs bound to undefined symbols (see the prototype
         // loop): their calls print the extern name.
         if (elf.pltExternAt(functions[i].address)) return;
+        if (progress) {
+            progress("emit body [" + std::to_string(i + 1) + "] " +
+                     functions[i].name + " start");
+        }
         Emitter& emitter = *emitters[i];
         const std::string text = emitter.emit();
         std::unordered_set<Addr> addrs;
         collectEmitAddrs(functions[i], elf, addrs);
         fnDocs[i] =
             finalizeEmitDocument(text, addrs, emitter.stmtMarks());
+        if (progress) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - startedAt).count();
+            progress("emit body [" + std::to_string(i + 1) + "] " +
+                     functions[i].name + " done ms=" + std::to_string(ms));
+        }
     };
     runEmitPool(emitOne);
+    note("emit phase concatenate");
     // Concatenation stays serial and index-ordered: byte-identical to the
     // historical single pass regardless of worker scheduling.
     for (size_t i = 0; i < functions.size(); ++i) {
@@ -5709,6 +6601,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     }
     std::unordered_set<Addr> addrs;
     for (const Function& fn : functions) collectEmitAddrs(fn, elf, addrs);
+    closePhase();
+    perf::report();
     return finalizeEmitDocument(std::move(out), addrs, std::move(allSources));
 }
 

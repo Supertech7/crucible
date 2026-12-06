@@ -1,4 +1,5 @@
 #include "emit_internal.hpp"
+#include "dc/perf.hpp"
 
 namespace dc {
 namespace detail {
@@ -204,13 +205,18 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
     for (const auto& [base, addrs] : byObj) {
         const ElfSymbol* o = elf.objectAt(base);
         if (!o || o->value != base || addrs.empty()) continue;
-        const std::string name = sanitizeName(o->name);
+        const std::string name = canonicalObjectName(elf, *o);
         // Scalar form: size 1/2/4 (every arch) or a full-register object
         // (size == wordBytes, RV64 only), every access at the base with
-        // that width.
+        // that width. String-looking objects are emitted as char arrays by
+        // declaration emission even when every access has one width; treating
+        // them as scalar lvalues would print a word load as a bare array name
+        // (both a type error and a semantic address/content confusion).
         const unsigned wordBytes = arch.addrBits / 8;
-        if (o->size == 1 || o->size == 2 || o->size == 4 ||
-            (wordBytes > 4 && o->size == wordBytes)) {
+        const bool stringObject = objectLooksLikeString(elf, *o);
+        if (!stringObject &&
+            (o->size == 1 || o->size == 2 || o->size == 4 ||
+             (wordBytes > 4 && o->size == wordBytes))) {
             bool ok = true;
             for (const Addr a : addrs) {
                 if (a != base) { ok = false; break; }
@@ -252,9 +258,21 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
                 break;
             }
         }
-        if (!ok || w == 0 || o->size % w != 0) continue;
+        const uint32_t byteCount =
+            static_cast<uint32_t>(o->size != 0 ? o->size : 1);
+        if (!ok || w == 0 || o->size % w != 0) {
+            // Mixed/unrecovered objects stay byte arrays, but the map still
+            // carries their canonical name so references need no repeated
+            // symbol-table duplicate scan. The empty type tells declaration
+            // emission to use its normal byte-array fallback.
+            out[base] = {"", name, 0, true, 1, byteCount};
+            continue;
+        }
         const uint32_t count = static_cast<uint32_t>(o->size / w);
-        if (count < 2) continue;
+        if (count < 2) {
+            out[base] = {"", name, 0, true, 1, byteCount};
+            continue;
+        }
         const bool uns = unsignedOnly(widths, addrs);
         out[base] = {std::string(uns ? uintTypeForWidth(w * 8)
                                      : intTypeForWidth(w * 8)),
@@ -766,6 +784,7 @@ std::string fpForwardRetType(const Function& fn, const ProgramView& elf,
 // Direct-call targets of fn mapped to their recovered return type names.
 std::unordered_map<Addr, std::string> callReturnsFor(
     const Function& fn, const ProgramView& elf, CalleeTypes& calleeTypes) {
+    PERF_SCOPE(dc::perf::returnsFor);
     std::unordered_map<Addr, std::string> out;
     for (const auto& block : fn.blocks) {
         for (const auto& stmt : block.stmts) {
@@ -787,6 +806,7 @@ std::unordered_map<Addr, std::string> callReturnsFor(
 // keyed by ABI register — feeds inferRegTypes' argument-type feedback.
 std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>
 callArgTypesFor(const Function& fn, const ProgramView& elf, CalleeTypes& calleeTypes) {
+    PERF_SCOPE(dc::perf::argTypesFor);
     std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>> out;
     std::unordered_set<Addr> blockStarts;
     for (const auto& b : fn.blocks) blockStarts.insert(b.start);

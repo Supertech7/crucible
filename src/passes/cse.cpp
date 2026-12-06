@@ -1,4 +1,5 @@
 #include "passes_internal.hpp"
+#include "dc/perf.hpp"
 
 namespace dc {
 using namespace detail;
@@ -12,6 +13,7 @@ using namespace detail;
 // intra-statement pass, which only extracts duplicates within one
 // statement's forest.
 void eliminateCrossBlockCse(Function& fn, const ArchInfo& arch) {
+    PERF_SCOPE(dc::perf::xblockCse);
     const std::vector<ExprPtr> cand = xcseCandidates(fn, arch);
     if (cand.empty()) return;
     const int n = static_cast<int>(fn.blocks.size());
@@ -106,6 +108,7 @@ void eliminateCrossBlockCse(Function& fn, const ArchInfo& arch) {
 // terminator targets are deliberately untouched. Run as the last IR
 // transform, right before emission.
 void eliminateCommonSubexprs(Function& fn, const ArchInfo& arch) {
+    PERF_SCOPE(dc::perf::cse);
     // Start above any tmp_N temporaries already present (e.g. ones planted
     // by inlineTrivialCallees) — the 0x1000+ range is shared and unscanned.
     uint32_t nextTemp = nextFreeTmpReg(fn, arch);

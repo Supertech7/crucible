@@ -34,51 +34,108 @@ int exprCost(const ExprPtr& e, int depth, const ArchInfo& arch) {
     }
 }
 
+// Children in expression-evaluation order. Shared by the shallow exact
+// recursion and the deep fallback scanner below; every IR-v2 node kind must
+// be represented so a register leaf cannot become invisible to SSA use
+// counting merely because it sits under an Extract/ZeroExt/Concat/Intrinsic.
+static void appendExprChildren(const ExprPtr& e, std::vector<ExprPtr>& out) {
+    if (!e) return;
+    switch (e->kind) {
+        case Expr::Kind::Bin:
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            out.push_back(e->lhs);
+            out.push_back(e->rhs);
+            break;
+        case Expr::Kind::Un:
+        case Expr::Kind::Load:
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            out.push_back(e->lhs);
+            break;
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            out.push_back(e->lhs);
+            out.push_back(e->rhs);
+            out.push_back(e->selElse);
+            break;
+        case Expr::Kind::Intrinsic:
+            for (const auto& arg : e->args) out.push_back(arg);
+            break;
+        case Expr::Kind::Imm:
+        case Expr::Kind::Reg:
+        case Expr::Kind::Ssa:
+        case Expr::Kind::Opaque:
+        case Expr::Kind::FImm:
+            break;
+    }
+}
+
 // Count how many times each SSA version is read, keyed by version id.
 // stmtIdx follows the SsaForm convention: block.stmts.size() for terminator
-// reads. Runs before simplification mutates the function.
+// reads. Runs before simplification mutating the function.
+//
+// Shallow expressions retain the historic exact occurrence count. Very deep
+// expressions fall back to an iterative unique-register scan: that still
+// guarantees the crucial liveness invariant (every read is counted at least
+// once) without recursing thousands of frames into vector Concat chains or
+// blowing up exponentially on shared DAG nodes. The fallback may undercount
+// duplicate occurrences in one huge expression; use counts are an inlining
+// cost heuristic, but zero-vs-nonzero is a correctness constraint.
 void countVersionUses(const ExprPtr& e, int block, int stmtIdx, const SsaForm& ssa,
                       std::unordered_map<uint32_t, int>& counts,
                       std::unordered_set<uint32_t>* unresolved,
                       std::vector<std::tuple<uint32_t, int, uint32_t>>* clobberReads,
                       int depth, const ArchInfo& arch) {
-    if (!e || depth > 16) return;
-    switch (e->kind) {
-        case Expr::Kind::Reg: {
-            if (e->reg == arch.conv.zeroReg) return;
-            auto it = ssa.readVersion.find(std::make_tuple(block, stmtIdx, e->reg));
-            if (it == ssa.readVersion.end()) {
-                if (unresolved) unresolved->insert(e->reg);
-                return;
-            }
-            const SsaVersion& v = ssa.version(it->second);
-            // A call/syscall clobber version is not a real def in register-IR
-            // semantics (locals survive calls in the emitted code), so the
-            // read is reported separately for reaching-def resolution.
-            if (!v.isPhi && v.stmt >= 0 && !v.value) {
-                if (clobberReads)
-                    clobberReads->emplace_back(e->reg, block, it->second);
-            } else {
-                ++counts[it->second];
-            }
+    if (!e) return;
+
+    const auto resolveRead = [&](uint32_t reg) {
+        if (reg == arch.conv.zeroReg) return;
+        auto it = ssa.readVersion.find(std::make_tuple(block, stmtIdx, reg));
+        if (it == ssa.readVersion.end()) {
+            if (unresolved) unresolved->insert(reg);
             return;
         }
-        case Expr::Kind::Bin:
-            countVersionUses(e->lhs, block, stmtIdx, ssa, counts, unresolved, clobberReads, depth + 1);
-            countVersionUses(e->rhs, block, stmtIdx, ssa, counts, unresolved, clobberReads, depth + 1);
-            return;
-        case Expr::Kind::Un:
-        case Expr::Kind::Load:
-            countVersionUses(e->lhs, block, stmtIdx, ssa, counts, unresolved, clobberReads, depth + 1);
-            return;
-        case Expr::Kind::Select:
-        case Expr::Kind::Fma:
-            countVersionUses(e->lhs, block, stmtIdx, ssa, counts, unresolved, clobberReads, depth + 1);
-            countVersionUses(e->rhs, block, stmtIdx, ssa, counts, unresolved, clobberReads, depth + 1);
-            countVersionUses(e->selElse, block, stmtIdx, ssa, counts, unresolved, clobberReads, depth + 1);
-            return;
-        default:
-            return;
+        const SsaVersion& v = ssa.version(it->second);
+        // A call/syscall clobber version is not a real def in register-IR
+        // semantics (locals survive calls in the emitted code), so the read
+        // is reported separately for reaching-def resolution.
+        if (!v.isPhi && v.stmt >= 0 && !v.value) {
+            if (clobberReads)
+                clobberReads->emplace_back(reg, block, it->second);
+        } else {
+            ++counts[it->second];
+        }
+    };
+
+    if (depth > 16) {
+        std::vector<ExprPtr> work;
+        std::unordered_set<const Expr*> seenNodes;
+        std::unordered_set<uint32_t> seenRegs;
+        work.push_back(e);
+        while (!work.empty()) {
+            ExprPtr cur = work.back();
+            work.pop_back();
+            if (!cur || !seenNodes.insert(cur.get()).second) continue;
+            if (cur->kind == Expr::Kind::Reg) {
+                if (seenRegs.insert(cur->reg).second) resolveRead(cur->reg);
+                continue;
+            }
+            appendExprChildren(cur, work);
+        }
+        return;
+    }
+
+    if (e->kind == Expr::Kind::Reg) {
+        resolveRead(e->reg);
+        return;
+    }
+    std::vector<ExprPtr> children;
+    appendExprChildren(e, children);
+    for (const ExprPtr& child : children) {
+        countVersionUses(child, block, stmtIdx, ssa, counts, unresolved,
+                         clobberReads, depth + 1, arch);
     }
 }
 

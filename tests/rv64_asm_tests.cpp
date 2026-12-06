@@ -308,9 +308,11 @@ int main() {
     checkInsn("zext.w a0, a1", 0x1118, InsnId::AddUw, 10, 11, 0, 0, 4);
     checkInsn("slli.uw a0, a1, 20", 0x111c, InsnId::SlliUw, 10, 11, 20, 20, 4);
     checkInsn("slli.uw a0, a1, 63", 0x1120, InsnId::SlliUw, 10, 11, 31, 63, 4);
-    checkAsmError("slliw a0, a1, 5", 0x1124);   // decoder rejects OP-IMM-32 f3=1/f6=0
-    checkAsmError("srliw a0, a1, 5", 0x1124);
-    checkAsmError("sraiw a0, a1, 5", 0x1124);
+    checkInsn("slliw a0, a1, 5", 0x1124, InsnId::Slliw, 10, 11, 5, 5, 4);
+    checkInsn("srliw a0, a1, 5", 0x1128, InsnId::Srliw, 10, 11, 5, 5, 4);
+    checkInsn("sraiw a0, a1, 5", 0x112c, InsnId::Sraiw, 10, 11, 5, 5, 4);
+    checkInsn("slliw a0, a1, 31", 0x1130, InsnId::Slliw, 10, 11, 31, 31, 4);
+    checkAsmError("slliw a0, a1, 32", 0x1134);
 
     // Zbb/Zbs immediate forms (imm = shamt or the decoded immI).
     checkInsn("clz a0, a1", 0x1128, InsnId::Clz, 10, 11, 0, 0x600, 4);
@@ -554,7 +556,7 @@ int main() {
     checkInsn("c.addiw a0, 1", 0x300e, InsnId::Addiw, 10, 10, 1, 1, 2);
     checkInsn("c.addiw a0, -32", 0x3010, InsnId::Addiw, 10, 10, 0, -32, 2);
     checkInsn("c.addiw a0, 31", 0x3012, InsnId::Addiw, 10, 10, 31, 31, 2);
-    checkAsmError("c.addiw a0, 0", 0x3014);    // reserved: zero imm
+    checkInsn("c.addiw a0, 0", 0x3014, InsnId::Addiw, 10, 10, 0, 0, 2);  // sext.w form
     checkAsmError("c.addiw zero, 1", 0x3014);  // reserved: rd = x0
     checkAsmError("c.jal 0x3014", 0x3014);     // no c.jal on RV64
     // c.j pc-relative (range +-2046): target 0x17fe at pc 0x1000 -> +2046.

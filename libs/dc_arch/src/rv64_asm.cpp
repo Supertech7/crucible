@@ -7,7 +7,7 @@
 // through decodeInsnRv64.
 //
 // Every emitted word MUST decode cleanly via decodeInsnRv64: encodings
-// the decoder rejects (slliw/srliw/sraiw under OP-IMM-32, FP, .d
+// the decoder rejects (FP, .d
 // atomics, XLEN-dependent bitmanip, reserved compressed slots) are
 // rejected here with a clean Result::error instead.
 
@@ -1102,9 +1102,7 @@ Result<std::vector<uint8_t>> assembleParsed(const ParsedInsn& pi, Addr pc,
         return one(encI(f.imm12, *rs1, f.funct3, *rd, 0x13));
     }
 
-    // ---- OP-IMM-32 (0x1b): addiw + Zba slli.uw -------------------------
-    // (slliw/srliw/sraiw are RV64I but rv64_decode.cpp does not decode
-    // them, so they are rejected here to keep the round-trip guarantee.)
+    // ---- OP-IMM-32 (0x1b): addiw/W-shifts + Zba slli.uw -------------------------
     if (m == "addiw") {
         if (auto r = wantOps(pi, 3, lineCtx); !r)
             return Result<std::vector<uint8_t>>::failure(r.error);
@@ -1115,6 +1113,20 @@ Result<std::vector<uint8_t>> assembleParsed(const ParsedInsn& pi, Addr pc,
         auto imm = operandRange(pi, 2, -2048, 2047, "immediate", lineCtx);
         if (!imm) return Result<std::vector<uint8_t>>::failure(imm.error);
         return one(encI(static_cast<uint32_t>(*imm), *rs1, 0, *rd, 0x1b));
+    }
+    if (m == "slliw" || m == "srliw" || m == "sraiw") {
+        if (auto r = wantOps(pi, 3, lineCtx); !r)
+            return Result<std::vector<uint8_t>>::failure(r.error);
+        auto rd = operandReg(pi, 0, lineCtx);
+        if (!rd) return Result<std::vector<uint8_t>>::failure(rd.error);
+        auto rs1 = operandReg(pi, 1, lineCtx);
+        if (!rs1) return Result<std::vector<uint8_t>>::failure(rs1.error);
+        auto sh = operandRange(pi, 2, 0, 31, "shift amount", lineCtx);
+        if (!sh) return Result<std::vector<uint8_t>>::failure(sh.error);
+        const uint32_t funct3 = m == "slliw" ? 1 : 5;
+        const uint32_t funct7 = m == "sraiw" ? 0x20 : 0;
+        return one(encI((funct7 << 5) | static_cast<uint32_t>(*sh),
+                        *rs1, funct3, *rd, 0x1b));
     }
     if (m == "slli.uw") {
         if (auto r = wantOps(pi, 3, lineCtx); !r)
@@ -1464,8 +1476,8 @@ Result<std::vector<uint8_t>> assembleParsed(const ParsedInsn& pi, Addr pc,
                                          ((*rd & 0x1fu) << 7) |
                                          0x0001u));
     }
-    // c.addiw rd, nzimm — RV64-only (RV32's c.jal slot; c.jal does not
-    // exist on RV64).
+    // c.addiw rd, imm — RV64-only (RV32's c.jal slot; c.jal does not
+    // exist on RV64). imm=0 is the valid sext.w form.
     if (m == "c.addiw") {
         if (auto r = wantOps(pi, 2, lineCtx); !r)
             return Result<std::vector<uint8_t>>::failure(r.error);
@@ -1474,8 +1486,6 @@ Result<std::vector<uint8_t>> assembleParsed(const ParsedInsn& pi, Addr pc,
         if (*rd == 0) return cErr("c.addiw rd must not be x0");
         auto imm = operandRange(pi, 1, -32, 31, "immediate", lineCtx);
         if (!imm) return Result<std::vector<uint8_t>>::failure(imm.error);
-        if (*imm == 0)
-            return cErr("c.addiw immediate must be nonzero");
         return two(static_cast<uint16_t>(cImm6Field(*imm) |
                                          ((*rd & 0x1fu) << 7) |
                                          0x2001u));
@@ -1694,7 +1704,7 @@ Result<std::vector<uint8_t>> assembleParsed(const ParsedInsn& pi, Addr pc,
     }
 
     // Unknown / unsupported mnemonic (includes FP forms, .d atomics,
-    // XLEN-dependent bitmanip, c.jal, and slliw/srliw/sraiw).
+    // XLEN-dependent bitmanip, c.jal).
     return Result<std::vector<uint8_t>>::failure(
         std::string(lineCtx) + ": unsupported mnemonic '" + m + "'");
 }

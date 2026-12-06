@@ -17,13 +17,14 @@ static void ssaPropagateSweep(Function& fn, const ArchInfo& arch) {
     std::unordered_map<uint32_t, int> useCounts;
     for (const auto& block : fn.blocks) {
         for (int i = 0; i < static_cast<int>(block.stmts.size()); ++i)
-            countStmtUses(block.stmts[i], block.id, i, ssa, useCounts);
-        countVersionUses(block.term.cond, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts);
-        countVersionUses(block.term.targetExpr, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts);
-        countVersionUses(block.term.switchIndex, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts);
-        countVersionUses(block.term.retVal, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts);
+            countStmtUses(block.stmts[i], block.id, i, ssa, useCounts,
+                           nullptr, nullptr, arch);
+        countVersionUses(block.term.cond, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts, nullptr, nullptr, 0, arch);
+        countVersionUses(block.term.targetExpr, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts, nullptr, nullptr, 0, arch);
+        countVersionUses(block.term.switchIndex, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts, nullptr, nullptr, 0, arch);
+        countVersionUses(block.term.retVal, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts, nullptr, nullptr, 0, arch);
         for (const auto& a : block.term.tailArgs)
-            countVersionUses(a, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts);
+            countVersionUses(a, block.id, static_cast<int>(block.stmts.size()), ssa, useCounts, nullptr, nullptr, 0, arch);
     }
     for (auto& block : fn.blocks) {
         const int origSize = static_cast<int>(block.stmts.size());
@@ -53,7 +54,7 @@ static void ssaPropagateSweep(Function& fn, const ArchInfo& arch) {
             Stmt& stmt = block.stmts[i];
             switch (stmt.kind) {
                 case StmtKind::Assign: {
-                    ExprPtr value = substituteSsa(stmt.value, block.id, i, ssa, &useCounts, &memBarriers);
+                    ExprPtr value = substituteSsa(stmt.value, block.id, i, ssa, &useCounts, &memBarriers, 0, arch);
                     value = forwardLoads(value);
                     if (stmt.dst == arch.conv.zeroReg) break;
                     if (value && value->kind == Expr::Kind::Reg && value->reg == stmt.dst) {
@@ -71,9 +72,9 @@ static void ssaPropagateSweep(Function& fn, const ArchInfo& arch) {
                     break;
                 }
                 case StmtKind::Store:
-                    stmt.addr = forwardLoads(substituteSsa(stmt.addr, block.id, i, ssa, &useCounts, &memBarriers));
-                    stmt.value = forwardLoads(substituteSsa(stmt.value, block.id, i, ssa, &useCounts, &memBarriers));
-                    stmt.mask = forwardLoads(substituteSsa(stmt.mask, block.id, i, ssa, &useCounts, &memBarriers));
+                    stmt.addr = forwardLoads(substituteSsa(stmt.addr, block.id, i, ssa, &useCounts, &memBarriers, 0, arch));
+                    stmt.value = forwardLoads(substituteSsa(stmt.value, block.id, i, ssa, &useCounts, &memBarriers, 0, arch));
+                    stmt.mask = forwardLoads(substituteSsa(stmt.mask, block.id, i, ssa, &useCounts, &memBarriers, 0, arch));
                     if (stmt.mask) {
                         // Per-lane conditional write: which bytes change is
                         // data-dependent, so no forwarding fact survives.
@@ -85,9 +86,9 @@ static void ssaPropagateSweep(Function& fn, const ArchInfo& arch) {
                     kept.push_back(std::move(stmt));
                     break;
                 case StmtKind::Call:
-                    stmt.callee = forwardLoads(substituteSsa(stmt.callee, block.id, i, ssa, &useCounts, &memBarriers));
-                    stmt.cond = forwardLoads(substituteSsa(stmt.cond, block.id, i, ssa, &useCounts, &memBarriers));
-                    for (auto& arg : stmt.args) arg = forwardLoads(substituteSsa(arg, block.id, i, ssa, &useCounts, &memBarriers));
+                    stmt.callee = forwardLoads(substituteSsa(stmt.callee, block.id, i, ssa, &useCounts, &memBarriers, 0, arch));
+                    stmt.cond = forwardLoads(substituteSsa(stmt.cond, block.id, i, ssa, &useCounts, &memBarriers, 0, arch));
+                    for (auto& arg : stmt.args) arg = forwardLoads(substituteSsa(arg, block.id, i, ssa, &useCounts, &memBarriers, 0, arch));
                     mem.clear();  // the callee may read or write any memory
                     kept.push_back(std::move(stmt));
                     break;
@@ -98,12 +99,12 @@ static void ssaPropagateSweep(Function& fn, const ArchInfo& arch) {
             }
         }
 
-        block.term.cond = forwardLoads(substituteSsa(block.term.cond, block.id, origSize, ssa, &useCounts, &memBarriers));
-        block.term.targetExpr = forwardLoads(substituteSsa(block.term.targetExpr, block.id, origSize, ssa, &useCounts, &memBarriers));
-        block.term.switchIndex = forwardLoads(substituteSsa(block.term.switchIndex, block.id, origSize, ssa, &useCounts, &memBarriers));
-        block.term.retVal = forwardLoads(substituteSsa(block.term.retVal, block.id, origSize, ssa, &useCounts, &memBarriers));
+        block.term.cond = forwardLoads(substituteSsa(block.term.cond, block.id, origSize, ssa, &useCounts, &memBarriers, 0, arch));
+        block.term.targetExpr = forwardLoads(substituteSsa(block.term.targetExpr, block.id, origSize, ssa, &useCounts, &memBarriers, 0, arch));
+        block.term.switchIndex = forwardLoads(substituteSsa(block.term.switchIndex, block.id, origSize, ssa, &useCounts, &memBarriers, 0, arch));
+        block.term.retVal = forwardLoads(substituteSsa(block.term.retVal, block.id, origSize, ssa, &useCounts, &memBarriers, 0, arch));
         for (auto& a : block.term.tailArgs)
-            a = forwardLoads(substituteSsa(a, block.id, origSize, ssa, &useCounts, &memBarriers));
+            a = forwardLoads(substituteSsa(a, block.id, origSize, ssa, &useCounts, &memBarriers, 0, arch));
         block.stmts = std::move(kept);
         foldReturnValues(block, arch);
     }
@@ -431,10 +432,10 @@ static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
                 countStmtUses(stmt, block.id, i, vssa, vcounts, &unresolved, &clobberReads, arch);
             }
             const int ts = static_cast<int>(block.stmts.size());
-            countVersionUses(block.term.cond, block.id, ts, vssa, vcounts, &unresolved, &clobberReads);
-            countVersionUses(block.term.targetExpr, block.id, ts, vssa, vcounts, &unresolved, &clobberReads);
-            countVersionUses(block.term.switchIndex, block.id, ts, vssa, vcounts, &unresolved, &clobberReads);
-            countVersionUses(block.term.retVal, block.id, ts, vssa, vcounts, &unresolved, &clobberReads);
+            countVersionUses(block.term.cond, block.id, ts, vssa, vcounts, &unresolved, &clobberReads, 0, arch);
+            countVersionUses(block.term.targetExpr, block.id, ts, vssa, vcounts, &unresolved, &clobberReads, 0, arch);
+            countVersionUses(block.term.switchIndex, block.id, ts, vssa, vcounts, &unresolved, &clobberReads, 0, arch);
+            countVersionUses(block.term.retVal, block.id, ts, vssa, vcounts, &unresolved, &clobberReads, 0, arch);
             const Terminator& t = block.term;
             const auto bumpTermArgs = [&](int n) {
                 for (int j = 0; j < n; ++j)
@@ -458,7 +459,7 @@ static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
                 if (!t.tailArgs.empty()) {
                     for (const auto& a : t.tailArgs)
                         countVersionUses(a, block.id, ts, vssa, vcounts,
-                                         &unresolved, &clobberReads);
+                                         &unresolved, &clobberReads, 0, arch);
                 } else {
                     bumpTermArgs(t.argCount >= 0 ? std::min(t.argCount, 8) : 8);
                 }

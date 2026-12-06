@@ -252,25 +252,39 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
     // fa0 gets the same treatment for FP returns: referenced only implicitly
     // (a `fa0 = f(arch)` FP call result or the bare `return fa0`), it still needs
     // a declaration.
-    if (sig.fpReturn &&
-        std::find(sig.params.begin(), sig.params.end(), arch.conv.fpRetReg) == sig.params.end() &&
+    if (std::find(sig.params.begin(), sig.params.end(), arch.conv.fpRetReg) == sig.params.end() &&
         std::find(sig.locals.begin(), sig.locals.end(), arch.conv.fpRetReg) == sig.locals.end()) {
+        bool need = false;
         for (const auto& block : fn.blocks) {
             const bool viaCall =
                 !block.stmts.empty() && block.stmts.back().retResult;
-            bool need = !viaCall &&
-                        ((block.term.kind == TermKind::Return && !block.term.retVal) ||
-                         block.term.kind == TermKind::Fall);
+            if (sig.fpReturn && !viaCall &&
+                ((block.term.kind == TermKind::Return && !block.term.retVal) ||
+                 block.term.kind == TermKind::Fall))
+                need = true;
             for (const auto& s : block.stmts)
                 if (s.kind == StmtKind::Call && s.fpResultUsed && !s.retResult)
                     need = true;
-            if (need) {
-                sig.locals.push_back(arch.conv.fpRetReg);
-                break;
-            }
+            if (need) break;
         }
+        if (need) sig.locals.push_back(arch.conv.fpRetReg);
     }
-    std::sort(sig.params.begin(), sig.params.end());
+    // Parameter order is ABI order, not numeric register-id order. The two
+    // coincide on RV32/RV64/AArch64, but x64's Zydis ids put rsi (7) before
+    // rdi (8) even though rdi is the first SysV argument register.
+    std::unordered_map<uint32_t, size_t> paramOrder;
+    for (size_t i = 0; i < arch.conv.intArgRegs.size(); ++i)
+        paramOrder[arch.conv.intArgRegs[i]] = i;
+    const size_t fpBase = arch.conv.intArgRegs.size();
+    for (size_t i = 0; i < arch.conv.fpArgRegs.size(); ++i)
+        paramOrder[arch.conv.fpArgRegs[i]] = fpBase + i;
+    std::sort(sig.params.begin(), sig.params.end(),
+              [&](uint32_t a, uint32_t b) {
+                  const auto ia = paramOrder.find(a), ib = paramOrder.find(b);
+                  const size_t oa = ia == paramOrder.end() ? SIZE_MAX : ia->second;
+                  const size_t ob = ib == paramOrder.end() ? SIZE_MAX : ib->second;
+                  return oa == ob ? a < b : oa < ob;
+              });
     std::sort(sig.locals.begin(), sig.locals.end());
     sig.variadic = detectVarArgs(fn, arch);
     // Ghidra-paramid-style use ranking: input/output/address/escape facts

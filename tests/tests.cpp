@@ -24,8 +24,18 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
+
+namespace dc::detail {
+// Private emitter implementation linked from the dc library; tested here to
+// pin the object/scalar recovery contract for string-backed STT_OBJECTs.
+ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
+                                  const ProgramView& elf,
+                                  const ObjectAccessWidths* preFold,
+                                  const ArchInfo& arch);
+}
 
 // Per-feature unit test suites (owned by their workstreams).
 int runStrippedTests();
@@ -2255,9 +2265,38 @@ void testInferRegTypes() {
         // No map / non-uint32_t callee param: conservative int32_t.
         types = inferRegTypes(passthrough());
         CHECK(types.at(rv::A0) == "int32_t");
+        // Pointer-typed callee params propagate backward through the call:
+        // a bare-Reg argument recovers the callee's pointer type even though
+        // the call clobber-veto would normally reject candidacy (a1 is not
+        // the return register — its emitted local survives the call).
+        params[0x9000] = {{rv::A0, "int32_t"}, {rv::A1, "int32_t *"}};
+        types = inferRegTypes(passthrough(), nullptr, &params);
+        CHECK(types.at(rv::A1) == "int32_t *");
+        // The return register is the exception: the call genuinely
+        // overwrites a0 with the callee's result, so pre-call pointer
+        // evidence cannot type architectural a0 — only split-off SSA
+        // versions may carry that pointer type.
         params[0x9000][rv::A0] = "int32_t *";
         types = inferRegTypes(passthrough(), nullptr, &params);
-        CHECK(types.at(rv::A0) == "int32_t");
+        CHECK(types.at(rv::A0) != "int32_t *");
+        // Pointer feedback is not a blind override: a non-pointer-producing
+        // arithmetic redefinition keeps the register scalar before
+        // splitting, but marks it as a dual-use split candidate; after the
+        // split the live-in parameter version recovers the pointer type.
+        auto reused = oneBlock("f", {
+            Stmt::makeCall(Expr::makeImm(0x9000),
+                           {Expr::makeReg(rv::A0), Expr::makeReg(rv::A1)}),
+            Stmt::makeAssign(rv::A1,
+                Expr::makeBin(BinOp::Mul,
+                    Expr::makeReg(rv::A2), Expr::makeImm(3))),
+        });
+        std::unordered_set<uint32_t> blocked;
+        types = inferRegTypes(reused, nullptr, &params, &blocked);
+        CHECK(types.at(rv::A1) == "int32_t");
+        CHECK(blocked.count(rv::A1) == 1);
+        splitRegVersions(reused, blocked);
+        types = inferRegTypes(reused, nullptr, &params);
+        CHECK(types.at(rv::A1) == "int32_t *");
     }
     // Tail-call argument feedback: implicit ABI args (empty tailArgs) read
     // Reg(A0+i) at position i, so the callee's uint32_t param flows back the
@@ -8149,6 +8188,82 @@ void testVersionDce() {
         simplifyFunction(fn);
         CHECK(countDst(fn, rv::T1) == 0);
     }
+
+    // IR-v2 wrappers are transparent to SSA use counting: the x64 r8 def is
+    // live because the load-address read sits under Load/ZeroExt/Extract
+    // nodes, not directly under the legacy Bin/Un/Select forms. Versioned
+    // DCE must not erase the only reaching definition merely because the
+    // use is wrapped (x64 bitfields corpus regression).
+    {
+        constexpr uint32_t kX64Rax = 1;
+        constexpr uint32_t kX64R8 = 9;
+        Function fn;
+        fn.name = "x64_wrapped_use";
+        fn.address = 0x1000;
+        fn.entry = 0;
+
+        BasicBlock entry;
+        entry.id = 0;
+        entry.start = 0x1000;
+        entry.end = 0x1004;
+        entry.term.kind = TermKind::Jump;
+        entry.term.target = 0x1004;
+        entry.succ = {1};
+
+        BasicBlock def;
+        def.id = 1;
+        def.start = 0x1004;
+        def.end = 0x1008;
+        def.stmts.push_back(Stmt::makeAssign(kX64R8, Expr::makeImm(0x402027)));
+        def.term.kind = TermKind::Jump;
+        def.term.target = 0x1008;
+        def.succ = {2};
+
+        BasicBlock use;
+        use.id = 2;
+        use.start = 0x1008;
+        use.end = 0x100c;
+        const ExprPtr addr = Expr::makeBin(
+            BinOp::Add, Expr::makeReg(kX64R8), Expr::makeReg(kX64Rax));
+        const ExprPtr byte = Expr::makeExtract(
+            Expr::makeLoad(addr, 1, false), 0, 8);
+        use.stmts.push_back(Stmt::makeAssign(
+            kX64Rax, Expr::makeZeroExt(byte, 64)));
+        use.term.kind = TermKind::Return;
+
+        fn.blocks = {entry, def, use};
+        simplifyFunction(fn, x64Arch());
+        bool r8DefSurvives = false;
+        for (const auto& b : fn.blocks)
+            for (const auto& st : b.stmts)
+                if (st.kind == StmtKind::Assign && st.dst == kX64R8)
+                    r8DefSurvives = true;
+        CHECK(r8DefSurvives);
+    }
+}
+
+void testX64SignatureAbiOrder() {
+    using namespace dc;
+    // SysV x64 argument order is rdi, rsi, rdx, ... even though the lifter's
+    // numeric register ids order rsi before rdi. analyzeSignature must emit
+    // parameters in ABI order or calls and prototypes silently transpose.
+    Function fn;
+    fn.name = "x64_sig_order";
+    fn.entry = 0;
+    BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1004;
+    const auto& arch = x64Arch();
+    const uint32_t rdi = arch.conv.intArgRegs[0];
+    const uint32_t rsi = arch.conv.intArgRegs[1];
+    b.term.kind = TermKind::Return;
+    b.term.retVal = Expr::makeBin(BinOp::Add, Expr::makeReg(rdi), Expr::makeReg(rsi));
+    fn.blocks.push_back(std::move(b));
+
+    const Signature sig = analyzeSignature(fn, arch);
+    CHECK(sig.params.size() == 2);
+    CHECK(sig.params.size() == 2 && sig.params[0] == rdi && sig.params[1] == rsi);
 }
 
 void testPathConditions() {
@@ -10815,6 +10930,197 @@ void testSplitRegVersionsBareReturn() {
     CHECK(out.find("intptr_t") == std::string::npos);
 }
 
+
+void testSplitRegVersionsMemcmpShape() {
+    // x64 memcmp shape: the incoming rsi pointer is copied to r8, then rsi
+    // is reused as the length countdown; rdx is reused as the loaded byte.
+    // Version splitting must separate those roles instead of degrading the
+    // prototype to `uint8_t rsi, uint8_t rdx`.
+    using namespace dc;
+    constexpr uint32_t RAX = 1, RCX = 2, RDX = 3, RSI = 7, RDI = 8, R8 = 9;
+    const auto reg = [](uint32_t r) { return Expr::makeReg(r); };
+    const auto add = [](ExprPtr a, ExprPtr b) {
+        return Expr::makeBin(BinOp::Add, std::move(a), std::move(b));
+    };
+    const auto sub = [](ExprPtr a, ExprPtr b) {
+        return Expr::makeBin(BinOp::Sub, std::move(a), std::move(b));
+    };
+    const auto ne = [](ExprPtr a, ExprPtr b) {
+        return Expr::makeBin(BinOp::Ne, std::move(a), std::move(b));
+    };
+    Function fn;
+    fn.name = "memcmp_probe";
+    fn.address = 0x1000;
+    fn.entry = 0;
+
+    BasicBlock entry;
+    entry.id = 0; entry.start = 0x1000; entry.end = 0x1008;
+    entry.stmts.push_back(Stmt::makeAssign(R8, reg(RSI)));
+    entry.stmts.push_back(Stmt::makeAssign(RSI, reg(RDX)));
+    entry.stmts.push_back(Stmt::makeAssign(RAX, Expr::makeImm(0)));
+    entry.term.kind = TermKind::CondJump;
+    entry.term.cond = ne(reg(RDX), Expr::makeImm(0));
+    entry.term.target = 0x1010; entry.term.fallthrough = 0x1008;
+    entry.succ = {2, 1};
+
+    BasicBlock zero;
+    zero.id = 1; zero.start = 0x1008; zero.end = 0x1010;
+    zero.term.kind = TermKind::Return;
+    zero.term.retVal = Expr::makeImm(0);
+
+    BasicBlock loop;
+    loop.id = 2; loop.start = 0x1010; loop.end = 0x1018;
+    loop.stmts.push_back(Stmt::makeAssign(RDX,
+        Expr::makeZeroExt(Expr::makeLoad(add(reg(RDI), reg(RAX)), 1, false), 64)));
+    loop.stmts.push_back(Stmt::makeAssign(RCX,
+        Expr::makeZeroExt(Expr::makeLoad(add(reg(R8), reg(RAX)), 1, false), 64)));
+    loop.term.kind = TermKind::CondJump;
+    loop.term.cond = ne(sub(reg(RDX), reg(RCX)), Expr::makeImm(0));
+    loop.term.target = 0x1020; loop.term.fallthrough = 0x1018;
+    loop.succ = {4, 3};
+
+    BasicBlock cont;
+    cont.id = 3; cont.start = 0x1018; cont.end = 0x1020;
+    cont.stmts.push_back(Stmt::makeAssign(RAX,
+        add(reg(RAX), Expr::makeImm(1))));
+    cont.term.kind = TermKind::CondJump;
+    cont.term.cond = ne(sub(reg(RSI), reg(RAX)), Expr::makeImm(0));
+    cont.term.target = 0x1010; cont.term.fallthrough = 0x1008;
+    cont.succ = {2, 1};
+
+    BasicBlock diff;
+    diff.id = 4; diff.start = 0x1020; diff.end = 0x1028;
+    diff.term.kind = TermKind::Return;
+    diff.term.retVal = sub(reg(RDX), reg(RCX));
+    fn.blocks = {entry, zero, loop, cont, diff};
+
+    std::unordered_set<uint32_t> blocked;
+    inferRegTypes(fn, nullptr, nullptr, &blocked, x64Arch());
+    const bool rsiBlocked = blocked.count(RSI) != 0;
+    CHECK(rsiBlocked);
+    if (rsiBlocked) {
+        splitRegVersions(fn, blocked, false, x64Arch());
+        const auto after = inferRegTypes(fn, nullptr, nullptr, nullptr, x64Arch());
+        const auto itSi = after.find(RSI);
+        CHECK(itSi != after.end() && itSi->second == "uint8_t *");
+        bool pointerCopyVersion = false;
+        for (const auto& b : fn.blocks) {
+            for (const auto& st : b.stmts) {
+                if (st.kind == StmtKind::Assign &&
+                    st.value && st.value->kind == Expr::Kind::Reg) {
+                    const auto src = after.find(st.value->reg);
+                    const auto dst = after.find(st.dst);
+                    if (src != after.end() && dst != after.end() &&
+                        src->second == "uint8_t *" && dst->second == "uint8_t *")
+                        pointerCopyVersion = true;
+                }
+            }
+        }
+        CHECK(pointerCopyVersion);
+    }
+}
+
+void testSplitRegVersionsIRv2Rewrite() {
+    // replaceRegReads must recurse through IR-v2 Concat/Flag nodes: reads of
+    // a blocked register's assign-defined SSA version inside those nodes
+    // rewrite to the version's pseudo-register. Without the recursion the
+    // architectural read survives the split and the versions stay merged.
+    using namespace dc;
+    Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x1000; b0.end = 0x1008;
+    b0.stmts.push_back(Stmt::makeAssign(rv::A0,
+        Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1), Expr::makeImm(4))));
+    b0.stmts.push_back(Stmt::makeAssign(rv::T0,
+        Expr::makeConcat(Expr::makeReg(rv::A0), Expr::makeReg(rv::A0))));
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = Expr::makeFlag(FlagOp::CarrySub,
+                                  Expr::makeReg(rv::A0), Expr::makeImm(5));
+    b0.term.target = 0x1010; b0.term.fallthrough = 0x1010;
+    b0.succ = {1};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x1010; b1.end = 0x1014;
+    b1.term.kind = TermKind::Return;
+    fn.blocks = {b0, b1};
+
+    splitRegVersions(fn, {rv::A0});
+    const auto isPseudo = [](const ExprPtr& e) {
+        return e && e->kind == Expr::Kind::Reg && e->reg >= 0x2000;
+    };
+    const ExprPtr& concat = fn.blocks[0].stmts[1].value;
+    CHECK(concat && concat->kind == Expr::Kind::Concat);
+    if (concat && concat->kind == Expr::Kind::Concat) {
+        CHECK(isPseudo(concat->lhs));
+        CHECK(isPseudo(concat->rhs));
+    }
+    const ExprPtr& cond = fn.blocks[0].term.cond;
+    CHECK(cond && cond->kind == Expr::Kind::Flag);
+    if (cond && cond->kind == Expr::Kind::Flag)
+        CHECK(isPseudo(cond->lhs));
+    // Control: a1 is not blocked — its architectural read is untouched.
+    const ExprPtr& addv = fn.blocks[0].stmts[0].value;
+    CHECK(addv && addv->kind == Expr::Kind::Bin &&
+          addv->lhs->kind == Expr::Kind::Reg && addv->lhs->reg == rv::A1);
+}
+
+void testFlagCarrySubPointerCompare() {
+    // x64 memmove shape: `cmp`+`jb` surfaces as Flag(CarrySub, rdi, rsi) —
+    // an unsigned pointer comparison, not a scalar use. Both operands keep
+    // byte-indexed address uses, so both must recover uint8_t * and the
+    // return type must follow rdi. CarryAdd is arithmetic evidence instead
+    // and must NOT count as a covered comparison read.
+    using namespace dc;
+    constexpr uint32_t RAX = 1, RDX = 3, RSI = 7, RDI = 8;
+    const auto reg = [](uint32_t r) { return Expr::makeReg(r); };
+    const auto add = [](ExprPtr a, ExprPtr b) {
+        return Expr::makeBin(BinOp::Add, std::move(a), std::move(b));
+    };
+    const auto copyLoop = [&](FlagOp op) {
+        Function fn;
+        fn.name = "memmove_probe";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock entry;
+        entry.id = 0; entry.start = 0x1000; entry.end = 0x1008;
+        entry.term.kind = TermKind::CondJump;
+        entry.term.cond = Expr::makeFlag(op, reg(RDI), reg(RSI));
+        entry.term.target = 0x1010; entry.term.fallthrough = 0x1008;
+        entry.succ = {2, 1};
+        BasicBlock done;
+        done.id = 1; done.start = 0x1008; done.end = 0x1010;
+        done.term.kind = TermKind::Return;
+        done.term.retVal = reg(RDI);
+        BasicBlock loop;
+        loop.id = 2; loop.start = 0x1010; loop.end = 0x1018;
+        loop.stmts.push_back(Stmt::makeAssign(RAX,
+            Expr::makeZeroExt(Expr::makeLoad(add(reg(RSI), reg(RDX)), 1, false), 64)));
+        loop.stmts.push_back(Stmt::makeStore(add(reg(RDI), reg(RDX)), reg(RAX), 1));
+        loop.term.kind = TermKind::Jump;
+        loop.term.target = 0x1008;
+        loop.succ = {1};
+        fn.blocks = {entry, done, loop};
+        return fn;
+    };
+    {
+        Function fn = copyLoop(FlagOp::CarrySub);
+        const auto types = inferRegTypes(fn, nullptr, nullptr, nullptr, x64Arch());
+        const auto itDi = types.find(RDI), itSi = types.find(RSI);
+        CHECK(itDi != types.end() && itDi->second == "uint8_t *");
+        CHECK(itSi != types.end() && itSi->second == "uint8_t *");
+    }
+    {
+        // Negative control: CarryAdd is not a comparison — the flag read is
+        // an uncovered scalar use and candidacy must fail.
+        Function fn = copyLoop(FlagOp::CarryAdd);
+        const auto types = inferRegTypes(fn, nullptr, nullptr, nullptr, x64Arch());
+        const auto itDi = types.find(RDI);
+        CHECK(itDi != types.end() && itDi->second != "uint8_t *");
+    }
+}
+
 void testPtrPtrArith() {
     // `a1 = a1 + a0` where both registers infer as pointers must not emit
     // `a1 += a0` — pointer+pointer is invalid C. The emitter spells the
@@ -10902,6 +11208,39 @@ void testPtrDifference() {
         CHECK(out.find("int32_t sub(int32_t a0, int32_t a1)") != std::string::npos);
         CHECK(out.find("return a0 - a1") != std::string::npos);
     }
+}
+
+void testSignedComparisonScalarTypes() {
+    using namespace dc;
+    dc::ElfFile emptyElf;
+    Function fn;
+    fn.name = "imaxcmp";
+    fn.address = 0x2000;
+    fn.entry = 0;
+    BasicBlock b0;
+    b0.id = 0; b0.start = 0x2000; b0.end = 0x2008;
+    b0.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeReg(rv::A4)));
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = Expr::makeBin(BinOp::And,
+        Expr::makeBin(BinOp::Ge, Expr::makeReg(rv::A1), Expr::makeReg(rv::A2)),
+        Expr::makeBin(BinOp::Ge, Expr::makeReg(rv::A3), Expr::makeReg(rv::A0)));
+    b0.term.target = 0x2000;
+    b0.term.fallthrough = 0x2008;
+    b0.succ = {0, 1};
+    BasicBlock b1;
+    b1.id = 1; b1.start = 0x2008; b1.end = 0x200c;
+    b1.term.kind = TermKind::Return;
+    b1.term.retVal = Expr::makeReg(rv::A0);
+    fn.blocks = {b0, b1};
+
+    const auto types = inferRegTypes(fn);
+    for (uint32_t r : {rv::A0, rv::A1, rv::A2, rv::A3, rv::A4}) {
+        const auto it = types.find(r);
+        CHECK(it != types.end());
+        if (it != types.end()) CHECK(it->second.find(" *") == std::string::npos);
+    }
+    const std::string out = emitFunction(fn, emptyElf);
+    CHECK(out.find("int32_t imaxcmp(") != std::string::npos);
 }
 
 void testSplitRegVersionsCopySource() {
@@ -16154,6 +16493,88 @@ void testBitfieldRecovery() {
     }
 }
 
+dc::BinaryImage makeObjectAccessImage(const std::vector<uint8_t>& bytes) {
+    dc::BinaryImage img;
+    img.setArch(dc::ArchId::RV32);
+    img.setImageBase(0x1000);
+
+    dc::ImageSegment seg;
+    seg.vaddr = 0x8000;
+    seg.memsz = bytes.size();
+    seg.filesz = bytes.size();
+    seg.perms = dc::Perm::Read;
+    seg.space = dc::AddrSpace::Ram;
+    img.addSegment(seg, std::span<const uint8_t>(bytes.data(), bytes.size()));
+
+    dc::ImageSection sec;
+    sec.name = ".rodata";
+    sec.addr = 0x8000;
+    sec.size = bytes.size();
+    sec.perms = dc::Perm::Read;
+    sec.fileBacked = true;
+    img.sections.push_back(sec);
+
+    dc::ImageSymbol sym;
+    sym.name = "obj";
+    sym.value = 0x8000;
+    sym.size = bytes.size();
+    sym.kind = dc::SymbolKind::Object;
+    img.symbols.push_back(sym);
+    return img;
+}
+
+dc::Function makeObjectWordLoadFn() {
+    dc::Function fn;
+    fn.name = "loadobj";
+    fn.address = 0x1000;
+    dc::BasicBlock block;
+    block.id = 0;
+    block.start = 0x1000;
+    block.end = 0x1004;
+    block.stmts.push_back(dc::Stmt::makeAssign(
+        dc::rv::A0,
+        dc::Expr::makeLoad(dc::Expr::makeImm(0x8000), 4, false)));
+    block.term.kind = dc::TermKind::Return;
+    fn.blocks.push_back(block);
+    return fn;
+}
+
+void testStringObjectNotScalarCollapsed() {
+    const dc::Function fn = makeObjectWordLoadFn();
+
+    // A printable NUL-terminated object is declared as `char obj[]`. Even
+    // when every access is one base-aligned word load, it must not become a
+    // scalar lvalue: printing the load as bare `obj` would substitute the
+    // array address for the loaded bytes.
+    {
+        dc::BinaryImage img = makeObjectAccessImage({'.', 's', 'o', 0});
+        dc::ImageProgramView view(img);
+        const auto objs = dc::detail::scalarObjectTypes(
+            {fn}, view, nullptr, dc::rv32Arch());
+        const auto it = objs.find(0x8000);
+        CHECK(it != objs.end());
+        if (it != objs.end()) {
+            CHECK(it->second.isArray);
+            CHECK(it->second.type.empty());
+        }
+    }
+
+    // Negative control: non-string word-sized data with the same uniform
+    // access shape still scalar-collapses normally.
+    {
+        dc::BinaryImage img = makeObjectAccessImage({0x78, 0x56, 0x34, 0x12});
+        dc::ImageProgramView view(img);
+        const auto objs = dc::detail::scalarObjectTypes(
+            {fn}, view, nullptr, dc::rv32Arch());
+        const auto it = objs.find(0x8000);
+        CHECK(it != objs.end());
+        if (it != objs.end()) {
+            CHECK(!it->second.isArray);
+            CHECK(it->second.type == "uint32_t");
+        }
+    }
+}
+
 void testStructRecovery() {
     // Stripped-binary struct recovery (recoverStructs): consistent
     // load/store offset clusters through one base register synthesize a
@@ -20105,6 +20526,78 @@ void testReprojDirtyPropagation() {
     std::remove(path);
 }
 
+void testVector128Emission() {
+    using namespace dc;
+    Function fn;
+    fn.name = "vec128";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock block;
+    block.id = 0;
+    block.start = 0x1000;
+    block.end = 0x1010;
+
+    // Repeated Concat halves are the shape produced by SSE unpack splats.
+    const auto lane = [] {
+        return Expr::makeExtract(Expr::makeReg(0x4000), 0, 8);  // xmm0 byte 0
+    };
+    const ExprPtr b0 = lane();
+    const ExprPtr lane32 = Expr::makeExtract(Expr::makeReg(0x4000), 0, 32);
+    const ExprPtr pair64 = Expr::makeConcat(lane32, lane32);
+    const ExprPtr triple96 = Expr::makeConcat(pair64, lane32);
+    // Unbalanced associativity is what the x64 unpack lifter emits.
+    const ExprPtr c128 = Expr::makeConcat(triple96, lane32);
+    (void)b0;
+    block.stmts.push_back(Stmt::makeAssign(0x4000, c128));
+    block.stmts.push_back(Stmt::makeStore(
+        Expr::makeReg(8), Expr::makeReg(0x4000), 16));  // rdi, xmm0
+    block.term.kind = TermKind::Return;
+    fn.blocks.push_back(block);
+
+    ElfFile emptyElf;
+    const std::string out = emitFunction(
+        fn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, x64Arch());
+    CHECK(out.find("uint64_t xmm0_hi") != std::string::npos);
+    CHECK(out.find("dc_splat32(") != std::string::npos);
+    CHECK(out.find("xmm0_hi = (uint64_t)((vtmp) >> 64)") != std::string::npos);
+    CHECK(out.find("dc_store128(") != std::string::npos);
+    CHECK(out.find("__dc_wide_vector()") == std::string::npos);
+
+    // Uniform per-lane equality selects recover the compact packed-compare
+    // helper instead of expanding all sixteen lanes textually.
+    Function eqfn;
+    eqfn.name = "veceq";
+    eqfn.address = 0x2000;
+    eqfn.entry = 0;
+    BasicBlock eqblock;
+    eqblock.id = 0;
+    eqblock.start = 0x2000;
+    eqblock.end = 0x2010;
+    std::vector<ExprPtr> lanes;
+    for (int i = 0; i < 16; ++i) {
+        ExprPtr x = Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8);
+        ExprPtr y = Expr::makeExtract(Expr::makeReg(0x4001), i * 8, 8);
+        ExprPtr sel = Expr::makeSelect(
+            Expr::makeBin(BinOp::Eq, x, y), Expr::makeImm(-1), Expr::makeImm(0));
+        lanes.push_back(Expr::makeExtract(sel, 0, 8));
+    }
+    ExprPtr joined;
+    for (size_t i = lanes.size(); i-- > 0;)
+        joined = joined ? Expr::makeConcat(joined, lanes[i]) : lanes[i];
+    eqblock.stmts.push_back(Stmt::makeAssign(0x4002, joined));
+    eqblock.stmts.push_back(Stmt::makeStore(
+        Expr::makeReg(8), Expr::makeReg(0x4002), 16));
+    eqblock.term.kind = TermKind::Return;
+    eqfn.blocks.push_back(eqblock);
+    const std::string eqout = emitFunction(
+        eqfn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, x64Arch());
+    CHECK(eqout.find("dc_pcmpeq8x128(") != std::string::npos);
+}
+
 int main() {
     // Solver-backed passes cap each Z3 check() at ~100ms wall-clock; on an
     // oversubscribed machine (ctest -j) a trivially-provable query can
@@ -20179,6 +20672,7 @@ int main() {
     testSsaPropagation();
     testCse();
     testVersionDce();
+    testX64SignatureAbiOrder();
     testPathConditions();
     testUnflatten();
     testMbaSimplify();
@@ -20204,8 +20698,12 @@ int main() {
     testSplitRegVersionsBareReturn();
     testPtrPtrArith();
     testPtrDifference();
+    testSignedComparisonScalarTypes();
     testSplitRegVersionsCopySource();
     testSplitRegVersionsCounterPointer();
+    testSplitRegVersionsMemcmpShape();
+    testSplitRegVersionsIRv2Rewrite();
+    testFlagCarrySubPointerCompare();
     testPtrObjAssignCast();
     testStringUseAnnotation();
     testStructurerContinueArm();
@@ -20238,8 +20736,10 @@ int main() {
     testFp();
     testEmitAuditFixes();
     testFpAbi();
+    testVector128Emission();
     testFpCallSignatures();
     testBitfieldRecovery();
+    testStringObjectNotScalarCollapsed();
     testStructRecovery();
     testDwarfTypeNames();
     testBitfieldExtended();

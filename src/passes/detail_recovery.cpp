@@ -836,6 +836,27 @@ void scanExprUses(const ExprPtr& e, bool signedCtx,
             // loaded value participates in the parent's signedness context.
             scanAddrRoot(e->lhs, uses, static_cast<int>(e->width));
             return;
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            // Width-changing wrappers are transparent for use scanning:
+            // x64 movzx keeps the Load beneath a ZeroExt, and hiding that
+            // subtree would lose both the memory address use and the index
+            // read needed by pointer recovery.
+            scanExprUses(e->lhs, signedCtx, uses, unsignedCtx, signedCastCtx);
+            return;
+        case Expr::Kind::Concat:
+            scanExprUses(e->lhs, false, uses);
+            scanExprUses(e->rhs, false, uses);
+            return;
+        case Expr::Kind::Flag:
+            scanExprUses(e->lhs, false, uses);
+            scanExprUses(e->rhs, false, uses);
+            return;
+        case Expr::Kind::Intrinsic:
+            for (const auto& arg : e->args)
+                scanExprUses(arg, false, uses);
+            return;
         default:
             return;
     }

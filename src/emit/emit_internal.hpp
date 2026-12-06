@@ -22,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -53,6 +54,28 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
                                   const ProgramView& elf,
                                   const ObjectAccessWidths* preFold,
                                   const ArchInfo& arch = rv32Arch());
+
+// True when an STT_OBJECT's file-backed bytes are the printable/NUL shape
+// emitDataObjects declares as a char array. Numeric control characters are
+// used here rather than escaped character literals so source generation and
+// patch tooling cannot accidentally materialize raw newlines inside a char
+// literal.
+inline bool objectLooksLikeString(const ProgramView& elf, const ElfSymbol& obj) {
+    if (obj.size < 4 || obj.size > 4096) return false;
+    const auto bytes = elf.view(obj.value, obj.size);
+    if (!bytes) return false;
+    size_t printable = 0;
+    for (const uint8_t c : *bytes) {
+        if (c == 0) continue;
+        if (c == 10 || c == 9 || c == 13 || (c >= 0x20 && c <= 0x7e)) {
+            ++printable;
+        } else {
+            return false;
+        }
+    }
+    return printable * 2 >= bytes->size();
+}
+
 void appendCStringBody(std::string& out, std::string_view text);
 // Post-pass over finished emitted C text (emit_doc.cpp): lexes it into
 // TokenSpans with kind classification and insnAddr provenance for tokens
@@ -172,6 +195,27 @@ struct CalleeTypes {
     // Architecture descriptor for ABI queries inside info(); nullptr
     // resolves rv32Arch(). Set by emitters that carry an injected arch.
     const ArchInfo* arch = nullptr;
+    // Whole-program functions already lifted/transformed by emitProgram,
+    // keyed by entry address. info() copies these instead of decoding and
+    // re-running the callee pipeline whenever possible; recursion into
+    // callees outside the program selection still uses the rebuild path.
+    const std::unordered_map<Addr, const Function*>* programFunctions = nullptr;
+    // Shared cross-scan arity facts for the buildFunction pipeline below.
+    // Without it every cache miss re-refines the callee's transitive call
+    // graph with an empty local cache; with it refinement degrades to
+    // deterministic-table lookups. Read+mutex-guarded writes are race-free.
+    CallArityCache* arityCache = nullptr;
+    // Frozen read-only view of the program-wide serially recovered entries.
+    // emitProgram populates the shared cache before emitter construction
+    // becomes parallel and never mutates it afterwards, so worker threads
+    // can serve any serially recovered target from this snapshot instead of
+    // recomputing the callee pipeline in every per-emitter local cache.
+    // Semantically identical to constructor seeding, just complete.
+    const std::unordered_map<Addr, Info>* sharedInfos = nullptr;
+    // Entry the snapshot must not serve: the emitter's own function. Its
+    // shared entry predates constructor-time canonicalization; the
+    // constructor publishes the final self-signature into the local cache.
+    Addr sharedExclude = 0;
 
     const std::vector<std::string>* get(const ProgramView& elf, Addr addr) {
         return &info(elf, addr)->params;
@@ -511,6 +555,7 @@ void appendStructDefDecl(std::string& out, const StructDef& sd,
                          const DwarfTypes* dwarfTypes,
                          const std::string& indent);
 
+std::string canonicalObjectName(const ProgramView& elf, const ElfSymbol& sym);
 std::string fpImmText(int64_t bits, uint32_t width);
 std::string fpCvtToIntText(const std::string& arg, bool isUnsigned);
 
@@ -743,6 +788,11 @@ public:
                 break;
             }
             case Expr::Kind::Load: {
+                if (expr->width == 16 && !expr->fpSize) {
+                    text = "dc_load128((uintptr_t)(" + print(expr->lhs, 0) + "))";
+                    precedence = 100;
+                    break;
+                }
                 if (expr->fpSize) {
                     // FP-typed load: flw/fld read a float/double value.
                     // A recovered aggregate's float/double member prints
@@ -944,6 +994,21 @@ public:
                     precedence = 100;
                     break;
                 }
+                if (expr->unOp == UnOp::BitNot && exprPrintsPtr(expr->lhs)) {
+                    text = "~" + castUnsignedWord(expr->lhs, 90);
+                    precedence = 90;
+                    break;
+                }
+                if (expr->unOp == UnOp::BitNot && bitwiseFpTree(expr)) {
+                    // XMM bitwise instructions operate on raw vector bits even
+                    // though scalar xmm locals are declared double for FP use.
+                    // Reinterpret through the bit pattern and bitcast the
+                    // result back to double so assignment/extraction stays valid C.
+                    text = "dc_u64d((uint64_t)(~" +
+                           bitPatternText(expr->lhs) + "))";
+                    precedence = 100;
+                    break;
+                }
                 const char* op = "?";
                 switch (expr->unOp) {
                     case UnOp::Neg: op = "-"; break;
@@ -1028,6 +1093,33 @@ public:
                     break;
                 }
                 const char* symbol = binOpSymbol(op);
+
+                if ((op == BinOp::And || op == BinOp::Or || op == BinOp::Xor) &&
+                    bitwiseFpTree(expr)) {
+                    // Logical SIMD instructions are integer bit operations on
+                    // architectural vector registers. Because the C model uses
+                    // double-typed xmm locals for scalar FP, spell the whole
+                    // bitwise tree in uint64_t bit space and bitcast the result
+                    // back to double; a direct `xmm0 & xmm1` is ill-formed C.
+                    text = "dc_u64d((uint64_t)(" +
+                           bitPatternText(expr->lhs) + " " + symbol + " " +
+                           bitPatternText(expr->rhs) + "))";
+                    precedence = 100;
+                    break;
+                }
+
+                if ((op == BinOp::And || op == BinOp::Or || op == BinOp::Xor) &&
+                    (exprPrintsPtr(expr->lhs) || exprPrintsPtr(expr->rhs))) {
+                    // Bitwise machine ops sometimes share a register version
+                    // that type recovery also uses as a pointer base. The
+                    // operation itself is integer bit manipulation, so both
+                    // sides must be reinterpreted as word bits rather than
+                    // forming ill-formed pointer arithmetic.
+                    text = "(" + castUnsignedWord(expr->lhs, 80) + " " +
+                           symbol + " " + castUnsignedWord(expr->rhs, 81) + ")";
+                    precedence = 100;
+                    break;
+                }
 
                 if (isUnsignedComparison(op)) {
                     text = "(" + castUnsignedWord(expr->lhs, 50) + " " + symbol + " " +
@@ -1207,7 +1299,8 @@ public:
                 // type; the cast elides itself when the operand is provably
                 // signed.
                 if (op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt ||
-                    op == BinOp::Ge || op == BinOp::Div || op == BinOp::Rem) {
+                    op == BinOp::Ge || op == BinOp::Mul || op == BinOp::Div ||
+                    op == BinOp::Rem) {
                     text = castSignedWord(expr->lhs, p) + " " + symbol + " " +
                            castSignedWord(expr->rhs, childPrecedence);
                     precedence = p;
@@ -1226,16 +1319,44 @@ public:
             // would silently convert the double VALUE.
             case Expr::Kind::Extract: {
                 const unsigned wb = expr->bits;
-                if (wb == 0 || wb > 64 || expr->loBit + wb > 64) {
-                    text = "__dc_extract(" + print(expr->lhs, 0) + ", " +
-                           std::to_string(expr->loBit) + ", " +
-                           std::to_string(expr->bits) + ")";
-                } else {
+                if (wb != 0 && wb <= 64 && expr->loBit + wb <= 64) {
                     std::string t = "((uint64_t)(" + sliceOperandText(expr->lhs) +
                                     ") >> " + std::to_string(expr->loBit) + ")";
                     if (wb < 64)
                         t += " & 0x" + hexDigits((1ull << wb) - 1) + "ull";
                     text = "(" + std::string(uintTypeForWidth(wb)) + ")(" + t + ")";
+                } else if (wb != 0 && wb <= 128 && expr->loBit + wb <= 128) {
+                    // 128-bit vector slices use GCC's unsigned __int128 in
+                    // emitted pseudocode. The source is coerced through the
+                    // bit-container rules (vector registers include their
+                    // high companion halves).
+                    const bool vectorBase =
+                        expr->lhs && expr->lhs->kind == Expr::Kind::Reg &&
+                        vector128Reg(expr->lhs->reg);
+                    if (vectorBase && expr->loBit >= 64 && wb <= 64) {
+                        // High-half lanes come directly from the companion
+                        // uint64_t local; expanding the whole 128-bit vector
+                        // for every byte lane is exact but needlessly enormous.
+                        std::string t = "((uint64_t)(" +
+                                        vectorHighName(expr->lhs->reg) + ") >> " +
+                                        std::to_string(expr->loBit - 64) + ")";
+                        if (wb < 64)
+                            t += " & 0x" + hexDigits((1ull << wb) - 1) + "ull";
+                        text = "(" + std::string(uintTypeForWidth(wb)) + ")(" + t + ")";
+                    } else {
+                        std::string src = sliceOperandText(expr->lhs);
+                        if (vectorBase) src = vectorReg128Text(expr->lhs->reg);
+                        std::string t = "(((unsigned __int128)(" + src + ")) >> " +
+                                        std::to_string(expr->loBit) + ")";
+                        if (wb < 128) t += " & " + u128MaskText(wb);
+                        const std::string rt = wb <= 64 ? std::string(uintTypeForWidth(wb))
+                                                        : "unsigned __int128";
+                        text = "(" + rt + ")(" + t + ")";
+                    }
+                } else {
+                    text = "__dc_extract(" + print(expr->lhs, 0) + ", " +
+                           std::to_string(expr->loBit) + ", " +
+                           std::to_string(expr->bits) + ")";
                 }
                 precedence = 100;
                 break;
@@ -1246,9 +1367,71 @@ public:
                 // whi/wlo > 0 is implied by the <=64 sum check below only
                 // when both are nonzero; unknown widths keep the
                 // placeholder (same honesty rule as ZeroExt).
-                if (whi == 0 || wlo == 0 || whi + wlo > 64 || wlo >= 64) {
-                    text = "__dc_concat(" + print(expr->lhs, 0) + ", " +
-                           print(expr->rhs, 0) + ")";
+                if (whi != 0 && wlo != 0 && whi + wlo == 128) {
+                    {
+                        ExprPtr va, vb;
+                        unsigned eqBits = 0;
+                        std::vector<std::pair<ExprPtr, unsigned>> eqLeaves;
+                        unsigned eqTotal = 0;
+                        if (flattenConcatLeaves(expr, eqLeaves, eqTotal) &&
+                            eqTotal == 128 &&
+                            matchPackedEq128(expr, eqLeaves, va, vb, eqBits)) {
+                            text = "dc_pcmpeq" + std::to_string(eqBits) +
+                                   "x128(" + vectorWideText(va) + ", " +
+                                   vectorWideText(vb) + ")";
+                            precedence = 100;
+                            break;
+                        }
+                    }
+                    ExprPtr splat;
+                    unsigned laneBits = 0;
+                    const auto [symSplat, symBits] = repeatedSplatBase(expr);
+                    if (symSplat && (symBits == 8 || symBits == 16 ||
+                                     symBits == 32 || symBits == 64)) {
+                        splat = symSplat;
+                        laneBits = symBits;
+                    } else {
+                        std::vector<std::pair<ExprPtr, unsigned>> leaves;
+                        unsigned total = 0;
+                        if (flattenConcatLeaves(expr, leaves, total) &&
+                            total == 128 && !leaves.empty()) {
+                            const unsigned w = leaves.front().second;
+                            if ((w == 8 || w == 16 || w == 32 || w == 64) &&
+                                w * leaves.size() == 128) {
+                                bool same = true;
+                                for (size_t i = 1; i < leaves.size(); ++i) {
+                                    if (leaves[i].second != w ||
+                                        !sameExpr(leaves[i].first, leaves.front().first)) {
+                                        same = false;
+                                        break;
+                                    }
+                                }
+                                if (same) {
+                                    splat = leaves.front().first;
+                                    laneBits = w;
+                                }
+                            }
+                        }
+                    }
+                    if (splat) {
+                        text = "dc_splat" + std::to_string(laneBits) + "(" +
+                               sliceOperandText(splat) + ")";
+                        precedence = 100;
+                        break;
+                    }
+                }
+                if (whi != 0 && wlo != 0 && whi + wlo > 64 &&
+                    whi + wlo <= 128) {
+                    const std::string hiT =
+                        "(((unsigned __int128)(" + sliceOperandText(expr->lhs) +
+                        ")) & " + u128MaskText(whi) + ")";
+                    const std::string loT =
+                        "(((unsigned __int128)(" + sliceOperandText(expr->rhs) +
+                        ")) & " + u128MaskText(wlo) + ")";
+                    text = "((" + hiT + " << " + std::to_string(wlo) + ") | " +
+                           loT + ")";
+                } else if (concatUsesPlaceholder(expr)) {
+                    appendConcatPlaceholder(expr, text);
                 } else {
                     const std::string hiT =
                         "((uint64_t)(" + sliceOperandText(expr->lhs) +
@@ -1305,10 +1488,35 @@ public:
                 // C's `?:` sits below `||`; arms print one notch tighter so a
                 // nested select parenthesizes for readability (it would
                 // associate correctly either way).
-                bool tp = exprPrintsPtr(expr->rhs);
-                bool ep = exprPrintsPtr(expr->selElse);
+                const bool tp0 = exprPrintsPtr(expr->rhs);
+                const bool ep0 = exprPrintsPtr(expr->selElse);
                 std::string tt = print(expr->rhs, 21);
                 std::string te = print(expr->selElse, 21);
+                // A recovered string address is pointer-valued in C even
+                // though its IR leaf is an integer immediate. When the other
+                // arm is scalar, keep the machine-word select in integer
+                // space; otherwise the string arm participates as a pointer.
+                const bool tstr = !tt.empty() && tt.front() == '"';
+                const bool estr = !te.empty() && te.front() == '"';
+                bool tstrInt = false, estrInt = false;
+                if (tstr) {
+                    if (ep0) {
+                        tt = "(void *)(intptr_t)(" + tt + ")";
+                    } else {
+                        tt = "(intptr_t)(" + tt + ")";
+                        tstrInt = true;
+                    }
+                }
+                if (estr) {
+                    if (tp0) {
+                        te = "(void *)(intptr_t)(" + te + ")";
+                    } else {
+                        te = "(intptr_t)(" + te + ")";
+                        estrInt = true;
+                    }
+                }
+                bool tp = tp0 || (tstr && !tstrInt);
+                bool ep = ep0 || (estr && !estrInt);
                 // `cond ? ptr : int` is a C constraint violation (only a
                 // null-pointer-constant integer arm is allowed). Route a
                 // non-zero integer arm through void* so the select is
@@ -1488,6 +1696,29 @@ public:
             const std::string fname =
                 f.name.empty() ? "f_" + std::to_string(off) : f.name;
             return "(" + casted + ")->" + fname;
+        }
+        return "";
+    }
+
+    // C type of the recovered aggregate field at this exact address/width,
+    // or empty when no such field exists. Store emission uses this to
+    // reconcile address-valued string literals with integer machine words.
+    std::string structFieldCType(const ExprPtr& addr, uint32_t width,
+                                 bool signExt, bool isStore) const {
+        if (!structs_ || !addr) return "";
+        uint32_t base = 0;
+        bool baseSet = false;
+        int64_t off = 0;
+        if (!constOffsetAddr(addr, base, baseSet, off, 0, arch_) ||
+            !baseSet || off < 0)
+            return "";
+        const auto it = structs_->find(base);
+        if (it == structs_->end()) return "";
+        for (const auto& f : it->second.fields) {
+            if (f.offset != off || f.width != static_cast<int>(width))
+                continue;
+            if (!isStore && f.ctype != loadType(width, signExt)) return "";
+            return f.ctype;
         }
         return "";
     }
@@ -1679,7 +1910,12 @@ public:
         const int64_t off = addr - static_cast<int64_t>(sym->value);
         // Objects are always emitted as arrays, so the bare name decays to
         // a pointer to the first element — `name + off`, not `&name + off`.
-        const std::string base = sanitizeName(sym->name);
+        std::string base;
+        if (scalarObjs_) {
+            const auto nit = scalarObjs_->find(sym->value);
+            if (nit != scalarObjs_->end()) base = nit->second.name;
+        }
+        if (base.empty()) base = canonicalObjectName(*elf_, *sym);
         if (off == 0) return base;
         // Typed-array objects scale offsets by the element width: an
         // aligned byte offset k*w prints `name + k` (element arithmetic).
@@ -1711,6 +1947,67 @@ public:
             it->second.elemWidth != width)
             return {};
         return it->second.type;
+    }
+
+    // True when this object is emitted as an array rather than a scalar
+    // lvalue. scalarObjectTypes deliberately excludes string-looking objects
+    // from scalar collapse because emitDataObjects declares those as char
+    // arrays before consulting the scalar-object map.
+    bool objectEmittedAsArray(const ElfSymbol& sym) const {
+        if (scalarObjs_) {
+            const auto it = scalarObjs_->find(sym.value);
+            if (it != scalarObjs_->end()) return it->second.isArray;
+        }
+        return true;
+    }
+
+    // True when printed text is exactly the name of an array object.
+    bool textNamesArrayObject(const std::string& text) const {
+        if (!elf_ || text.empty() ||
+            !(std::isalpha(static_cast<unsigned char>(text.front())) ||
+              text.front() == '_'))
+            return false;
+        struct NameCache {
+            const ProgramView* elf = nullptr;
+            const ScalarObjectMap* scalarObjs = nullptr;
+            std::unordered_map<std::string, bool> names;
+        };
+        // ExprPrinter is intentionally cheap and is constructed per statement;
+        // a member cache would be rebuilt for every assignment. Keep the
+        // name index thread-local instead: parallel emitters each build it at
+        // most once per input image/scalar-object map pair.
+        static thread_local std::vector<NameCache> caches;
+        for (const auto& cache : caches) {
+            if (cache.elf != elf_ || cache.scalarObjs != scalarObjs_) continue;
+            const auto it = cache.names.find(text);
+            return it != cache.names.end() && it->second;
+        }
+        if (caches.size() >= 8) caches.clear();
+        caches.emplace_back();
+        NameCache& cache = caches.back();
+        cache.elf = elf_;
+        cache.scalarObjs = scalarObjs_;
+        for (const auto& obj : elf_->objects()) {
+            std::string name;
+            if (scalarObjs_) {
+                const auto it = scalarObjs_->find(obj.value);
+                if (it != scalarObjs_->end()) name = it->second.name;
+            }
+            if (name.empty()) name = canonicalObjectName(*elf_, obj);
+            if (!name.empty())
+                cache.names[name] = objectEmittedAsArray(obj);
+        }
+        const auto it = cache.names.find(text);
+        return it != cache.names.end() && it->second;
+    }
+
+    // True when an immediate names data emitted as an array object rather
+    // than a scalar-collapsed lvalue. Array names decay to pointers in C,
+    // while the machine treats the same immediate as an integer address.
+    bool immNamesArrayObject(int64_t addr) const {
+        if (!elf_ || addr < 0) return false;
+        const auto* sym = elf_->objectAt(static_cast<Addr>(addr));
+        return sym && objectEmittedAsArray(*sym);
     }
 
     // Value-position absolute addresses that name a data object or a
@@ -1749,6 +2046,23 @@ public:
         return exprIsSignedWord(e) || exprIsUnsignedWord(e);
     }
 
+    // Public query used by assignment emission for FP bit-container moves.
+    // This is a printed-C-type query, not just an IR FP-op query: bitwise
+    // XMM trees print through dc_u64d even though their machine operation
+    // is integer bit manipulation.
+    bool printsFpValue(const ExprPtr& e) const {
+        if (!e) return false;
+        if (exprFpValued(e)) return true;
+        if (e->kind == Expr::Kind::Select)
+            return printsFpValue(e->rhs) && printsFpValue(e->selElse);
+        if ((e->kind == Expr::Kind::Bin &&
+             (e->binOp == BinOp::And || e->binOp == BinOp::Or ||
+              e->binOp == BinOp::Xor)) ||
+            (e->kind == Expr::Kind::Un && e->unOp == UnOp::BitNot))
+            return bitwiseFpTree(e);
+        return false;
+    }
+
     // True when the printed form is pointer-typed: a pointer-typed register,
     // or Add/Sub arithmetic this printer spells as a pointer (exactly one
     // pointer operand — ptr - ptr prints an integer difference instead).
@@ -1782,7 +2096,222 @@ public:
         return false;
     }
 
+    // True for the architectural 128-bit SIMD/FP registers currently
+    // modeled as a low scalar-FP lane plus a high-lane companion local.
+    bool vector128Reg(uint32_t reg) const {
+        return (arch_.id == ArchId::X64 || arch_.id == ArchId::AARCH64) &&
+               arch_.regs.isFp(reg);
+    }
+
+    std::string vectorHighName(uint32_t reg) const {
+        return nameOfReg(reg, names_, arch_) + "_hi";
+    }
+
+    // Full 128-bit bit-container value of a vector register. The low lane
+    // remains the historical double-typed local; the high lane is the
+    // companion uint64_t emitted beside it.
+    std::string vectorReg128Text(uint32_t reg) const {
+        const std::string lo = fpBitsText(nameOfReg(reg, names_, arch_));
+        return "(((unsigned __int128)(" + vectorHighName(reg) +
+               ")) << 64 | (unsigned __int128)(" + lo + "))";
+    }
+
+    // Expression text coerced to an unsigned 128-bit bit container. FP-valued
+    // scalar expressions contribute their low 64 raw bits; vector register
+    // copies contribute both 64-bit halves.
+    std::string vectorWideText(const ExprPtr& e) const {
+        if (!e) return "0";
+        if (e->kind == Expr::Kind::Reg && vector128Reg(e->reg))
+            return vectorReg128Text(e->reg);
+        const std::string t = print(e, 0);
+        if (exprFpValued(e))
+            return "((unsigned __int128)" + fpBitsText(t) + ")";
+        return "((unsigned __int128)(" + t + "))";
+    }
+
 private:
+    // Wide/unknown Concat nodes print through the __dc_concat placeholder.
+    // Vectorized x64/AArch64 code forms very deep concat chains; recursion
+    // through print() is correct but copies the partly-rendered chain at
+    // every nesting level, making emission quadratic in the chain depth.
+    // This appender produces the exact same spelling while copying each
+    // byte only into the final string.
+    // Flatten a Concat DAG in bit order (high operand first, then low).
+    // Concatenation is associative, but lifters often build unbalanced trees
+    // such as ((x,x),x),x for replicated lanes. Widths must be present on
+    // every leaf; otherwise the lane layout is unknowable and recognition
+    // conservatively fails. Returns false after a small leaf cap as a DAG
+    // sharing blow-up guard.
+    static bool flattenConcatLeaves(const ExprPtr& e,
+                                    std::vector<std::pair<ExprPtr, unsigned>>& out,
+                                    unsigned& totalBits) {
+        if (!e) return false;
+        if (e->kind == Expr::Kind::Concat) {
+            return flattenConcatLeaves(e->lhs, out, totalBits) &&
+                   flattenConcatLeaves(e->rhs, out, totalBits);
+        }
+        const unsigned w = e->bits ? e->bits : e->width;
+        if (w == 0 || out.size() >= 128) return false;
+        out.emplace_back(e, w);
+        totalBits += w;
+        return totalBits <= 128;
+    }
+
+    static bool laneExtractOf(const ExprPtr& e, int lane, unsigned width,
+                              ExprPtr& base) {
+        if (!e || e->kind != Expr::Kind::Extract || !e->lhs ||
+            e->loBit != lane * static_cast<int>(width) ||
+            e->bits != width)
+            return false;
+        if (!base) {
+            base = e->lhs;
+            return true;
+        }
+        return sameExpr(base, e->lhs);
+    }
+
+    static ExprPtr unmaskLane(const ExprPtr& e, unsigned width) {
+        if (e && e->kind == Expr::Kind::Extract && e->loBit == 0 &&
+            e->bits == width)
+            return e->lhs;
+        return e;
+    }
+
+    // Recognize a uniform packed equality compare lifted as per-lane
+    // Select(Eq(Extract(a,i*w,w), Extract(b,i*w,w)), -1, 0). The lifter
+    // intentionally uses simple IR nodes; recovering the vector operation at
+    // emission avoids exponential textual duplication while the helper keeps
+    // the bit semantics exact.
+    static bool matchPackedEq128(
+        const ExprPtr&,
+        const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
+        ExprPtr& va, ExprPtr& vb, unsigned& laneBits) {
+        if (leaves.empty()) return false;
+        const unsigned w = leaves.front().second;
+        if (!(w == 8 || w == 16 || w == 32 || w == 64) ||
+            w * leaves.size() != 128)
+            return false;
+        const int lanes = static_cast<int>(leaves.size());
+        for (size_t pos = 0; pos < leaves.size(); ++pos) {
+            if (leaves[pos].second != w) return false;
+            const int lane = lanes - 1 - static_cast<int>(pos);
+            ExprPtr core = unmaskLane(leaves[pos].first, w);
+            if (!core || core->kind != Expr::Kind::Select || !core->lhs ||
+                core->lhs->kind != Expr::Kind::Bin ||
+                core->lhs->binOp != BinOp::Eq)
+                return false;
+            if (!core->rhs || core->rhs->kind != Expr::Kind::Imm ||
+                core->rhs->imm != -1 || !core->selElse ||
+                core->selElse->kind != Expr::Kind::Imm ||
+                core->selElse->imm != 0)
+                return false;
+            if (!laneExtractOf(core->lhs->lhs, lane, w, va) ||
+                !laneExtractOf(core->lhs->rhs, lane, w, vb))
+                return false;
+        }
+        laneBits = w;
+        return va && vb;
+    }
+
+    // If a Concat tree repeatedly concatenates structurally identical
+    // halves, reduce it to the repeated lane expression. SSE/AVX unpack
+    // sequences produce exactly this shape when splatting a byte/word/
+    // dword/qword across a vector. Width metadata is trusted only when both
+    // halves agree; otherwise reduction stops conservatively.
+    static std::pair<ExprPtr, unsigned> repeatedSplatBase(const ExprPtr& e) {
+        ExprPtr cur = e;
+        while (cur && cur->kind == Expr::Kind::Concat && cur->lhs && cur->rhs) {
+            const unsigned whi = cur->lhs->bits ? cur->lhs->bits : cur->lhs->width;
+            const unsigned wlo = cur->rhs->bits ? cur->rhs->bits : cur->rhs->width;
+            if (whi == 0 || whi != wlo || !sameExpr(cur->lhs, cur->rhs)) break;
+            cur = cur->lhs;
+        }
+        if (!cur) return {nullptr, 0};
+        return {cur, cur->bits ? cur->bits : cur->width};
+    }
+
+    static std::string u128MaskText(unsigned bits) {
+        if (bits >= 128) return "~(unsigned __int128)0";
+        if (bits >= 64) return "((unsigned __int128)0xffffffffffffffffull)";
+        return "((unsigned __int128)0x" + hexDigits((1ull << bits) - 1) + "ull)";
+    }
+
+    static bool concatUsesPlaceholder(const ExprPtr& expr) {
+        if (!expr || expr->kind != Expr::Kind::Concat) return false;
+        const unsigned whi = expr->lhs ? expr->lhs->bits : 0;
+        const unsigned wlo = expr->rhs ? expr->rhs->bits : 0;
+        return whi == 0 || wlo == 0 || whi + wlo > 64 || wlo >= 64;
+    }
+
+    // Expanded print cost of a shared expression DAG, saturated at `cap`.
+    // Concat/Extract vector forests share sub-DAGs heavily; memoization keeps
+    // the estimate linear even though the unshared printed tree is enormous.
+    static int widePrintCost(const ExprPtr& root, int cap) {
+        if (!root) return 0;
+        std::unordered_map<const Expr*, int> memo;
+        std::vector<std::pair<ExprPtr, bool>> stack{{root, false}};
+        while (!stack.empty()) {
+            const auto [e, expanded] = stack.back();
+            stack.pop_back();
+            if (!e) continue;
+            if (!expanded) {
+                if (memo.count(e.get())) continue;
+                stack.push_back({e, true});
+                if (e->lhs) stack.push_back({e->lhs, false});
+                if (e->rhs) stack.push_back({e->rhs, false});
+                if (e->selElse) stack.push_back({e->selElse, false});
+                for (const auto& arg : e->args)
+                    if (arg) stack.push_back({arg, false});
+                continue;
+            }
+            int cost = 1;
+            const auto add = [&](const ExprPtr& child) {
+                if (!child || cost >= cap) return;
+                const auto it = memo.find(child.get());
+                cost += it == memo.end() ? cap : it->second;
+                if (cost > cap) cost = cap;
+            };
+            add(e->lhs);
+            add(e->rhs);
+            add(e->selElse);
+            for (const auto& arg : e->args) {
+                add(arg);
+                if (cost >= cap) break;
+            }
+            memo[e.get()] = cost;
+        }
+        const auto it = memo.find(root.get());
+        return it == memo.end() ? cap : it->second;
+    }
+
+    static bool wideVectorTooComplex(const ExprPtr& e) {
+        constexpr int kMaxWidePrintNodes = 160;
+        return widePrintCost(e, kMaxWidePrintNodes + 1) > kMaxWidePrintNodes;
+    }
+
+    void appendConcatOperand(const ExprPtr& expr, std::string& out) const {
+        if (concatUsesPlaceholder(expr)) appendConcatPlaceholder(expr, out);
+        else if (bitwiseFpTree(expr)) out += bitPatternText(expr);
+        else out += print(expr, 0);
+    }
+
+    void appendConcatPlaceholder(const ExprPtr& expr, std::string& out) const {
+        // Beyond scalar C's width, retaining the fully expanded lane forest is
+        // neither faithful nor usable: sharing makes it exponentially large,
+        // while the scalar placeholder cannot represent the wide value anyway.
+        // Emit an explicit opaque marker rather than thousands of misleading
+        // bit operations. Small/narrow trees keep their detailed expansion.
+        if (wideVectorTooComplex(expr)) {
+            out += "__dc_wide_vector()";
+            return;
+        }
+        out += "__dc_concat(";
+        appendConcatOperand(expr->lhs, out);
+        out += ", ";
+        appendConcatOperand(expr->rhs, out);
+        out += ")";
+    }
+
     const TypeMap* types_ = nullptr;
     const ProgramView* elf_ = nullptr;
     const StructMap* structs_ = nullptr;
@@ -1914,7 +2443,12 @@ private:
     // their raw bit pattern; integer operands print normally.
     std::string sliceOperandText(const ExprPtr& e) const {
         const std::string t = print(e, 0);
-        return exprFpValued(e) ? fpBitsText(t) : t;
+        if (exprFpValued(e)) return fpBitsText(t);
+        // Integer lane trees (not just bitwise and/or/xor) can contain
+        // vector-register leaves. Render the whole tree in bit space so
+        // forms such as `v1 << 3` do not become invalid double shifts.
+        if (bitwiseFpTree(e)) return bitPatternText(e);
+        return t;
     }
 
     // True when the printed expression is float/double-typed. Mirrors the
@@ -1953,6 +2487,54 @@ private:
             default:
                 return false;
         }
+    }
+
+    // Integer lane operations whose operands are raw bit patterns. Vector
+    // lifters use these both for bitwise lanes and for arithmetic/shift
+    // lanes; when any leaf is an FP/vector register, every operand must be
+    // spelled in integer bit space rather than as a C double.
+    static bool integerLaneBinOp(BinOp op) {
+        switch (op) {
+            case BinOp::Add: case BinOp::Sub: case BinOp::Mul:
+            case BinOp::And: case BinOp::Or: case BinOp::Xor:
+            case BinOp::Shl: case BinOp::Shr: case BinOp::Sar:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // True when an integer-bit expression tree contains an FP-typed vector
+    // register/value leaf. Extract/Concat nodes already print integer bit
+    // patterns, so only direct FP-valued leaves count here.
+    bool bitwiseFpTree(const ExprPtr& e, int depth = 0) const {
+        if (!e || depth > 24) return false;
+        if (exprFpValued(e)) return true;
+        if (e->kind == Expr::Kind::Bin && integerLaneBinOp(e->binOp))
+            return bitwiseFpTree(e->lhs, depth + 1) ||
+                   bitwiseFpTree(e->rhs, depth + 1);
+        if (e->kind == Expr::Kind::Un && e->unOp == UnOp::BitNot)
+            return bitwiseFpTree(e->lhs, depth + 1);
+        return false;
+    }
+
+    // Render an integer-lane subexpression in uint64_t bit space. Nested
+    // lane nodes are handled recursively so an inner dc_u64d bitcast does
+    // not become a floating operand of an outer integer operator.
+    std::string bitPatternText(const ExprPtr& e, int depth = 0) const {
+        if (!e) return "0";
+        if (depth <= 24 && e->kind == Expr::Kind::Bin &&
+            integerLaneBinOp(e->binOp) && bitwiseFpTree(e, depth + 1)) {
+            return "(" + bitPatternText(e->lhs, depth + 1) + " " +
+                   binOpSymbol(e->binOp) + " " +
+                   bitPatternText(e->rhs, depth + 1) + ")";
+        }
+        if (depth <= 24 && e->kind == Expr::Kind::Un &&
+            e->unOp == UnOp::BitNot && bitwiseFpTree(e, depth + 1))
+            return "(~" + bitPatternText(e->lhs, depth + 1) + ")";
+        const std::string t = print(e, 0);
+        if (exprFpValued(e)) return fpBitsText(t);
+        return "((uint64_t)(uintptr_t)(" + t + "))";
     }
 
     bool exprIsSignedWord(const ExprPtr& e, int depth = 0) const {
@@ -2104,7 +2686,26 @@ private:
     }
 };
 
+// Assignment/initializer into a C float/double local from a non-FP machine
+// value is a bit container move, not a numeric conversion. Reinterpret the
+// source word bits through the emitted dc_u32f/dc_u64d helpers.
+inline std::string fpBitcastAssignRhs(const ExprPtr& value,
+                                      const std::string& rhs,
+                                      const ExprPrinter& printer,
+                                      const std::string& dstTy) {
+    if ((dstTy != "double" && dstTy != "float") || !value ||
+        printer.printsFpValue(value))
+        return rhs;
+    if (dstTy == "float")
+        return "dc_u32f((uint32_t)(uintptr_t)(" + rhs + "))";
+    return "dc_u64d((uint64_t)(uintptr_t)(" + rhs + "))";
+}
+
 std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy);
+class ExprPrinter;
+std::string reconcilePtrScalarRhs(const ExprPtr& value, const std::string& rhs,
+                                  ExprPrinter& printer, const TypeMap* types,
+                                  uint32_t dst, const ArchInfo& arch);
 std::string returnStmt(const Terminator& term, bool returnsValue,
                        const TypeMap* types, const ProgramView* elf,
                        const StructMap* structs = nullptr,
@@ -2112,7 +2713,8 @@ std::string returnStmt(const Terminator& term, bool returnsValue,
                        const RegNames* names = nullptr,
                        const FrameSlots* slots = nullptr,
                        bool fpReturn = false,
-                       const ArchInfo& arch = rv32Arch());
+                       const ArchInfo& arch = rv32Arch(),
+                       const std::string& expectedRetType = std::string());
 bool callReturnsValue(const ProgramView& elf, CalleeTypes* calleeTypes,
                       const ExprPtr& callee);
 bool returnsViaCall(const BasicBlock& block, const ProgramView& elf,
@@ -2130,6 +2732,8 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
                           CalleeTypes* calleeTypes = nullptr,
                           const ArchInfo& arch = rv32Arch(),
                           const DwarfTypes* dwarfTypes = nullptr);
+std::string canonicalFunctionName(const ProgramView& elf, const ElfSymbol& sym);
+std::string canonicalObjectName(const ProgramView& elf, const ElfSymbol& sym);
 std::string functionNameAt(const ProgramView& elf, Addr addr);
 std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy);
 bool constAddrOf(const ExprPtr& e, Addr& out, int depth = 0,
@@ -2153,7 +2757,8 @@ std::string retCallText(const ProgramView& elf, CalleeTypes* calleeTypes,
                         const ScalarObjectMap* scalarObjs,
                         const RegNames* names, const FrameSlots* slots,
                         bool fpReturn = false,
-                        const ArchInfo& arch = rv32Arch());
+                        const ArchInfo& arch = rv32Arch(),
+                        const std::string& expectedRetType = std::string());
 std::string condCallText(const ProgramView& elf, CalleeTypes* calleeTypes,
                          Addr target, int argCount, int fpArgCount,
                          const TypeMap* types,
@@ -2161,7 +2766,8 @@ std::string condCallText(const ProgramView& elf, CalleeTypes* calleeTypes,
                          const ScalarObjectMap* scalarObjs,
                          const RegNames* names, const FrameSlots* slots,
                          bool fpReturn = false,
-                         const ArchInfo& arch = rv32Arch());
+                         const ArchInfo& arch = rv32Arch(),
+                         const std::string& expectedRetType = std::string());
 bool voidTailCallNeedsA0(const Function& fn, const ProgramView& elf,
                          CalleeTypes* calleeTypes);
 std::string ptrObjAssignRhs(const ExprPtr& value, const std::string& rhs,
@@ -2189,16 +2795,55 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
 // recursive and mutually recursive calls terminate. Returns {int arity,
 // FP arity}: integer and FP argument registers form independent ABI
 // sequences, so a callee's params split into a-count and fa-count.
-void refineCallArgCounts(Function& fn, const ProgramView& elf,
-                         std::unordered_map<Addr, std::pair<int, int>>& cache,
+// Per-scan recursive arity memo entry. `contextDependent` means the value
+// may depend on scan entry order, an unanalyzable callee's caller-local
+// fallback, or a cyclic in-progress recursion hit; such values remain valid
+// in the originating scan but must never be reused across scans.
+struct ArityMemoEntry {
+    std::pair<int, int> arity{0, 0};
+    bool contextDependent = false;
+    // True only when the value came from a real template analysis rather
+    // than a fallback (unanalyzable callee, failed build, or cyclic
+    // in-progress hit). precomputeProgramArities publishes analyzed entries
+    // exclusively: fallback values encode caller-local watermarks and must
+    // never become cross-scan facts.
+    bool analyzed = false;
+};
+using ArityMemo = std::unordered_map<Addr, ArityMemoEntry>;
+
+// Returns true when any direct callee arity consumed during the scan was
+// context-dependent. This is deliberately conservative: imprecision only
+// loses cross-scan memoization, never changes the scan's own result.
+bool refineCallArgCounts(Function& fn, const ProgramView& elf,
+                         ArityMemo& cache,
+                         CallArityCache& shared,
                          const ArchInfo& arch = rv32Arch());
-std::pair<int, int> knownArities(
+ArityMemoEntry knownArities(
     const ProgramView& elf, const ExprPtr& callee, int fbInt, int fbFp,
-    std::unordered_map<Addr, std::pair<int, int>>& cache,
+    ArityMemo& cache,
+    CallArityCache& shared,
     const ArchInfo& arch = rv32Arch());
-void refineCallArgCounts(Function& fn, const ProgramView& elf,
-                         std::unordered_map<Addr, std::pair<int, int>>& cache,
+
+// Serial fixed-order whole-program arity precomputation. Without it, cyclic
+// (context-dependent) callees are re-analyzed on every per-function scan —
+// a static binary recomputes each function dozens of times. Scanning every
+// program function once in address order with one shared memo yields values
+// that are deterministic by construction (fixed order, single-threaded),
+// so every completed entry becomes a publishable cross-scan fact and the
+// parallel refinement passes degrade to cheap table lookups. Cyclic-region
+// values can differ from the incidental entry order a parallel scan would
+// have used, but those values were never principled — only deterministic.
+void precomputeProgramArities(const std::vector<Addr>& addrs,
+                              const ProgramView& elf,
+                              CallArityCache& shared,
+                              const ArchInfo& arch);
+bool refineCallArgCounts(Function& fn, const ProgramView& elf,
+                         ArityMemo& cache,
+                         CallArityCache& shared,
                          const ArchInfo& arch);
+void prepareCallsWithCache(Function& fn, const ProgramView& elf,
+                           CallArityCache& cache,
+                           const ArchInfo& arch = rv32Arch());
 
 // ---------------------------------------------------------------------------
 // Control-flow structuring (M6): if/else and while loops with break/continue.

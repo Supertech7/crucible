@@ -1336,6 +1336,170 @@ struct SmtStat {
     bool ok = false;  // whole subtree inside the uniform fragment
 };
 
+// Concrete evaluator for the uniform-width SMT fragment above. It is
+// used exclusively to REFUTE candidate equalities before paying for a
+// solver check: a concrete sample on which the two sides differ is exact
+// proof that they are not universally equal. Failure to find a sample
+// changes nothing — the solver still performs the authoritative proof.
+uint64_t smtWordMask(unsigned word) {
+    return word >= 64 ? ~0ull : ((1ull << word) - 1);
+}
+
+uint64_t smtSplitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+bool smtSignedLess(uint64_t a, uint64_t b, unsigned word) {
+    const uint64_t sign = word == 64 ? 1ull << 63 : 1ull << (word - 1);
+    const bool sa = (a & sign) != 0, sb = (b & sign) != 0;
+    if (sa != sb) return sa;  // negative values sort before nonnegative ones
+    return (a & smtWordMask(word)) < (b & smtWordMask(word));
+}
+
+struct SmtConcreteEval {
+    unsigned word = 0;
+    uint64_t mask = 0;
+    int sample = 0;
+    std::unordered_map<const Expr*, uint64_t> memo;
+    std::unordered_set<const Expr*> bad;
+
+    uint64_t leafValue(uint64_t key) const {
+        switch (sample) {
+            case 0: return 0;
+            case 1: return mask;
+            case 2: return 1;
+            case 3: return (word == 64 ? 1ull << 63 : 1ull << (word - 1));
+            default:
+                return smtSplitmix64(key ^ (0x517cc1b727220a95ull *
+                                            static_cast<uint64_t>(sample))) & mask;
+        }
+    }
+
+    std::optional<uint64_t> eval(const ExprPtr& e) {
+        if (!e) return std::nullopt;
+        if (const auto it = memo.find(e.get()); it != memo.end())
+            return it->second;
+        if (bad.find(e.get()) != bad.end()) return std::nullopt;
+        std::optional<uint64_t> out;
+        const auto child = [&](const ExprPtr& x) -> std::optional<uint64_t> {
+            return eval(x);
+        };
+        switch (e->kind) {
+            case Expr::Kind::Imm:
+                out = static_cast<uint64_t>(e->imm) & mask;
+                break;
+            case Expr::Kind::Reg:
+                out = leafValue(SmtExprEnv::regKey(e->reg));
+                break;
+            case Expr::Kind::Ssa:
+                out = leafValue(SmtExprEnv::ssaKey(e->ssa));
+                break;
+            case Expr::Kind::Un: {
+                const auto a = child(e->lhs);
+                if (!a) break;
+                switch (e->unOp) {
+                    case UnOp::Neg: out = (0ull - *a) & mask; break;
+                    case UnOp::BitNot: out = ~*a & mask; break;
+                    case UnOp::LogNot: out = *a == 0 ? 1 : 0; break;
+                    default: break;
+                }
+                break;
+            }
+            case Expr::Kind::Bin: {
+                const auto la = child(e->lhs), ra = child(e->rhs);
+                if (!la || !ra) break;
+                const uint64_t a = *la & mask, b = *ra & mask;
+                switch (e->binOp) {
+                    case BinOp::Add: out = (a + b) & mask; break;
+                    case BinOp::Sub: out = (a - b) & mask; break;
+                    case BinOp::Mul: out = (a * b) & mask; break;
+                    case BinOp::And: out = a & b; break;
+                    case BinOp::Or: out = a | b; break;
+                    case BinOp::Xor: out = a ^ b; break;
+                    case BinOp::Eq: out = a == b ? 1 : 0; break;
+                    case BinOp::Ne: out = a != b ? 1 : 0; break;
+                    case BinOp::LtU: out = a < b ? 1 : 0; break;
+                    case BinOp::LeU: out = a <= b ? 1 : 0; break;
+                    case BinOp::GtU: out = a > b ? 1 : 0; break;
+                    case BinOp::GeU: out = a >= b ? 1 : 0; break;
+                    case BinOp::Lt:
+                        out = smtSignedLess(a, b, word) ? 1 : 0;
+                        break;
+                    case BinOp::Le:
+                        out = (a == b || smtSignedLess(a, b, word)) ? 1 : 0;
+                        break;
+                    case BinOp::Gt:
+                        out = smtSignedLess(b, a, word) ? 1 : 0;
+                        break;
+                    case BinOp::Ge:
+                        out = (a == b || smtSignedLess(b, a, word)) ? 1 : 0;
+                        break;
+                    case BinOp::Shl:
+                    case BinOp::Shr:
+                    case BinOp::Sar: {
+                        // The translator models machine shifts by masking
+                        // the amount at power-of-two word widths.
+                        const unsigned amt = static_cast<unsigned>(b) & (word - 1);
+                        if (e->binOp == BinOp::Shl) {
+                            out = (a << amt) & mask;
+                        } else if (e->binOp == BinOp::Shr) {
+                            out = a >> amt;
+                        } else {
+                            uint64_t r = a >> amt;
+                            const uint64_t sign = word == 64 ? 1ull << 63
+                                                             : 1ull << (word - 1);
+                            if ((a & sign) && amt != 0)
+                                r |= (mask << (word - amt)) & mask;
+                            out = r & mask;
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                break;
+            }
+            case Expr::Kind::Select: {
+                const auto cond = child(e->lhs);
+                if (!cond) break;
+                out = child(*cond != 0 ? e->rhs : e->selElse);
+                break;
+            }
+            default:
+                break;
+        }
+        if (out)
+            memo.emplace(e.get(), *out & mask);
+        else
+            bad.insert(e.get());
+        return out;
+    }
+};
+
+// Returns true only with a concrete input witness for e != cand. Eight
+// samples mix edge cases (zero/all-ones/one/sign-bit) with deterministic
+// pseudo-random leaf values. This is a refutation filter only: equality
+// still requires the solver's UNSAT proof.
+bool smtConcreteDisequality(const ExprPtr& a, const ExprPtr& b,
+                            unsigned word) {
+    if (!a || !b || word == 0 || word > 64 || (word & (word - 1)) != 0)
+        return false;
+    for (int sample = 0; sample < 8; ++sample) {
+        SmtConcreteEval ev;
+        ev.word = word;
+        ev.mask = smtWordMask(word);
+        ev.sample = sample;
+        const auto av = ev.eval(a);
+        const auto bv = ev.eval(b);
+        if (!av || !bv) return false;  // outside the exact fragment: no filtering
+        if ((*av & ev.mask) != (*bv & ev.mask)) return true;
+    }
+    return false;
+}
+
 // Lazy per-block path context for the path-sensitive retry, owned by
 // the solverDeobfuscateFunction sweep (one per block). Filled on first
 // use; `state` 0 = untried, 1 = ready, 2 = unusable (no dominating
@@ -1548,6 +1712,17 @@ bool smtPathAssumes(SmtFoldCtx& c, SmtPathScope& ps) {
 // Returns `cand` only when `e != cand` is UNSAT — i.e. e and cand are
 // equal for EVERY input. Sat/Unknown/untranslatable all yield nullptr.
 ExprPtr smtProveEq(const ExprPtr& e, const ExprPtr& cand, SmtFoldCtx& c) {
+    // Most generated candidates are simply unequal. A concrete diverging
+    // input is exact refutation, so skip the solver check in that case;
+    // samples that all agree tell nothing and still fall through to Z3.
+    if (detail::concreteSampleFilterEnabled(1) &&
+        smtConcreteDisequality(e, cand, c.word)) {
+        // Preserve the pass's proof-attempt budget exactly: the concrete
+        // witness replaces one solver check() that would certainly have
+        // been Sat, it does not make the attempt free for budget purposes.
+        --c.checksLeft;
+        return nullptr;
+    }
     Z3_ast a = smtBv(e, c);
     Z3_ast b = smtBv(cand, c);
     if (!a || !b) return nullptr;
@@ -1888,6 +2063,45 @@ ExprPtr smtRewrite(const ExprPtr& e, SmtFoldCtx& c, int depth,
 }
 
 }  // namespace
+
+namespace detail {
+
+bool concreteBoolBothSatisfiable(
+    const ExprPtr& cond,
+    const std::vector<std::pair<ExprPtr, bool>>& path, unsigned word) {
+    if (!cond || word == 0 || word > 64 || (word & (word - 1)) != 0)
+        return false;
+    bool sawTrue = false, sawFalse = false;
+    // Four edge assignments plus four deterministic pseudo-random ones.
+    // Evaluation is far cheaper than one solver check; the samples are a
+    // refutation filter only, never a positive proof of equality/constancy.
+    for (int sample = 0; sample < 8; ++sample) {
+        SmtConcreteEval ev;
+        ev.word = word;
+        ev.mask = smtWordMask(word);
+        ev.sample = sample;
+        bool pathOk = true;
+        for (const auto& [pe, taken] : path) {
+            const auto pv = ev.eval(pe);
+            if (!pv) return false;  // outside the exact fragment: no filtering
+            if ((*pv != 0) != taken) {
+                pathOk = false;
+                break;
+            }
+        }
+        if (!pathOk) continue;
+        const auto cv = ev.eval(cond);
+        if (!cv) return false;
+        if (*cv != 0)
+            sawTrue = true;
+        else
+            sawFalse = true;
+        if (sawTrue && sawFalse) return true;
+    }
+    return false;
+}
+
+}  // namespace detail
 
 void solverDeobfuscateFunction(Function& fn, const ArchInfo& arch) {
     const unsigned word = wordBits(arch);

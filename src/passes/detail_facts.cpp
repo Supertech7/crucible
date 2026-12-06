@@ -289,21 +289,42 @@ ExprPtr replaceRegReads(const ExprPtr& e, uint32_t r, const ExprPtr& repl, const
     if (!e) return e;
     if (e->kind == Expr::Kind::Reg) return e->reg == r ? repl : e;
     if (e->kind == Expr::Kind::Bin)
-        return Expr::makeBin(e->binOp, replaceRegReads(e->lhs, r, repl),
-                             replaceRegReads(e->rhs, r, repl));
+        return Expr::makeBin(e->binOp, replaceRegReads(e->lhs, r, repl, arch),
+                             replaceRegReads(e->rhs, r, repl, arch));
     if (e->kind == Expr::Kind::Un)
-        return Expr::makeUn(e->unOp, replaceRegReads(e->lhs, r, repl));
+        return Expr::makeUn(e->unOp, replaceRegReads(e->lhs, r, repl, arch));
     if (e->kind == Expr::Kind::Load)
-        return Expr::makeLoad(replaceRegReads(e->lhs, r, repl), e->width, e->signExt, e->fpSize);
+        return Expr::makeLoad(replaceRegReads(e->lhs, r, repl, arch), e->width, e->signExt, e->fpSize);
     if (e->kind == Expr::Kind::Select)
-        return Expr::makeSelect(replaceRegReads(e->lhs, r, repl),
-                                replaceRegReads(e->rhs, r, repl),
-                                replaceRegReads(e->selElse, r, repl));
+        return Expr::makeSelect(replaceRegReads(e->lhs, r, repl, arch),
+                                replaceRegReads(e->rhs, r, repl, arch),
+                                replaceRegReads(e->selElse, r, repl, arch));
     if (e->kind == Expr::Kind::Fma)
         return Expr::makeFma(e->fmaOp, e->width,
-                             replaceRegReads(e->lhs, r, repl),
-                             replaceRegReads(e->rhs, r, repl),
-                             replaceRegReads(e->selElse, r, repl));
+                             replaceRegReads(e->lhs, r, repl, arch),
+                             replaceRegReads(e->rhs, r, repl, arch),
+                             replaceRegReads(e->selElse, r, repl, arch));
+    if (e->kind == Expr::Kind::Extract)
+        return Expr::makeExtract(replaceRegReads(e->lhs, r, repl, arch),
+                                 e->loBit, e->bits);
+    if (e->kind == Expr::Kind::Concat)
+        return Expr::makeConcat(replaceRegReads(e->lhs, r, repl, arch),
+                                replaceRegReads(e->rhs, r, repl, arch));
+    if (e->kind == Expr::Kind::ZeroExt)
+        return Expr::makeZeroExt(replaceRegReads(e->lhs, r, repl, arch), e->bits);
+    if (e->kind == Expr::Kind::SignExt)
+        return Expr::makeSignExt(replaceRegReads(e->lhs, r, repl, arch), e->bits);
+    if (e->kind == Expr::Kind::Flag)
+        return Expr::makeFlag(static_cast<FlagOp>(e->auxOp),
+                              replaceRegReads(e->lhs, r, repl, arch),
+                              replaceRegReads(e->rhs, r, repl, arch));
+    if (e->kind == Expr::Kind::Intrinsic) {
+        std::vector<ExprPtr> args;
+        args.reserve(e->args.size());
+        for (const auto& arg : e->args)
+            args.push_back(replaceRegReads(arg, r, repl, arch));
+        return Expr::makeIntrinsic(e->auxOp, std::move(args));
+    }
     return e;
 }
 

@@ -1066,8 +1066,10 @@ def main() -> int:
         check(d.returncode == 0,
               f"fnc --all failed: {d.stderr.decode()}")
         out = d.stdout.decode()
-        check("sub_10010();" in out,
-              "fnc: bl did not produce a call statement:\n" + out)
+        check("int32_t sub_10000(int32_t a0);" in out,
+              "fnc: callee arity did not propagate to the caller prototype:\n" + out)
+        check("sub_10010(a0);" in out,
+              "fnc: bl did not produce a correctly typed call statement:\n" + out)
         d = run(args.decomp, "--image", "--raw", "0x10000",
                 "--sleigh", be, "--all", fnl)
         check(d.returncode == 0,
@@ -1484,7 +1486,9 @@ def main() -> int:
         # mtfsf's FRB low-word nibbles feed the field inserts — the
         # fp-space SUBPIECE view prints as masked terms on the double
         # registers (same raw-bits approximation as fcfid/stfiwx).
-        check("fr1 &" in out and "fr2 &" in out,
+        check((("fr1 &" in out and "fr2 &" in out) or
+               ("(double)(fr1)" in out and "(double)(fr2)" in out and
+                ").u &" in out)),
               "fnfpscr: mtfsf did not read FRB's low word:\n" + out)
         check("ebreak" not in out and "unsupported" not in out.lower(),
               "fnfpscr: unexpected unsupported marker:\n" + out)

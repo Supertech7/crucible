@@ -1909,6 +1909,20 @@ int runImagePipeline(const CliOptions& opt,
     // Per-function build pipeline — identical pass order to runPipeline's
     // buildOne, with the view standing in for the ElfFile (both are
     // ProgramView).
+    dc::CallArityCache buildArityCache;
+    // Serial fixed-order whole-program arity facts before the parallel
+    // build: without them every function's prepareCalls re-derives the
+    // arities of its cyclic (context-dependent) transitive callees, which
+    // multiplies the dominant pipeline cost by the scan count. The pass
+    // analyzes each function once in address order and publishes completed
+    // entries, so parallel refinement degrades to table lookups.
+    {
+        std::vector<dc::Addr> arityAddrs;
+        arityAddrs.reserve(functions.size());
+        for (const ElfSymbol* sym : functions)
+            if (sym) arityAddrs.push_back(sym->value);
+        dc::detail::precomputeProgramArities(arityAddrs, view, buildArityCache, arch);
+    }
     const auto buildOne = [&](const ElfSymbol* sym) -> BuiltFunction {
         BuiltFunction out;
         auto fn = dc::buildFunction(view, *sym);
@@ -1917,7 +1931,7 @@ int runImagePipeline(const CliOptions& opt,
             return out;
         }
         dc::resolveIndirectCallTargets(*fn, view, nullptr, arch);
-        dc::prepareCalls(*fn, view, arch);
+        dc::prepareCalls(*fn, view, arch, &buildArityCache);
         dc::simplifyFunction(*fn, arch);
         dc::ObjectAccessWidths ownAccesses;
         dc::foldConstDataLoads(*fn, view, &ownAccesses, arch);
@@ -1928,6 +1942,9 @@ int runImagePipeline(const CliOptions& opt,
     };
 
     const bool parallelBuild = jobs > 1 && !withCallees && queue.size() > 1;
+    if (progress && !withCallees) {
+        std::cerr << "progress: build_queue=" << queue.size() << "\n";
+    }
     if (parallelBuild) {
         std::vector<BuiltFunction> results(queue.size());
         std::atomic<size_t> next{0};
@@ -1943,7 +1960,20 @@ int runImagePipeline(const CliOptions& opt,
                     std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
                               << " @ " << hexAddr(sym->value) << "\n";
                 }
+                const auto buildStart = std::chrono::steady_clock::now();
                 BuiltFunction out = buildOne(sym);
+                if (progress) {
+                    const double elapsedMs =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - buildStart)
+                            .count();
+                    std::lock_guard<std::mutex> lock(progressMutex);
+                    std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
+                              << " @ " << hexAddr(sym->value)
+                              << (out.fn ? " done" : " failed") << " ms="
+                              << std::fixed << std::setprecision(1) << elapsedMs
+                              << "\n";
+                }
                 out.index = qi;
                 results[qi] = std::move(out);
             }
@@ -1983,7 +2013,19 @@ int runImagePipeline(const CliOptions& opt,
                 std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
                           << " @ " << hexAddr(sym->value) << "\n";
             }
+            const auto buildStart = std::chrono::steady_clock::now();
             BuiltFunction bf = buildOne(sym);
+            if (progress) {
+                const double elapsedMs =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - buildStart)
+                        .count();
+                std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
+                          << " @ " << hexAddr(sym->value)
+                          << (bf.fn ? " done" : " failed") << " ms="
+                          << std::fixed << std::setprecision(1) << elapsedMs
+                          << "\n";
+            }
             if (!bf.fn) {
                 std::cerr << "error: " << bf.error << "\n";
                 ++failures;
@@ -2036,6 +2078,10 @@ int runImagePipeline(const CliOptions& opt,
     }
 
     if (built.empty()) return 1;
+    // Arity templates are needed only while lifting/preparing the queue;
+    // release their large IR copies before whole-program transforms and emission.
+    buildArityCache.calleeTemplates.clear();
+
     if (!withCallees || all) dc::foldConstCalls(built, arch);
     for (auto& fn : built) {
         dc::foldPow2DivRem(fn, arch);
@@ -2519,6 +2565,14 @@ int runImagePipeline(const CliOptions& opt,
             static_cast<uint32_t>(arch.addrBits / 8));
     }
 
+    std::mutex emitProgressMutex;
+    std::function<void(std::string_view)> emitProgress;
+    if (progress) {
+        emitProgress = [&](std::string_view msg) {
+            std::lock_guard<std::mutex> lock(emitProgressMutex);
+            std::cerr << "progress: " << msg << "\n";
+        };
+    }
     dc::AliasStats aliasStats;
     const dc::EmitDocument outputDoc = dc::emitProgram(
         built, stringView, structure,
@@ -2533,7 +2587,7 @@ int runImagePipeline(const CliOptions& opt,
         lang.kind == LanguageInfo::Kind::Rust ? &lang.rust : nullptr,
         haveEmitTypes ? &emitTypes : nullptr,
         ehInfo.ok ? &ehInfo : nullptr, jobs, &aliasStats,
-        vtInfos.empty() ? nullptr : &vtInfos);
+        vtInfos.empty() ? nullptr : &vtInfos, emitProgress, &buildArityCache);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

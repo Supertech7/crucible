@@ -3,6 +3,8 @@
 #include "dc/smt.hpp"
 #include "dc/smt_expr.hpp"
 
+#include <chrono>
+
 namespace dc {
 using namespace detail;
 
@@ -153,13 +155,27 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
     // DC_OPAQUE_DEBUG=1 prints per-predicate translation/fold diagnostics
     // on stderr — the measurement hook for fold-rate reporting.
     const bool dbg = getenv("DC_OPAQUE_DEBUG") != nullptr;
+    const bool prof = getenv("DC_OPAQUE_PROFILE") != nullptr;
+    double chainMs = 0, envMs = 0, transMs = 0, sampleMs = 0, solveMs = 0;
+    int uncondFiltered = 0, pathFiltered = 0, dupRaw = 0;
+    std::unordered_set<const Expr*> seenRaw;
+    std::unordered_map<const Expr*, SmtSolver::Status> uncondPosCache;
+    std::unordered_map<const Expr*, SmtSolver::Status> uncondNegCache;
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto lap = [&](double& slot, std::chrono::steady_clock::time_point t0) {
+        if (prof)
+            slot += std::chrono::duration<double, std::milli>(now() - t0).count();
+    };
     std::optional<SmtSolver> smt;
     int tried = 0;
     // Every solver check() — unconditional or path retry — counts here.
     int checksUsed = 0;
     auto countedCheck = [&]() -> SmtSolver::Status {
         ++checksUsed;
-        return smt->check();
+        const auto t0 = now();
+        const auto st = smt->check();
+        lap(solveMs, t0);
+        return st;
     };
 
     for (int i = 0; i < n; ++i) {
@@ -168,6 +184,7 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
         if (term.kind != TermKind::CondJump || !term.cond) continue;
         if (tried >= kMaxPredicatesPerFn) break;
         ++tried;
+        if (!seenRaw.insert(term.cond.get()).second) ++dupRaw;
 
         int nodes = 0;
         if (!condWithinBudget(term.cond, 0, nodes)) continue;
@@ -178,16 +195,6 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
             sr.value.setTimeoutMs(solverTimeoutMs(kOpaqueTimeoutMs));
             smt.emplace(std::move(sr.value));
         }
-        // One translator per proof obligation (see smt_expr.hpp): fresh
-        // leaf variables per condition keep obligations independent.
-        SmtExprTranslator tr(*smt, word, nullptr);
-        Z3_ast cb = tr.toBool(term.cond);  // Bool: "cond != 0" (taken edge)
-        if (dbg)
-            std::fprintf(stderr, "[opaque] fn=%s blk=%d toBool=%s cond=%s\n",
-                         fn.name.c_str(), i, cb ? "ok" : "FAIL",
-                         formatExpr(term.cond, arch).c_str());
-        if (!cb) continue;                // honest failure: no proof
-
         // proof: 0 = unproven, 1 = always false (fold fallthrough),
         //        2 = always true (fold taken).
         int proof = 0;
@@ -195,20 +202,60 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
 
         // Unconditional proof (unchanged semantics): first polarity asks
         // whether `cond != 0` can ever hold; UNSAT => always false.
-        smt->push();
-        smt->assertFormula(cb);
-        const SmtSolver::Status stPos = countedCheck();
-        smt->pop();
-        if (stPos == SmtSolver::Status::Unsat) {
-            proof = 1;
-        } else if (stPos == SmtSolver::Status::Sat) {
-            // A satisfying input exists; the condition is constant only
-            // if the opposite polarity is UNSAT (always true).
-            smt->push();
-            smt->assertFormula(smt->booleanNot(cb));
-            const SmtSolver::Status stNeg = countedCheck();
-            smt->pop();
-            if (stNeg == SmtSolver::Status::Unsat) proof = 2;
+        // Concrete samples for both polarities exactly refute every
+        // unconditional constancy proof. They replace two certainly-Sat
+        // solver checks; keep the budget accounting identical.
+        const auto sampleT0 = now();
+        const bool uncondImpossible =
+            detail::concreteSampleFilterEnabled(2) &&
+            detail::concreteBoolBothSatisfiable(term.cond, {}, word);
+        lap(sampleMs, sampleT0);
+        if (uncondImpossible) { checksUsed += 2; ++uncondFiltered; }
+        SmtSolver::Status stPos = SmtSolver::Status::Unknown;
+        if (!uncondImpossible) {
+            // Delay the expensive Z3 translation until concrete sampling has
+            // failed to refute unconditional constancy. A both-satisfiable
+            // raw condition can still become constant under a dominating path,
+            // so the path retry below remains unchanged.
+            SmtExprTranslator tr(*smt, word, nullptr);
+            const auto trT0 = now();
+            Z3_ast cb = tr.toBool(term.cond);
+            lap(transMs, trT0);
+            if (dbg)
+                std::fprintf(stderr, "[opaque] fn=%s blk=%d toBool=%s cond=%s\n",
+                             fn.name.c_str(), i, cb ? "ok" : "FAIL",
+                             formatExpr(term.cond, arch).c_str());
+            if (!cb) continue;
+            if (const auto it = uncondPosCache.find(term.cond.get());
+                it != uncondPosCache.end()) {
+                ++checksUsed;  // preserve the original budget accounting
+                stPos = it->second;
+            } else {
+                smt->push();
+                smt->assertFormula(cb);
+                stPos = countedCheck();
+                smt->pop();
+                uncondPosCache.emplace(term.cond.get(), stPos);
+            }
+            if (stPos == SmtSolver::Status::Unsat) {
+                proof = 1;
+            } else if (stPos == SmtSolver::Status::Sat) {
+                // A satisfying input exists; the condition is constant only
+                // if the opposite polarity is UNSAT (always true).
+                SmtSolver::Status stNeg;
+                if (const auto it = uncondNegCache.find(term.cond.get());
+                    it != uncondNegCache.end()) {
+                    ++checksUsed;  // preserve the original budget accounting
+                    stNeg = it->second;
+                } else {
+                    smt->push();
+                    smt->assertFormula(smt->booleanNot(cb));
+                    stNeg = countedCheck();
+                    smt->pop();
+                    uncondNegCache.emplace(term.cond.get(), stNeg);
+                }
+                if (stNeg == SmtSolver::Status::Unsat) proof = 2;
+            }
         }
         // stPos == Unknown (timeout) leaves proof == 0, exactly like the
         // old `continue` — except that Sat/Unknown failures now get one
@@ -223,8 +270,10 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
         if (proof == 0 && checksUsed + 2 <= kMaxSolverChecksPerFn) {
             std::vector<GuardStep> guards;
             Addr guardDef = 0;
+            const auto chainT0 = now();
             if (collectGuardChainDeep(fn, block, blockAt, guards,
                                       guardDef, arch)) {
+                lap(chainMs, chainT0);
                 // Compose register environments along the EXECUTION path
                 // (outermost guard -> ... -> innermost -> this block),
                 // the identical discipline switch.cpp Attempt D uses:
@@ -237,6 +286,7 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
                 SmtExprTranslator ptr(*smt, word, nullptr);
                 std::unordered_map<uint32_t, ExprPtr> acc;
                 std::vector<Z3_ast> path;
+                std::vector<std::pair<ExprPtr, bool>> pathExprs;
                 bool exprOk = true;
 
                 auto composeThrough =
@@ -252,7 +302,9 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
                 auto execBlock = [&](const std::vector<Stmt>& stmts,
                                      const GuardStep* gs) {
                     if (!exprOk) return;
+                    auto t0 = now();
                     acc = composeThrough(exprEnvFromStmts(stmts, arch), acc);
+                    lap(envMs, t0);
                     if (!gs) return;
                     if (!gs->block->term.cond) {
                         exprOk = false;
@@ -262,37 +314,59 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
                     // i.e. the environment `acc` now holds; the asserted
                     // polarity is the edge that continues toward this
                     // block (continueOnTaken ? cond : !cond).
+                    t0 = now();
                     ExprPtr c =
                         substRegEnvTainted(gs->block->term.cond, acc, arch);
+                    lap(envMs, t0);
+                    t0 = now();
                     Z3_ast g = c ? ptr.toBool(c) : nullptr;
+                    lap(transMs, t0);
                     if (!g) {
                         exprOk = false;
                         return;
                     }
                     path.push_back(gs->continueOnTaken ? g
                                                        : smt->booleanNot(g));
+                    pathExprs.emplace_back(c, gs->continueOnTaken);
                 };
 
                 for (const GuardStep& gs : guards) execBlock(gs.block->stmts, &gs);
                 execBlock(block.stmts, nullptr);
 
                 Z3_ast pcb = nullptr;
+                ExprPtr pc;
                 if (exprOk) {
                     // The predicate reads post-statement values of its
                     // own block — `acc` after execBlock above. The
                     // substituted form is re-budgeted: env composition
                     // can grow the expression past the translation guard.
-                    ExprPtr pc = substRegEnvTainted(term.cond, acc, arch);
+                    auto t0 = now();
+                    pc = substRegEnvTainted(term.cond, acc, arch);
+                    lap(envMs, t0);
                     int pnodes = 0;
                     if (!pc || !condWithinBudget(pc, 0, pnodes)) {
                         exprOk = false;
                     } else {
+                        t0 = now();
                         pcb = ptr.toBool(pc);
+                        lap(transMs, t0);
                         if (!pcb) exprOk = false;
                     }
                 }
 
-                if (exprOk && !path.empty()) {
+                const auto pathSampleT0 = now();
+                const bool bothOnPath =
+                    exprOk && !path.empty() &&
+                    detail::concreteSampleFilterEnabled(2) &&
+                    detail::concreteBoolBothSatisfiable(pc, pathExprs, word);
+                lap(sampleMs, pathSampleT0);
+                if (bothOnPath) {
+                    ++pathFiltered;
+                    // Both path-conditioned polarities have concrete
+                    // models: the skipped proof would have cost two checks.
+                    checksUsed += 2;
+                }
+                if (exprOk && !path.empty() && !bothOnPath) {
                     // Assert ONLY the dominating guard polarities. Both
                     // polarities of the predicate are then queried under
                     // that context; when the first is UNSAT the second
@@ -370,6 +444,11 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
                 block.succ.push_back(fn.blocks[pit->second].id);
         }
     }
+    if (prof)
+        std::fprintf(stderr,
+                     "[opaque-prof] fn=%s pred=%d checks=%d uf=%d pf=%d dup=%d chain=%.3f env=%.3f trans=%.3f sample=%.3f solve=%.3f\n",
+                     fn.name.c_str(), tried, checksUsed, uncondFiltered, pathFiltered, dupRaw,
+                     chainMs, envMs, transMs, sampleMs, solveMs);
 }
 
 }  // namespace dc

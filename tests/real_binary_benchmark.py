@@ -44,7 +44,7 @@ OPT_LEVELS = {"x64": ["O0", "O2"], "aarch64": ["O0", "O2"],
               "rv64": ["O0", "O2"], "rv32": ["O2"]}
 TIER_B_ARCHES = ["x64", "aarch64", "rv64"]
 
-DECOMPILE_TIMEOUT_S = {"A": 180, "B": 900}
+DECOMPILE_TIMEOUT_S = {"A": 180, "B": 360}
 
 
 def win_to_wsl(path: str) -> str:
@@ -187,6 +187,78 @@ def parse_stats(stderr: str) -> dict:
     return out
 
 
+def output_text(data) -> str:
+    """subprocess timeout output is bytes even when text=True on some Python versions."""
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode(errors="replace")
+    return data
+
+
+def parse_progress(stderr: str) -> dict:
+    """Summarize --progress lines, especially started-but-unfinished functions."""
+    entries = {}
+    build_queue = None
+    last_start = None
+    emit_phase = None
+    last_emit = None
+    line_re = re.compile(
+        r"^progress: \[(\d+)\] (.*?) @ (0x[0-9a-fA-F]+)"
+        r"(?: (done|failed) ms=([0-9.]+))?$"
+    )
+    for line in stderr.splitlines():
+        if line.startswith("progress: build_queue="):
+            try:
+                build_queue = int(line.rsplit("=", 1)[1])
+            except ValueError:
+                pass
+            continue
+        if line.startswith("progress: emit phase "):
+            emit_phase = line[len("progress: emit phase "):]
+            continue
+        if line.startswith("progress: emit "):
+            last_emit = line[len("progress: emit "):]
+            continue
+        m = line_re.match(line)
+        if not m:
+            continue
+        idx = int(m.group(1))
+        status = m.group(4) or "started"
+        ent = entries.setdefault(idx, {
+            "name": m.group(2), "addr": m.group(3), "status": "started",
+        })
+        ent["status"] = status
+        if status == "started":
+            last_start = ent["name"]
+        if m.group(5) is not None:
+            try:
+                ent["ms"] = float(m.group(5))
+            except ValueError:
+                pass
+
+    incomplete = [e for e in entries.values() if e["status"] == "started"]
+    completed = [e for e in entries.values() if e["status"] in ("done", "failed")]
+    slowest = max((e for e in completed if "ms" in e),
+                  key=lambda e: e["ms"], default=None)
+    return {
+        "build_queue": build_queue,
+        "started": len(entries),
+        "completed": len(completed),
+        "incomplete": incomplete,
+        "last_start": last_start,
+        "slowest": slowest,
+        "emit_phase": emit_phase,
+        "last_emit": last_emit,
+    }
+
+
+def non_progress_tail(stderr: str, count: int = 3) -> str:
+    lines = [line for line in stderr.splitlines()
+             if not line.startswith("progress: ")]
+    return "\n".join(lines[-count:])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--decomp", required=True)
@@ -220,7 +292,7 @@ def main() -> int:
     compile_results = {}
     for line in r.stdout.splitlines():
         parts = line.split()
-        if len(parts) == 4 and parts[0] in ("COMPILE_OK", "COMPILE_FAIL"):
+        if len(parts) >= 4 and parts[0] in ("COMPILE_OK", "COMPILE_FAIL"):
             compile_results[(parts[1], parts[2], parts[3])] = parts[0] == "COMPILE_OK"
     n_ok = sum(1 for v in compile_results.values() if v)
     print(f"benchmark: compiled {n_ok}/{len(compile_results)} corpus binaries")
@@ -242,24 +314,51 @@ def main() -> int:
         cmd = [args.decomp, str(elf)]
         if ARCHES[arch]["image"]:
             cmd.append("--image")
-        cmd += ["--all", "--stats", "--output", out_c]
+        cmd += ["--all", "--stats", "--progress", "--output", out_c]
         row = {"program": prog, "arch": arch, "opt": opt, "tier": tier,
                "size_bytes": elf.stat().st_size}
         t0 = time.monotonic()
+        stderr = ""
         try:
             res = run(cmd, timeout=DECOMPILE_TIMEOUT_S[tier])
             row["exit_code"] = res.returncode
-            row["stderr_tail"] = "\n".join(res.stderr.splitlines()[-3:])
-            stats = parse_stats(res.stderr)
-        except subprocess.TimeoutExpired:
+            stderr = res.stderr
+            stats = parse_stats(stderr)
+        except subprocess.TimeoutExpired as exc:
             row["exit_code"] = "timeout"
-            stats = {}
+            stderr = output_text(exc.stderr)
+            stats = parse_stats(stderr)
+        row["stderr_tail"] = non_progress_tail(stderr)
+        progress = parse_progress(stderr)
+        if progress["build_queue"] is not None:
+            row["progress_queue"] = progress["build_queue"]
+        if progress["started"]:
+            row["progress_started"] = progress["started"]
+            row["progress_completed"] = progress["completed"]
+            if progress["last_start"]:
+                row["progress_last_start"] = progress["last_start"]
+            if progress["incomplete"]:
+                names = [e["name"] for e in progress["incomplete"][:4]]
+                row["progress_incomplete"] = ", ".join(names)
+                if len(progress["incomplete"]) > 4:
+                    row["progress_incomplete"] += (
+                        f", +{len(progress['incomplete']) - 4} more")
+            if progress["slowest"]:
+                row["progress_slowest_fn"] = progress["slowest"]["name"]
+                row["progress_slowest_ms"] = round(progress["slowest"]["ms"], 1)
+        if progress["emit_phase"]:
+            row["emit_phase"] = progress["emit_phase"]
+        if progress["last_emit"]:
+            row["last_emit"] = progress["last_emit"]
         row["wall_ms"] = round((time.monotonic() - t0) * 1000)
         for key in ("functions", "blocks", "statements", "failures",
                     "switches", "indirect_calls", "elapsed_ms"):
             if key in stats:
                 row[key] = stats[key]
-        if row["exit_code"] != 0:
+        # Robustness gate: timeout, or nonzero exit without a stats line
+        # (crash/no output). A nonzero exit WITH stats means the run
+        # finished with per-function failures — quality, not robustness.
+        if row["exit_code"] == "timeout" or (row["exit_code"] != 0 and not stats):
             hard_failures += 1
             row["hard_failure"] = True
         rows.append(row)
@@ -267,6 +366,8 @@ def main() -> int:
         print(f"  [{mark}] {base}: exit={row['exit_code']} "
               f"fns={row.get('functions')} failures={row.get('failures')} "
               f"wall={row['wall_ms']}ms")
+        if row.get("hard_failure") and row.get("progress_incomplete"):
+            print(f"       inflight: {row['progress_incomplete']}")
 
     # --- Phase 3: syntax-check emitted C + record execution truth ---------
     vscript = emit_verify_script(win_to_wsl(str(workdir)), have)
@@ -341,6 +442,34 @@ def main() -> int:
                   f"{r['exit_code']} | {r['wall_ms']} | {r.get('functions','-')} "
                   f"| {r.get('statements','-')} | {r.get('failures','-')} "
                   f"| {syn} | {r.get('truth_rc','-')} |")
+
+    hard_rows = [r for r in rows if r.get("hard_failure")]
+    if hard_rows:
+        md.append("")
+        md.append("## Hard-failure diagnostics")
+        md.append("")
+        for r in hard_rows:
+            base = f"{r['program']}_{r['arch']}_{r['opt']}"
+            bits = [f"- `{base}` exit `{r['exit_code']}`"]
+            if "progress_started" in r:
+                total = r.get("progress_queue", "?")
+                bits.append(
+                    f"build progress `{r.get('progress_completed', 0)}/"
+                    f"{r.get('progress_started', 0)}` completions "
+                    f"(queue `{total}`)")
+            if r.get("progress_incomplete"):
+                bits.append(f"inflight `{r['progress_incomplete']}`")
+            elif r.get("progress_slowest_fn"):
+                bits.append(f"slowest `{r['progress_slowest_fn']}` "
+                            f"`{r.get('progress_slowest_ms')} ms`")
+            if r.get("emit_phase"):
+                bits.append(f"emit phase `{r['emit_phase']}`")
+            if r.get("last_emit"):
+                bits.append(f"last emit `{r['last_emit'][:120]}`")
+            tail = r.get("stderr_tail", "").replace("\n", " / ").strip()
+            if tail:
+                bits.append(f"stderr tail: {tail[:220]}")
+            md.append("; ".join(bits))
     (workdir / "report.md").write_text("\n".join(md) + "\n")
 
     print(f"benchmark: {summary['binaries']} binaries, "

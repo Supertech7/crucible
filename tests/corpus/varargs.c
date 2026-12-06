@@ -35,6 +35,6 @@ int corpus_main(void) {
     RESULT("vsum5", vsum(5, 10, 20, 30, 40, 50));
     RESULT("vsum2", vsum(2, -7, 3));
     RESULT("vmax4", vmax(4, 5, 99, 42, 17));
-    RESULT("vavgf", (long long)(vavgf(3, 1.5, 2.5, 8.0) * 100.0));
+    RESULT("vavgf", (int)(vavgf(3, 1.5, 2.5, 8.0) * 100.0));
     return 0;
 }

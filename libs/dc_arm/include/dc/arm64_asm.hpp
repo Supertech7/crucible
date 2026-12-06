@@ -205,7 +205,7 @@ inline bool parseReg(std::string_view s0, Reg& r) {
     if (s.size() < 2) return false;
     char c = s[0];
     std::string_view rest = s.substr(1);
-    if (c == 's' || c == 'd' || c == 'q') {
+    if (c == 'b' || c == 'h' || c == 's' || c == 'd' || c == 'q') {
         int64_t v;
         if (!parseImm(rest, v) || v < 0 || v > 31) return false;
         r.n = static_cast<int>(v);
@@ -582,9 +582,9 @@ inline bool ldstSpec(const std::string& mn, bool dest64, LdStSpec& sp) {
 }
 
 // FP scalar load/store spec: size 2=S 3=D, opc 0=str 1=ldr.
-inline void fpLdstSpec(bool isLoad, bool isD, LdStSpec& sp, int mode) {
+inline void fpLdstSpec(bool isLoad, uint32_t ftype, LdStSpec& sp, int mode) {
     sp.isLoad = isLoad;
-    sp.size = isD ? 3 : 2;
+    sp.size = static_cast<int>(ftype);  // log2 access bytes (b/h/s/d/q)
     sp.opc = isLoad ? 1 : 0;
     sp.prfm = false;
     sp.mode = mode;
@@ -599,8 +599,20 @@ inline void fpLdstSpec(bool isLoad, bool isD, LdStSpec& sp, int mode) {
 inline Result<std::vector<uint8_t>> emitScalarLdSt(
     const LdStSpec& sp, const MemOp* mem, uint32_t rt, int64_t litOff,
     bool isFp, uint32_t ftype) {
-    const uint32_t size = static_cast<uint32_t>(sp.size);
-    const uint32_t opc = static_cast<uint32_t>(sp.opc);
+    uint32_t size = static_cast<uint32_t>(sp.size);
+    uint32_t opc = static_cast<uint32_t>(sp.opc);
+    if (isFp) {
+        // SIMD&FP B/H/S/D use size=log2(bytes), opc bit0 = load. The
+        // 128-bit Q form is the special size==0, opc[1]==1 encoding.
+        if (ftype > 4) return asmFail("bad SIMD&FP access width");
+        if (ftype == 4) {
+            size = 0;
+            opc = sp.isLoad ? 3u : 2u;
+        } else {
+            size = ftype;
+            opc = sp.isLoad ? 1u : 0u;
+        }
+    }
     const uint32_t base = isFp ? 0x3c000000u : 0x38000000u;
     const uint32_t uimmBase = isFp ? 0x3d000000u : 0x39000000u;
     uint32_t w;
@@ -608,7 +620,12 @@ inline Result<std::vector<uint8_t>> emitScalarLdSt(
     if (mem == nullptr) {
         // Literal load.
         uint32_t loc;
-        if (isFp) loc = (ftype == 1) ? 1u : 0u;
+        if (isFp) {
+            if (ftype == 2) loc = 0u;       // s
+            else if (ftype == 3) loc = 1u;  // d
+            else if (ftype == 4) loc = 2u;  // q
+            else return asmFail("B/H SIMD&FP registers have no literal form");
+        }
         else if (sp.prfm) loc = 3u;
         else if (!sp.isLoad) return asmFail("store has no literal form");
         else if (sp.opc == 2 && sp.size == 2) loc = 2u;   // ldrsw
@@ -719,14 +736,14 @@ inline Result<std::vector<uint8_t>> emitScalarLdSt(
 // register width selects opc (w->0, x->2, ldpsw->1).
 inline Result<std::vector<uint8_t>> emitPair(
     const std::string& mn, uint32_t rt, uint32_t rt2, const MemOp& mem,
-    bool isFp, bool isD, bool is64pair) {
+    bool isFp, bool isD, bool is64pair, bool isQ = false) {
     uint32_t opc;
     bool isLoad;
     int scale;      // log2(access bytes)
     uint32_t L;
     if (isFp) {
-        opc = isD ? 1u : 0u;
-        scale = isD ? 3 : 2;
+        opc = isQ ? 2u : (isD ? 1u : 0u);
+        scale = isQ ? 4 : (isD ? 3 : 2);
         isLoad = (mn[0] == 'l');
     } else {
         isLoad = (mn[0] == 'l');
@@ -3106,15 +3123,19 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
             if (ops.size() != 2) return asmFail("load/store needs 2 operands");
             // FP path: destination is an s/d register.
             Reg r0;
-            if (parseReg(ops[0], r0) && (r0.k == 's' || r0.k == 'd')) {
+            if (parseReg(ops[0], r0) &&
+                (r0.k == 'b' || r0.k == 'h' || r0.k == 's' ||
+                 r0.k == 'd' || r0.k == 'q')) {
                 if (mn != "ldr" && mn != "str" && mn != "ldur" &&
                     mn != "stur")
                     return asmFail("FP load/store only via ldr/str/ldur/stur");
-                const bool isD = (r0.k == 'd');
+                const uint32_t ftype =
+                    r0.k == 'b' ? 0u : r0.k == 'h' ? 1u :
+                    r0.k == 's' ? 2u : r0.k == 'd' ? 3u : 4u;
                 LdStSpec lspec;
                 const int fmode =
                     (mn == "ldur" || mn == "stur") ? 1 : 0;
-                fpLdstSpec(mn[0] == 'l', isD, lspec, fmode);
+                fpLdstSpec(mn[0] == 'l', ftype, lspec, fmode);
                 const std::string& memTok = ops[1];
                 if (!memTok.empty() && memTok.front() != '[') {
                     int64_t litOff;
@@ -3122,12 +3143,12 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
                         return asmFail(err);
                     return emitScalarLdSt(lspec, nullptr,
                                           static_cast<uint32_t>(r0.n), litOff,
-                                          true, isD ? 3u : 2u);
+                                          true, ftype);
                 }
                 MemOp mem;
                 if (!parseMem(memTok, mem, err)) return asmFail(err);
                 return emitScalarLdSt(lspec, &mem, static_cast<uint32_t>(r0.n),
-                                      0, true, isD ? 3u : 2u);
+                                      0, true, ftype);
             }
             LdStSpec lspec;
             bool dest64 = false;
@@ -3174,11 +3195,11 @@ inline Result<std::vector<uint8_t>> encode(std::string_view text, Addr pc) {
             return asmFail("bad pair register");
         MemOp mem;
         if (!parseMem(ops[2], mem, err)) return asmFail(err);
-        if (r0.k == 's' || r0.k == 'd') {
+        if (r0.k == 's' || r0.k == 'd' || r0.k == 'q') {
             if (r1.k != r0.k) return asmFail("pair registers must match");
             return emitPair(mn, static_cast<uint32_t>(r0.n),
                             static_cast<uint32_t>(r1.n), mem, true,
-                            r0.k == 'd', false);
+                            r0.k == 'd', false, r0.k == 'q');
         }
         if (mn == "ldpsw") {
             if (r0.k != 'x' || r1.k != 'x')

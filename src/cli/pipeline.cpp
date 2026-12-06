@@ -1647,6 +1647,17 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     // sequence depends only on elf + the symbol (both fixed per context),
     // so it is identical to what a fresh CLI invocation computes. Safe
     // under the parallel worker pool: the mutex covers only the map.
+    dc::CallArityCache buildArityCache;
+    // Serial fixed-order whole-program arity facts before the parallel
+    // build (same rationale as the image pipeline): cyclic callees are
+    // otherwise re-analyzed on every function's prepareCalls scan.
+    {
+        std::vector<dc::Addr> arityAddrs;
+        arityAddrs.reserve(functions.size());
+        for (const dc::ElfSymbol* sym : functions)
+            if (sym) arityAddrs.push_back(sym->value);
+        dc::detail::precomputeProgramArities(arityAddrs, *elf, buildArityCache, viewArch);
+    }
     const auto buildOne = [&](const dc::ElfSymbol* sym) -> BuiltFunction {
         BuiltFunction out;
         {
@@ -1665,7 +1676,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             return out;
         }
         dc::resolveIndirectCallTargets(*fn, *elf, nullptr, viewArch);
-        dc::prepareCalls(*fn, *elf, viewArch);
+        dc::prepareCalls(*fn, *elf, viewArch, &buildArityCache);
         dc::simplifyFunction(*fn, viewArch);
         // After simplify (lui+addi pairs are folded to absolute
         // addresses) but before foldConstDataLoads erases the load
@@ -1689,6 +1700,9 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     // have a fixed queue and can build functions on a small worker pool. All
     // passes run on per-function IR only, and ElfFile accessors are const.
     const bool parallelBuild = jobs > 1 && !withCallees && queue.size() > 1;
+    if (progress && !withCallees) {
+        std::cerr << "progress: build_queue=" << queue.size() << "\n";
+    }
     if (parallelBuild) {
         std::vector<BuiltFunction> results(queue.size());
         std::atomic<size_t> next{0};
@@ -1704,7 +1718,20 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                     std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
                               << " @ " << hexAddr(sym->value) << "\n";
                 }
+                const auto buildStart = std::chrono::steady_clock::now();
                 BuiltFunction out = buildOne(sym);
+                if (progress) {
+                    const double elapsedMs =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - buildStart)
+                            .count();
+                    std::lock_guard<std::mutex> lock(progressMutex);
+                    std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
+                              << " @ " << hexAddr(sym->value)
+                              << (out.fn ? " done" : " failed") << " ms="
+                              << std::fixed << std::setprecision(1) << elapsedMs
+                              << "\n";
+                }
                 out.index = qi;
                 results[qi] = std::move(out);
             }
@@ -1746,7 +1773,19 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                 std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
                           << " @ " << hexAddr(sym->value) << "\n";
             }
+            const auto buildStart = std::chrono::steady_clock::now();
             BuiltFunction bf = buildOne(sym);
+            if (progress) {
+                const double elapsedMs =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - buildStart)
+                        .count();
+                std::cerr << "progress: [" << (qi + 1) << "] " << sym->name
+                          << " @ " << hexAddr(sym->value)
+                          << (bf.fn ? " done" : " failed") << " ms="
+                          << std::fixed << std::setprecision(1) << elapsedMs
+                          << "\n";
+            }
             if (!bf.fn) {
                 std::cerr << "error: " << bf.error << "\n";
                 ++failures;
@@ -1806,6 +1845,10 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     // --with-callees is an export mode: keep the recovered call graph visible
     // instead of folding calls to the included callees away. --all keeps the
     // usual whole-program folding.
+    // Arity templates are needed only while lifting/preparing the queue;
+    // release their large IR copies before whole-program transforms and emission.
+    buildArityCache.calleeTemplates.clear();
+
     if (!withCallees || all) dc::foldConstCalls(built, viewArch);
     for (auto& fn : built) {
         dc::foldPow2DivRem(fn, viewArch);
@@ -2068,6 +2111,14 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         if (!rttiInv.vtables.empty()) vtInfos = dc::collectVtables(rttiInv);
     }
 
+    std::mutex emitProgressMutex;
+    std::function<void(std::string_view)> emitProgress;
+    if (progress) {
+        emitProgress = [&](std::string_view msg) {
+            std::lock_guard<std::mutex> lock(emitProgressMutex);
+            std::cerr << "progress: " << msg << "\n";
+        };
+    }
     dc::AliasStats aliasStats;
     const dc::EmitDocument outputDoc = dc::emitProgram(
         built, stringView, structure, typeOverrides.empty() ? nullptr : &typeOverrides,
@@ -2083,7 +2134,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
                                                     : nullptr,
         ctx.haveEmitTypes ? &ctx.emitTypes : nullptr,
         ehInfo.ok ? &ehInfo : nullptr, jobs, &aliasStats,
-        vtInfos.empty() ? nullptr : &vtInfos);
+        vtInfos.empty() ? nullptr : &vtInfos, emitProgress, &buildArityCache);
     const std::string& output = outputDoc.text;
     if (stats) {
         const double elapsedMs = std::chrono::duration<double, std::milli>(

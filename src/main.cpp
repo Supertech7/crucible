@@ -490,7 +490,7 @@ void usage() {
                  "  --with-callees    include direct callees recursively (--func)\n"
                  "  --output FILE     write pseudo-C to FILE instead of stdout\n"
                  "  --stats           print decompilation statistics to stderr\n"
-                 "  --progress        print per-function progress to stderr\n"
+                 "  --progress        print per-function build start/completion to stderr\n"
                  "  --entropy         print a Shannon-entropy report over the\n"
                  "                    image's allocated sections (packed/\n"
                  "                    encrypted-region detection)\n"

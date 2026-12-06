@@ -261,6 +261,26 @@ int main() {
               31, -1, 4);
     }
     {
+        // slliw a5, s0, 1: OP-IMM-32 f3=1 funct7=0, 5-bit shamt.
+        const uint8_t b[4] = {0x9b, 0x17, 0x14, 0x00};
+        dec64("slliw", b, 4, 0x8020, InsnId::Slliw, dc::rv::A5, dc::rv::S0,
+              1, 1, 4);
+        auto d = be64.decode(b, 0x8020);
+        CHECK(d.ok);
+        if (d.ok) CHECK(be64.formatInsn(d->insn) == "slliw a5, s0, 1");
+    }
+    {
+        // srliw a5, s0, 1 / sraiw a0, a1, 5 share f3=5 and differ in funct7.
+        const uint8_t b[4] = {0x9b, 0x57, 0x14, 0x00};
+        dec64("srliw", b, 4, 0x8024, InsnId::Srliw, dc::rv::A5, dc::rv::S0,
+              1, 1, 4);
+    }
+    {
+        const uint8_t b[4] = {0x1b, 0xd5, 0x55, 0x40};
+        dec64("sraiw", b, 4, 0x8028, InsnId::Sraiw, dc::rv::A0, dc::rv::A1,
+              5, 5, 4);
+    }
+    {
         // slli a0, a1, 40: op=0x13 f3=1 funct6=0 shamt=40 (6-bit shamt;
         // rs2 field aliases shamt[4:0] = 8)
         const uint8_t b[4] = {0x13, 0x95, 0x85, 0x02};
@@ -282,6 +302,51 @@ int main() {
             CHECK(d->insn.length == 4);
             const dc::LiftedInsn l = be64.lift(d->insn);
             CHECK(l.term.kind == dc::TermKind::Jump);
+        }
+    }
+
+    // RVV opaque fallback: vector-configuration and vector-memory encodings
+    // decode successfully so scalar control flow survives, while their
+    // unmodeled vector semantics remain explicit opaque side effects.
+    {
+        // vsetvli a4, a2, e8, m1, ta, ma = 0x0c067757.
+        const uint8_t b[4] = {0x57, 0x77, 0x06, 0x0c};
+        auto d = be64.decode(b, 0x8030);
+        CHECK(d.ok);
+        if (d.ok) {
+            CHECK(d->insn.id == InsnId::Vector);
+            CHECK(d->insn.rd == dc::rv::A4);
+            CHECK(d->insn.rs1 == dc::rv::A2);
+            CHECK(d->insn.funct3 == 7);
+            const dc::LiftedInsn l = be64.lift(d->insn);
+            CHECK(l.term.kind == dc::TermKind::Fall);
+            bool sawMarker = false;
+            bool sawOpaqueA4 = false;
+            for (const dc::Stmt& s : l.stmts) {
+                if (s.kind == dc::StmtKind::Syscall &&
+                    s.syscallNum == dc::kScVector) sawMarker = true;
+                if (s.kind == dc::StmtKind::Assign && s.dst == dc::rv::A4 &&
+                    s.value && s.value->kind == dc::Expr::Kind::Opaque)
+                    sawOpaqueA4 = true;
+            }
+            CHECK(sawMarker);
+            CHECK(sawOpaqueA4);
+        }
+    }
+    {
+        // vse8.v v1, (a5) = 0x020780a7 (STORE-FP space, vector width 0).
+        const uint8_t b[4] = {0xa7, 0x80, 0x07, 0x02};
+        auto d = be64.decode(b, 0x8034);
+        CHECK(d.ok);
+        if (d.ok) {
+            CHECK(d->insn.id == InsnId::Vector);
+            CHECK(d->insn.rs1 == dc::rv::A5);
+            CHECK(d->insn.funct3 == 0);
+            const dc::LiftedInsn l = be64.lift(d->insn);
+            CHECK(l.stmts.size() == 1);
+            CHECK(!l.stmts.empty() &&
+                  l.stmts[0].kind == dc::StmtKind::Syscall &&
+                  l.stmts[0].syscallNum == dc::kScVector);
         }
     }
 
@@ -322,28 +387,78 @@ int main() {
         if (d.ok) CHECK(be64.formatInsn(d->insn) == "addw a0, a0, a1");
     }
 
-    // Rejection paths: FP, .d atomics, XLEN-dependent bitmanip, reserved.
+    // Scalar F/D forms decode and lift; narrower/quad FP forms remain rejected.
     {
-        // fld a0, 0(a1): op=0x07 f3=1 -> clean FP rejection
-        const uint8_t b[4] = {0x07, 0x05, 0x40, 0x00};
-        CHECK(!be64.decode(b, 0x8040).ok);
-        // fsd a0, 0(a1): op=0x27 f3=3
-        const uint8_t b2[4] = {0x27, 0xa0, 0xa0, 0x00};
-        CHECK(!be64.decode(b2, 0x8044).ok);
-        // fadd.s a0, a1, a2: op=0x53 f7=0 f3=0 -> FP op rejection
+        // fld f10, 0(a1): op=0x07 f3=3
+        const uint8_t b[4] = {0x07, 0xb5, 0x05, 0x00};
+        auto dfld = be64.decode(b, 0x8040);
+        CHECK(dfld.ok);
+        if (dfld.ok) CHECK(dfld->insn.id == InsnId::Fld);
+        // fsd f10, 0(a1): op=0x27 f3=3
+        const uint8_t b2[4] = {0x27, 0xb0, 0xa5, 0x00};
+        auto dfsd = be64.decode(b2, 0x8044);
+        CHECK(dfsd.ok);
+        if (dfsd.ok) CHECK(dfsd->insn.id == InsnId::Fsd);
+        // fadd.s f10, f10, f12: op=0x53 f7=0 f3=0
         const uint8_t b3[4] = {0x53, 0x05, 0xc5, 0x00};
-        CHECK(!be64.decode(b3, 0x8048).ok);
-        // amoadd.d a0, a1, a2: op=0x2f f3=3 f5=0 -> .d atomic rejection
+        auto dfadd = be64.decode(b3, 0x8048);
+        CHECK(dfadd.ok);
+        if (dfadd.ok) {
+            CHECK(dfadd->insn.id == InsnId::FpArith);
+            const dc::LiftedInsn l = be64.lift(dfadd->insn);
+            CHECK(!l.stmts.empty());
+        }
+        // Zfa fli.d materializes the exact double constant selected by rs1;
+        // index 22 is 3.0. fmv.d.x is the RV64 integer-bit-container move.
+        const uint8_t flid[4] = {0x53, 0x05, 0x1b, 0xf2};
+        auto dfli = be64.decode(flid, 0x8049);
+        CHECK(dfli.ok);
+        if (dfli.ok) {
+            CHECK(dfli->insn.id == InsnId::FpArith);
+            const dc::LiftedInsn l = be64.lift(dfli->insn);
+            CHECK(l.stmts.size() == 1);
+            if (!l.stmts.empty()) {
+                CHECK(l.stmts[0].dst == dc::rv::fpRegAt(10));
+                CHECK(l.stmts[0].value &&
+                      l.stmts[0].value->kind == dc::Expr::Kind::FImm);
+                if (l.stmts[0].value &&
+                    l.stmts[0].value->kind == dc::Expr::Kind::FImm)
+                    CHECK(l.stmts[0].value->imm == 0x4008000000000000ll);
+            }
+        }
+        const uint8_t fmvdx[4] = {0x53, 0x87, 0x05, 0xf2};
+        auto dfmv = be64.decode(fmvdx, 0x804a);
+        CHECK(dfmv.ok);
+        if (dfmv.ok) {
+            const dc::LiftedInsn l = be64.lift(dfmv->insn);
+            CHECK(!l.stmts.empty());
+            if (!l.stmts.empty())
+                CHECK(l.stmts[0].value &&
+                      l.stmts[0].value->kind == dc::Expr::Kind::Un &&
+                      l.stmts[0].value->unOp == dc::UnOp::FMvDX);
+        }
+        // flh/fsh and flq widths are outside the implemented F/D subset.
+        const uint8_t flh[4] = {0x07, 0x95, 0x05, 0x00};
+        CHECK(!be64.decode(flh, 0x8040).ok);
+        const uint8_t fsh[4] = {0x27, 0x95, 0x05, 0x00};
+        CHECK(!be64.decode(fsh, 0x8044).ok);
+        const uint8_t flq[4] = {0x07, 0xc5, 0x05, 0x00};
+        CHECK(!be64.decode(flq, 0x8048).ok);
+        // amoadd.d a0, a1, a2: valid RV64A .d atomics decode as explicit
+        // opaque Unsupported instructions rather than terminating the CFG.
         const uint8_t b4[4] = {0x2f, 0xb5, 0xc5, 0x00};
-        CHECK(!be64.decode(b4, 0x804c).ok);
+        auto d4 = be64.decode(b4, 0x804c);
+        CHECK(d4.ok);
+        if (d4.ok) CHECK(d4->insn.id == InsnId::Unsupported);
         // clmul a0, a1, a2: op=0x33 f7=0x05 f3=1 -> Zbc rejection
         const uint8_t b5[4] = {0x33, 0x95, 0xc5, 0x0a};
         CHECK(!be64.decode(b5, 0x8050).ok);
         // Reserved opcode 0x0b.
         const uint8_t b6[4] = {0x0b, 0x00, 0x00, 0x00};
         CHECK(!be64.decode(b6, 0x8054).ok);
-        // Reserved compressed: quadrant-0 funct3=4 (reserved slot).
-        const uint8_t b7[2] = {0x00, 0x20};
+        // Reserved compressed Zcb memory encoding: quadrant-0 funct3=4,
+        // zcb=3 with bit6 set is outside c.lbu/c.lhu/c.lh/c.sb/c.sh.
+        const uint8_t b7[2] = {0x40, 0x8c};
         CHECK(!be64.decode(b7, 0x8056).ok);
         // Short buffer.
         const uint8_t one[1] = {0x03};

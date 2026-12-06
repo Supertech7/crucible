@@ -47,7 +47,7 @@ enum class InsnId {
     // RV32A atomics (opcode 0x2F, funct3 == 2 = .w). Like FpArith, one id
     // covers the whole space: lr.w/sc.w and all nine amo*.w operations are
     // distinguished by funct5 (funct7 >> 2) in disasmText/liftInsn. .d
-    // encodings (funct3 == 3) are RV64-only and rejected by the decoder.
+    // encodings (funct3 == 3) are RV64-only and currently use Unsupported.
     Atomic,
     Fence, Ecall, Ebreak,
     // Privileged SYSTEM (opcode 0x73, funct3 == 0) and MISC-MEM
@@ -69,8 +69,18 @@ enum class InsnId {
     // forms holds the raw 6-bit shamt (0..63), not a sign-extended imm12.
     Ld, Lwu, Sd,          // 64-bit load / lwu / 64-bit store
     Addiw,                // OP-IMM-32 addiw (sext32 of low-32 add)
+    Slliw, Srliw, Sraiw,           // OP-IMM-32 word shifts
     Addw, Subw, Sllw, Srlw, Sraw,   // OP-32 word ops
     Mulw, Divw, Divuw, Remw, Remuw, // OP-32 M-extension word ops
+    // RVV vector major opcode (0x57). The decompiler does not model the
+    // vector register file or variable-length memory operations; decoding
+    // these as a distinct opaque instruction preserves the scalar CFG
+    // instead of terminating the enclosing function at the first vector insn.
+    Vector,
+    // Valid architecture encoding whose exact semantics are not yet modeled
+    // by the IR. The lifter keeps an opaque side effect and makes any scalar
+    // destination opaque, preserving CFG shape without inventing semantics.
+    Unsupported,
 };
 
 struct Insn {

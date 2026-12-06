@@ -3,8 +3,13 @@
 #include "dc/elf.hpp"
 #include "dc/ir.hpp"
 
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -29,6 +34,9 @@ struct VtableInfo;
 // dc/passes.hpp — aliasLite() result counters. Forward-declared: only a
 // pointer is passed through emitProgram's optional stats out-param.
 struct AliasStats;
+// Shared arity-analysis cache, defined below. Forward-declared because
+// emitProgram can optionally reuse facts from the caller's build phase.
+struct CallArityCache;
 
 // User-supplied signature override (--type FUNC=SIG), keyed by function
 // address. Fields left unset keep the inferred signature.
@@ -329,14 +337,71 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                         // emitFunction: virtual-call sites get a
                         // `/* vcall: ... */` / `/* vcall?: ... */`
                         // comment. nullptr = no-op.
-                        const std::vector<VtableInfo>* vtables = nullptr);
+                        const std::vector<VtableInfo>* vtables = nullptr,
+                        // Optional diagnostic callback for long-running
+                        // whole-program emission. Invoked with stable
+                        // phase/function messages; may be called from
+                        // emitter worker threads, so consumers must
+                        // synchronize. nullptr emits no diagnostics.
+                        std::function<void(std::string_view)> progress = nullptr,
+                        // Optional cache carrying already proven arity facts
+                        // from the caller's initial per-function build phase
+                        // into whole-program emission. The cache must belong
+                        // to the same ProgramView/architecture and outlive
+                        // this synchronous call. nullptr uses a local cache.
+                        CallArityCache* sharedArityCache = nullptr);
+
+// Shared arity-analysis facts used by prepareCalls' recursive refinement.
+// Mutable per-scan arity/cycle state remains local to each scan. This object
+// shares immutable lifted callees decoded from one ProgramView plus arity
+// results separately proven independent of scan entry order, caller-local
+// fallback watermarks, and cyclic recursion. Create one per binary/emission
+// pipeline when repeatedly preparing many functions. Access is internally
+// synchronized.
+struct CallArityCache {
+    std::mutex mu;
+    std::unordered_map<Addr, std::shared_ptr<const Function>> calleeTemplates;
+    // Successful arity analyses proven independent of scan entry order,
+    // caller-local fallback watermarks, and cyclic recursion. Entries are
+    // published only after the analysis taint rules in emit_print.cpp
+    // establish that determinism; they are never merely successful lookups.
+    std::unordered_map<Addr, std::pair<int, int>> deterministicArities;
+    // Exact refinement outcomes keyed by the exact pre-scan call-state
+    // token stream. Unlike internal scan memos, these are only the final
+    // arity mutations for the prepared function itself. Reapplying them is
+    // sound even for cyclic call graphs: the first scan already paid for and
+    // resolved that exact scan state, while immutable program input makes a
+    // repeated identical state deterministic. The key is an exact token
+    // stream, not a hash, so collisions cannot affect semantics.
+    struct RefineOutcome {
+        std::vector<std::pair<int, int>> siteArities;
+    };
+    std::map<std::vector<uint64_t>, RefineOutcome> refineOutcomes;
+};
 
 // Finalizes call-site argument counts (heuristic pass + known callee signatures)
 // and trims the lifted argument lists to match. Run before simplifyFunction so
 // dead-assignment elimination sees the final arities, and before any signature
-// is printed so prototypes and definitions agree.
+// is printed so prototypes and definitions agree. `sharedCache` may amortize
+// pristine callee decoding across repeated calls for the same ProgramView.
 void prepareCalls(Function& fn, const ProgramView& elf,
-                 const ArchInfo& arch = rv32Arch());
+                 const ArchInfo& arch = rv32Arch(),
+                 CallArityCache* sharedCache = nullptr);
+
+namespace detail {
+// Serial fixed-order whole-program arity precomputation. Without it, cyclic
+// (context-dependent) callees are re-analyzed on every per-function scan —
+// a static binary recomputes each function dozens of times. Scanning every
+// program function once in address order with one shared memo yields values
+// that are deterministic by construction (fixed order, single-threaded),
+// so every completed entry becomes a publishable cross-scan fact and the
+// parallel refinement passes degrade to cheap table lookups. Run before the
+// parallel build/refinement phases of a pipeline.
+void precomputeProgramArities(const std::vector<Addr>& addrs,
+                              const ProgramView& elf,
+                              CallArityCache& shared,
+                              const ArchInfo& arch = rv32Arch());
+}  // namespace detail
 
 // Formatting helpers shared with the IR/CFG dumpers.
 std::string formatExpr(const ExprPtr& expr, const ArchInfo& arch = rv32Arch());

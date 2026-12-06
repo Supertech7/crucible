@@ -2,6 +2,9 @@
 
 #include "dc/rust.hpp"
 
+#include "dc/perf.hpp"
+
+
 namespace dc {
 using namespace detail;
 
@@ -11,6 +14,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
     const std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>* callParams,
     std::unordered_set<uint32_t>* ptrBlocked, const ArchInfo& arch,
     const RustFingerprint* rustFp) {
+    PERF_SCOPE(dc::perf::inferTypes);
     std::unordered_map<uint32_t, UseInfo> uses;
     std::unordered_map<uint32_t, std::vector<ExprPtr>> assignDefs;
     // Return-terminator value exprs are pseudo-defs of a0 (`return expr` is
@@ -23,8 +27,12 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
     std::unordered_map<uint32_t, std::vector<ScalarTy>> callRetDefs;
     // Bare-Reg call arguments contribute the callee's recovered param type
     // (interprocedural argument feedback): a uint32_t callee param pulls
-    // unsigned-ness back through pass-through wrappers.
+    // unsigned-ness back through pass-through wrappers. Pointer-typed callee
+    // params are stronger structural evidence: the call argument position is
+    // itself a pointer-compatible use, and its pointee width seeds effMask.
     std::unordered_map<uint32_t, std::vector<ScalarTy>> callArgDefs;
+    std::unordered_map<uint32_t, unsigned> ptrArgReads;
+    std::unordered_map<uint32_t, unsigned> ptrArgWidthMasks;
     std::unordered_set<uint32_t> clobbered;
     std::unordered_set<uint32_t> allRegs;
     // Block start addresses: a CondJump targeting one is an internal branch;
@@ -42,6 +50,8 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                                      const std::vector<ExprPtr>& argExprs,
                                      int implicitArgs) {
         if (!callParams) return;
+        static const bool noPtrArg = std::getenv("DC_NOPTRARG") != nullptr;
+        if (noPtrArg) return;
         const auto pit = callParams->find(calleeAddr);
         if (pit == callParams->end()) return;
         const int explicitCount = static_cast<int>(argExprs.size());
@@ -50,11 +60,6 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             const uint32_t paramReg = arch.conv.intArgRegAt(i);
             const auto tit = pit->second.find(paramReg);
             if (tit == pit->second.end()) continue;
-            // Unsigned word-width params feed back their unsigned scalar:
-            // "uint32_t" on RV32, "uint64_t" on RV64 (a genuinely-32-bit
-            // "uint32_t" param still feeds back U32).
-            const ScalarTy fb = scalarTyFromName(tit->second, arch);
-            if (fb != ScalarTy::U32 && fb != ScalarTy::U64) continue;
             uint32_t src = arch.conv.zeroReg;
             if (i < explicitCount) {
                 if (argExprs[i] && argExprs[i]->kind == Expr::Kind::Reg)
@@ -62,6 +67,31 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             } else {
                 src = paramReg;
             }
+            if (src != arch.conv.zeroReg &&
+                tit->second.find('*') != std::string::npos) {
+                ++ptrArgReads[src];
+                const std::string& pt = tit->second;
+                unsigned mask = 0;
+                if (pt.find("uint8_t") != std::string::npos ||
+                    pt.find("int8_t") != std::string::npos ||
+                    pt.find("char") != std::string::npos)
+                    mask = 1u << 1;
+                else if (pt.find("uint16_t") != std::string::npos ||
+                         pt.find("int16_t") != std::string::npos)
+                    mask = 1u << 2;
+                else if (pt.find("uint32_t") != std::string::npos ||
+                         pt.find("int32_t") != std::string::npos)
+                    mask = 1u << 4;
+                else if (pt.find("uint64_t") != std::string::npos ||
+                         pt.find("int64_t") != std::string::npos)
+                    mask = 1u << 8;
+                ptrArgWidthMasks[src] |= mask;
+            }
+            // Unsigned word-width params feed back their unsigned scalar:
+            // "uint32_t" on RV32, "uint64_t" on RV64 (a genuinely-32-bit
+            // "uint32_t" param still feeds back U32).
+            const ScalarTy fb = scalarTyFromName(tit->second, arch);
+            if (fb != ScalarTy::U32 && fb != ScalarTy::U64) continue;
             if (src != arch.conv.zeroReg) callArgDefs[src].push_back(fb);
         }
     };
@@ -532,13 +562,23 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             const ExprPtr& R = e->rhs;
             const bool lok = L && L->kind == Expr::Kind::Reg && L->reg != arch.conv.zeroReg;
             const bool rok = R && R->kind == Expr::Kind::Reg && R->reg != arch.conv.zeroReg;
-            if (lok) {
-                if (rok) cmpDeps[L->reg].insert(R->reg);
-                if (rok || (R && R->kind == Expr::Kind::Imm)) ++cmpReads[L->reg];
-            }
-            if (rok) {
-                if (lok) cmpDeps[R->reg].insert(L->reg);
-                if (lok || (L && L->kind == Expr::Kind::Imm)) ++cmpReads[R->reg];
+            // Equality and unsigned ordering are the pointer-compatible
+            // comparisons C compilers emit for pointer values. Signed
+            // relational ordering is strong scalar evidence instead: it
+            // must not seed pointer candidacy or count as a covered read,
+            // or integer max/min loops (whose dead vararg saves disappear)
+            // bootstrap circular copy/compare pointer types.
+            const bool signedRel = e->binOp == BinOp::Lt || e->binOp == BinOp::Le ||
+                                   e->binOp == BinOp::Gt || e->binOp == BinOp::Ge;
+            if (!signedRel) {
+                if (lok) {
+                    if (rok) cmpDeps[L->reg].insert(R->reg);
+                    if (rok || (R && R->kind == Expr::Kind::Imm)) ++cmpReads[L->reg];
+                }
+                if (rok) {
+                    if (lok) cmpDeps[R->reg].insert(L->reg);
+                    if (lok || (L && L->kind == Expr::Kind::Imm)) ++cmpReads[R->reg];
+                }
             }
             // Only complex sides can hide nested comparisons.
             if (L && L->kind != Expr::Kind::Reg && L->kind != Expr::Kind::Imm)
@@ -547,12 +587,46 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                 scanCmp(R);
             return;
         }
+        // `Flag(CarrySub, a, b)` is the unsigned borrow of `a - b` - exactly
+        // `a <u b`, matching the emitter's `__dc_flag_carry_sub` rendering.
+        // x64 unsigned pointer compares (`cmp`+`jb`/`jae` in memmove's
+        // overlap test) surface in this form rather than as a BinOp::LtU;
+        // without this case the operands count as uncovered scalar reads
+        // and both pointers lose candidacy. Carry/overflow of ADDITION is
+        // arithmetic evidence, not a value comparison, and stays uncovered.
+        if (e->kind == Expr::Kind::Flag) {
+            if (static_cast<FlagOp>(e->auxOp) == FlagOp::CarrySub) {
+                const ExprPtr& L = e->lhs;
+                const ExprPtr& R = e->rhs;
+                const bool lok = L && L->kind == Expr::Kind::Reg && L->reg != arch.conv.zeroReg;
+                const bool rok = R && R->kind == Expr::Kind::Reg && R->reg != arch.conv.zeroReg;
+                if (lok) {
+                    if (rok) cmpDeps[L->reg].insert(R->reg);
+                    if (rok || (R && R->kind == Expr::Kind::Imm)) ++cmpReads[L->reg];
+                }
+                if (rok) {
+                    if (lok) cmpDeps[R->reg].insert(L->reg);
+                    if (lok || (L && L->kind == Expr::Kind::Imm)) ++cmpReads[R->reg];
+                }
+                if (L && L->kind != Expr::Kind::Reg && L->kind != Expr::Kind::Imm)
+                    scanCmp(L);
+                if (R && R->kind != Expr::Kind::Reg && R->kind != Expr::Kind::Imm)
+                    scanCmp(R);
+            } else {
+                scanCmp(e->lhs);
+                scanCmp(e->rhs);
+            }
+            return;
+        }
         switch (e->kind) {
             case Expr::Kind::Bin:
                 scanCmp(e->lhs);
                 scanCmp(e->rhs);
                 return;
             case Expr::Kind::Un:
+            case Expr::Kind::Extract:
+            case Expr::Kind::ZeroExt:
+            case Expr::Kind::SignExt:
                 scanCmp(e->lhs);
                 return;
             case Expr::Kind::Select:
@@ -560,6 +634,13 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                 scanCmp(e->lhs);
                 scanCmp(e->rhs);
                 scanCmp(e->selElse);
+                return;
+            case Expr::Kind::Concat:
+                scanCmp(e->lhs);
+                scanCmp(e->rhs);
+                return;
+            case Expr::Kind::Intrinsic:
+                for (const auto& arg : e->args) scanCmp(arg);
                 return;
             default:
                 return;
@@ -701,6 +782,8 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         const unsigned cm = cmpReads[r];
         const unsigned rr = retReads[r];
         const unsigned dr = derivedReads[r];
+        const auto pai = ptrArgReads.find(r);
+        const unsigned pa = pai != ptrArgReads.end() ? pai->second : 0;
         // reads counts every value-position Reg read; the counters cover
         // the pointer-compatible positions (copy source, self-arith
         // operand, arith operand of a self-update, comparison operand,
@@ -709,7 +792,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         // an unknown pointee slot, and a byte-index operand of `p + i`
         // must stay scalar — either printing pointer-typed is invalid C.
         // Equality means no other scalar use survives.
-        const bool readsOk = u.reads == cr + ar + ao + cm + rr + dr;
+        const bool readsOk = u.reads == cr + ar + ao + cm + rr + dr + pa;
         // A register-reg comparison is weak pointer evidence on its own
         // (`end = p + n; p != end`): it seeds candidacy, but the fixpoint
         // requires an anchored partner so `a < b` on ints cannot
@@ -719,10 +802,21 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         // empty-partner anchor check.
         const auto cdi = cmpDeps.find(r);
         const auto ddi = diffDeps.find(r);
-        const bool hasUse = u.addrExact || cr > 0 || derivedNeed[r] > 0 ||
+        const bool hasUse = u.addrExact || cr > 0 || derivedNeed[r] > 0 || pa > 0 ||
                             (cdi != cmpDeps.end() && !cdi->second.empty()) ||
                             (ddi != diffDeps.end() && !ddi->second.empty());
-        ptrCand[r] = defsOk && !clobbered.count(r) && readsOk && hasUse;
+        // A call-clobbered architectural register normally cannot keep one
+        // type across the call. Direct pointer-parameter feedback is stronger
+        // evidence for the value consumed by that call: keep it as a
+        // candidate and let the ordinary read/def coverage rules reject any
+        // unrelated post-call scalar uses. The return register is the one
+        // exception: the call genuinely overwrites it with the callee's
+        // scalar/pointer result (every other caller-saved register's emitted
+        // local survives the call), so pre-call pointer evidence can never
+        // type the post-call architectural a0 — only its split-off SSA
+        // versions may carry that pointer type.
+        const bool clobberOverride = pa > 0 && r != arch.conv.retReg;
+        ptrCand[r] = defsOk && (!clobbered.count(r) || clobberOverride) && readsOk && hasUse;
     }
     // Registers defined by an absolute-address constant (`p = 0x2000`,
     // `p = &obj`, `p = "str"`) count as anchored for pointer-difference
@@ -965,7 +1059,11 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         // `uint8_t *` recovery works for parameters copied before
         // dereferencing.
         effMask.clear();
-        for (uint32_t r : allRegs) effMask[r] = uses[r].addrWidthMask;
+        for (uint32_t r : allRegs) {
+            effMask[r] = uses[r].addrWidthMask;
+            const auto pwm = ptrArgWidthMasks.find(r);
+            if (pwm != ptrArgWidthMasks.end()) effMask[r] |= pwm->second;
+        }
         for (int iter = 0; iter < 64; ++iter) {
             bool changed = false;
             for (uint32_t r : allRegs) {
@@ -1142,7 +1240,8 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             const bool paramAddrUse =
                 pui != paramUse.end() && pui->second.address;
             if (uses[r].addrExact || uses[r].addrWidthMask != 0 || inDiff ||
-                feedsAddrUse || paramAddrUse)
+                feedsAddrUse || paramAddrUse ||
+                ptrArgReads.find(r) != ptrArgReads.end())
                 ptrBlocked->insert(r);
         }
         // Weakly-cand registers: pointer-typed only through copy reads

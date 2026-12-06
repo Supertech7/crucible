@@ -14,16 +14,16 @@
 //
 // Deliberately REJECTED with clean Result errors (never silently
 // mis-decoded):
-//   * F/D/Q and RV32F-shared floating point: every FP major opcode
-//     (FLW/FLD/FSD/FSW loads+stores, OP-FP 0x53, R4 0x43/47/4B/4F) and the
-//     compressed FP slots (c.fld/c.fsd/c.fldsp/c.fsdsp and the RV32-only
-//     c.flw*/c.fsw* positions, which on RV64 are c.ld*/c.sd*).
+//   * Compressed FP slots (c.fld/c.fsd/c.fldsp/c.fsdsp and the RV32-only
+//     c.flw*/c.fsw* positions, which on RV64 are c.ld*/c.sd*), quad FP,
+//     half FP, and RV64 long/unsigned-long FP conversions.
 //   * RV64A .d-width atomics (funct3 == 3 under opcode 0x2F).
 //   * Zbkb pack/packh/zip/unzip/brev8, Zbc clmul/clmulr/clmulh, and the
 //     Zbkx/Zbp xperm.n/b/h crossbar permutations: their semantics are
 //     XLEN-dependent and the shared IR nodes (BinOp::Clmul*, Pack paths,
 //     UnOp::Rev8's 32-bit meaning) are documented 32-bit-only.
-//   * Vector (V), crypto (Zk*), Zawrs, and every encoding the RV32
+//   * Vector arithmetic semantics (accepted only as opaque RVV side
+//     effects), crypto (Zk*), Zawrs, and every encoding the RV32
 //     decoder also rejects.
 //
 // Field conventions (same Insn carrier as RV32):
@@ -53,6 +53,54 @@ std::string hex(Addr value) {
     std::ostringstream out;
     out << "0x" << std::hex << value;
     return out.str();
+}
+
+
+bool fpRmOkRv64(uint32_t funct3) { return funct3 <= 4 || funct3 == 7; }
+
+int fpArithOpRv64(uint32_t funct7, uint32_t funct3, uint32_t rs2) {
+    const uint32_t f5 = funct7 >> 2;
+    const uint32_t fmt = funct7 & 3;
+    if (fmt > 1) return -1;
+    switch (f5) {
+        case 0x00: case 0x01: case 0x02: case 0x03:
+            return fpRmOkRv64(funct3) ? static_cast<int>(f5) : -1;
+        case 0x0b:
+            return (rs2 == 0 && fpRmOkRv64(funct3)) ? 4 : -1;
+        case 0x04:
+            return (funct3 <= 2) ? 5 : -1;
+        case 0x05:
+            return (funct3 <= 1) ? 6 : -1;
+        case 0x14:
+            return (funct3 <= 2) ? 7 : -1;
+        case 0x18:
+            return (fpRmOkRv64(funct3) && rs2 <= 1) ? 8 : -1;
+        case 0x1a:
+            return (fpRmOkRv64(funct3) && rs2 <= 1) ? 9 : -1;
+        case 0x08:
+            return (fpRmOkRv64(funct3) &&
+                    ((fmt == 0 && rs2 == 1) || (fmt == 1 && rs2 == 0))) ? 10 : -1;
+        case 0x1c:
+            if (rs2 != 0) return -1;
+            if (funct3 == 0 || funct3 == 1) return 11;
+            return -1;
+        case 0x1e:
+            if (funct3 != 0) return -1;
+            if (rs2 == 0) return 12;
+            if (rs2 == 1) return 13;
+            return -1;
+        default:
+            return -1;
+    }
+}
+
+bool fpFmaOkRv64(uint32_t opcode, uint32_t funct7, uint32_t funct3) {
+    if ((funct7 & 3) > 1) return false;
+    if (funct3 == 5 || funct3 == 6) return false;
+    switch (opcode) {
+        case 0x43: case 0x47: case 0x4b: case 0x4f: return true;
+        default: return false;
+    }
 }
 
 // Disassembly text for RV64A .w atomics (the only atomic width this
@@ -149,8 +197,11 @@ Result<void> expandRvcRv64(Addr pc, uint16_t hw, uint32_t& out) {
             out = encI(static_cast<int32_t>(imm), 2, 0, rdp, 0x13);
             return Result<void>::success();
         }
-        if (f3 == 1 || f3 == 5) {  // c.fld / c.fsd — FP, unsupported
-            return fail("floating-point compressed load/store (RV64D not supported)");
+        if (f3 == 1 || f3 == 5) {  // c.fld / c.fsd — same uimm shape as c.ld/c.sd
+            const uint32_t imm = (bits(12, 10) << 3) | (bits(6, 5) << 6);
+            out = f3 == 1 ? encI(static_cast<int32_t>(imm), rs1p, 3, rdp, 0x07)
+                          : encS(static_cast<int32_t>(imm), rdp, rs1p, 3);
+            return Result<void>::success();
         }
         if (f3 == 2 || f3 == 6) {  // c.lw / c.sw — identical to RV32
             const uint32_t imm = (bits(12, 10) << 3) | (bit(6) << 2) | (bit(5) << 6);
@@ -158,16 +209,31 @@ Result<void> expandRvcRv64(Addr pc, uint16_t hw, uint32_t& out) {
                           : encS(static_cast<int32_t>(imm), rdp, rs1p, 2);
             return Result<void>::success();
         }
-        // f3 == 3 / 7: c.ld / c.sd (RV64-only; the RV32 c.flw/c.fsw slots).
-        // f3 == 4 is RESERVED in RV64C. Unicorn executes the whole
-        // funct3=100 quadrant-0 space as a nop (verified empirically —
-        // no GPR/memory effects, no faults), so expand it to c.nop to
-        // keep the RV64 execution difftest's oracle consistent. (The
-        // previous fallthrough misdecoded it as c.sd — a real store
-        // Unicorn never performs.)
+        // f3 == 4 carries the Zcb byte/halfword memory forms.
         if (f3 == 4) {
-            out = encI(0, 0, 0, 0, 0x13);  // addi x0, x0, 0 == c.nop
-            return Result<void>::success();
+            const uint32_t zcb = bits(12, 10);
+            if (zcb == 0) {  // c.lbu: uimm[1]=inst[5], uimm[0]=inst[6]
+                const uint32_t imm = (bit(5) << 1) | bit(6);
+                out = encI(static_cast<int32_t>(imm), rs1p, 4, rdp, 0x03);
+                return Result<void>::success();
+            }
+            if (zcb == 1) {  // c.lhu/c.lh: uimm[1]=inst[5], uimm[0]=0
+                const uint32_t imm = bit(5) << 1;
+                out = encI(static_cast<int32_t>(imm), rs1p,
+                           bit(6) ? 1 : 5, rdp, 0x03);
+                return Result<void>::success();
+            }
+            if (zcb == 2) {  // c.sb: same immediate shape as c.lbu
+                const uint32_t imm = (bit(5) << 1) | bit(6);
+                out = encS(static_cast<int32_t>(imm), rdp, rs1p, 0);
+                return Result<void>::success();
+            }
+            if (zcb == 3 && !bit(6)) {  // c.sh: same immediate shape as c.lhu
+                const uint32_t imm = bit(5) << 1;
+                out = encS(static_cast<int32_t>(imm), rdp, rs1p, 1);
+                return Result<void>::success();
+            }
+            return fail("reserved Zcb compressed memory encoding");
         }
         if (f3 != 3 && f3 != 7) {
             return fail("reserved quadrant-0 encoding");
@@ -187,9 +253,8 @@ Result<void> expandRvcRv64(Addr pc, uint16_t hw, uint32_t& out) {
             return Result<void>::success();
         }
         if (f3 == 1) {  // c.addiw — RV64-only (RV32's c.jal slot)
-            // Spec: valid only for rd != x0 and nzimm != 0.
+            // Spec: valid for rd != x0, including imm=0 (the sext.w form).
             if (rd == 0) return fail("reserved c.addiw with rd = x0");
-            if (imm6 == 0) return fail("reserved c.addiw with zero immediate");
             out = encI(imm6, rd, 0, rd, 0x1b);  // addiw rd, rd, imm
             return Result<void>::success();
         }
@@ -236,9 +301,8 @@ Result<void> expandRvcRv64(Addr pc, uint16_t hw, uint32_t& out) {
                     default: out = encR(0, rdp, rs1p, 7, rs1p, 0x33); return Result<void>::success();    // c.and
                 }
             }
-            // RV64-only c.subw/c.addw: funct2 00/01; 10/11 reserved.
-            // rd'/rs1' is inst[9:7] (rs1p), rs2' is inst[4:2] (rdp) — the
-            // same field layout as c.sub/c.xor/c.or/c.and above.
+            // RV64-only c.subw/c.addw use funct2 00/01. funct2=10 is
+            // Zcb c.mul; funct2=11 carries the Zcb unary operations.
             switch (bits(6, 5)) {
                 case 0:  // c.subw -> subw rd', rd', rs2'
                     out = encR(0x20, rdp, rs1p, 0, rs1p, 0x3b);
@@ -246,8 +310,33 @@ Result<void> expandRvcRv64(Addr pc, uint16_t hw, uint32_t& out) {
                 case 1:  // c.addw -> addw rd', rd', rs2'
                     out = encR(0, rdp, rs1p, 0, rs1p, 0x3b);
                     return Result<void>::success();
-                default:
-                    return fail("reserved RV64 compressed ALU encoding");
+                case 2:  // c.mul -> mul rsd', rsd', rs2'
+                    out = encR(1, rdp, rs1p, 0, rs1p, 0x33);
+                    return Result<void>::success();
+                default: {
+                    switch (bits(4, 2)) {
+                        case 0:  // c.zext.b -> andi rsd', rsd', 0xff
+                            out = encI(0xff, rs1p, 7, rs1p, 0x13);
+                            return Result<void>::success();
+                        case 1:  // c.sext.b -> Zbb sext.b rsd', rsd'
+                            out = encI(0x604, rs1p, 1, rs1p, 0x13);
+                            return Result<void>::success();
+                        case 2:  // c.zext.h -> zext.h/pack rsd', rsd', x0
+                            out = encR(0x04, 0, rs1p, 4, rs1p, 0x33);
+                            return Result<void>::success();
+                        case 3:  // c.sext.h -> Zbb sext.h rsd', rsd'
+                            out = encI(0x605, rs1p, 1, rs1p, 0x13);
+                            return Result<void>::success();
+                        case 4:  // c.zext.w -> add.uw rsd', rsd', x0
+                            out = encR(0x04, 0, rs1p, 0, rs1p, 0x3b);
+                            return Result<void>::success();
+                        case 5:  // c.not -> xori rsd', rsd', -1
+                            out = encI(-1, rs1p, 4, rs1p, 0x13);
+                            return Result<void>::success();
+                        default:
+                            return fail("reserved Zcb compressed unary encoding");
+                    }
+                }
             }
         }
         if (f3 == 5) {  // c.j — RV64 has no c.jal (that slot is c.addiw)
@@ -367,8 +456,9 @@ Result<void> decodeInsnRv64(Addr pc, uint32_t word, Insn& out) {
             (((word >> 20) & 1u) << 11) |
             (((word >> 21) & 0x3ffu) << 1),
         21);
-    // RV64: OP-IMM/OP-IMM-32 shift space uses a 6-bit shamt at bits [25:20];
-    // funct6 = bits [31:26] selects the operation.
+    // RV64 OP-IMM shift space uses a 6-bit shamt at bits [25:20] with
+    // funct6 = bits [31:26]. OP-IMM-32 word shifts use only shamt[4:0];
+    // their full funct7 selector is checked separately.
     const uint32_t funct6 = (word >> 26) & 0x3f;
     const uint32_t shamt = (word >> 20) & 0x3f;
 
@@ -422,6 +512,17 @@ Result<void> decodeInsnRv64(Addr pc, uint32_t word, Insn& out) {
             }
             break;
         case 0x07:
+            // Vector loads share LOAD-FP and use the same width space.
+            if ((out.funct3 == 0 || out.funct3 >= 5) &&
+                ((word >> 28) & 1) == 0) {
+                out.id = InsnId::Vector;
+                return Result<void>::success();
+            }
+            if (out.funct3 == 2 || out.funct3 == 3) {
+                out.id = out.funct3 == 2 ? InsnId::Flw : InsnId::Fld;
+                out.imm = immI;
+                return Result<void>::success();
+            }
             return Result<void>::failure(
                 "floating-point load (RV64F/D not supported) at " + hex(pc));
         case 0x23:
@@ -438,11 +539,32 @@ Result<void> decodeInsnRv64(Addr pc, uint32_t word, Insn& out) {
             }
             break;
         case 0x27:
+            // Vector stores share STORE-FP but use width encodings not
+            // claimed by scalar FP: EEW8/16/32/64 are width 0/5/6/7.
+            if ((out.funct3 == 0 || out.funct3 >= 5) &&
+                ((word >> 28) & 1) == 0) {
+                out.id = InsnId::Vector;
+                return Result<void>::success();
+            }
+            if (out.funct3 == 2 || out.funct3 == 3) {
+                out.id = out.funct3 == 2 ? InsnId::Fsw : InsnId::Fsd;
+                out.imm = immS;
+                return Result<void>::success();
+            }
             return Result<void>::failure(
                 "floating-point store (RV64F/D not supported) at " + hex(pc));
-        case 0x53: case 0x43: case 0x47: case 0x4b: case 0x4f:
-            return Result<void>::failure(
-                "floating-point operation (RV64F/D not supported) at " + hex(pc));
+        case 0x53:
+            if (fpArithOpRv64(out.funct7, out.funct3, out.rs2) >= 0) {
+                out.id = InsnId::FpArith;
+                return Result<void>::success();
+            }
+            break;
+        case 0x43: case 0x47: case 0x4b: case 0x4f:
+            if (fpFmaOkRv64(opcode, out.funct7, out.funct3)) {
+                out.id = InsnId::FpFma;
+                return Result<void>::success();
+            }
+            break;
         case 0x13: {
             // OP-IMM. funct3 0/2/3/4/6/7 are the plain immediate ops;
             // funct3 1 (slli slot) and 5 (srli/srai slot) share the
@@ -529,10 +651,36 @@ Result<void> decodeInsnRv64(Addr pc, uint32_t word, Insn& out) {
                 out.imm = immI;
                 return Result<void>::success();
             }
-            if (out.funct3 == 1 && funct6 == 0x02) {  // slli.uw
-                out.id = InsnId::SlliUw;
-                out.imm = static_cast<int32_t>(shamt);
-                return Result<void>::success();
+            // W-immediate shifts use a 5-bit shamt and a full funct7
+            // selector (unlike the 6-bit shamt/funct6 OP-IMM forms).
+            if (out.funct3 == 1) {
+                if (out.funct7 == 0x00) {
+                    out.id = InsnId::Slliw;
+                    out.imm = static_cast<int32_t>(shamt & 0x1f);
+                    return Result<void>::success();
+                }
+                if (out.funct7 == 0x30 && shamt <= 2) {
+                    // Zbb clzw/ctzw/cpopw (shamt selects 0/1/2).
+                    out.id = InsnId::Unsupported;
+                    return Result<void>::success();
+                }
+                if (funct6 == 0x02) {  // slli.uw (Zba)
+                    out.id = InsnId::SlliUw;
+                    out.imm = static_cast<int32_t>(shamt);
+                    return Result<void>::success();
+                }
+            }
+            if (out.funct3 == 5) {
+                if (out.funct7 == 0x00) {
+                    out.id = InsnId::Srliw;
+                    out.imm = static_cast<int32_t>(shamt & 0x1f);
+                    return Result<void>::success();
+                }
+                if (out.funct7 == 0x20) {
+                    out.id = InsnId::Sraiw;
+                    out.imm = static_cast<int32_t>(shamt & 0x1f);
+                    return Result<void>::success();
+                }
             }
             break;
         }
@@ -662,11 +810,18 @@ Result<void> decodeInsnRv64(Addr pc, uint32_t word, Insn& out) {
             break;
         }
         case 0x2f: {
-            // RV64A atomics. funct3 == 2 = .w (supported); funct3 == 3 =
-            // .d — rejected because the IR atomic Store is width-4 only.
+            // RV64A atomics. .w forms are modeled exactly; valid .d forms
+            // currently fall back to an opaque unsupported instruction so
+            // they do not terminate the surrounding scalar CFG.
             if (out.funct3 == 3) {
-                return Result<void>::failure(
-                    "RV64A .d-width atomic not supported at " + hex(pc));
+                const uint32_t df5 = out.funct7 >> 2;
+                if ((df5 == 0x02 && out.rs2 == 0) || df5 == 0x03 || df5 == 0x00 ||
+                    df5 == 0x01 || df5 == 0x04 || df5 == 0x08 || df5 == 0x0c ||
+                    df5 == 0x10 || df5 == 0x14 || df5 == 0x18 || df5 == 0x1c) {
+                    out.id = InsnId::Unsupported;
+                    return Result<void>::success();
+                }
+                break;
             }
             if (out.funct3 != 2) break;
             const uint32_t f5 = out.funct7 >> 2;
@@ -700,6 +855,14 @@ Result<void> decodeInsnRv64(Addr pc, uint32_t word, Insn& out) {
             }
             if (out.funct3 != 0) break;
             out.id = InsnId::Fence;
+            return Result<void>::success();
+        case 0x57:
+            // RVV vector major opcode. No vector instruction alters scalar
+            // control flow, so accepting the major opcode as an opaque
+            // Vector instruction preserves CFG discovery even though the
+            // vector semantics themselves are not yet modeled.
+            out.id = InsnId::Vector;
+            out.imm = immI;
             return Result<void>::success();
         case 0x73:
             if (out.funct3 == 0 && out.rs1 == 0 && out.rd == 0 && immI == 0) {
@@ -796,6 +959,9 @@ std::string disasmTextRv64(const Insn& insn) {
         case InsnId::Slli:
         case InsnId::Srli:
         case InsnId::Srai:
+        case InsnId::Slliw:
+        case InsnId::Srliw:
+        case InsnId::Sraiw:
         case InsnId::SlliUw:
         case InsnId::Rori:
         case InsnId::Bclri:

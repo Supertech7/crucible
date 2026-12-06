@@ -203,6 +203,9 @@ const char* insnName(InsnId id) {
         case InsnId::Lwu: return "lwu";
         case InsnId::Sd: return "sd";
         case InsnId::Addiw: return "addiw";
+        case InsnId::Slliw: return "slliw";
+        case InsnId::Srliw: return "srliw";
+        case InsnId::Sraiw: return "sraiw";
         case InsnId::Addw: return "addw";
         case InsnId::Subw: return "subw";
         case InsnId::Sllw: return "sllw";
@@ -213,6 +216,8 @@ const char* insnName(InsnId id) {
         case InsnId::Divuw: return "divuw";
         case InsnId::Remw: return "remw";
         case InsnId::Remuw: return "remuw";
+        case InsnId::Vector: return "vector";
+        case InsnId::Unsupported: return "unsupported";
         case InsnId::Invalid: return "invalid";
     }
     return "invalid";

@@ -1,8 +1,11 @@
 #include "emit_internal.hpp"
 
+#include "dc/perf.hpp"
+
 #include "dc/demangle.hpp"
 #include "dc/ir_path_emu.hpp"
 #include "dc/vtable.hpp"
+
 
 namespace dc {
 namespace detail {
@@ -20,6 +23,7 @@ void speculativeSplitRegVersions(
     const std::unordered_map<Addr,
         std::unordered_map<uint32_t, std::string>>* callParams,
     const ArchInfo& arch, const RustFingerprint* rustFp) {
+    PERF_SCOPE(dc::perf::specSplit);
     const auto ptrCount = [](const std::unordered_map<uint32_t, std::string>& types) {
         size_t n = 0;
         for (const auto& kv : types)
@@ -27,9 +31,12 @@ void speculativeSplitRegVersions(
         return n;
     };
     std::unordered_set<uint32_t> blocked;
-    inferRegTypes(fn, callReturns, callParams, &blocked, arch, rustFp);
+    // ptrBlocked is a pure output: the returned type map is identical to
+    // what a nullptr-blocked recomputation would produce, so reuse it as
+    // typesBefore instead of paying a second full inference.
+    const auto typesBefore = inferRegTypes(fn, callReturns, callParams, &blocked, arch, rustFp);
     if (blocked.empty()) return;
-    const auto typesBefore = inferRegTypes(fn, callReturns, callParams, nullptr, arch, rustFp);
+    if (dc::perf::enabled()) dc::perf::specFullPath.fetch_add(1, std::memory_order_relaxed);
     const size_t before = ptrCount(typesBefore);
     Function split = fn;
     splitRegVersions(split, blocked, analyzeSignature(split, arch).fpReturn, arch);
@@ -47,6 +54,7 @@ void speculativeSplitRegVersions(
         keep = retPtrBefore && !retPtrAfter;
     }
     if (keep) {
+        if (dc::perf::enabled()) dc::perf::specKept.fetch_add(1, std::memory_order_relaxed);
         fn = std::move(split);
         coalescePseudoRegs(fn, callReturns, callParams, arch, rustFp);
     }
@@ -62,25 +70,62 @@ const CalleeTypes::Info* CalleeTypes::info(const ProgramView& elf, Addr addr) {
                           : (viewAi ? *viewAi : rv32Arch());
     const auto it = infos.find(addr);
     if (it != infos.end()) return &it->second;
+    // Frozen program-wide snapshot fallback: any target the serial scan
+    // recovered is served from the shared entries instead of recomputing
+    // the callee pipeline in this local cache. Placed before the recursion
+    // guard on purpose — a complete serially recovered entry is strictly
+    // better than the unknown a cyclic in-progress query would produce,
+    // and identical to what constructor seeding would have copied.
+    if (sharedInfos && addr != sharedExclude) {
+        const auto sit = sharedInfos->find(addr);
+        if (sit != sharedInfos->end()) {
+            if (dc::perf::enabled()) dc::perf::snapshotHits.fetch_add(1, std::memory_order_relaxed);
+            return &infos.emplace(addr, sit->second).first->second;
+        }
+    }
     if (!active.insert(addr).second) {
         static const Info unknown;
         return &unknown;
     }
+    PERF_SCOPE(dc::perf::calleeInfo);
+    if (dc::perf::enabled()) dc::perf::calleeInfoMisses.fetch_add(1, std::memory_order_relaxed);
     Info result;
-    if (const ElfSymbol* sym = elf.functionAt(addr)) {
-        if (sym->value == addr) {
-            if (auto fn = buildFunction(elf, *sym)) {
-                resolveIndirectCallTargets(*fn, elf, nullptr, ai);
-                prepareCalls(*fn, elf, ai);
-                simplifyFunction(*fn, ai);
-                foldConstDataLoads(*fn, elf, nullptr, ai);
-                recoverFrame(*fn, ai);
-                // Match emitProgram's signature-relevant transforms so the
-                // cached signature agrees with the emitted prototype/body:
-                // CSE and tail-call folding run there before type analysis.
-                eliminateCommonSubexprs(*fn, ai);
-                eliminateCrossBlockCse(*fn, ai);
-                foldTailCallArgs(*fn, ai);
+    const ElfSymbol* sym = elf.functionAt(addr);
+    const bool exactSymbol = sym && sym->value == addr;
+    const bool inProgram = programFunctions && programFunctions->count(addr);
+    // Whole-program emission discovers raw-image callees that are not in
+    // the underlying symbol view (ImageProgramView::discoveredSymbols is
+    // intentionally empty). Those functions are still authoritative program
+    // entries, so do not gate the programFunctions fast path on functionAt;
+    // doing so makes callers clamp to a callee prototype their constructor
+    // could not query.
+    if (exactSymbol || inProgram) {
+        {
+            std::optional<Function> fn;
+            if (programFunctions) {
+                if (const auto pit = programFunctions->find(addr);
+                    pit != programFunctions->end()) {
+                    fn = *pit->second;
+                }
+            }
+            if (!fn && exactSymbol) {
+                if (auto built = buildFunction(elf, *sym)) {
+                    fn = std::move(*built);
+                    resolveIndirectCallTargets(*fn, elf, nullptr, ai);
+                    prepareCalls(*fn, elf, ai, arityCache);
+                    simplifyFunction(*fn, ai);
+                    foldConstDataLoads(*fn, elf, nullptr, ai);
+                    recoverFrame(*fn, ai);
+                    // Match emitProgram's signature-relevant transforms so the
+                    // cached signature agrees with the emitted prototype/body:
+                    // CSE and tail-call folding run there before type analysis.
+                    eliminateCommonSubexprs(*fn, ai);
+                    eliminateCrossBlockCse(*fn, ai);
+                    foldTailCallArgs(*fn, ai);
+                }
+            }
+            if (fn) {
+                if (dc::perf::enabled()) dc::perf::computeWithFn.fetch_add(1, std::memory_order_relaxed);
                 // Feed the callee its own interprocedural feedback so types
                 // propagate through multi-hop call chains: this callee's
                 // param types can depend on the param types of ITS callees,
@@ -119,6 +164,7 @@ const CalleeTypes::Info* CalleeTypes::info(const ProgramView& elf, Addr addr) {
             }
         }
     }
+    if (dc::perf::enabled() && !result.ok) dc::perf::computeEmpty.fetch_add(1, std::memory_order_relaxed);
     if (overrides) {
         if (const auto oit = overrides->find(addr);
             oit != overrides->end()) {

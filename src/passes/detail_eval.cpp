@@ -284,6 +284,52 @@ ExprPtr substRegEnv(const ExprPtr& e,
     return e;
 }
 
+namespace {
+
+using SubstRegEnvMemo = std::unordered_map<const Expr*, ExprPtr>;
+
+// Memoized worker. The memo is valid only for one fixed env: expression
+// nodes are immutable and hash-consed, so revisiting a DAG node under the
+// same environment must produce the same result. Nullptr results are
+// cached too — they are taint facts, not missing entries.
+ExprPtr substRegEnvTaintedRec(
+    const ExprPtr& e, const std::unordered_map<uint32_t, ExprPtr>& env,
+    SubstRegEnvMemo& memo, const ArchInfo& arch) {
+    if (!e) return nullptr;
+    if (const auto it = memo.find(e.get()); it != memo.end()) return it->second;
+    ExprPtr out;
+    if (e->kind == Expr::Kind::Reg) {
+        const auto it = env.find(e->reg);
+        out = it == env.end() ? e : it->second;
+    } else if (e->kind == Expr::Kind::Bin) {
+        ExprPtr l = substRegEnvTaintedRec(e->lhs, env, memo, arch);
+        ExprPtr r = substRegEnvTaintedRec(e->rhs, env, memo, arch);
+        out = (l && r) ? Expr::makeBin(e->binOp, l, r) : nullptr;
+    } else if (e->kind == Expr::Kind::Un) {
+        ExprPtr l = substRegEnvTaintedRec(e->lhs, env, memo, arch);
+        out = l ? Expr::makeUn(e->unOp, l) : nullptr;
+    } else if (e->kind == Expr::Kind::Load) {
+        ExprPtr l = substRegEnvTaintedRec(e->lhs, env, memo, arch);
+        out = l ? Expr::makeLoad(l, e->width, e->signExt, e->fpSize) : nullptr;
+    } else if (e->kind == Expr::Kind::Select) {
+        ExprPtr c = substRegEnvTaintedRec(e->lhs, env, memo, arch);
+        ExprPtr t = substRegEnvTaintedRec(e->rhs, env, memo, arch);
+        ExprPtr el = substRegEnvTaintedRec(e->selElse, env, memo, arch);
+        out = (c && t && el) ? Expr::makeSelect(c, t, el) : nullptr;
+    } else if (e->kind == Expr::Kind::Fma) {
+        ExprPtr a = substRegEnvTaintedRec(e->lhs, env, memo, arch);
+        ExprPtr b = substRegEnvTaintedRec(e->rhs, env, memo, arch);
+        ExprPtr c = substRegEnvTaintedRec(e->selElse, env, memo, arch);
+        out = (a && b && c) ? Expr::makeFma(e->fmaOp, e->width, a, b, c) : nullptr;
+    } else {
+        out = e;
+    }
+    memo.emplace(e.get(), out);
+    return out;
+}
+
+}  // namespace
+
 // Taint-aware variant of substRegEnv for caller-side environments: an env
 // entry of nullptr marks a register clobbered by a call/syscall or holding
 // an impure value invalidated by a store. Returns nullptr when the
@@ -291,38 +337,8 @@ ExprPtr substRegEnv(const ExprPtr& e,
 // itself becomes unknown.
 ExprPtr substRegEnvTainted(
     const ExprPtr& e, const std::unordered_map<uint32_t, ExprPtr>& env, const ArchInfo& arch) {
-    if (!e) return nullptr;
-    if (e->kind == Expr::Kind::Reg) {
-        const auto it = env.find(e->reg);
-        if (it == env.end()) return e;
-        return it->second;
-    }
-    if (e->kind == Expr::Kind::Bin) {
-        ExprPtr l = substRegEnvTainted(e->lhs, env);
-        ExprPtr r = substRegEnvTainted(e->rhs, env);
-        return (l && r) ? Expr::makeBin(e->binOp, l, r) : nullptr;
-    }
-    if (e->kind == Expr::Kind::Un) {
-        ExprPtr l = substRegEnvTainted(e->lhs, env);
-        return l ? Expr::makeUn(e->unOp, l) : nullptr;
-    }
-    if (e->kind == Expr::Kind::Load) {
-        ExprPtr l = substRegEnvTainted(e->lhs, env);
-        return l ? Expr::makeLoad(l, e->width, e->signExt, e->fpSize) : nullptr;
-    }
-    if (e->kind == Expr::Kind::Select) {
-        ExprPtr c = substRegEnvTainted(e->lhs, env);
-        ExprPtr t = substRegEnvTainted(e->rhs, env);
-        ExprPtr el = substRegEnvTainted(e->selElse, env);
-        return (c && t && el) ? Expr::makeSelect(c, t, el) : nullptr;
-    }
-    if (e->kind == Expr::Kind::Fma) {
-        ExprPtr a = substRegEnvTainted(e->lhs, env);
-        ExprPtr b = substRegEnvTainted(e->rhs, env);
-        ExprPtr c = substRegEnvTainted(e->selElse, env);
-        return (a && b && c) ? Expr::makeFma(e->fmaOp, e->width, a, b, c) : nullptr;
-    }
-    return e;
+    SubstRegEnvMemo memo;
+    return substRegEnvTaintedRec(e, env, memo, arch);
 }
 
 // Builds a register->expr environment from a statement list for tail-call

@@ -144,6 +144,162 @@ bool decodeBitMasks(bool is64, uint32_t immN, uint32_t imms, uint32_t immr,
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// Scalable-vector boundary decode.
+// ---------------------------------------------------------------------------
+// These encodings are valid SVE/SME instructions but their exact semantics
+// depend on the implementation-selected scalable vector length or unmodeled
+// predicate state. Decode the small boundary subset commonly emitted around
+// vectorized library routines so the containing CFG survives; lifting is
+// deliberately opaque. Everything else in the 0010 space remains unallocated.
+Result<void> decodeSveBoundary(Addr pc, uint32_t word, Insn& out) {
+    // LD1B/ST1B scalar-plus-immediate byte forms. rt2 carries Pg.
+    if (bits(word, 31, 20) == 0xa40 &&
+        (bits(word, 15, 13) == 0b101 || bits(word, 15, 13) == 0b010)) {
+        out.op = Op::Sve; out.aux = 5;
+        out.rd = bits(word, 4, 0); out.rn = bits(word, 9, 5);
+        out.rt2 = bits(word, 12, 10);
+        out.rm = bits(word, 20, 16);
+        out.mode = bits(word, 15, 13) == 0b010 ? 1 : 0;
+        out.imm = out.mode == 1 ? 0 :
+            static_cast<int64_t>(sext(bits(word, 19, 16), 4));
+        return Result<void>::success();
+    }
+    if (bits(word, 31, 20) == 0xe40 &&
+        (bits(word, 15, 13) == 0b111 || bits(word, 15, 13) == 0b010)) {
+        out.op = Op::Sve; out.aux = 6;
+        out.rd = bits(word, 4, 0); out.rn = bits(word, 9, 5);
+        out.rt2 = bits(word, 12, 10);
+        out.rm = bits(word, 20, 16);
+        out.mode = bits(word, 15, 13) == 0b010 ? 1 : 0;
+        out.imm = out.mode == 1 ? 0 :
+            static_cast<int64_t>(sext(bits(word, 19, 16), 4));
+        return Result<void>::success();
+    }
+    // WHILELO predicate form.
+    if (bits(word, 31, 24) == 0x25 && bit(word, 21) &&
+        bits(word, 15, 13) == 0 && bit(word, 11) && bit(word, 10) &&
+        !bit(word, 4)) {
+        out.op = Op::Sve; out.aux = 7;
+        out.rd = bits(word, 3, 0); out.rn = bits(word, 9, 5);
+        out.rm = bits(word, 20, 16);
+        out.size = static_cast<uint8_t>(bits(word, 23, 22));
+        out.is64 = bit(word, 12) != 0;
+        return Result<void>::success();
+    }
+    // SME STR ZA[Wv, off].
+    if ((word & 0xffff9c10u) == 0xe1200000u) {
+        out.op = Op::Sve; out.aux = 8;
+        out.rm = 12 + bits(word, 14, 13);
+        out.rn = bits(word, 9, 5);
+        out.imm = static_cast<int64_t>(bits(word, 3, 0));
+        return Result<void>::success();
+    }
+
+    // CNTB/CNTH/CNTW/CNTD: size, imm4, pattern, and Rd vary. The exact
+    // count is vector-length dependent even for the default ALL pattern.
+    if ((word & 0xff30fc00u) == 0x0420e000u) {
+        out.op = Op::Sve;
+        out.aux = 1;
+        out.size = static_cast<uint8_t>(bits(word, 23, 22));
+        out.rd = bits(word, 4, 0);
+        out.rn = bits(word, 9, 5);       // predicate pattern field
+        out.imm = static_cast<int64_t>(bits(word, 19, 16)) + 1;
+        return Result<void>::success();
+    }
+    // ADDSVL (SME): fixed opcode 0x04205800 with Rn/imm6/Rd variable.
+    if ((word & 0xffe0f800u) == 0x04205800u) {
+        out.op = Op::Sve;
+        out.aux = 2;
+        out.rd = bits(word, 4, 0);
+        out.rn = bits(word, 20, 16);
+        out.imm = sext(bits(word, 10, 5), 6);
+        out.is64 = true;
+        return Result<void>::success();
+    }
+    // DUP (scalar -> vector), printed as `mov zd.<elem>, w/xn`.
+    if ((word & 0xff3ffc00u) == 0x05203800u) {
+        out.op = Op::Sve;
+        out.aux = 3;
+        out.isFp = true;
+        out.size = static_cast<uint8_t>(bits(word, 23, 22));
+        out.rd = bits(word, 4, 0);
+        out.rn = bits(word, 9, 5);
+        return Result<void>::success();
+    }
+    // PTRUE (predicate): bit4 is zero, Pd is only bits[3:0].
+    if ((word & 0xff3ffc10u) == 0x2518e000u) {
+        out.op = Op::Sve;
+        out.aux = 4;
+        out.size = static_cast<uint8_t>(bits(word, 23, 22));
+        out.rd = bits(word, 3, 0);
+        out.rn = bits(word, 9, 5);       // predicate pattern field
+        return Result<void>::success();
+    }
+    return unalloc(pc, word, "SME/SVE/reserved");
+}
+
+// ---------------------------------------------------------------------------
+// FEAT_MOPS memory copy/set boundary decode.
+// ---------------------------------------------------------------------------
+// The architecture defines implementation-defined amounts of progress for
+// each prologue/main/epilogue instruction. Decode the architected register
+// structure exactly; lifting uses explicit opaque side effects and opaque
+// writebacks instead of inventing a fixed-size memory algorithm.
+Result<void> decodeMops(Addr pc, uint32_t word, Insn& out) {
+    const uint32_t group = bits(word, 29, 24);
+    if ((group != 0b011001 && group != 0b011101) || bits(word, 31, 30) != 0 ||
+        bit(word, 21) || bits(word, 11, 10) != 0b01)
+        return unalloc(pc, word, "MOPS memory copy/set");
+    const uint32_t op1 = bits(word, 23, 21);
+    const uint32_t op2 = bits(word, 15, 12);
+    const bool overlap = bit(word, 26) != 0;
+    out.op = Op::Mops;
+    out.is64 = true;
+    out.rd = bits(word, 4, 0);       // destination base, writeback
+    out.rm = bits(word, 20, 16);     // copy source base / set value
+    out.rn = bits(word, 9, 5);       // byte count, writeback
+    if (op1 == 6) {
+        // SETP/SETM/SETE encode their stage in op2 bits 3:2. op2 low bits
+        // are memory-ordering variants; only the plain forms are needed and
+        // accepted here.
+        if (overlap || (op2 != 0 && op2 != 4 && op2 != 8))
+            return unalloc(pc, word, "MOPS memory set");
+        out.aux = static_cast<uint8_t>(7 + op2 / 4);
+        return Result<void>::success();
+    }
+    if ((op1 != 0 && op1 != 2 && op1 != 4) || op2 != 0)
+        return unalloc(pc, word, "MOPS memory copy");
+    out.aux = static_cast<uint8_t>((overlap ? 1 : 4) + op1 / 2);
+    return Result<void>::success();
+}
+
+// ---------------------------------------------------------------------------
+// Scalar AdvSIMD boundary decode.
+// ---------------------------------------------------------------------------
+// These forms live in the scalar FP/SIMD encoding space rather than the
+// packed-vector 01110/01111 groups. Only the scalar operations observed in
+// real optimized library code are decoded here.
+Result<void> decodeAdvScalarBoundary(Addr pc, uint32_t word, Insn& out) {
+    out.isFp = true;
+    out.is64 = true;
+    out.size = 3;
+    out.rd = bits(word, 4, 0);
+    out.rn = bits(word, 9, 5);
+    if ((word & 0xff3ffc00u) == 0x5e31b800u) {
+        out.op = Op::VecScalar;
+        out.aux = 1;                 // addp d, Vn.2d
+        return Result<void>::success();
+    }
+    if ((word & 0xff3ffc00u) == 0x7e208800u &&
+        bits(word, 23, 22) == 3) {
+        out.op = Op::VecScalar;
+        out.aux = 2;                 // cmge d, d, #0
+        return Result<void>::success();
+    }
+    return unalloc(pc, word, "scalar SIMD");
+}
+
+// ---------------------------------------------------------------------------
 // Top-level decode.
 // ---------------------------------------------------------------------------
 Result<void> decodeInsn(Addr pc, uint32_t word, Insn& out) {
@@ -151,6 +307,29 @@ Result<void> decodeInsn(Addr pc, uint32_t word, Insn& out) {
     out.pc = pc;
     out.word = word;
     out.is64 = bit(word, 31) != 0;
+
+    // Recognize implemented scalable-vector boundary families before the
+    // coarse base-ISA dispatch routes their encodings to integer groups.
+    const bool sveLdst =
+        (bits(word, 31, 20) == 0xa40 &&
+         (bits(word, 15, 13) == 0b101 || bits(word, 15, 13) == 0b010)) ||
+        (bits(word, 31, 20) == 0xe40 &&
+         (bits(word, 15, 13) == 0b111 || bits(word, 15, 13) == 0b010));
+    if (sveLdst ||
+        (bits(word, 31, 24) == 0x25 && bit(word, 21) &&
+         bits(word, 15, 13) == 0 && bit(word, 11) && bit(word, 10) &&
+         !bit(word, 4)) ||
+        (word & 0xffff9c10u) == 0xe1200000u)
+        return decodeSveBoundary(pc, word, out);
+
+    if ((bits(word, 29, 24) == 0b011001 || bits(word, 29, 24) == 0b011101) &&
+        bits(word, 31, 30) == 0 && !bit(word, 21) &&
+        bits(word, 11, 10) == 0b01)
+        return decodeMops(pc, word, out);
+
+    if ((word & 0xff3ffc00u) == 0x5e31b800u ||
+        ((word & 0xff3ffc00u) == 0x7e208800u && bits(word, 23, 22) == 3))
+        return decodeAdvScalarBoundary(pc, word, out);
 
     if (bits(word, 28, 26) == 0b100) return decodeDpImm(pc, word, out);
     if (bits(word, 28, 26) == 0b101) return decodeBranchSystem(pc, word, out);
@@ -167,6 +346,7 @@ Result<void> decodeInsn(Addr pc, uint32_t word, Insn& out) {
     if (bit(word, 27) && bit(word, 26) && bit(word, 25))
         return decodeFpDataProc(pc, word, out);
     // bit28 == 0 non-load/register space: SME/SVE/reserved.
+    if (bits(word, 28, 25) == 0b0010) return decodeSveBoundary(pc, word, out);
     return unalloc(pc, word, "SME/SVE/reserved");
 }
 
@@ -396,6 +576,29 @@ Result<void> decodeBranchSystem(Addr pc, uint32_t word, Insn& out) {
 Result<void> decodeLoadStore(Addr pc, uint32_t word, Insn& out) {
     const uint32_t b29_24 = bits(word, 29, 24);
 
+    // Memory Tagging Extension tag load/store space:
+    //   11011001 opc 1 imm9 op2 Rn Rt
+    // opc: 0=stg 1=ldg/stzg 2=st2g 3=stz2g. op2 1/2/3 are
+    // post-index/signed-offset/pre-index; op2==0 is LDG only.
+    if (bits(word, 31, 24) == 0xd9 && bit(word, 21)) {
+        const uint32_t opc = bits(word, 23, 22);
+        const uint32_t op2 = bits(word, 11, 10);
+        if (op2 == 0 && opc != 1)
+            return unalloc(pc, word, "MTE tag load/store");
+        static const uint8_t kMteAux[4] = {2, 1, 4, 5};
+        uint8_t aux = kMteAux[opc];
+        if (opc == 1 && op2 != 0) aux = 3;   // stzg
+        out.op = Op::Mte;
+        out.aux = aux;
+        out.isLoad = (aux == 1);
+        out.is64 = true;
+        out.rd = bits(word, 4, 0);   // Xt
+        out.rn = bits(word, 9, 5);   // Xn/SP base
+        out.mode = static_cast<uint8_t>(op2);
+        out.imm = static_cast<int64_t>(sext(bits(word, 20, 12), 9)) << 4;
+        return Result<void>::success();
+    }
+
     // Load/store pair: bits[29:25] == 10100.
     if (bits(word, 29, 25) == 0b10100) {   // scalar integer pair (bit26==0)
         const uint32_t opc = bits(word, 31, 30);
@@ -608,6 +811,19 @@ Result<void> decodeDpReg(Addr pc, uint32_t word, Insn& out) {
     const uint32_t b28_24 = bits(word, 28, 24);
     const uint32_t opc = bits(word, 30, 29);
 
+    // MTE data-processing two-source forms:
+    //   1 00 11010110 Rm 00010x Rn Rd
+    // bit10=0 -> irg (random tag insertion), bit10=1 -> gmi (tag mask
+    // insert). GMI has exact integer semantics; IRG is inherently random.
+    if (sf && bits(word, 30, 29) == 0 &&
+        bits(word, 28, 21) == 0b11010110 &&
+        (bits(word, 15, 10) == 0b000100 || bits(word, 15, 10) == 0b000101)) {
+        out.op = Op::Mte;
+        out.aux = bit(word, 10) ? 7 : 6;
+        out.is64 = true;
+        return Result<void>::success();
+    }
+
     if (b28_24 == 0b01010) {
         // Logical (shifted register): sf opc 01010 shift N Rm imm6 Rn Rd.
         const uint32_t shift = bits(word, 23, 22);
@@ -788,7 +1004,7 @@ Result<void> decodeDpReg(Addr pc, uint32_t word, Insn& out) {
     return unalloc(pc, word, "data-processing register");
 }
 
-// ---- SIMD&FP load/store (scalar S/D only; Q/H rejected) ---------------------
+// ---- SIMD&FP load/store (scalar S/D plus vector Q; H rejected) --------------
 // Reached with bit27=1, bit26=1, bit25=0. Two sub-spaces:
 //   pairs:  bits[29:25]==10110, opc=bits[31:30] (0=S,1=D,2=Q)
 //   scalar: size=bits[31:30], opc=bits[23:22] (S/D: 0/1, Q: 2/3)
@@ -801,18 +1017,19 @@ Result<void> decodeFpLoadStore(Addr pc, uint32_t word, Insn& out) {
          bits(word, 29, 24) == 0b001101))
         return decodeVecLdst(pc, word, out);
     if (bits(word, 29, 25) == 0b10110) {
-        // FP load/store pair. opc: 0=S(4B) 1=D(8B) 2=Q(16B, rejected).
+        // FP load/store pair. opc: 0=S(4B) 1=D(8B) 2=Q(16B);
+        // opc==3 is reserved.
         const uint32_t opc = bits(word, 31, 30);
-        if (opc == 2) return failFp(pc);
+        if (opc == 3) return unalloc(pc, word, "FP load/store pair");
         const uint32_t mode = bits(word, 24, 23);
         const bool L = bit(word, 22) != 0;
         const int32_t imm7 = sext(bits(word, 21, 15), 7);
-        const uint32_t width = (opc == 0) ? 4 : 8;
+        const uint32_t width = 4u << opc;
         out.isPair = true;
         out.op = Op::LoadStorePair;
         out.mode = static_cast<uint8_t>(mode);
         out.isLoad = L;
-        out.size = static_cast<uint8_t>(opc == 0 ? 2 : 3);  // log2 bytes
+        out.size = static_cast<uint8_t>(opc + 2);  // log2 bytes
         out.imm = static_cast<int64_t>(imm7) * width;
         out.rd = bits(word, 4, 0);
         out.rt2 = bits(word, 14, 10);
@@ -825,12 +1042,11 @@ Result<void> decodeFpLoadStore(Addr pc, uint32_t word, Insn& out) {
     // opc field lives in different bits here.
     if (bits(word, 29, 24) == 0b011100) {
         const uint32_t loc = bits(word, 31, 30);
-        if (loc == 2) return failFp(pc);          // Q literal: SIMD
         if (loc == 3) return unalloc(pc, word, "FP literal");
         out.op = Op::LoadStore;
         out.isLoad = true;
         out.isFp = true;
-        out.size = static_cast<uint8_t>(loc == 0 ? 2 : 3);  // log2 bytes
+        out.size = static_cast<uint8_t>(loc == 0 ? 2 : (loc == 1 ? 3 : 4));  // log2 bytes
         out.imm = static_cast<int64_t>(sext(bits(word, 23, 5), 19) << 2);
         out.mode = static_cast<uint8_t>(AddrMode::Literal);
         out.rd = bits(word, 4, 0);
@@ -840,16 +1056,15 @@ Result<void> decodeFpLoadStore(Addr pc, uint32_t word, Insn& out) {
     // Scalar FP load/store.
     const uint32_t sz = bits(word, 31, 30);
     const uint32_t opc = bits(word, 23, 22);
-    // Valid combos: sz!=0 -> opc 0(store)/1(load); sz==0 (Q) -> opc 2/3.
-    if (sz == 0) {
-        if (opc < 2) return unalloc(pc, word, "FP load/store");
-    } else if (opc > 1) {
+    // Valid scalar SIMD&FP widths: size encodes B/H/S/D for opc 0(store)/
+    // 1(load); size==0 with opc 2/3 is the 128-bit Q form. opc[1] with a
+    // nonzero size is reserved.
+    if (sz != 0 && opc > 1)
         return unalloc(pc, word, "FP load/store");
-    }
     const bool isLoad = (opc & 1) != 0;
-    // bytes log2: sz1->1(h) 2->2(s) 3->3(d); sz0->4(q). Only S/D lifted.
-    const uint32_t log2bytes = (sz == 0) ? 4 : sz;
-    if (log2bytes != 2 && log2bytes != 3) return failFp(pc);  // h/q rejected
+    // bytes log2: sz0/1/2/3 -> b/h/s/d; sz0+opc[1] -> q. B/H are raw
+    // SIMD element bit-container accesses, not scalar FP arithmetic types.
+    const uint32_t log2bytes = (sz == 0 && opc >= 2) ? 4 : sz;
     out.op = Op::LoadStore;
     out.isLoad = isLoad;
     out.size = static_cast<uint8_t>(log2bytes);
@@ -2237,8 +2452,16 @@ std::string fpLdstName(const Insn& in) {
         return in.isLoad ? "ldur" : "stur";
     return in.isLoad ? "ldr" : "str";
 }
-// Register-name prefix for FP-pair operands by access size (2=S,3=D).
-std::string fpPairReg(uint32_t n, uint32_t size) { return freg(n, size == 3); }
+// Register-name prefix for FP/vector memory operands by access log2 size
+// (2=S, 3=D, 4=Q). Scalar H is rejected by decode but spelling it here keeps
+// the helper total.
+std::string fpMemReg(uint32_t n, uint32_t size) {
+    if (size == 4) return "q" + std::to_string(n);
+    if (size == 1) return "h" + std::to_string(n);
+    if (size == 0) return "b" + std::to_string(n);
+    return freg(n, size == 3);
+}
+std::string fpPairReg(uint32_t n, uint32_t size) { return fpMemReg(n, size); }
 
 // Sysreg name: s<op0>_<op1>_c<crn>_c<crm>_<op2> (capstone style).
 std::string sysregName(int64_t packed) {
@@ -2423,8 +2646,7 @@ std::string disasmText(const Insn& in) {
         case Op::Drps: o << "drps"; break;
         case Op::LoadStore: {
             if (in.isFp) {
-                const bool isD = (in.size == 3);
-                o << fpLdstName(in) << ' ' << freg(in.rd, isD);
+                o << fpLdstName(in) << ' ' << fpMemReg(in.rd, in.size);
                 if (in.mode == static_cast<uint8_t>(AddrMode::Literal))
                     o << ", " << hex(in.pc + in.imm);
                 else
@@ -2640,6 +2862,84 @@ std::string disasmText(const Insn& in) {
               << freg(in.rn, in.invert) << ", " << freg(in.rm, in.invert)
               << ", " << kCondNames[in.cond & 15];
             break;
+        case Op::Mops: {
+            static const char* kNames[10] = {
+                "?", "cpyp", "cpym", "cpye", "cpyfp", "cpyfm", "cpyfe",
+                "setp", "setm", "sete",
+            };
+            o << kNames[in.aux] << " [" << dreg(in.rd, true) << "]!, ";
+            if (in.aux <= 6) {
+                o << '[' << dreg(in.rm, true) << "]!, "
+                  << dreg(in.rn, true) << '!';
+            } else {
+                o << dreg(in.rn, true) << "!, " << dreg(in.rm, true);
+            }
+            break;
+        }
+        case Op::VecScalar:
+            if (in.aux == 1) {
+                o << "addp " << freg(in.rd, true) << ", v" << in.rn << ".2d";
+            } else {
+                o << "cmge " << freg(in.rd, true) << ", "
+                  << freg(in.rn, true) << ", #0";
+            }
+            break;
+        case Op::Mte: {
+            if (in.aux <= 5) {
+                static const char* kNames[6] = {
+                    "?", "ldg", "stg", "stzg", "st2g", "stz2g",
+                };
+                o << kNames[in.aux] << ' '
+                  << (in.aux == 1 ? dreg(in.rd, true) : breg(in.rd)) << ", ["
+                  << breg(in.rn);
+                if (in.mode == 1) {             // post-index
+                    o << "], #" << in.imm;
+                } else if (in.mode == 3) {      // pre-index
+                    o << ", #" << in.imm << "]!";
+                } else {                        // signed offset / LDG
+                    if (in.imm != 0) o << ", #" << in.imm;
+                    o << ']';
+                }
+            } else if (in.aux == 6) {
+                o << "irg " << breg(in.rd) << ", " << breg(in.rn);
+                if (in.rm != 31) o << ", " << dreg(in.rm, true);
+            } else {
+                o << "gmi " << dreg(in.rd, true) << ", " << breg(in.rn)
+                  << ", " << dreg(in.rm, true);
+            }
+            break;
+        }
+        case Op::Sve: {
+            static const char* kElem[4] = {"b", "h", "s", "d"};
+            const char* el = kElem[in.size & 3];
+            if (in.aux == 5 || in.aux == 6) {
+                o << (in.aux == 5 ? "ld1b" : "st1b") << " {z" << in.rd
+                  << ".b}, p" << in.rt2 << (in.aux == 5 ? "/z" : "")
+                  << ", [" << breg(in.rn);
+                if (in.mode == 1) o << ", " << dreg(in.rm, true);
+                else if (in.imm != 0) o << ", #" << in.imm << ", mul vl";
+                o << ']';
+            } else if (in.aux == 7) {
+                o << "whilelo p" << in.rd << '.' << el << ", "
+                  << dreg(in.rn, in.is64) << ", " << dreg(in.rm, in.is64);
+            } else if (in.aux == 8) {
+                o << "str za[w" << in.rm << ", " << in.imm << "], ["
+                  << breg(in.rn);
+                if (in.imm != 0) o << ", #" << in.imm << ", mul vl";
+                o << ']';
+            } else if (in.aux == 1) {
+                o << "cnt" << el << ' ' << dreg(in.rd, true);
+            } else if (in.aux == 2) {
+                o << "addsvl " << breg(in.rd) << ", " << breg(in.rn)
+                  << ", #" << in.imm;
+            } else if (in.aux == 3) {
+                o << "mov z" << in.rd << '.' << el << ", "
+                  << (in.size == 3 ? 'x' : 'w') << in.rn;
+            } else {
+                o << "ptrue p" << in.rd << '.' << el;
+            }
+            break;
+        }
         case Op::VecThreeSame:
         case Op::VecMisc:
         case Op::VecPermute:

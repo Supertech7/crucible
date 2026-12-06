@@ -1,4 +1,5 @@
 #include "passes_internal.hpp"
+#include "dc/perf.hpp"
 
 namespace dc {
 using namespace detail;
@@ -6,6 +7,7 @@ using namespace detail;
 
 void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
                       bool fpReturn, const ArchInfo& arch) {
+    PERF_SCOPE(dc::perf::splitRegs);
     if (blocked.empty()) return;
     // Indirect jumps keep predecessor-less blocks (unrecovered jump-table
     // arms) that constructSsa never visits: they would stay on architectural
@@ -346,6 +348,7 @@ void coalescePseudoRegs(
     const std::unordered_map<Addr,
         std::unordered_map<uint32_t, std::string>>* callParams, const ArchInfo& arch,
     const RustFingerprint* rustFp) {
+    PERF_SCOPE(dc::perf::coalesceRegs);
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;
 

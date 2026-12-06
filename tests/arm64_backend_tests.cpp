@@ -310,10 +310,61 @@ int main() {
 
     // ---- scalar FP / SIMD load-store ----------------------------------------
     // (encodings verified against capstone 5.0.7)
+    expectDisasm(be, 0x3D000020, "str b0, [x1]");
+    expectDisasm(be, 0x7D000020, "str h0, [x1]");
+    expectDisasm(be, 0x7D400020, "ldr h0, [x1]");
     expectDisasm(be, 0xBD000020, "str s0, [x1]");
     expectDisasm(be, 0xBD400020, "ldr s0, [x1]");
     expectDisasm(be, 0xFD000020, "str d0, [x1]");
     expectDisasm(be, 0xFD400020, "ldr d0, [x1]");
+    expectDisasm(be, 0x3D800020, "str q0, [x1]");
+    expectDisasm(be, 0x3DC00020, "ldr q0, [x1]");
+
+    // ---- MTE boundary forms ------------------------------------------------
+    // Encodings verified with aarch64-linux-gnu-objdump.
+    expectDisasm(be, 0xD9600000, "ldg x0, [x0]");
+    expectDisasm(be, 0xD9600800, "stzg x0, [x0]");
+    expectDisasm(be, 0xD9200800, "stg x0, [x0]");
+    expectDisasm(be, 0xD9A00800, "st2g x0, [x0]");
+    expectDisasm(be, 0xD9E00800, "stz2g x0, [x0]");
+    expectDisasm(be, 0xD9200400, "stg x0, [x0], #0");
+    expectDisasm(be, 0xD9200C00, "stg x0, [x0, #0]!");
+    expectDisasm(be, 0xD9BFE860, "st2g x0, [x3, #-32]");
+    expectDisasm(be, 0x9AC11000, "irg x0, x0, x1");
+    expectDisasm(be, 0x9AC11401, "gmi x1, x0, x1");
+
+    // FEAT_MOPS memory copy/set stages and scalar AdvSIMD forms.
+    expectDisasm(be, 0x19010443, "cpyfp [x3]!, [x1]!, x2!");
+    expectDisasm(be, 0x19410443, "cpyfm [x3]!, [x1]!, x2!");
+    expectDisasm(be, 0x19810443, "cpyfe [x3]!, [x1]!, x2!");
+    expectDisasm(be, 0x19C10443, "setp [x3]!, x2!, x1");
+    expectDisasm(be, 0x19C14443, "setm [x3]!, x2!, x1");
+    expectDisasm(be, 0x19C18443, "sete [x3]!, x2!, x1");
+    expectDisasm(be, 0x1D010443, "cpyp [x3]!, [x1]!, x2!");
+    expectDisasm(be, 0x1D410443, "cpym [x3]!, [x1]!, x2!");
+    expectDisasm(be, 0x1D810443, "cpye [x3]!, [x1]!, x2!");
+    expectDisasm(be, 0x5EF1BBDF, "addp d31, v30.2d");
+    expectDisasm(be, 0x5EF1BAFF, "addp d31, v23.2d");
+    expectDisasm(be, 0x7EE08BFF, "cmge d31, d31, #0");
+
+    // Predicated byte-vector memory, loop predicates, and SME ZA stores.
+    expectDisasm(be, 0xA400A020, "ld1b {z0.b}, p0/z, [x1]");
+    expectDisasm(be, 0xA401A021, "ld1b {z1.b}, p0/z, [x1, #1, mul vl]");
+    expectDisasm(be, 0xE400E060, "st1b {z0.b}, p0, [x3]");
+    expectDisasm(be, 0xE401E061, "st1b {z1.b}, p0, [x3, #1, mul vl]");
+    expectDisasm(be, 0xA4024421, "ld1b {z1.b}, p1/z, [x1, x2]");
+    expectDisasm(be, 0xE4024401, "st1b {z1.b}, p1, [x0, x2]");
+    expectDisasm(be, 0x25221FE0, "whilelo p0.b, xzr, x2");
+    expectDisasm(be, 0xE1206200, "str za[w15, 0], [x16]");
+    expectDisasm(be, 0xE1206201, "str za[w15, 1], [x16, #1, mul vl]");
+
+    // ---- SVE/SME boundary forms (VL-dependent or predicate state) --------
+    // Encodings verified with aarch64-linux-gnu-objdump.
+    expectDisasm(be, 0x0420E3E6, "cntb x6");
+    expectDisasm(be, 0x04E0E3E0, "cntd x0");
+    expectDisasm(be, 0x04305A10, "addsvl x16, x16, #16");
+    expectDisasm(be, 0x05203820, "mov z0.b, w1");
+    expectDisasm(be, 0x2518E3E0, "ptrue p0.b");
     expectDisasm(be, 0xBD000420, "str s0, [x1, #4]");
     expectDisasm(be, 0xFD400420, "ldr d0, [x1, #8]");
     expectDisasm(be, 0xBC5FC020, "ldur s0, [x1, #-4]");
@@ -329,6 +380,8 @@ int main() {
     expectDisasm(be, 0x2DFE0440, "ldp s0, s1, [x2, #-16]!");
     expectDisasm(be, 0x6C810440, "stp d0, d1, [x2], #16");
     expectDisasm(be, 0x6D408440, "ldp d0, d1, [x2, #8]");
+    expectDisasm(be, 0xAD408440, "ldp q0, q1, [x2, #16]");
+    expectDisasm(be, 0xAD007C1F, "stp q31, q31, [x0]");
 
     // ---- scalar FP data processing -------------------------------------------
     expectDisasm(be, 0x9E660000, "fmov x0, d0");
@@ -1712,7 +1765,12 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
     expectDecodeFail(be, 0x0FC0F067);   // bfmlalb v7.4s, v3.8h, v0.h[0]
     expectDecodeFail(be, 0x4FC0F067);   // bfmlalt v7.4s, v3.8h, v0.h[0]
     expectDecodeFail(be, 0x1E226800);   // fmaxnm s0, s0, s0 (no IR op)
-    expectDecodeFail(be, 0xADC00440);   // ldp q0, q1 (SIMD vector pair)
+    expectDecodeFail(be, 0xED408440);   // FP pair opc==3 is reserved
+    expectDecodeFail(be, 0xBD800020);   // scalar FP size!=0 with opc[1]=1
+    expectDecodeFail(be, 0x04FFFFFF);   // unrecognized SVE encoding
+    expectDecodeFail(be, 0xD9200000);   // stg has no op2==0 encoding
+    expectDecodeFail(be, 0x19011443);   // cpyfp with nonzero op2 low bits
+    expectDecodeFail(be, 0x7E208BFF);   // scalar cmge is only valid for .d
     expectDecodeFail(be, 0x68553FE7);   // ldnpsw: LDPSW has no non-temporal
                                        // form (opc==1 && mode==0 unallocated)
     expectDecodeFail(be, 0x00000000);   // udf/unallocated space
@@ -2339,6 +2397,14 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
     expectAsmWord(be, "svc #0", 0xD4000001u);
     expectAsmWord(be, "stp x29, x30, [sp, #-16]!", 0xA9BF7BFDu);
     expectAsmWord(be, "ldp x0, x1, [sp], #16", 0xA8C107E0u);
+    expectAsmWord(be, "ldp q0, q1, [x2, #16]", 0xAD408440u);
+    expectAsmWord(be, "stp q31, q31, [x0]", 0xAD007C1Fu);
+    expectAsmWord(be, "str b0, [x1]", 0x3D000020u);
+    expectAsmWord(be, "str h0, [x1]", 0x7D000020u);
+    expectAsmWord(be, "ldr h0, [x1]", 0x7D400020u);
+    expectAsmWord(be, "str q0, [x1]", 0x3D800020u);
+    expectAsmWord(be, "ldr q0, [x1]", 0x3DC00020u);
+    expectAsmWord(be, "ldr q0, 0x1004", 0x9C000020u);
     expectAsmWord(be, "fmov s0, w1", 0x1E270020u);
     expectAsmWord(be, "fadd s0, s1, s2", 0x1E222820u);
     expectAsmWord(be, "fcmp s1, s2", 0x1E222020u);
@@ -3088,6 +3154,189 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
                   l.stmts[0].value->kind == dc::Expr::Kind::Load &&
                   l.stmts[0].value->lhs &&
                   l.stmts[0].value->lhs->kind == dc::Expr::Kind::Bin);
+        }
+    }
+    {
+        // MTE LDG preserves the CFG and makes the tag-loaded result
+        // explicitly opaque.
+        const auto liftWord = [&](uint32_t w) -> LiftedInsn {
+            return be.liftDecoded(decWord(be, w));
+        };
+        LiftedInsn l = liftWord(0xD9600000u);  // ldg x0, [x0]
+        CHECK(l.stmts.size() == 2);
+        if (l.stmts.size() == 2) {
+            CHECK(l.stmts[0].kind == StmtKind::Syscall &&
+                  l.stmts[0].syscallNum == dc::kScUnsupported);
+            CHECK(l.stmts[1].kind == StmtKind::Assign &&
+                  l.stmts[1].dst == 1 &&
+                  l.stmts[1].value &&
+                  l.stmts[1].value->kind == dc::Expr::Kind::Opaque);
+        }
+
+        // STZG emits the exact two 64-bit zero stores for one granule.
+        l = liftWord(0xD9600800u);  // stzg x0, [x0]
+        CHECK(l.stmts.size() == 3);
+        if (l.stmts.size() == 3) {
+            CHECK(l.stmts[1].kind == StmtKind::Store &&
+                  l.stmts[1].width == 8);
+            CHECK(l.stmts[2].kind == StmtKind::Store &&
+                  l.stmts[2].width == 8);
+        }
+
+        // STZ2G emits four exact zero stores for two granules.
+        l = liftWord(0xD9E00800u);  // stz2g x0, [x0]
+        CHECK(l.stmts.size() == 5);
+        if (l.stmts.size() == 5) {
+            for (size_t i = 1; i < 5; ++i)
+                CHECK(l.stmts[i].kind == StmtKind::Store &&
+                      l.stmts[i].width == 8);
+        }
+
+        // Post-index tag stores write back even when imm==0.
+        l = liftWord(0xD9200400u);  // stg x0, [x0], #0
+        CHECK(l.stmts.size() == 2);
+        if (l.stmts.size() == 2)
+            CHECK(l.stmts[1].kind == StmtKind::Assign &&
+                  l.stmts[1].dst == 1);
+
+        // IRG is random/VL-state-dependent: opaque destination plus marker.
+        l = liftWord(0x9AC11000u);  // irg x0, x0, x1
+        CHECK(l.stmts.size() == 2);
+        if (l.stmts.size() == 2)
+            CHECK(l.stmts[1].kind == StmtKind::Assign &&
+                  l.stmts[1].value &&
+                  l.stmts[1].value->kind == dc::Expr::Kind::Opaque);
+
+        // GMI is exact integer arithmetic and needs no unsupported marker.
+        l = liftWord(0x9AC11401u);  // gmi x1, x0, x1
+        CHECK(l.stmts.size() == 1);
+        if (!l.stmts.empty())
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 2 &&
+                  l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Bin &&
+                  l.stmts[0].value->binOp == dc::BinOp::Or);
+    }
+    {
+        const auto liftWord = [&](uint32_t w) -> LiftedInsn {
+            return be.liftDecoded(decWord(be, w));
+        };
+
+        // MOPS copy stages are explicit opaque memory side effects and
+        // conservatively write back dst/source/count plus PSTATE.C.
+        LiftedInsn l = liftWord(0x19010443u);  // cpyfp [x3]!, [x1]!, x2!
+        CHECK(l.stmts.size() == 5);
+        if (l.stmts.size() == 5) {
+            CHECK(l.stmts[0].kind == StmtKind::Syscall &&
+                  l.stmts[0].syscallNum == dc::kScUnsupported);
+            for (size_t i = 1; i < 5; ++i)
+                CHECK(l.stmts[i].kind == StmtKind::Assign);
+        }
+
+        // SETP does not write back its value register: only dst/count/C.
+        l = liftWord(0x19C10443u);  // setp [x3]!, x2!, x1
+        CHECK(l.stmts.size() == 4);
+        if (l.stmts.size() == 4)
+            CHECK(l.stmts[0].kind == StmtKind::Syscall);
+
+        // Scalar ADDP is exact: no opaque marker, and the destination V
+        // register receives a two-lane concat whose low lane is a 64-bit add.
+        l = liftWord(0x5EF1BBDFu);  // addp d31, v30.2d
+        CHECK(l.stmts.size() == 1);
+        if (!l.stmts.empty())
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 0x4000u + 31 &&
+                  l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+
+        // Scalar CMGE is exact integer comparison/mask generation.
+        l = liftWord(0x7EE08BFFu);  // cmge d31, d31, #0
+        CHECK(l.stmts.size() == 1);
+        if (!l.stmts.empty())
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 0x4000u + 31 &&
+                  l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+    }
+    {
+        // SVE scalar broadcasts are exact in the modeled low 128 bits.
+        const auto liftWord = [&](uint32_t w) -> LiftedInsn {
+            return be.liftDecoded(decWord(be, w));
+        };
+        LiftedInsn l = liftWord(0x05203820u);  // mov z0.b, w1
+        CHECK(l.stmts.size() == 1);
+        if (!l.stmts.empty())
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 0x4000 &&
+                  l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+
+        // VL-dependent scalar results are explicit opaque values plus the
+        // unsupported-vector side-effect marker.
+        l = liftWord(0x0420E3E6u);  // cntb x6
+        CHECK(l.stmts.size() == 2);
+        if (l.stmts.size() == 2) {
+            CHECK(l.stmts[0].kind == StmtKind::Syscall &&
+                  l.stmts[0].syscallNum == dc::kScVector);
+            CHECK(l.stmts[1].kind == StmtKind::Assign &&
+                  l.stmts[1].dst == 7 &&
+                  l.stmts[1].value &&
+                  l.stmts[1].value->kind == dc::Expr::Kind::Opaque);
+        }
+
+        // ptrue writes unmodeled predicate state: preserve only the marker.
+        l = liftWord(0x2518E3E0u);
+        CHECK(l.stmts.size() == 1);
+        if (!l.stmts.empty())
+            CHECK(l.stmts[0].kind == StmtKind::Syscall &&
+                  l.stmts[0].syscallNum == dc::kScVector);
+    }
+    {
+        // Scalar SIMD B/H memory forms are raw bit-container accesses:
+        // exact byte widths, but no float/double fpSize metadata.
+        LiftedInsn l = liftAsm("ldr h0, [x1]");
+        CHECK(l.stmts.size() == 1);
+        if (!l.stmts.empty()) {
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 0x4000 &&
+                  l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Load &&
+                  l.stmts[0].value->width == 2 &&
+                  l.stmts[0].value->fpSize == 0);
+        }
+        l = liftAsm("str b0, [x1]");
+        CHECK(l.stmts.size() == 1);
+        if (!l.stmts.empty()) {
+            CHECK(l.stmts[0].kind == StmtKind::Store &&
+                  l.stmts[0].width == 1 && l.stmts[0].fpSize == 0);
+        }
+    }
+    {
+        // ldp q: each destination is a 128-bit little-endian Concat(high,
+        // low) container; the upper-address register half is still emitted
+        // first so rt==rt2 keeps the lower-address value.
+        LiftedInsn l = liftAsm("ldp q0, q1, [x2]");
+        CHECK(l.stmts.size() == 2);
+        if (l.stmts.size() == 2) {
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 0x4001 &&
+                  l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+            CHECK(l.stmts[1].kind == StmtKind::Assign &&
+                  l.stmts[1].dst == 0x4000 &&
+                  l.stmts[1].value &&
+                  l.stmts[1].value->kind == dc::Expr::Kind::Concat);
+        }
+    }
+    {
+        // stp q lowers to low/high 64-bit stores for each vector register.
+        LiftedInsn l = liftAsm("stp q2, q3, [x4]");
+        CHECK(l.stmts.size() == 4);
+        if (l.stmts.size() == 4) {
+            for (const auto& st : l.stmts) {
+                CHECK(st.kind == StmtKind::Store && st.width == 8);
+                CHECK(st.value && st.value->kind == dc::Expr::Kind::Extract);
+            }
         }
     }
     {

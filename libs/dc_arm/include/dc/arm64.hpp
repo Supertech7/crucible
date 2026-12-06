@@ -114,6 +114,36 @@ enum class Op : uint16_t {
     Cas,                       // cas/casl/casa/casal b/h/w/x variants
     Atomic,                    // LSE RMW: ldadd/ldclr/ldeor/ldset/ldsmax/
                               // ldsmin/ldumax/ldumin/swp + A/R orderings
+
+    // ---- Memory Tagging Extension ----------------------------------------
+    // Recognized MTE instructions. Tag memory/state is outside the IR, so
+    // tag-only operations lift as explicit opaque side effects; zeroing tag
+    // stores still emit their exact data-zeroing stores. aux:
+    //   1=ldg, 2=stg, 3=stzg, 4=st2g, 5=stz2g, 6=irg, 7=gmi
+    Mte,
+
+    // ---- FEAT_MOPS memory copy/set ----------------------------------------
+    // Hardware memory copy/set stage instructions. Their per-stage memory
+    // progress is implementation-defined, so lifting is conservative and
+    // explicitly opaque while preserving the register-writeback boundary.
+    // aux: 1=cpyp 2=cpym 3=cpye, 4=cpyfp 5=cpyfm 6=cpyfe,
+    //      7=setp 8=setm 9=sete.
+    Mops,
+
+    // ---- Advanced SIMD scalar forms ---------------------------------------
+    // Scalar-only AdvSIMD operations outside the packed-vector groups.
+    // aux: 1=addp d,Vn.2d, 2=cmge d,d,#0.
+    VecScalar,
+
+    // ---- Scalable-vector / SME boundary ----------------------------------
+    // Recognized SVE/SME instructions whose exact result depends on the
+    // implementation-selected scalable vector length (or on unmodeled
+    // predicate state). They decode so the containing CFG is preserved, but
+    // lifting is explicitly opaque. aux: 1=cnt[bhwd], 2=addsvl,
+    // 3=mov z.<elem>,w, 4=ptrue, 5=ld1b, 6=st1b, 7=whilelo,
+    // 8=str za. For ld1b/st1b, mode 0 is scalar+immediate and mode 1 is
+    // scalar+scalar.
+    Sve,
 };
 
 // Scalar load/store addressing modes (Insn::mode).
