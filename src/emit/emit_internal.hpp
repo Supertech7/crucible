@@ -1527,9 +1527,9 @@ public:
                     // reinterpretation of the same container.
                     text = "(" + std::string(intTypeForWidth(expr->bits)) + ")(" +
                            print(expr->lhs, 0) + ")";
-                } else if (expr->bits == 64 && expr->lhs &&
-                           lowBitsWidthOf(expr->lhs) > 0 &&
-                           lowBitsWidthOf(expr->lhs) < 64) {
+                } else if ((expr->bits == 64 || expr->bits == 32) &&
+                           expr->lhs && lowBitsWidthOf(expr->lhs) > 0 &&
+                           lowBitsWidthOf(expr->lhs) < expr->bits) {
                     // Operand provably zero in every bit at or above k —
                     // through an explicit low-mask, a zero-extension, or a
                     // width-carrying Extract — so the sign extension the
@@ -1542,8 +1542,10 @@ public:
                     // printing already relies on it) replicates the sign
                     // bit back down.
                     const std::string s =
-                        std::to_string(64 - lowBitsWidthOf(expr->lhs));
-                    text = "((int64_t)((uint64_t)(" + print(expr->lhs, 0) +
+                        std::to_string(expr->bits - lowBitsWidthOf(expr->lhs));
+                    const std::string it = std::string(intTypeForWidth(expr->bits));
+                    const std::string ut = std::string(uintTypeForWidth(expr->bits));
+                    text = "((" + it + ")((" + ut + ")(" + print(expr->lhs, 0) +
                            ") << " + s + ") >> " + s + ")";
                 } else {
                     text = "__dc_sext(" + print(expr->lhs, 0) + ", " +
