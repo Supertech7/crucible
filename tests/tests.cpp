@@ -242,9 +242,21 @@ void testIrV2Nodes() {
     auto zx = Expr::makeZeroExt(x, 64);
     CHECK(zx->kind == Expr::Kind::ZeroExt && zx->bits == 64);
     CHECK(dc::isPure(zx));
-    auto sx = Expr::makeSignExt(Expr::makeImm(0xFF), 16);
+    auto sx = Expr::makeSignExt(x, 16);
     CHECK(sx->kind == Expr::Kind::SignExt && sx->bits == 16);
     CHECK(dc::isPure(sx));
+    // Width-node constructors constant-fold Imm operands at construction:
+    // the wrapper is pure width metadata on a constant, and surviving
+    // wrappers block algebraic folds on the enclosing expression.
+    auto sxImm = Expr::makeSignExt(Expr::makeImm(0xFF), 64);
+    CHECK(sxImm->kind == Expr::Kind::Imm);
+    CHECK(sxImm->imm == 0xFF);  // bit 31 clear → zero-extend behaviour
+    auto sxNeg = Expr::makeSignExt(Expr::makeImm(-1), 64);
+    CHECK(sxNeg->kind == Expr::Kind::Imm && sxNeg->imm == -1);
+    auto exImm = Expr::makeExtract(Expr::makeImm(0x1F0), 4, 8);
+    CHECK(exImm->kind == Expr::Kind::Imm && exImm->imm == 0x1F);
+    auto zxImm = Expr::makeZeroExt(Expr::makeImm(0xFF), 64);
+    CHECK(zxImm->kind == Expr::Kind::Imm && zxImm->imm == 0xFF);
 
     auto cc = Expr::makeConcat(Expr::makeImm(0x12), Expr::makeImm(0x34));
     CHECK(cc->kind == Expr::Kind::Concat);
@@ -20598,6 +20610,40 @@ void testVector128Emission() {
     CHECK(eqout.find("dc_pcmpeq8x128(") != std::string::npos);
 }
 
+void testSignExtHonestPrint() {
+    using namespace dc;
+    // SignExt with a standard-width source prints the honest signed
+    // widening cast chain — the signed-overflow detection idioms the x64
+    // lifter emits are wrong under the zero-extending placeholder.
+    Function fn;
+    fn.name = "sexts";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock block;
+    block.id = 0;
+    block.start = 0x1000;
+    block.end = 0x1010;
+    const auto addr = [] { return Expr::makeReg(8); };  // rdi
+    const auto w32 = [] { return Expr::makeExtract(Expr::makeReg(3), 0, 32); };
+    const auto w8 = [] { return Expr::makeExtract(Expr::makeReg(2), 0, 8); };
+    block.stmts.push_back(Stmt::makeStore(
+        addr(), Expr::makeSignExt(w32(), 64), 8));
+    block.stmts.push_back(Stmt::makeStore(
+        addr(), Expr::makeSignExt(w8(), 64), 8));
+    block.term.kind = TermKind::Return;
+    fn.blocks.push_back(block);
+
+    ElfFile emptyElf;
+    const std::string out = emitFunction(
+        fn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, x64Arch());
+    CHECK(out.find("(int64_t)(int32_t)") != std::string::npos);
+    CHECK(out.find("(int64_t)(int8_t)") != std::string::npos);
+    // Negative control: no placeholder for standard-width sources.
+    CHECK(out.find("__dc_sext") == std::string::npos);
+}
+
 void testExtractPrintCompaction() {
     using namespace dc;
     // Width-exact slices print the idiomatic C form: no zero shift, no
@@ -20782,6 +20828,7 @@ int main() {
     testEmitAuditFixes();
     testFpAbi();
     testVector128Emission();
+    testSignExtHonestPrint();
     testExtractPrintCompaction();
     testFpCallSignatures();
     testBitfieldRecovery();

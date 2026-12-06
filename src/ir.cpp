@@ -1601,6 +1601,20 @@ ExprPtr Expr::makeExtract(ExprPtr src, int loBit, int widthBits) {
         loBit > 0xffff) {
         return makeOpaque();
     }
+    // Constant-fold at construction, the same discipline makeBin follows:
+    // extraction from a known bit pattern is a compile-time constant.
+    // Lifters wrap immediates in Extract purely for width metadata — when
+    // the wrapper survives it blocks algebraic folds on the enclosing
+    // expression (e.g. `cmp x, 0`'s subtraction never seeing imm(0)).
+    if (src->kind == Kind::Imm) {
+        const uint64_t v = static_cast<uint64_t>(src->imm);
+        uint64_t r = 0;
+        if (loBit < 64) {
+            r = v >> loBit;
+            if (widthBits < 64) r &= (1ull << widthBits) - 1;
+        }
+        return makeImm(static_cast<int64_t>(r));
+    }
     Expr e;
     e.kind = Kind::Extract;
     e.lhs = std::move(src);
@@ -1625,6 +1639,11 @@ ExprPtr Expr::makeConcat(ExprPtr hi, ExprPtr lo) {
 
 ExprPtr Expr::makeZeroExt(ExprPtr src, int toBits) {
     if (!src || toBits <= 0 || toBits > 0xffff) return makeOpaque();
+    if (src->kind == Kind::Imm && src->bits != 0 && src->bits <= 64) {
+        // Zero extension of a known-width constant: keep the low src bits.
+        const uint64_t mask = src->bits >= 64 ? ~0ull : (1ull << src->bits) - 1;
+        return makeImm(static_cast<int64_t>(static_cast<uint64_t>(src->imm) & mask));
+    }
     Expr e;
     e.kind = Kind::ZeroExt;
     e.lhs = std::move(src);
@@ -1634,6 +1653,17 @@ ExprPtr Expr::makeZeroExt(ExprPtr src, int toBits) {
 
 ExprPtr Expr::makeSignExt(ExprPtr src, int toBits) {
     if (!src || toBits <= 0 || toBits > 0xffff) return makeOpaque();
+    if (src->kind == Kind::Imm && src->bits != 0 && src->bits <= 64) {
+        // Sign extension of a known-width constant: replicate bit
+        // (srcBits-1) upward. Skip unknown widths — the sign position is
+        // unknowable and the node must survive.
+        const int sb = src->bits;
+        const uint64_t v = static_cast<uint64_t>(src->imm);
+        const uint64_t mask = sb >= 64 ? ~0ull : (1ull << sb) - 1;
+        uint64_t r = v & mask;
+        if (sb < 64 && (r & (1ull << (sb - 1)))) r |= ~mask;
+        return makeImm(static_cast<int64_t>(r));
+    }
     Expr e;
     e.kind = Kind::SignExt;
     e.lhs = std::move(src);

@@ -1506,8 +1506,31 @@ public:
                 precedence = 100;
                 break;
             case Expr::Kind::SignExt:
-                text = "__dc_sext(" + print(expr->lhs, 0) + ", " +
-                       std::to_string(expr->bits) + ")";
+                // Sign extension is a signed widening conversion: print the
+                // honest C cast chain when the source width is a standard
+                // machine width. The placeholder macro cannot sign-extend at
+                // all (its argument list carries no source width — it prints
+                // a ZERO extension, which is simply wrong for the signed
+                // overflow-detection idioms the x64 lifter generates), so it
+                // is kept only for unknown/non-standard widths where even
+                // honest C cannot express the machine semantics.
+                if (expr->lhs &&
+                    (expr->lhs->bits == 8 || expr->lhs->bits == 16 ||
+                     expr->lhs->bits == 32) &&
+                    expr->bits > expr->lhs->bits && expr->bits <= 64) {
+                    text = "(" + std::string(intTypeForWidth(expr->bits)) + ")(" +
+                           std::string(intTypeForWidth(expr->lhs->bits)) + ")(" +
+                           print(expr->lhs, 0) + ")";
+                } else if (expr->lhs && expr->lhs->bits == expr->bits &&
+                           expr->bits != 0 && expr->bits <= 64) {
+                    // Identity-width SignExt is a pure signedness
+                    // reinterpretation of the same container.
+                    text = "(" + std::string(intTypeForWidth(expr->bits)) + ")(" +
+                           print(expr->lhs, 0) + ")";
+                } else {
+                    text = "__dc_sext(" + print(expr->lhs, 0) + ", " +
+                           std::to_string(expr->bits) + ")";
+                }
                 precedence = 100;
                 break;
             case Expr::Kind::Intrinsic: {
