@@ -7861,6 +7861,65 @@ struct Lifter {
     // zero per element; masked STORES emit one Stmt::Store carrying the
     // k-register as a per-lane predicate (see Stmt::mask). A {1toN}
     // broadcast memory source replicates one element across the vector.
+    // vpternlogd/q: bitwise three-input boolean function selected by the
+    // imm8 truth table — bit index (src1<<2)|(src2<<1)|dst. Lane-independent
+    // by construction, so the whole container evaluates as one bitwise
+    // expression; the d/q distinction only sets the writemask element size.
+    // Emit disjunctive normal form over the input bits, complemented when
+    // the table has more ones than zeros (at most four terms either way).
+    bool liftEvexTernlog(uint32_t maskId, bool maskZero, bool hasBcast) {
+        int eb = 32;
+        if (insn.mnemonic == ZYDIS_MNEMONIC_VPTERNLOGQ) eb = 64;
+        else if (insn.mnemonic != ZYDIS_MNEMONIC_VPTERNLOGD) return false;
+        if (vis.size() != 4 ||
+            vis[3]->type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+            return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        int cont = 0;
+        const int lane = evexRegLane(d, cont);
+        if (lane < 0 || cont == 0) return false;
+        const int vl = cont;
+        ExprPtr a = readEvex(*vis[1], vl, hasBcast);
+        ExprPtr b = readEvex(*vis[2], vl, hasBcast);
+        ExprPtr c = readVecReg(lane, cont);
+        if (!a || !b || !c) return false;
+        const unsigned table =
+            static_cast<unsigned>(vis[3]->imm.value.u & 0xff);
+        // Complement trick: implement whichever polarity needs fewer terms.
+        unsigned bits = table;
+        bool invert = false;
+        unsigned ones = 0;
+        for (unsigned t = table; t; t >>= 1) ones += t & 1;
+        if (ones > 4) {
+            bits = (~table) & 0xff;
+            invert = true;
+        }
+        const auto bitOf = [](const ExprPtr& v, bool neg) {
+            ExprPtr r = v;
+            if (neg) r = Expr::makeUn(UnOp::BitNot, std::move(r));
+            return r;
+        };
+        ExprPtr acc;
+        for (unsigned idx = 0; idx < 8; ++idx) {
+            if (!((bits >> idx) & 1)) continue;
+            ExprPtr term = bitOf(a, (idx & 4) == 0);
+            term = Expr::makeBin(BinOp::And, std::move(term),
+                                 bitOf(b, (idx & 2) == 0));
+            term = Expr::makeBin(BinOp::And, std::move(term),
+                                 bitOf(c, (idx & 1) == 0));
+            acc = acc ? Expr::makeBin(BinOp::Or, std::move(acc), std::move(term))
+                      : std::move(term);
+        }
+        if (!acc) acc = imm(0);
+        if (invert) acc = Expr::makeUn(UnOp::BitNot, std::move(acc));
+        if (maskId != 0) {
+            acc = evexApplyMask(d, acc, vl, eb, maskId, maskZero);
+            if (!acc) return false;
+        }
+        writeEvex(d, acc, vl);
+        return true;
+    }
+
     // vpbroadcastb/w/d/q + vbroadcastss/sd: replicate one element
     // across the destination container. EVEX adds GPR sources (the
     // memset idiom broadcasts the fill byte straight from a GPR) and
@@ -8860,6 +8919,9 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VPBROADCASTD:
             case ZYDIS_MNEMONIC_VPBROADCASTQ:
                 return liftEvexBroadcast(maskId, maskZero);
+            case ZYDIS_MNEMONIC_VPTERNLOGD:
+            case ZYDIS_MNEMONIC_VPTERNLOGQ:
+                return liftEvexTernlog(maskId, maskZero, hasBcast);
             case ZYDIS_MNEMONIC_VPCMPEQB:
             case ZYDIS_MNEMONIC_VPCMPEQW:
             case ZYDIS_MNEMONIC_VPCMPEQD:

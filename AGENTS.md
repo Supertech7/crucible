@@ -437,3 +437,19 @@ STILL OPEN: vpermd cross-lane permutes; seam-assembly verbosity is
 O(n^2)-ish nested-cast noise (correct but ugly — an iterative lane
 printer would be the cosmetic rewrite); ymm18_hi assignment prints
 correctly but extremely deep nesting.
+
+## vpternlog lifting implemented (uncommitted, build in flight — shell 7a2fae)
+
+Committed c0117d0 (vpcmp predicates + width polymorphism). Remaining
+memcmp ebreaks were vpternlogd — implemented liftEvexTernlog before
+liftEvexBroadcast in x64_lift.cpp + dispatch cases after VPBROADCASTQ.
+Truth table index (src1<<2)|(src2<<1)|dst; DNF synthesis with
+complement trick (invert when ones>4, at most 4 terms); masking via
+evexApplyMask with eb 32/64 for d/q; vis layout [dst,src1,src2,imm8].
+PORTABILITY TRAP: __builtin_popcount does not exist on MSVC — use a
+bit loop (fixed). makeUn(UnOp::BitNot, x) matches existing usage.
+Real usage in glibc: 0xfe (OR3), 0xde. PENDING: build+probe memcmp
+ebreak count (was 12 in function / corpus total 1136), validation
+batch, corpus remeasure, commit. STILL OPEN after this: vpermd-class
+permutes (hard); seam-assembly verbosity (cosmetic); remaining ebreak
+inventory corpus-wide worth re-triaging after ternlog lands.
