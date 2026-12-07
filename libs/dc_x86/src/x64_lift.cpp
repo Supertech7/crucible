@@ -8080,11 +8080,16 @@ struct Lifter {
     // k-values. Same operand shape as the compares.
     bool liftEvexTestM(uint32_t maskId, bool maskZero, bool hasBcast) {
         int eb = 0;
+        bool neg = false;
         switch (insn.mnemonic) {
             case ZYDIS_MNEMONIC_VPTESTMB: eb = 8; break;
             case ZYDIS_MNEMONIC_VPTESTMW: eb = 16; break;
             case ZYDIS_MNEMONIC_VPTESTMD: eb = 32; break;
             case ZYDIS_MNEMONIC_VPTESTMQ: eb = 64; break;
+            case ZYDIS_MNEMONIC_VPTESTNMB: eb = 8; neg = true; break;
+            case ZYDIS_MNEMONIC_VPTESTNMW: eb = 16; neg = true; break;
+            case ZYDIS_MNEMONIC_VPTESTNMD: eb = 32; neg = true; break;
+            case ZYDIS_MNEMONIC_VPTESTNMQ: eb = 64; neg = true; break;
             default: return false;
         }
         if (vis.size() != 3) return false;
@@ -8106,7 +8111,7 @@ struct Lifter {
             ExprPtr x = simdLane(va, i, eb);
             ExprPtr y = simdLane(vb, i, eb);
             ExprPtr hit = Expr::makeSelect(
-                Expr::makeBin(BinOp::Ne,
+                Expr::makeBin(neg ? BinOp::Eq : BinOp::Ne,
                               Expr::makeBin(BinOp::And, std::move(x),
                                             std::move(y)),
                               imm(0)),
@@ -9035,6 +9040,11 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VPTESTMW:
             case ZYDIS_MNEMONIC_VPTESTMD:
             case ZYDIS_MNEMONIC_VPTESTMQ:
+                return liftEvexTestM(maskId, maskZero, hasBcast);
+            case ZYDIS_MNEMONIC_VPTESTNMB:
+            case ZYDIS_MNEMONIC_VPTESTNMW:
+            case ZYDIS_MNEMONIC_VPTESTNMD:
+            case ZYDIS_MNEMONIC_VPTESTNMQ:
                 return liftEvexTestM(maskId, maskZero, hasBcast);
             case ZYDIS_MNEMONIC_VPSLLW:
             case ZYDIS_MNEMONIC_VPSLLD:

@@ -466,3 +466,14 @@ hot path fully lifts; corpus ebreaks 1136 -> 987; function decompiles
 to a structured 200-line body. PENDING: validation gate then commit.
 REMAINING documented items: vpermd-class permutes (hard); seam
 verbosity (cosmetic); corpus ebreak inventory re-triage.
+
+## vptestnm inversion added (uncommitted, full validation in shell b531f7)
+
+Committed cee478b. Corpus ebreak-region vector-instruction triage
+(proper objdump regex: mnemonic is the LAST hex-bytes-then-tab
+column) showed vptestnmb at 85 uses — the inverted mask test.
+Extended liftEvexTestM: NM forms flip lane test Ne -> Eq. Also in
+histogram: vpmovmskb 186 (investigate — VEX form lifted? EVEX
+binaries may use forms that miss), vmovntdq 56 (non-temporal store
+EVEX form), vmovdqu64 314 + vmovdqa64 125 mostly noise since those
+lift — presence is not causation. PENDING: validation gate + commit.
