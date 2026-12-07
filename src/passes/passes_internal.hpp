@@ -216,6 +216,10 @@ bool fpOffsetOf(const ExprPtr& addr, uint32_t fpReg, int64_t fpOff,
                 int64_t& offset, const ArchInfo& arch = rv32Arch());
 
 bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, bool& trueInRange, const ArchInfo& arch = rv32Arch());
+// Canonicalize lazy-flags boolean guard algebra (x64 cmp/eflags shapes)
+// into one unsigned/equality comparison over a consistent operand pair;
+// nullptr when the shape is not recognized. detail_recovery.cpp.
+ExprPtr normalizeUnsignedGuardCmp(const ExprPtr& cond);
 
 // Removes zero-extension wrappers whose operand width is no wider than
 // the extension target (notably ZeroExt64(Extract32(x))). This is used

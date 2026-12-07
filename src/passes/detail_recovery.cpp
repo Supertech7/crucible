@@ -322,6 +322,162 @@ bool classifyTableTarget(const ExprPtr& target, TableDispatch& td, const ArchInf
     return false;
 }
 
+// ---- unsigned guard-condition normalization -------------------------
+//
+// x64 (and other flags-arch) conditional branches reach recoverSwitches
+// in their raw lazy-flags form: the substituted guard is boolean algebra
+// over cmp atoms — e.g. the `ja` shape
+//   (CF | ZF) == 0  ==  Eq(Or(LtU(x,y), Eq(zext(Sub(x,y)),0)), 0)
+// — rather than the canonical comparisons parseSwitchBound reads. Since
+// every atom is a comparison over the SAME operand pair (they all derive
+// from one cmp), the whole expression is a boolean function of the three
+// mutually exclusive unsigned outcomes LT/EQ/GT. Evaluate it as such:
+// each atom contributes the outcome mask it is true under, boolean
+// structure combines the masks (And/Or/Xor bitwise, LogNot/Eq-0
+// complement within the 3-bit universe), and the final mask maps back to
+// one canonical comparison. Returns nullptr when any leaf or operator is
+// unrecognized or atoms disagree on the operand pair — no approximation,
+// the unmodified expression simply fails to parse as before.
+
+namespace {
+
+constexpr unsigned kOutLt = 1, kOutEq = 2, kOutGt = 4, kOutAll = 7;
+
+struct GuardPair {
+    ExprPtr x, y;
+    bool set = false;
+};
+
+bool sameGuardOperands(const ExprPtr& a, const ExprPtr& b, GuardPair& gp,
+                       bool commutative) {
+    if (!a || !b) return false;
+    if (!gp.set) {
+        gp.x = a;
+        gp.y = b;
+        gp.set = true;
+        return true;
+    }
+    if (sameExpr(a, gp.x) && sameExpr(b, gp.y)) return true;
+    if (commutative && sameExpr(a, gp.y) && sameExpr(b, gp.x)) return true;
+    return false;
+}
+
+// Outcome mask for a leaf atom, or -1 when unrecognized. Handles plain
+// unsigned/equality comparisons, the masked-subtraction zero tests the
+// narrow-width cmp lifter emits for ZF, and the 64-bit Flag carry forms.
+int guardAtomMask(const ExprPtr& e, GuardPair& gp) {
+    if (!e) return -1;
+    if (e->kind == Expr::Kind::Imm)
+        return e->imm != 0 ? static_cast<int>(kOutAll) : 0;
+    if (e->kind == Expr::Kind::Flag && e->auxOp == static_cast<uint32_t>(FlagOp::CarrySub)) {
+        // CF of x - y == unsigned borrow == x <u y.
+        if (sameGuardOperands(e->lhs, e->rhs, gp, false)) return kOutLt;
+        return -1;
+    }
+    if (e->kind != Expr::Kind::Bin) return -1;
+    // Masked-subtraction equality idiom: (zext)(x - y) ==/!= 0 — the
+    // cmp-at-width-w zero test. Equality of the minuend/subtrahend.
+    if ((e->binOp == BinOp::Eq || e->binOp == BinOp::Ne) && e->rhs &&
+        e->rhs->kind == Expr::Kind::Imm && e->rhs->imm == 0 && e->lhs) {
+        const ExprPtr& inner = e->lhs;
+        const ExprPtr& sub = inner;
+        if (sub->kind == Expr::Kind::Bin && sub->binOp == BinOp::Sub &&
+            sub->lhs && sub->rhs) {
+            if (sameGuardOperands(sub->lhs, sub->rhs, gp, true))
+                return e->binOp == BinOp::Eq ? kOutEq : (kOutLt | kOutGt);
+        }
+        // Wrappers around the subtraction: ZeroExt / Extract / mask-And.
+        if ((inner->kind == Expr::Kind::ZeroExt ||
+             inner->kind == Expr::Kind::Extract) && inner->lhs &&
+            inner->lhs->kind == Expr::Kind::Bin &&
+            inner->lhs->binOp == BinOp::Sub) {
+            if (sameGuardOperands(inner->lhs->lhs, inner->lhs->rhs, gp, true))
+                return e->binOp == BinOp::Eq ? kOutEq : (kOutLt | kOutGt);
+        }
+        if (inner->kind == Expr::Kind::Bin && inner->binOp == BinOp::And &&
+            inner->lhs && inner->lhs->kind == Expr::Kind::Bin &&
+            inner->lhs->binOp == BinOp::Sub) {
+            if (sameGuardOperands(inner->lhs->lhs, inner->lhs->rhs, gp, true))
+                return e->binOp == BinOp::Eq ? kOutEq : (kOutLt | kOutGt);
+        }
+    }
+    if (!e->lhs || !e->rhs) return -1;
+    const bool commutative =
+        e->binOp == BinOp::Eq || e->binOp == BinOp::Ne;
+    unsigned mask = 0;
+    switch (e->binOp) {
+        case BinOp::LtU: mask = kOutLt; break;
+        case BinOp::LeU: mask = kOutLt | kOutEq; break;
+        case BinOp::GtU: mask = kOutGt; break;
+        case BinOp::GeU: mask = kOutGt | kOutEq; break;
+        case BinOp::Eq:  mask = kOutEq; break;
+        case BinOp::Ne:  mask = kOutLt | kOutGt; break;
+        default: return -1;
+    }
+    if (!sameGuardOperands(e->lhs, e->rhs, gp, commutative)) return -1;
+    return static_cast<int>(mask);
+}
+
+int guardOutcomeMask(const ExprPtr& e, GuardPair& gp, int depth = 0) {
+    if (!e || depth > 12) return -1;
+    if (e->kind == Expr::Kind::Un && e->unOp == UnOp::LogNot) {
+        const int m = guardOutcomeMask(e->lhs, gp, depth + 1);
+        return m < 0 ? -1 : static_cast<int>(~m & kOutAll);
+    }
+    if (e->kind == Expr::Kind::Bin &&
+        (e->binOp == BinOp::Eq || e->binOp == BinOp::Ne) && e->rhs &&
+        e->rhs->kind == Expr::Kind::Imm && e->rhs->imm == 0) {
+        // (cmp) == 0 / != 0 wrappers negate/pass boolean subexpressions —
+        // but only when the inner is itself boolean algebra, otherwise
+        // this is the ZF leaf form handled by guardAtomMask.
+        const int inner = guardOutcomeMask(e->lhs, gp, depth + 1);
+        if (inner >= 0)
+            return e->binOp == BinOp::Ne ? inner
+                                         : static_cast<int>(~inner & kOutAll);
+        return guardAtomMask(e, gp);
+    }
+    if (e->kind == Expr::Kind::Bin &&
+        (e->binOp == BinOp::And || e->binOp == BinOp::Or ||
+         e->binOp == BinOp::Xor)) {
+        const int lm = guardOutcomeMask(e->lhs, gp, depth + 1);
+        const int rm = guardOutcomeMask(e->rhs, gp, depth + 1);
+        if (lm < 0 || rm < 0) return -1;
+        switch (e->binOp) {
+            case BinOp::And: return lm & rm;
+            case BinOp::Or:  return lm | rm;
+            default:         return lm ^ rm;
+        }
+    }
+    return guardAtomMask(e, gp);
+}
+
+}  // namespace
+
+// Canonicalize a lazy-flags boolean guard into a single unsigned/equality
+// comparison over one operand pair, or nullptr when the shape is not pure
+// boolean algebra over a consistent pair. See the design comment above.
+ExprPtr normalizeUnsignedGuardCmp(const ExprPtr& cond) {
+    if (!cond) return nullptr;
+    GuardPair gp;
+    const int mask = guardOutcomeMask(cond, gp, 0);
+    if (mask < 0 || !gp.set || !gp.x || !gp.y) return nullptr;
+    // The outcome universe is only meaningful when the operands are pure
+    // (re-evaluating a load per outcome is nonsense) — cmp operands are
+    // registers/extensions in practice.
+    if (!isPure(gp.x) || !isPure(gp.y)) return nullptr;
+    BinOp op;
+    switch (static_cast<unsigned>(mask)) {
+        case kOutLt:            op = BinOp::LtU; break;
+        case kOutLt | kOutEq:   op = BinOp::LeU; break;
+        case kOutGt:            op = BinOp::GtU; break;
+        case kOutGt | kOutEq:   op = BinOp::GeU; break;
+        case kOutEq:            op = BinOp::Eq; break;
+        case kOutLt | kOutGt:   op = BinOp::Ne; break;
+        default: return nullptr;  // never/always true — not a usable bound
+    }
+    return Expr::makeBin(op, gp.x, gp.y);
+}
+
 // Comparison ops with the immediate moved to the right-hand side.
 // (Distinct from the path-facts helpers above: these also cover the
 // unsigned comparisons.)

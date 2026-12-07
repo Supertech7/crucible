@@ -6,6 +6,8 @@
 
 #include <optional>
 #include <span>
+#include <cstdio>
+#include <cstdlib>
 
 namespace dc {
 using namespace detail;
@@ -510,10 +512,18 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             }
         }
         if (!classifyTableTarget(target, td, arch)) {
+                std::fprintf(stderr,
+                             "sw[%s] block%x: classify FAIL kind%d\n",
+                             fn.name.c_str(), (unsigned)block.start,
+                             target ? (int)target->kind : -1);
             // Not a table load — try the tableless affine form.
             if (tryAffineSwitch(block, defs, blockAt, arch)) recoveredAny = true;
             continue;
         }
+            std::fprintf(stderr,
+                         "sw[%s] block%x: classified base%lx eb%d\n",
+                         fn.name.c_str(), (unsigned)block.start,
+                         (unsigned long)td.base, (int)td.entryBytes);
 
         // Shared commit for every recovery attempt: validates the proven
         // index interval SET (a sorted list of disjoint inclusive ranges —
@@ -550,10 +560,13 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             ExprPtr switchIndex;
             int64_t indexDelta = 0;
             splitSwitchIndex(ri.expr, switchIndex, indexDelta, arch);
-            if (!switchIndex) return false;
+            if (!switchIndex) {
+                return false;
+            }
             for (const auto& w : freshWin)
-                if (!switchIndexFresh(switchIndex, *w.first, w.second, nullptr, 0, arch))
+                if (!switchIndexFresh(switchIndex, *w.first, w.second, nullptr, 0, arch)) {
                     return false;
+                }
 
             // Read every proven slot first so an automatic default can be
             // the modal target (the compiler's default-fill entry).
@@ -571,7 +584,9 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                     return false;
                 const auto word = detail::readTableWord(elf, entryAddr,
                                                         td.entryBytes);
-                if (!word) return false;
+                if (!word) {
+                    return false;
+                }
                 // Address-width wrap: anchor+entry was machine-word
                 // arithmetic (32-bit on RV32, 64-bit on 64-bit targets).
                 tgts.push_back(td.offsetTable
@@ -630,7 +645,9 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 // skipping them keeps sparse/ranged tables from emitting
                 // duplicate `case` labels to the same body.
                 if (tgt == defAddr) continue;
-                if (!blockAt.count(tgt)) return false;
+                if (!blockAt.count(tgt)) {
+                    return false;
+                }
                 const uint32_t v = static_cast<uint32_t>(slots[i]);
                 const uint32_t caseBits = v - static_cast<uint32_t>(indexDelta);
                 cases.emplace_back(static_cast<int64_t>(static_cast<int32_t>(caseBits)), tgt);
@@ -699,8 +716,11 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                     const auto genv = exprEnvFromStmts(guard->stmts, arch);
                     guardCond = substRegEnvTainted(guardCond, genv, arch);
                 }
-                if (parseSwitchBound(guardCond, td.idx, count, trueInRange, arch) &&
-                    count >= 2 && count <= 1024) {
+                if (ExprPtr norm = normalizeUnsignedGuardCmp(guardCond))
+                    guardCond = std::move(norm);
+                const bool parsed =
+                    parseSwitchBound(guardCond, td.idx, count, trueInRange, arch);
+                if (parsed && count >= 2 && count <= 1024) {
                     // The edge into this block is the in-range (table) path;
                     // the other edge of the guard is the default.
                     Addr defaultAddr = 0;
@@ -723,6 +743,25 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                         }
                         if (commitSwitch({{0, count - 1}}, defaultAddr,
                                          {{guard, block.start}}, order, fw, false))
+                            continue;
+                    }
+                     else if (edgeOk && defaultAddr != 0) {
+                        // External default: the guard out-of-range edge leaves
+                        // the function (gcc cold-split parts are separate
+                        // symbols). Keep the guard as the range-enforcing
+                        // conditional predecessor and recover with autoDefault:
+                        // the modal table target fills the semantically-dead
+                        // default arm, sound because the preserved guard still
+                        // proves every dispatch-reaching index in range.
+                        const std::vector<const std::vector<Stmt>*> order = {&guard->stmts};
+                        const ResolvedIndex ri = resolveSwitchIndex(td.idx, order, arch);
+                        std::vector<std::pair<const std::vector<Stmt>*, size_t>> fw;
+                        if (ri.seg >= 0) {
+                            fw = {{&guard->stmts, ri.stmt}, {&block.stmts, 0}};
+                        } else if (targetDefIdx >= 0) {
+                            fw = {{&block.stmts, static_cast<size_t>(targetDefIdx)}};
+                        }
+                        if (commitSwitch({{0, count - 1}}, 0, {}, order, fw, true))
                             continue;
                     }
                 }

@@ -477,3 +477,105 @@ histogram: vpmovmskb 186 (investigate — VEX form lifted? EVEX
 binaries may use forms that miss), vmovntdq 56 (non-temporal store
 EVEX form), vmovdqu64 314 + vmovdqa64 125 mostly noise since those
 lift — presence is not causation. PENDING: validation gate + commit.
+
+## M3 jump-table recovery — root cause chain (in progress, uncommitted instrumentation)
+
+INVESTIGATION TRAIL (probe: build-rel/swprobe2 — gcc -O2 -static -fno-pie
+-fcf-protection=none, 12-case switch, shared threaded tail):
+1. Corpus realbench .c outputs have ZERO structured switches on ALL
+   arches (rv64/x64/aarch64) — 130-243 unresolved `goto *` per binary.
+   Unit tests pass because they hand-build clean rv32 IR. grep gotcha:
+   emission format is `switch (` with space; fn names like
+   __printf_buffer_to_file_switch( fake-match `switch(`.
+2. DC_TRACE_SW=1 instrumentation in recoverSwitches (src/passes/switch.cpp,
+   TEMPORARY — remove before final commit): classification SUCCEEDS
+   (base 0x486010 eb8) — matchTableAddr handles (idx<<3)+imm shapes.
+   Attempt A FINDS the guard predecessor but parseSwitchBound FAILS:
+   raw pre-simplify x64 guard cond is lazy-flags arithmetic, not clean
+   comparisons. Trace shows top kind=Bin binop=Eq.
+3. x64 flags model: LAZY EFLAGS pseudo-regs kFlagCF/ZF/SF/OF/PF
+   (0x600..0x604); jcc reads them. At 64-bit width cmp emits dedicated
+   Expr::Kind::Flag nodes — FlagOp::CarrySub(a,b) IS LtU(a,b)
+   semantically (FlagOp in auxOp field). Narrow widths use arithmetic
+   expansions (LtU for borrow, maskTo(Sub)==0 for ZF etc).
+4. ORDERING CONSTRAINT (comment in Attempt A): recovery must run
+   pre-simplify because leader splitting needs per-instruction stmts;
+   post-simplify case bodies fold away. So "just run it later" is not
+   the fix — the parse must learn flag shapes.
+5. parseSwitchBound (detail_recovery.cpp:100) accepts only
+   idx <LtU|LeU|GeU|GtU> Imm with LogNot/Eq0/Ne0 unwraps.
+6. Expr field names: Extract uses loBit/bits (NOT count); Flag uses
+   auxOp for the FlagOp. Kind enum: Imm0 Reg1 Ssa2 Bin3 Un4 Load5
+   Select6. BinOp enum: Eq16 Ne17 Lt18..LtU22 GeU25 (counting from
+   Add0: Add Sub Mul MulH MulHSU MulHU Div DivU Rem RemU And Or Xor
+   Shl Shr Sar Eq Ne Lt Le Gt Ge LtU LeU GtU GeU).
+NEXT: read the dumped expr tree (build in shell), design a flag-shape
+rewriter (Flag(CarrySub)->LtU + boolean combo algebra for ja/jbe/etc),
+implement, verify probe resolves, THEN tackle the actual M3 threading
+problem (shared tails) which is still untested since switches never
+got far enough. ALSO REMEMBER: remove all DC_TRACE_SW instrumentation.
+
+## M3 trace findings round 2 (instrumented build, uncommitted)
+
+Trace verdicts on swprobe2 (12-case gcc switch):
+- Pass forms INVERT across pipeline rounds: pass1 guard=Ext[0,32)(Reg)
+  vs idx=bare Reg; passes2-3 guard=bare vs idx=Zext(Reg); pass4 both
+  bare -> parsed=1 count=12 correct. sameExpr mismatch blocks 1-3.
+  SOUNDNESS NOTE for wrapper stripping: guard-wider-than-index-use is
+  sound (bound only tightens); guard-narrower-than-index is unsound in
+  theory (zext-bounded low bits dont bound full reg) but correct in
+  practice for x86-64 compiler code (32-bit ops zero upper bits — the
+  lifter just doesnt carry the fact in bare Reg nodes). Proper fix:
+  resolve reaching defs or width metadata; NOT blind stripping.
+- STILL no commit after parsed=1: no commit-fail traces fired ->
+  failure is PRE-commit in Attempt A (edgeOk / blockAt.count(default
+  Addr)) OR commit never invoked. Bisect trace added: swcommit ENTER +
+  swattA edgeOk/defInMap. HYPOTHESIS: default edge goes to swprobe.cold
+  at 0x401180 — gcc cold-split SEPARATE function/symbol — if not a
+  block of this fn, blockAt.count fails and Attempt A can never commit.
+  Check autoDefault param semantics if so.
+- Compile-error trap again: python regex blob repair failed silently,
+  stale binary misled for a cycle. VERIFY zero error C lines AND the
+  swattA trace line format matches the new build before reading traces.
+REMAINING PIPELINE QUESTION: why 4 recovery rounds per function —
+pipeline order vs emitFunction reentry — understand before designing.
+
+## M3 switch recovery BREAKTHROUGH + corpus gap analysis (validating for commit)
+
+SHIPPED (uncommitted, validation in flight):
+1. normalizeUnsignedGuardCmp (detail_recovery.cpp) — truth-table
+   canonicalizer for lazy-flags guard algebra: evaluates boolean
+   expressions over cmp atoms as functions of the 3 unsigned outcomes
+   LT/EQ/GT (atoms: unsigned comparisons, Flag(CarrySub), masked-Sub
+   zero tests incl ZeroExt/Extract/mask-And wrappers; boolean And/Or/
+   Xor/LogNot/Eq0/Ne0 composition; all atoms must share one operand
+   pair; result mask maps back to canonical LtU/LeU/GtU/GeU/Eq/Ne).
+   Hooked in Attempt A before parseSwitchBound. THIS is the critical
+   x64 unblock — without it NOTHING parses on flags architectures.
+2. External-default path in Attempt A: when the guard out-edge leaves
+   the function (gcc cold-split — swprobe.cold is a separate symbol,
+   never a block), keep the guard uncollapsed and recover with
+   autoDefault (modal table target fills the dead default arm) — sound
+   because the preserved guard still proves in-range.
+RESULT: probes now emit `switch (rdi)` with all cases + correct breaks,
+shared tails structure ONCE after the switch, mid-entry threading
+becomes intra-body labels (correct). First x86-64 jump tables ever
+structured. Unit suites + probe pass. INSTRUMENTATION FULLY REMOVED.
+
+CORPUS GAP (the next blocker, precisely characterized):
+realbench stays 0 switches / unchanged goto counts because corpus
+indirect jumps are `goto *((void*)(rax))` — the target is a BARE
+REGISTER: the table load happens in another instruction/block, so the
+within-block substitution in recoverSwitches never sees the load shape.
+recoverIrPathSwitches (src/emit.cpp:535, runs emit-time via
+resolveIndirectTargets path-emulation engine) EXISTS for exactly this
+cross-block case but ALSO produces zero corpus switches — its failure
+mode is UNINVESTIGATED (likely bounds proofs over path conditions; note
+rv64/aarch64 corpora are also 0, so lazy-flags is not the whole story
+or the failure is elsewhere entirely). NEXT: instrument
+resolveIndirectTargets/recoverIrPathSwitches on a corpus binary
+(algo_static_x64_O2 has 163 bare-reg indirect gotos — pick one, trace
+why no Jump site proves). ALSO OPEN: passes1-3 wrapper inversion
+(guard vs idx zext forms mismatch sameExpr; pass4 converges — works
+but fragile); orphan goto-label chains cosmetic; enum case labels
+cosmetic.
