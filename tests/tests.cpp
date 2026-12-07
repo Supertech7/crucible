@@ -20809,6 +20809,37 @@ void testWideSliceEmission() {
     }
 }
 
+
+void testLaneInputProbe() {
+    using namespace dc;
+    // Vector input lanes live in pseudo-registers (ymm/zmm hi lanes) that
+    // no ABI argument position covers. A read-before-write lane is genuine
+    // input data: it must surface as a properly typed input parameter, not
+    // fold into a never-assigned zero temp.
+    Function fn;
+    fn.name = "lanein";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock block;
+    block.id = 0;
+    block.start = 0x1000;
+    block.end = 0x1010;
+    block.stmts.push_back(Stmt::makeAssign(
+        9, Expr::makeReg(0x620)));  // rsi <- ymmHi0 (lane input, no def)
+    block.term.kind = TermKind::Return;
+    fn.blocks.push_back(block);
+    ElfFile elf;
+    const std::string out = emitFunction(
+        fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, x64Arch());
+    if (out.find("ymm0_hi") == std::string::npos)
+        std::fprintf(stderr, "--- lanein emitted ---\n%s\n------------\n",
+                     out.c_str());
+    CHECK(out.find("ymm0_hi") != std::string::npos);
+    CHECK(out.find("r8 = ymm0_hi") != std::string::npos);
+    CHECK(out.find("= 0;") == std::string::npos);
+}
+
 void testVectorReturnClassification() {
     using namespace dc;
     // Void vector-copy functions leave wide memory lanes in xmm0 at exit;
@@ -21345,6 +21376,7 @@ int main() {
     testFpAbi();
     testVector128Emission();
     testWideSliceEmission();
+    testLaneInputProbe();
     testVectorReturnClassification();
     testXmmNarrowBisect();
     testSignExtHonestPrint();

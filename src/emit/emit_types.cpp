@@ -331,6 +331,12 @@ std::string typeName(const TypeMap* types, uint32_t reg,
     // FP registers always emit as double: single-precision values are held
     // exactly (float -> double is lossless) and .s ops cast back to float.
     if (arch.regs.isFp(reg)) return "double";
+    // x64 wide-vector lane pseudo-registers are 128-bit containers by
+    // construction (ymm/zmm high lanes) — definitional, ahead of inference:
+    // the word type would silently truncate lane slicing.
+    if (arch.id == ArchId::X64 && ((reg >= 0x620 && reg < 0x680) ||
+                                   (reg >= 0x688 && reg < 0x698)))
+        return "unsigned __int128";
     if (types) {
         const auto it = types->find(reg);
         if (it != types->end()) return it->second;

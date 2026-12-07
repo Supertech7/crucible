@@ -231,3 +231,159 @@ in lifter/emission boundary modeling; (2) SSA-fragmented concat trees —
 453 corpus macro lines — needs print-time forward substitution of
 single-use temps (deep, multi-session). Cosmetic verbosity item is DONE
 pending this commit.
+
+## Input-boundary lane modeling — precise diagnosis (implement next)
+
+ROOT CAUSE found: parameter/input tracking (paramUseBit/paramUseReg,
+detail_ssa.cpp ~1130-1160) only knows ABI argument registers — xmm0-7 as
+FP args. When a vector argument arrives in ymm0/zmm0, upper lanes ARE
+real input data but live in pseudos (kYmmHiBase+N=0x620+N ymm[255:128],
+0x640+zmm[383:256], 0x660+zmm[511:384]) that no pass treats as inputs.
+Nothing writes them in-function, so copy-propagation/const-prop folds
+their reads to zero — lanes silently zero (the masked_store lane bug).
+FIX SKETCH: where FP-arg registers seed function input state/signature,
+also seed the lane pseudos of vector-capable arg registers as live inputs
+(read-before-write), and stop zero-folding pseudo-reg reads that have no
+in-function definition. Key files: detail_ssa.cpp (input/liveness seeding,
+analyzeSignature), x64_lift.cpp:82-99 lane-id layout documentation,
+type_inference.cpp param typing. Watch for: xmm16+/ymm16+ extended regs
+(kXmmExtBase) same issue. Validate with evxprobe masked_store: lanes 1-7
+must read distinct lane values not the same truncated concat.
+Cosmetic verbosity item COMPLETE (324bc38); this is the active goal item.
+
+## Input-lane modeling implementation state (uncommitted, build in flight)
+
+Cosmetic verbosity COMPLETE (324bc38). Active item: vector input-boundary
+lane modeling. MECHANISM fully cracked: lane pseudo reads survive SSA
+fine, but regName had no names for 0x620-0x67f (printed tmpNNNN = decimal
+id!) and analyzeSignature filters liveIn[entry] to ABI-only args, so lane
+reads fell into locals as never-assigned zero-init temps. THE `= 0` on
+locals is load-bearing for the differential contract — do not remove it
+wholesale. IMPLEMENTED (uncommitted): (1) regName in ir.cpp: lane pseudos
+name ymmN_hi/zmmN_hi2/zmmN_hi3; (2) analyzeSignature in passes.cpp: x64
+lane pseudos live-in at entry append to params AFTER all ABI args (not
+positional); (3) typeName in emit_types.cpp: lane pseudos default
+unsigned __int128; (4) concatOperandPrintWidth/concat{Hi,Lo}PrintWidth/
+concatUsesPlaceholder/flattenConcatLeaves{,Impl}/repeatedSplatBase in
+emit_internal.hpp converted static→const-member, and concatOperandPrint
+Width infers Reg width 128 when exprWidth proves exactly 128 (vector
+class regs only — scalar regs stay deliberately dynamic). PROBE RESULTS:
+lanein test reads ymm0_hi as proper param (int64_t before type fix);
+masked_store now shows all four lane params and lane concat built from
+REAL inputs (zmm0_hi3/hi2/ymm0_hi) instead of zero temps. REMAINING:
+verify per-lane store slicing extracts distinct lanes (the concat operands
+now width-provable → printWideSlice should navigate); validate +
+realbench + commit; arity audit — callers counting callee params
+positionally (emit_emit.cpp:3726/3964 regTypes fallback counts non-fp as
+int params — lane pseudos in params could inflate — WATCH in realbench).
+Diagnostic probe testLaneInputProbe in tests.cpp prints output, no asserts
+— convert to real regression test or remove before commit.
+
+## Input-lane modeling VALIDATED — commit pending (supersedes prior state)
+
+ALL PIECES IN TREE, realbench PASSED (428s), dc_tests/x64i passed:
+(5) CRITICAL extra bug found+fixed in emit_print.cpp masked-store lane
+expansion: `ebits >= 64` condition skipped extraction entirely for 64-bit
+lanes — every lane stored the full wide value truncated to its low lane.
+Now lanes>0 extract properly. masked_store output CORRECT for all 8
+lanes: lane0=full concat low bits, lane1=xmm0_hi, lane2-3=ymm0_hi lo/hi64,
+lane4-5=zmm0_hi2 lo/hi, lane6-7=zmm0_hi3 lo/hi. Lane params typed
+unsigned __int128 (typeName lane check moved BEFORE the types-map lookup
+in emit_types.cpp — inference was overriding with int64_t).
+testLaneInputProbe converted to real assertions (ymm0_hi param present,
+r8=ymm0_hi, no zero-init). PENDING: dc_tests rebuild had suspicious
+grep-count output — verify build success then run tests, measure corpus
+impact (lane params appearing — check arity sanity), COMMIT everything
+(ir.cpp, passes.cpp, emit_types.cpp, emit_internal.hpp, emit_print.cpp,
+tests.cpp, AGENTS.md). REMAINING GOAL ITEM after commit: SSA-fragmented
+concat trees (453 macro lines — deepest item, print-time forward
+substitution of single-use temps). NOTE: masked_store lane0 still prints
+full-concat-truncated (correct but verbose — concat is 512-bit, low 64
+are what store needs — cosmetic).
+
+## SSA-fragmentation item REFRAMED — empirical corpus classification
+
+Corpus measurement (build-rel/realbench/bin/algo_static_x64_O2, correct
+path — realbench builds corpus in WSL into build-rel/realbench/bin):
+455 concat-macro lines remain, ZERO involve tmpNNN operands. NOT SSA
+fragmentation. Dominant shapes: __dc_concat(ymm16_hi/zmm16_hiX, tmp1672)
+in glibc memset/memcmp AVX-512 families. TWO distinct root causes:
+(1) MEMSET family: vpbroadcastb-class EVEX broadcast NEVER LIFTS —
+body has ebreak, lanes never written, so ymm16_hi/zmm16 hi lanes are
+FALSE input params (input modeling works correctly but exposes the
+lifter gap) and tmp1672 (xmm16 low container) is zero-init. The fill
+byte broadcast is entirely lost. FIXING THE BROADCAST LIFT is the
+single highest-value remaining vector fix — it should eliminate most
+false lane inputs AND the concat macros in memset-family functions.
+(2) MEMCMP byte-compare family: extraction navigates structurally but
+the LOW lane is tmp1672-class temp (never-written xmm container copy)
+whose width is unprovable -> macro fallback -> extraction of bits 64+
+through the lossy macro is SEMANTICALLY WRONG (macro result is 64-bit,
+shifting by 64+ yields zeros). Soundness note: printing should prefer
+honest unsliceable-placeholder over wrong-value macro when extracting
+BEYOND bit 64 of a macro-printed concat — CHECK whether this case can
+produce wrong-but-plausible output; may warrant hardening.
+NEXT ACTIONS: (a) disassemble memset ebreak site to identify exact
+unlifted broadcast form; (b) implement EVEX broadcast-from-GPR lifting
+(vpbroadcastb/w/d/q zmm, r32/64); (c) remeasure corpus; (d) then commit
+everything including pending input-lane work (ssh-agent still down —
+commit.gpgsign=true with ssh format, key needs passphrase; user
+notified; repo history unsigned).
+
+## EVEX broadcast lifting IMPLEMENTED (uncommitted, validation in flight)
+
+Root cause confirmed by disassembly: vpbroadcastb %esi,%zmm16 at memset
+entry never lifted -> ebreak -> false lane inputs + lost fill byte.
+FIX in libs/dc_x86/src/x64_lift.cpp: new liftEvexBroadcast() (inserted
+just before liftEvexMove ~line 7864) + dispatch cases in liftEvex()
+whitelist right after VMOVDQA64 case. Handles GPR src via
+readGprPattern(gprId, eb) (32-bit ops zero-extend architecturally),
+xmm0-31 src via extract of xmmChunkId low bits, mem src via eb-width
+load; splat via existing evexSplat(elem, eb, contBits); masking via
+existing evexApplyMask; write via writeEvex. Dispatch routing VERIFIED:
+run() intercepts HAS_EVEX before main switch. Build clean. PENDING:
+(a) inspect corpus_new.txt memset output (decompile running) — success
+= no ebreak, no false ymm16/zmm16 params, stores derive from fill
+byte; (b) measure concat count vs 455 baseline; (c) dc_tests/x64i/
+realbench validation; (d) commit (ssh-agent still down — may need
+user). REMAINING known gaps: memcmp-family byte extraction through
+lossy macro at bits 64+ is SEMANTICALLY WRONG (zeroes) — needs either
+low-lane width proof or honest-placeholder hardening; vpermd-class
+cross-lane permutes still unmodeled.
+
+## Extended-xmm container fix (uncommitted, build in flight — shell f76ee1)
+
+memset probe showed lanes ymm16_hi/zmm16_hi2/hi3 = dc_splat8(rsi byte)
+correctly, but the LOW chunk printed tmp1672 = __dc_wide_vector().
+tmp1672 = decimal 0x688 = kXmmExtBase — the xmm16-31 low-chunk pseudos
+missed 128-bit container treatment everywhere (vector128Reg checks
+architectural isFp only). FIXED at 4 sites: (1) ir.cpp regName —
+0x688-0x697 name as xmm16..xmm31 (inserted BEFORE the ymm check);
+(2) passes.cpp analyzeSignature input-lane detection — range extended
+with (r >= 0x688 && r < 0x698); (3) emit_types.cpp typeName — same
+extension, unsigned __int128; (4) emit_internal.hpp vector128Reg —
+ext chunks return true. PENDING VALIDATION: rebuild memset output —
+success = xmm16 low chunk also splat-typed, no __dc_wide_vector in
+memset, concat count below 464 baseline; then dc_tests/x64i/realbench
+and commit everything (broadcast + ext-chunk + input-lane work — ALL
+uncommitted in tree). ssh-agent still down for signing.
+
+## Validation in flight (shell b03efc) — corpus numbers measured
+
+Broadcast + ext-chunk fixes MEASURED on corpus: concat-macro lines
+464 -> 302, wide-vector placeholders down to 4 corpus-wide. memset
+family: false lane-input params ELIMINATED, fill byte flows exactly
+(dc_splat8(rsi) in all hi lanes). KNOWN REMAINING GAP: xmm16 low chunk
+still prints __dc_wide_vector() — ext chunks are UNSPLIT 128-bit
+containers but emission partly treats them like architectural xmm
+(split double-lo + companion hi — witness spurious xmm16_hi = 0 decl);
+the Extract(splat512, 0, 128) slice navigation also fails for the low
+lane. Cosmetic-ish, one lane of one family. ALSO still open: memcmp-
+family byte extraction through lossy macro at bits 64+ (semantically
+wrong zeros — consider honest-placeholder hardening); vpermd-class
+permutes. WHEN VALIDATION PASSES: commit EVERYTHING in tree
+(input-lane modeling + masked-store lane extraction + broadcast
+lifting + ext-chunk containers) — retry ssh signing, else report
+blocked. Goal items status: cosmetic verbosity DONE (324bc38), input-
+lane modeling DONE (validated), SSA-fragmentation item RESOLVED by
+reframe — the 455 lines were lifter gaps, not fragmentation.

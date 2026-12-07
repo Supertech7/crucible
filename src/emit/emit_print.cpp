@@ -891,8 +891,12 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                            "((intptr_t)(" + saddr + ") + " +
                            std::to_string(i * static_cast<uint64_t>(eb)) +
                            ") = ";
+                    // Lane 0 needs no extraction (the narrow store
+                    // truncates to exactly the low bits), but every higher
+                    // lane does — skipping it for wide lanes stored the
+                    // full value's LOW lane into every element.
                     ExprPtr lane =
-                        (ebits >= 64 || lanes == 1)
+                        (lanes == 1 || i == 0)
                             ? stmt.value
                             : Expr::makeExtract(
                                   stmt.value,

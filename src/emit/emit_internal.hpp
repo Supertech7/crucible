@@ -2227,8 +2227,13 @@ public:
     // True for the architectural 128-bit SIMD/FP registers currently
     // modeled as a low scalar-FP lane plus a high-lane companion local.
     bool vector128Reg(uint32_t reg) const {
-        return (arch_.id == ArchId::X64 || arch_.id == ArchId::AARCH64) &&
-               arch_.regs.isFp(reg);
+        if ((arch_.id == ArchId::X64 || arch_.id == ArchId::AARCH64) &&
+            arch_.regs.isFp(reg))
+            return true;
+        // EVEX extended xmm chunks (lanes 16..31 low halves) are internal
+        // pseudos outside the architectural fp register file but play the
+        // same 128-bit container role.
+        return arch_.id == ArchId::X64 && reg >= 0x688 && reg < 0x698;
     }
 
     std::string vectorHighName(uint32_t reg) const {
@@ -2526,10 +2531,10 @@ private:
     // every leaf; otherwise the lane layout is unknowable and recognition
     // conservatively fails. Returns false after a small leaf cap as a DAG
     // sharing blow-up guard.
-    static bool flattenConcatLeavesImpl(
+    bool flattenConcatLeavesImpl(
         const ExprPtr& e, unsigned inheritedWidth,
         std::vector<std::pair<ExprPtr, unsigned>>& out,
-        unsigned& totalBits) {
+        unsigned& totalBits) const {
         if (!e) return false;
         if (e->kind == Expr::Kind::Concat) {
             return flattenConcatLeavesImpl(e->lhs, concatHiPrintWidth(e),
@@ -2545,9 +2550,9 @@ private:
         return totalBits <= 128;
     }
 
-    static bool flattenConcatLeaves(const ExprPtr& e,
+    bool flattenConcatLeaves(const ExprPtr& e,
                                     std::vector<std::pair<ExprPtr, unsigned>>& out,
-                                    unsigned& totalBits) {
+                                    unsigned& totalBits) const {
         return flattenConcatLeavesImpl(e, 0, out, totalBits);
     }
 
@@ -2612,7 +2617,7 @@ private:
     // sequences produce exactly this shape when splatting a byte/word/
     // dword/qword across a vector. Width metadata is trusted only when both
     // halves agree; otherwise reduction stops conservatively.
-    static std::pair<ExprPtr, unsigned> repeatedSplatBase(const ExprPtr& e) {
+    std::pair<ExprPtr, unsigned> repeatedSplatBase(const ExprPtr& e) const {
         ExprPtr cur = e;
         while (cur && cur->kind == Expr::Kind::Concat && cur->lhs && cur->rhs) {
             const unsigned whi = concatHiPrintWidth(cur);
@@ -2642,9 +2647,14 @@ private:
     // Print-side operand width for concat width inference when the explicit
     // metadata is absent: Extract/extend nodes carry their width in `bits`;
     // the FMv bit-pattern moves are fixed-width by IR definition (32/64).
-    static unsigned concatOperandPrintWidth(const ExprPtr& e) {
+    unsigned concatOperandPrintWidth(const ExprPtr& e) const {
         if (!e) return 0;
         if (e->bits) return e->bits;
+        // Vector-class registers are definitionally 128-bit containers (xmm
+        // vector regs, ymm/zmm lane pseudos, u128-typed temps) — provable
+        // through exprWidth. Scalar registers stay dynamic on purpose:
+        // their concat field width is not the architectural width.
+        if (e->kind == Expr::Kind::Reg && exprWidth(e) == 128) return 128;
         if (e->kind == Expr::Kind::Un) {
             switch (e->unOp) {
                 case UnOp::FMvXW:
@@ -2672,19 +2682,19 @@ private:
         return 0;
     }
 
-    static unsigned concatHiPrintWidth(const ExprPtr& expr) {
+    unsigned concatHiPrintWidth(const ExprPtr& expr) const {
         if (!expr || expr->kind != Expr::Kind::Concat) return 0;
         if (const unsigned w = concatHiWidth(expr)) return w;
         return concatOperandPrintWidth(expr->lhs);
     }
 
-    static unsigned concatLoPrintWidth(const ExprPtr& expr) {
+    unsigned concatLoPrintWidth(const ExprPtr& expr) const {
         if (!expr || expr->kind != Expr::Kind::Concat) return 0;
         if (const unsigned w = concatLoWidth(expr)) return w;
         return concatOperandPrintWidth(expr->rhs);
     }
 
-    static bool concatUsesPlaceholder(const ExprPtr& expr) {
+    bool concatUsesPlaceholder(const ExprPtr& expr) const {
         if (!expr || expr->kind != Expr::Kind::Concat) return false;
         const unsigned whi = concatHiPrintWidth(expr);
         const unsigned wlo = concatLoPrintWidth(expr);

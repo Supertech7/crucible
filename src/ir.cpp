@@ -2356,6 +2356,20 @@ std::string regName(uint32_t reg, const ArchInfo& arch) {
         const uint32_t d = reg - 0x2000;
         return regName(d & 63, arch) + "_" + std::to_string(d >> 6);
     }
+    // x64 wide-vector lane pseudo-registers (see x64_interp.hpp): ymm bits
+    // [255:128] at 0x620+N, zmm bits [383:256] at 0x640+N, [511:384] at
+    // 0x660+N. These are genuine input lanes when vector arguments arrive
+    // in ymm/zmm form — they need real C identifiers, not tmpN fallbacks.
+    if (arch.id == ArchId::X64) {
+        if (reg >= 0x688 && reg < 0x698)
+            return "xmm" + std::to_string(reg - 0x688 + 16);
+        if (reg >= 0x620 && reg < 0x640)
+            return "ymm" + std::to_string(reg - 0x620) + "_hi";
+        if (reg >= 0x640 && reg < 0x660)
+            return "zmm" + std::to_string(reg - 0x640) + "_hi2";
+        if (reg >= 0x660 && reg < 0x680)
+            return "zmm" + std::to_string(reg - 0x660) + "_hi3";
+    }
     return "tmp" + std::to_string(reg);
 }
 

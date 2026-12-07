@@ -198,12 +198,25 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
     }
 
     const size_t entry = (fn.entry >= 0 && static_cast<size_t>(fn.entry) < n) ? static_cast<size_t>(fn.entry) : 0;
+    std::vector<uint32_t> laneParams;
     for (uint32_t r : liveIn[entry]) {
         // Integer a0..a7 and FP fa0..fa7 are both ABI argument registers;
         // sorting below places every FP register after the integer ones,
         // matching the independent-sequence ABI layout.
-        if (isArgReg(r, arch) || arch.conv.isFpArgReg(r)) sig.params.push_back(r);
+        if (isArgReg(r, arch) || arch.conv.isFpArgReg(r)) {
+            sig.params.push_back(r);
+        } else if (arch.id == ArchId::X64 && ((r >= 0x620 && r < 0x680) ||
+                                             (r >= 0x688 && r < 0x698))) {
+            // x64 wide-vector lane pseudo-registers live-in at entry are
+            // genuine input data: when vector arguments arrive in ymm/zmm
+            // form the upper lanes are physically part of the argument
+            // register. They are not positional ABI slots, so they append
+            // after every architectural argument register rather than
+            // joining the positional sequence.
+            laneParams.push_back(r);
+        }
     }
+    sig.params.insert(sig.params.end(), laneParams.begin(), laneParams.end());
     // Return-type recovery. During the scan sig.returnsValue accumulated
     // "a0 is defined here" (explicit write, call, syscall, tail call). If a0
     // is never defined and its only read is the return itself, the function

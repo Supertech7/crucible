@@ -7861,6 +7861,60 @@ struct Lifter {
     // zero per element; masked STORES emit one Stmt::Store carrying the
     // k-register as a per-lane predicate (see Stmt::mask). A {1toN}
     // broadcast memory source replicates one element across the vector.
+    // vpbroadcastb/w/d/q + vbroadcastss/sd: replicate one element
+    // across the destination container. EVEX adds GPR sources (the
+    // memset idiom broadcasts the fill byte straight from a GPR) and
+    // 512-bit destinations; neither is expressible in the VEX lifter.
+    bool liftEvexBroadcast(uint32_t maskId, bool maskZero) {
+        if (vis.size() != 2) return false;
+        const ZydisDecodedOperand* dOp = vis[0];
+        const ZydisDecodedOperand* sOp = vis[1];
+        int contBits = 0;
+        const int lane = evexRegLane(*dOp, contBits);
+        if (lane < 0 || contBits == 0) return false;
+        int eb = 0;
+        switch (insn.mnemonic) {
+            case ZYDIS_MNEMONIC_VBROADCASTSS:
+            case ZYDIS_MNEMONIC_VPBROADCASTD: eb = 32; break;
+            case ZYDIS_MNEMONIC_VBROADCASTSD:
+            case ZYDIS_MNEMONIC_VPBROADCASTQ: eb = 64; break;
+            case ZYDIS_MNEMONIC_VPBROADCASTW: eb = 16; break;
+            case ZYDIS_MNEMONIC_VPBROADCASTB: eb = 8; break;
+            default: return false;
+        }
+        ExprPtr elem;
+        if (sOp->type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            gprId(sOp->reg.value) != 0) {
+            // GPR source (EVEX-only): the low eb bits of the register.
+            // A 32-bit operand zero-extends architecturally, so the low
+            // bits of the 64-bit container are the architectural bits.
+            elem = readGprPattern(gprId(sOp->reg.value), eb);
+        } else if (sOp->type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                   sOp->reg.value >= ZYDIS_REGISTER_XMM0 &&
+                   sOp->reg.value <= ZYDIS_REGISTER_XMM31) {
+            // xmm source: low eb bits of the lane's low chunk.
+            const int sl = static_cast<int>(sOp->reg.value -
+                                            ZYDIS_REGISTER_XMM0);
+            elem = Expr::makeExtract(regE(xmmChunkId(sl)), 0, eb);
+        } else if (sOp->type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                   sOp->mem.type == ZYDIS_MEMOP_TYPE_MEM &&
+                   operandWidthBits(*sOp) == eb) {
+            ExprPtr a = addrExpr(*sOp);
+            if (!a) return false;
+            elem = Expr::makeLoad(std::move(a),
+                                  static_cast<uint32_t>(eb / 8), false);
+        } else {
+            return false;
+        }
+        ExprPtr val = evexSplat(elem, eb, contBits);
+        if (maskId != 0) {
+            val = evexApplyMask(*dOp, val, contBits, eb, maskId, maskZero);
+            if (!val) return false;
+        }
+        writeEvex(*dOp, val, contBits);
+        return true;
+    }
+
     bool liftEvexMove(uint32_t maskId, bool maskZero, bool hasBcast) {
         int eb = 0;
         switch (insn.mnemonic) {
@@ -8749,6 +8803,13 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VMOVDQA32:
             case ZYDIS_MNEMONIC_VMOVDQA64:
                 return liftEvexMove(maskId, maskZero, hasBcast);
+            case ZYDIS_MNEMONIC_VBROADCASTSS:
+            case ZYDIS_MNEMONIC_VBROADCASTSD:
+            case ZYDIS_MNEMONIC_VPBROADCASTB:
+            case ZYDIS_MNEMONIC_VPBROADCASTW:
+            case ZYDIS_MNEMONIC_VPBROADCASTD:
+            case ZYDIS_MNEMONIC_VPBROADCASTQ:
+                return liftEvexBroadcast(maskId, maskZero);
             case ZYDIS_MNEMONIC_VPCMPEQB:
             case ZYDIS_MNEMONIC_VPCMPEQW:
             case ZYDIS_MNEMONIC_VPCMPEQD:
