@@ -2704,14 +2704,43 @@ struct Lifter {
     }
 
     // VEX scalar move (vmovss/vmovsd xmm, xmm, xmm/m32|m64): low
-    // element from src2, upper bits merged from src1.
+    // element from src2, upper bits merged from src1. The two-operand
+    // memory forms are separate instructions architecturally: the load
+    // form `vmovsd xmm, m64` zeroes bits [127:64] rather than merging,
+    // and the store form `vmovsd m64, xmm` writes the low element.
     bool liftVmovScalar(ZydisMnemonic m) {
+        const int ebits = (m == ZYDIS_MNEMONIC_VMOVSS) ? 32 : 64;
+        const int eb = ebits / 8;
+        if (vis.size() == 2) {
+            const ZydisDecodedOperand& d = *vis[0];
+            const ZydisDecodedOperand& s = *vis[1];
+            if (isXmmReg(d) && s.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                s.mem.type == ZYDIS_MEMOP_TYPE_MEM &&
+                operandWidthBits(s) == ebits) {
+                ExprPtr a = addrExpr(s);
+                if (!a) return false;
+                ExprPtr lo = Expr::makeLoad(std::move(a),
+                                            static_cast<uint32_t>(eb), false,
+                                            static_cast<uint32_t>(eb));
+                ExprPtr hi = Expr::makeImm(0);
+                assign(xmmId(d.reg.value),
+                       Expr::makeConcat(std::move(hi), std::move(lo),
+                                        128 - ebits, ebits));
+                return true;
+            }
+            if (d.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                d.mem.type == ZYDIS_MEMOP_TYPE_MEM &&
+                operandWidthBits(d) == ebits && isXmmReg(s)) {
+                ExprPtr v = Expr::makeExtract(regE(xmmId(s.reg.value)), 0,
+                                              ebits);
+                return writeMem(d, std::move(v), ebits);
+            }
+            return false;
+        }
         if (vis.size() != 3) return false;
         const ZydisDecodedOperand& d = *vis[0];
         const ZydisDecodedOperand& s1 = *vis[1];
         const ZydisDecodedOperand& s2 = *vis[2];
-        const int ebits = (m == ZYDIS_MNEMONIC_VMOVSS) ? 32 : 64;
-        const int eb = ebits / 8;
         if (!isXmmReg(d) || !isXmmReg(s1)) return false;
         const uint32_t did = xmmId(d.reg.value);
         ExprPtr lo;
@@ -2723,7 +2752,8 @@ struct Lifter {
             ExprPtr a = addrExpr(s2);
             if (!a) return false;
             lo = Expr::makeLoad(std::move(a),
-                                static_cast<uint32_t>(eb), false);
+                                static_cast<uint32_t>(eb), false,
+                                static_cast<uint32_t>(eb));
         } else {
             return false;
         }
@@ -2812,7 +2842,7 @@ struct Lifter {
                 if (!a) return false;
                 lo = Expr::makeExtract(
                     Expr::makeLoad(std::move(a), static_cast<uint32_t>(eb),
-                                   false),
+                                   false, static_cast<uint32_t>(eb)),
                     0, ebits);
             } else {
                 return false;

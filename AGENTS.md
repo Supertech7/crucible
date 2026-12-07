@@ -80,3 +80,25 @@ dc_load128(rsi) for the low lane, tmp1568 = dc_load128(rsi+16) for the high,
 both store chunks width-exact. Regression test: testXmmNarrowBisect stage-5
 assertions in tests/tests.cpp. NOTE: the x64 lifter is libs/dc_x86/src/
 x64_lift.cpp (Zydis-based), NOT in src/.
+
+## FP-return classification fix + vmovsd lifter gap (in progress, uncommitted)
+
+Item 3 of post-milestone work: void vector functions masqueraded as
+double-returning because xmm0 is live-out with vector data. Fix in
+classifyExit (src/passes/detail_ssa.cpp): `wideVectorDataShape` disqualifies
+FP-return evidence when the defining value is (1) root-wide (Extract>64 /
+Concat>64 / Load>8 bytes) AND (2) free of scalar-FP semantic ops AND (3)
+free of FP-register reads. All three required — conservative. Validated
+against lifter ground truth: movsd merge forms read the destination xmm
+(spared), FP arithmetic carries FAddD etc. (spared), xorpd idioms read xmm
+regs (spared); only pure vmovdqu-style memory copies match all three.
+
+Adjacent lifter gap found+fixed: `vmovsd/vmovss xmm, m64` LOAD forms and
+the corresponding stores (2-operand VEX forms) never lifted — body was
+`/* ebreak */`. liftVmovScalar now handles both 2-operand forms; the load
+form zeroes bits [127:64] per spec (Concat(Imm0, load)). ALSO: scalar FP
+move loads now carry fpSize (4/8) at all three load sites — x64 lifter
+previously NEVER set fpSize, making scalar FP loads indistinguishable from
+vector/integer loads. Probe matrix all correct: fp_arith/fp_load/fp_neg =
+double; vcopy/copy1/zcopy/int_ret = void/int. fp_load now prints a typed
+`*(double*)` load. Regression test: testVectorReturnClassification.

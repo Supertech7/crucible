@@ -20809,6 +20809,52 @@ void testWideSliceEmission() {
     }
 }
 
+void testVectorReturnClassification() {
+    using namespace dc;
+    // Void vector-copy functions leave wide memory lanes in xmm0 at exit;
+    // classifyExit must not read that as scalar-FP return evidence. The
+    // three-way split: pure wide memory shapes disqualify, scalar-FP loads
+    // (fpSize) and FP arithmetic keep the FP verdict.
+    const auto sigOf = [](const ExprPtr& xmmValue) {
+        Function fn;
+        fn.name = "cls";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        block.stmts.push_back(Stmt::makeAssign(0x4000, xmmValue));  // xmm0
+        block.term.kind = TermKind::Return;
+        fn.blocks.push_back(block);
+        return analyzeSignature(fn, x64Arch()).fpReturn;
+    };
+    const auto addrS = [] { return Expr::makeReg(9); };
+    // Vector memcpy lane: extract of a wide plain load — disqualified.
+    CHECK(!sigOf(Expr::makeExtract(Expr::makeLoad(addrS(), 32, false), 0, 128)));
+    // Bare wide load (the foldRedundantMasks form) — disqualified.
+    CHECK(!sigOf(Expr::makeLoad(addrS(), 32, false)));
+    // Wide concat of two plain memory lanes — disqualified.
+    CHECK(!sigOf(Expr::makeConcat(
+        Expr::makeExtract(Expr::makeLoad(addrS(), 16, false), 0, 128),
+        Expr::makeImm(0), 128, 64)));
+    // Scalar double load with fpSize metadata, zero-extended into the lane
+    // (the vmovsd load form): positive FP evidence wins despite width.
+    CHECK(sigOf(Expr::makeConcat(
+        Expr::makeImm(0),
+        Expr::makeLoad(addrS(), 8, false, 8), 64, 64)));
+    // FP arithmetic inside a merge structure: positive evidence.
+    CHECK(sigOf(Expr::makeConcat(
+        Expr::makeExtract(Expr::makeReg(0x4000), 64, 64),
+        Expr::makeBin(BinOp::FAddD, Expr::makeReg(0x4000),
+                      Expr::makeReg(0x4001)))));
+    // Merge shapes reading vector registers are never disqualified (the
+    // movsd register-preserving form and xorpd idioms look like this).
+    CHECK(sigOf(Expr::makeConcat(
+        Expr::makeExtract(Expr::makeReg(0x4000), 64, 64),
+        Expr::makeExtract(Expr::makeLoad(addrS(), 8, false), 0, 64))));
+}
+
 void testXmmNarrowBisect() {
     using namespace dc;
     // DIAGNOSTIC: the x64 lifter emits xmm0 = Extract(Load32,0,128) for the
@@ -21299,6 +21345,7 @@ int main() {
     testFpAbi();
     testVector128Emission();
     testWideSliceEmission();
+    testVectorReturnClassification();
     testXmmNarrowBisect();
     testSignExtHonestPrint();
     testConcatWidthMetadata();

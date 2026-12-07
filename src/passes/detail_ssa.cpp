@@ -988,6 +988,99 @@ bool exprFpResult(const ExprPtr& e, int depth, const ArchInfo& arch) {
     }
 }
 
+// Positive scalar-FP semantic evidence anywhere in the tree: an FP-typed
+// load, an FP arithmetic bit manipulation with an FP result, or an FP
+// immediate/fma. Bit-container manipulation (extract/concat/plain integer
+// loads) carries no scalar-FP meaning even when the value ultimately lands
+// in a vector register.
+bool hasScalarFpEvidence(const ExprPtr& e, int depth, const ArchInfo& arch) {
+    if (!e || depth > 16) return false;
+    switch (e->kind) {
+        case Expr::Kind::FImm:
+        case Expr::Kind::Fma:
+            return true;
+        case Expr::Kind::Load:
+            if (e->fpSize != 0) return true;
+            return hasScalarFpEvidence(e->lhs, depth + 1, arch);
+        case Expr::Kind::Bin:
+            if (isFpBinOp(e->binOp) && !isFpCompare(e->binOp)) return true;
+            return hasScalarFpEvidence(e->lhs, depth + 1, arch) ||
+                   hasScalarFpEvidence(e->rhs, depth + 1, arch);
+        case Expr::Kind::Un:
+            if (isFpUnOp(e->unOp)) {
+                switch (e->unOp) {
+                    case UnOp::FClassS:
+                    case UnOp::FClassD:
+                    case UnOp::FMvXW:
+                    case UnOp::FCvtWS:
+                    case UnOp::FCvtWUS:
+                    case UnOp::FCvtWD:
+                    case UnOp::FCvtWUD:
+                        break;  // integer result — keep looking in operands
+                    default:
+                        return true;
+                }
+            }
+            return hasScalarFpEvidence(e->lhs, depth + 1, arch);
+        case Expr::Kind::Select:
+            return hasScalarFpEvidence(e->lhs, depth + 1, arch) ||
+                   hasScalarFpEvidence(e->rhs, depth + 1, arch) ||
+                   hasScalarFpEvidence(e->selElse, depth + 1, arch);
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            return hasScalarFpEvidence(e->lhs, depth + 1, arch);
+        case Expr::Kind::Concat:
+            return hasScalarFpEvidence(e->lhs, depth + 1, arch) ||
+                   hasScalarFpEvidence(e->rhs, depth + 1, arch);
+        default:
+            return false;
+    }
+}
+
+// True when a value written to the FP result register is wide vector data
+// rather than a scalar floating-point result — the memcpy/vmovdqu shape
+// that made void vector-copying functions masquerade as double-returning.
+// All three properties must hold (each is necessary, conservative together):
+//  1. The root shape is plainly wider than a scalar double: an Extract of
+//     more than 64 bits, a Concat totaling more than 64 bits, or a memory
+//     load wider than 8 bytes. Scalar-FP writes never exceed 64 bits of
+//     fresh data; the rest is merge structure.
+//  2. No scalar-FP semantic operations anywhere — genuine FP returns are
+//     produced by FP arithmetic or FP-typed loads.
+//  3. No FP/vector register reads anywhere — scalar SSE moves merge-preserve
+//     the destination lane (movsd reads its own xmm), and bitwise FP idioms
+//     (xorpd negation, andpd masking) operate on FP registers; vector
+//     memory copies read only integer addresses and memory.
+bool wideVectorDataShape(const ExprPtr& e, const ArchInfo& arch) {
+    if (!e) return false;
+    bool wide = false;
+    switch (e->kind) {
+        case Expr::Kind::Extract:
+            wide = e->bits > 64;
+            break;
+        case Expr::Kind::Concat: {
+            const unsigned total =
+                static_cast<unsigned>(concatHiWidth(e)) + concatLoWidth(e);
+            wide = total > 64;
+            break;
+        }
+        case Expr::Kind::Load:
+            wide = e->width > 8;
+            break;
+        default:
+            return false;
+    }
+    if (!wide) return false;
+    if (hasScalarFpEvidence(e, 0, arch)) return false;
+    std::unordered_set<uint32_t> reads;
+    collectReads(e, reads);
+    for (uint32_t r : reads) {
+        if (arch.regs.isFp(r)) return false;
+    }
+    return true;
+}
+
 // Classifies one function exit as integer-valued, FP-valued, or unknown.
 // A folded retVal decides by its result type; retIsFp (set by
 // foldReturnValues from an `fa0 = ...` definition) is authoritative; a bare
@@ -1000,16 +1093,29 @@ RetClass classifyExit(const BasicBlock& block, const ArchInfo& arch) {
     if (t.kind != TermKind::Return &&
         !(t.kind == TermKind::Fall && block.succ.empty()))
         return RetClass::Unknown;
-    if (t.kind == TermKind::Return && t.retVal)
+    if (t.kind == TermKind::Return && t.retVal) {
+        // Vector data in the FP result register is neither scalar-FP nor
+        // integer evidence: void memcpy-shaped functions leave vmovdqu
+        // lanes in xmm0, and honest classification is unknown.
+        if (wideVectorDataShape(t.retVal, arch)) return RetClass::Unknown;
         return t.retIsFp || exprFpResult(t.retVal) ? RetClass::Fp
                                                  : RetClass::Int;
+    }
     if (t.kind == TermKind::Return && t.retIsFp) return RetClass::Fp;
     // Bare return / fall off the end: find the latest definition of either
     // result register. Calls and syscalls clobber both — stop there.
     for (int i = static_cast<int>(block.stmts.size()) - 1; i >= 0; --i) {
         const Stmt& s = block.stmts[i];
         if (s.kind == StmtKind::Assign) {
-            if (s.dst == arch.conv.fpRetReg) return RetClass::Fp;
+            if (s.dst == arch.conv.fpRetReg) {
+                // The latest FP-result-register definition decides what is
+                // in the register at the exit. Vector data (vmovdqu memcpy
+                // lanes) is not scalar-FP evidence — most such functions
+                // are void, so the honest answer is unknown.
+                if (wideVectorDataShape(s.value, arch))
+                    return RetClass::Unknown;
+                return RetClass::Fp;
+            }
             if (s.dst == arch.conv.retReg) return RetClass::Int;
             continue;
         }
