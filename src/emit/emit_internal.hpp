@@ -2603,16 +2603,34 @@ private:
     // Best available lane widths for emission. Explicit Concat metadata is
     // authoritative because it survives rewrites; child bits remain only as
     // the legacy fallback for hand-built/dynamic-width nodes.
+    // Print-side operand width for concat width inference when the explicit
+    // metadata is absent: Extract/extend nodes carry their width in `bits`;
+    // the FMv bit-pattern moves are fixed-width by IR definition (32/64).
+    static unsigned concatOperandPrintWidth(const ExprPtr& e) {
+        if (!e) return 0;
+        if (e->bits) return e->bits;
+        if (e->kind == Expr::Kind::Un) {
+            switch (e->unOp) {
+                case UnOp::FMvXW:
+                case UnOp::FMvWX: return 32;
+                case UnOp::FMvXD:
+                case UnOp::FMvDX: return 64;
+                default: return 0;
+            }
+        }
+        return 0;
+    }
+
     static unsigned concatHiPrintWidth(const ExprPtr& expr) {
         if (!expr || expr->kind != Expr::Kind::Concat) return 0;
         if (const unsigned w = concatHiWidth(expr)) return w;
-        return expr->lhs ? expr->lhs->bits : 0;
+        return concatOperandPrintWidth(expr->lhs);
     }
 
     static unsigned concatLoPrintWidth(const ExprPtr& expr) {
         if (!expr || expr->kind != Expr::Kind::Concat) return 0;
         if (const unsigned w = concatLoWidth(expr)) return w;
-        return expr->rhs ? expr->rhs->bits : 0;
+        return concatOperandPrintWidth(expr->rhs);
     }
 
     static bool concatUsesPlaceholder(const ExprPtr& expr) {

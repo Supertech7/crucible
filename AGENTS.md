@@ -138,3 +138,37 @@ YET: build/test/validate/commit. Remaining queue after this: (a) AVX-512
 masked-EVEX probe validation; (b) fp_load full-container ugly return
 cleanup; (c) unproven-width nonzero concat extracts — width inference gap;
 (d) lane-aware arithmetic distribution (vpadd/vpsub at aligned boundaries).
+
+## fp-return cleanup state (uncommitted work after 4661642)
+
+4661642 committed: zero-window folding. THEN two more uncommitted fixes:
+(1) returnStmt in emit_print.cpp: double returns with exprWidth>64 slice
+low lane via printWideSlice + self-contained union pun (no dc_u64d helper
+dependency). fp_load now exact. fp_neg cosmetically verbose but exact.
+(2) concatOperandPrintWidth in emit_internal.hpp: concat width fallback
+infers FMv bit-move widths (XW/WX=32, XD/DX=64) — lets fp_arith-class
+concat returns prove 64+64=128. NOTE: also affects concatUsesPlaceholder
+globally — more concats print real C instead of the macro (sound: widths
+are definitionally exact). UNVALIDATED — build in progress. If fp_arith
+still doesn't wrap: the pun node may not be the direct rhs, or width
+inference still incomplete. Remaining queue: AVX-512 masked-EVEX probe
+(evxprobe.c source in /tmp on WSL side — may need recreation from this
+AGENTS.md pattern: masked_store/masked_load/mask_merge with _mm512_mask*
+intrinsics at -mavx512f -mavx512vl); SSA-fragmented concat trees (the 456
+remaining macro lines — print-time forward substitution, deep); fp_neg
+cosmetic verbosity.
+
+## AVX-512 masked-EVEX probe verdict (evxprobe: mask_storeu/maskz_loadu/mask_add epi64)
+
+Masked EVEX forms LIFT and decompose with exact structure: per-lane
+mask-bit conditionals `if ((mask >> n) & 1)` are correct; maskz_loadu
+lane memory windows are byte-exact (dc_load128(rdi+56) etc for lane 7).
+TWO gaps (neither EVEX-specific, both instances of known issues):
+(1) masked_store lanes all store the same truncated full-concat value —
+Extract(zmm, n*64, 64) slicing fails because concat operand widths are
+unproven when operands are SSA temps/regs (dynamic width by design) —
+the SSA-fragmentation problem; (2) input vector lanes above bit 64 live
+in ymmHi/zmmHi pseudos that function inputs never initialize, so they
+materialize as zero temps — vector input-boundary modeling gap. Both are
+the correct next correctness targets after the fp-return commit.
+mask_merge still misclassifies double (documented vector-compute gap).

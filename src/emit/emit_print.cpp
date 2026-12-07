@@ -122,6 +122,18 @@ std::string returnStmt(const Terminator& term, bool returnsValue,
         // exit still prints a pointer expression. Keep the emitted boundary
         // well-typed with the same explicit bit reinterpretation used for
         // scalar assignments.
+        // A double return value carried in the wide xmm container must not
+        // print the full container: only the low 64-bit lane is the return
+        // bits, and a bare integer text would value-convert instead of
+        // bit-reinterpreting. Slice the low lane structurally (navigating
+        // the concat trees vector moves build) and reinterpret through the
+        // self-contained union pun — no helper dependency.
+        if (expectedRetType == "double" && printer.exprWidth(term.retVal) > 64) {
+            if (const std::string lo = printer.printWideSlice(term.retVal, 0, 64);
+                !lo.empty())
+                text = "((union { uint64_t u; double d; }){ (uint64_t)(" + lo +
+                       ") }).d";
+        }
         text = reconcileReturnText(std::move(text),
                                    printer.exprPrintsPtr(term.retVal),
                                    expectedRetType, arch);
