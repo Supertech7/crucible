@@ -2340,7 +2340,15 @@ public:
             case Expr::Kind::Select: {
                 const unsigned a = exprWidth(e->rhs);
                 const unsigned b = exprWidth(e->selElse);
-                return (a && a == b) ? a : 0;
+                if (a && a == b) return a;
+                // Machine constants are width-polymorphic: an Imm lane
+                // reads mod 2^width in whatever lane contains it, so it
+                // adopts the sibling branch's width exactly. Without this
+                // the folded zero lane of a masked-vector select (width 64
+                // as a bare Imm) poisoned the whole tree's width proof.
+                if (a && e->selElse->kind == Expr::Kind::Imm) return a;
+                if (b && e->rhs->kind == Expr::Kind::Imm) return b;
+                return 0;
             }
             default: return 0;
         }
@@ -2393,9 +2401,9 @@ public:
         }
     }
 
-    std::string printWideSlice(const ExprPtr& e, unsigned loBit,
+std::string printWideSlice(const ExprPtr& e, unsigned loBit,
                                unsigned bits, int depth = 0) const {
-        if (!e || bits == 0 || bits > 128 || depth > 24) return "";
+        if (!e || bits == 0 || bits > 128 || depth > 64) return "";
         if (e->kind == Expr::Kind::Imm) {
             const uint64_t v = static_cast<uint64_t>(e->imm);
             uint64_t r = 0;

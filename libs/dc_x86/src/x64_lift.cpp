@@ -7987,6 +7987,8 @@ struct Lifter {
                           bool hasBcast) {
         int eb = 0;
         bool isEq = false;
+        bool predForm = false;  // vpcmp*/vpcmpu*: imm8 predicate operand
+        bool unsign = false;
         switch (insn.mnemonic) {
             case ZYDIS_MNEMONIC_VPCMPEQB: eb = 8; isEq = true; break;
             case ZYDIS_MNEMONIC_VPCMPEQW: eb = 16; isEq = true; break;
@@ -7996,9 +7998,25 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VPCMPGTW: eb = 16; break;
             case ZYDIS_MNEMONIC_VPCMPGTD: eb = 32; break;
             case ZYDIS_MNEMONIC_VPCMPGTQ: eb = 64; break;
+            case ZYDIS_MNEMONIC_VPCMPB:  eb = 8;  predForm = true; break;
+            case ZYDIS_MNEMONIC_VPCMPW:  eb = 16; predForm = true; break;
+            case ZYDIS_MNEMONIC_VPCMPD:  eb = 32; predForm = true; break;
+            case ZYDIS_MNEMONIC_VPCMPQ:  eb = 64; predForm = true; break;
+            case ZYDIS_MNEMONIC_VPCMPUB: eb = 8;  predForm = true; unsign = true; break;
+            case ZYDIS_MNEMONIC_VPCMPUW: eb = 16; predForm = true; unsign = true; break;
+            case ZYDIS_MNEMONIC_VPCMPUD: eb = 32; predForm = true; unsign = true; break;
+            case ZYDIS_MNEMONIC_VPCMPUQ: eb = 64; predForm = true; unsign = true; break;
             default: return false;
         }
-        if (vis.size() != 3) return false;
+        // Predicate forms carry the imm8 as a fourth visible operand; the
+        // pseudo-mnemonic spelling (vpcmpnequb) is the same encoding.
+        int pred = -1;
+        if (predForm) {
+            if (vis.size() != 4 ||
+                vis[3]->type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                return false;
+            pred = static_cast<int>(vis[3]->imm.value.u & 7);
+        } else if (vis.size() != 3) return false;
         const ZydisRegister kdst = vis[0]->reg.value;
         const uint32_t kid = kMaskId(kdst);
         if (kid == 0 || vis[0]->type != ZYDIS_OPERAND_TYPE_REGISTER)
@@ -8017,7 +8035,39 @@ struct Lifter {
             ExprPtr x = simdLane(va, i, eb);
             ExprPtr y = simdLane(vb, i, eb);
             ExprPtr cmp;
-            if (isEq) {
+            if (predForm) {
+                // imm8 predicate: 0=EQ 1=LT 2=LE 3=FALSE 4=NEQ 5=NLT(GE)
+                // 6=NLE(GT) 7=TRUE. Ordered comparisons are signed for
+                // vpcmp* and unsigned for vpcmpu*; the lanes extend to 64
+                // bits accordingly so narrow elements compare correctly.
+                ExprPtr xe;
+                ExprPtr ye;
+                if (unsign) {
+                    xe = eb >= 64 ? x : Expr::makeZeroExt(x, 64);
+                    ye = eb >= 64 ? y : Expr::makeZeroExt(y, 64);
+                } else {
+                    xe = eb >= 64 ? x : Expr::makeSignExt(x, 64);
+                    ye = eb >= 64 ? y : Expr::makeSignExt(y, 64);
+                }
+                BinOp op;
+                switch (pred) {
+                    case 0: op = BinOp::Eq; break;
+                    case 1: op = unsign ? BinOp::LtU : BinOp::Lt; break;
+                    case 2: op = unsign ? BinOp::LeU : BinOp::Le; break;
+                    case 4: op = BinOp::Ne; break;
+                    case 5: op = unsign ? BinOp::GeU : BinOp::Ge; break;
+                    case 6: op = unsign ? BinOp::GtU : BinOp::Gt; break;
+                    default: op = BinOp::Eq; break;  // 3/7 handled below
+                }
+                if (pred == 3) {
+                    cmp = imm(0);
+                } else if (pred == 7) {
+                    cmp = imm(1);
+                } else {
+                    cmp = Expr::makeSelect(Expr::makeBin(op, xe, ye),
+                                           imm(1), imm(0));
+                }
+            } else if (isEq) {
                 cmp = Expr::makeSelect(Expr::makeBin(BinOp::Eq, x, y),
                                        imm(1), imm(0));
             } else {
@@ -8818,6 +8868,14 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VPCMPGTW:
             case ZYDIS_MNEMONIC_VPCMPGTD:
             case ZYDIS_MNEMONIC_VPCMPGTQ:
+            case ZYDIS_MNEMONIC_VPCMPB:
+            case ZYDIS_MNEMONIC_VPCMPW:
+            case ZYDIS_MNEMONIC_VPCMPD:
+            case ZYDIS_MNEMONIC_VPCMPQ:
+            case ZYDIS_MNEMONIC_VPCMPUB:
+            case ZYDIS_MNEMONIC_VPCMPUW:
+            case ZYDIS_MNEMONIC_VPCMPUD:
+            case ZYDIS_MNEMONIC_VPCMPUQ:
                 return liftEvexKCompare(maskId, maskZero, hasBcast);
             case ZYDIS_MNEMONIC_VPSLLW:
             case ZYDIS_MNEMONIC_VPSLLD:

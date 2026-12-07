@@ -20810,6 +20810,100 @@ void testWideSliceEmission() {
 }
 
 
+void maskedLoadProbeN(int nlanes, const char* tag) {
+    using namespace dc;
+    Function fn;
+    fn.name = tag;
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock block;
+    block.id = 0;
+    block.start = 0x1000;
+    block.end = 0x1010;
+    std::vector<ExprPtr> lanes;
+    for (int i = 0; i < nlanes; ++i) {
+        ExprPtr ld = Expr::makeLoad(Expr::makeReg(6), 32, false);
+        ExprPtr lane = Expr::makeExtract(std::move(ld), i * 8, 8);
+        ExprPtr zero = Expr::makeExtract(Expr::makeImm(0), 0, 8);
+        ExprPtr sel = Expr::makeSelect(
+            Expr::makeExtract(Expr::makeReg(0x700), i, 1),
+            std::move(lane), std::move(zero));
+        lanes.push_back(std::move(sel));
+    }
+    ExprPtr acc;
+    uint32_t accBits = 0;
+    for (size_t i = lanes.size(); i-- > 0;) {
+        if (!acc) { acc = std::move(lanes[i]); accBits = 8; }
+        else {
+            acc = Expr::makeConcat(std::move(acc), std::move(lanes[i]),
+                                   accBits, 8);
+            accBits += 8;
+        }
+    }
+    block.stmts.push_back(Stmt::makeAssign(0x688, std::move(acc)));
+    block.term.kind = TermKind::Return;
+    fn.blocks.push_back(block);
+    ElfFile elf;
+    const std::string out = emitFunction(
+        fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, x64Arch());
+    const bool placeholder = out.find("__dc_wide_vector") != std::string::npos;
+    if (std::string(tag).find("full") != std::string::npos)
+        std::fprintf(stderr, "--- %s ---\n%s\n", tag, out.c_str());
+    std::fprintf(stderr, "[mlprobe %s lanes=%d] %s len=%zu\n",
+                 tag, nlanes, placeholder ? "PLACEHOLDER" : "ok       ",
+                 out.size());
+}
+
+void testMaskedLoadSliceProbe() {
+    // Masked byte-load lane trees (vpternlog-free vmovdqu8 {k}{z} shape)
+    // must slice at every width: the folded Imm zero lane is width-
+    // polymorphic and must not poison the select tree's width proof.
+    for (int n : {2, 8, 16, 17, 20, 24, 32}) {
+        const int nlanes = n;
+        using namespace dc;
+        Function fn;
+        fn.name = "mlprobe";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        std::vector<ExprPtr> lanes;
+        for (int i = 0; i < nlanes; ++i) {
+            ExprPtr ld = Expr::makeLoad(Expr::makeReg(6), 32, false);
+            ExprPtr lane = Expr::makeExtract(std::move(ld), i * 8, 8);
+            ExprPtr zero = Expr::makeExtract(Expr::makeImm(0), 0, 8);
+            ExprPtr sel = Expr::makeSelect(
+                Expr::makeExtract(Expr::makeReg(0x700), i, 1),
+                std::move(lane), std::move(zero));
+            lanes.push_back(std::move(sel));
+        }
+        ExprPtr acc;
+        uint32_t accBits = 0;
+        for (size_t i = lanes.size(); i-- > 0;) {
+            if (!acc) { acc = std::move(lanes[i]); accBits = 8; }
+            else {
+                acc = Expr::makeConcat(std::move(acc), std::move(lanes[i]),
+                                       accBits, 8);
+                accBits += 8;
+            }
+        }
+        block.stmts.push_back(Stmt::makeAssign(0x688, std::move(acc)));
+        block.term.kind = TermKind::Return;
+        fn.blocks.push_back(block);
+        ElfFile elf;
+        const std::string out = emitFunction(
+            fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, x64Arch());
+        if (out.find("__dc_wide_vector") != std::string::npos)
+            std::fprintf(stderr, "[mlprobe FAIL lanes=%d]\n", nlanes);
+        CHECK(out.find("__dc_wide_vector") == std::string::npos);
+        CHECK(out.find("xmm16") != std::string::npos);
+    }
+}
+
 void testLaneInputProbe() {
     using namespace dc;
     // Vector input lanes live in pseudo-registers (ymm/zmm hi lanes) that
@@ -21376,6 +21470,7 @@ int main() {
     testFpAbi();
     testVector128Emission();
     testWideSliceEmission();
+    testMaskedLoadSliceProbe();
     testLaneInputProbe();
     testVectorReturnClassification();
     testXmmNarrowBisect();

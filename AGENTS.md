@@ -408,3 +408,32 @@ WHEN GREEN: commit (unsigned, ssh-agent still down). REMAINING:
 vpermd-class cross-lane permutes (genuinely hard, data-dependent lane
 movement); concat(0, x) verbosity fold (benign); nested-cast verbosity
 in distributed bitwise output (cosmetic).
+
+## Masked-load slicing root cause + vpcmp predicate family (validation in flight)
+
+Session work (uncommitted): (1) EVEX vpcmp/vpcmpu predicate compare
+family implemented — vpcmpnequb-class memcmp compares lift (signed +
+unsigned lanes, all 8 imm8 predicates); before, the whole memcmp-evex
+hot path was opaque ebreaks. (2) ROOT CAUSE of masked-load slice
+failure found by instrumented bisect (n20 ok / n24 fail pattern was a
+red herring — failure was leaf-level, not depth): copyprop folds the
+select's zero lane Extract(imm0,0,8) to bare Imm(0); exprWidth(Imm)=64
+mismatched the 8-bit load lane in the Select width equality check ->
+whole tree width-unprovable -> seam recursion dies at leaves ->
+placeholder. FIX: machine constants are width-polymorphic — Select
+width adopts sibling branch width when one branch is Imm. (3) depth
+cap in printWideSlice raised 24 -> 64 (lane trees legitimately recurse
+~20 deep through seam assembly). (4) Regression test testMaskedLoad
+SliceProbe — lane counts 2..32 must slice without placeholder. KEY
+INVESTIGATION TECHNIQUE: maskedLoadProbeN parametric harness +
+DC_TRACE_SLICE failure-site tracing — extremely effective after static
+analysis stalled; remember escapes: never put backslash-n inside
+python-heredoc-generated C++ strings, use chr(92). Probe artifacts:
+build-rel/cmpprobe (byte-exact memcmp tail repro via .byte directives —
+inline-asm quoting in WSL is hopeless, base64 the sources). PENDING:
+full validation (dc_tests/x86/x64i/realbench), corpus remeasure
+(expect memcmp family + concat count improvements), commit unsigned.
+STILL OPEN: vpermd cross-lane permutes; seam-assembly verbosity is
+O(n^2)-ish nested-cast noise (correct but ugly — an iterative lane
+printer would be the cosmetic rewrite); ymm18_hi assignment prints
+correctly but extremely deep nesting.
