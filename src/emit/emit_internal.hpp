@@ -1324,6 +1324,16 @@ public:
                 // Non-exact widths (bitfield slices) keep their mask.
                 const bool exactW =
                     wb == 8 || wb == 16 || wb == 32 || wb == 64;
+                // Slices of provably-zero windows fold to the zero constant:
+                // the vector-zero idiom (vpxor-self) threads Concat(0,0)
+                // trees through memcmp/strlen byte compares, and printing
+                // them through the concat/extract macros is both unreadable
+                // and lossy.
+                if (provablyZeroWindow(expr->lhs, expr->loBit, wb)) {
+                    text = "0";
+                    precedence = 100;
+                    break;
+                }
                 // Proven-wide sources must slice structurally regardless of
                 // where the window lands: the container paths below print
                 // the source through sliceOperandText, which degrades wide
@@ -2317,9 +2327,57 @@ public:
     // distribute and are refused. Recursion terminates because every step
     // either shrinks the width under inspection or hands a narrow slice to
     // the existing Extract printing.
+    // Prove bits [lo, lo+bits) of e are zero by structure. Constants in
+    // concat positions zero-extend to their contextual width, so bits past
+    // 64 of an Imm are zero; concat windows navigate the explicit operand
+    // width metadata; And windows are zero when either side is. Soundly
+    // incomplete — unknown shapes return false.
+    bool provablyZeroWindow(const ExprPtr& e, uint64_t lo, uint64_t bits,
+                            unsigned depth = 0) const {
+        if (!e || bits == 0 || depth > 24) return false;
+        switch (e->kind) {
+            case Expr::Kind::Imm: {
+                const uint64_t v = static_cast<uint64_t>(e->imm);
+                if (lo >= 64) return true;
+                const uint64_t avail = 64 - lo;
+                const uint64_t take = bits < avail ? bits : avail;
+                const uint64_t m = take == 64 ? ~0ull : ((1ull << take) - 1);
+                return ((v >> lo) & m) == 0;
+            }
+            case Expr::Kind::Concat: {
+                const unsigned whi = concatHiPrintWidth(e);
+                const unsigned wlo = concatLoPrintWidth(e);
+                if (!whi || !wlo) return false;
+                if (lo + bits <= wlo)
+                    return provablyZeroWindow(e->rhs, lo, bits, depth + 1);
+                if (lo >= wlo)
+                    return provablyZeroWindow(e->lhs, lo - wlo, bits, depth + 1);
+                const uint64_t loPart = wlo - lo;
+                return provablyZeroWindow(e->rhs, lo, loPart, depth + 1) &&
+                       provablyZeroWindow(e->lhs, 0, bits - loPart, depth + 1);
+            }
+            case Expr::Kind::Bin:
+                if (e->binOp == BinOp::And)
+                    return provablyZeroWindow(e->lhs, lo, bits, depth + 1) ||
+                           provablyZeroWindow(e->rhs, lo, bits, depth + 1);
+                return false;
+            default: return false;
+        }
+    }
+
     std::string printWideSlice(const ExprPtr& e, unsigned loBit,
                                unsigned bits, int depth = 0) const {
         if (!e || bits == 0 || bits > 128 || depth > 24) return "";
+        if (e->kind == Expr::Kind::Imm) {
+            const uint64_t v = static_cast<uint64_t>(e->imm);
+            uint64_t r = 0;
+            if (loBit < 64) {
+                const unsigned avail = 64 - loBit;
+                const unsigned take = bits < avail ? bits : avail;
+                r = (v >> loBit) & (take == 64 ? ~0ull : ((1ull << take) - 1));
+            }
+            return "0x" + hexDigits(r) + "ull";
+        }
         const unsigned w = exprWidth(e);
         if (w == 0 || loBit + bits > w) return "";
         if (w <= 128) {

@@ -123,3 +123,18 @@ class is fixed, compute class needs lane-demand analysis — not worth it).
 vpermd permutes: cross-lane data-dependent movement — genuinely hard,
 untouched. `__dc_concat` macro semantics remain deliberately degraded for
 unsliceable wide shapes.
+
+## Goal session (post-6384b65): high-value well-scoped items
+
+Committed: 6384b65 structural slicing for proven-wide extract sources.
+IN PROGRESS (uncommitted): zero-window folding in emit_internal.hpp —
+provablyZeroWindow helper (Imm zero-extend / Concat metadata navigate /
+And either-side), hooked at Extract print top; Imm constant-slice case in
+printWideSlice before width gate. Motivation: dominant remaining corpus
+fallback class is Concat(0,0) vector-zero idiom in glibc memcmp/strlen
+byte compares — __dc_concat(0,0) extracts correct-but-hideous, and nonzero
+lanes in unproven-width concats are still semantically lossy. NOT DONE
+YET: build/test/validate/commit. Remaining queue after this: (a) AVX-512
+masked-EVEX probe validation; (b) fp_load full-container ugly return
+cleanup; (c) unproven-width nonzero concat extracts — width inference gap;
+(d) lane-aware arithmetic distribution (vpadd/vpsub at aligned boundaries).
