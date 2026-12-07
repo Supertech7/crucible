@@ -2303,6 +2303,19 @@ public:
             case Expr::Kind::SignExt: return e->bits;
             case Expr::Kind::Load: return e->width * 8;
             case Expr::Kind::Bin: {
+                // FP arithmetic result width is intrinsic to the op — the
+                // operands are FP values in containers whose integer widths
+                // are irrelevant noise (a scalar add reads the low lanes of
+                // 128-bit xmm regs and a 64-bit memory operand alike).
+                switch (e->binOp) {
+                    case BinOp::FAddD: case BinOp::FSubD: case BinOp::FMulD:
+                    case BinOp::FDivD: case BinOp::FMinD: case BinOp::FMaxD:
+                        return 64;
+                    case BinOp::FAddS: case BinOp::FSubS: case BinOp::FMulS:
+                    case BinOp::FDivS: case BinOp::FMinS: case BinOp::FMaxS:
+                        return 32;
+                    default: break;
+                }
                 const unsigned a = exprWidth(e->lhs);
                 const unsigned b = exprWidth(e->rhs);
                 if (a && b) return a == b ? a : 0;
@@ -2380,6 +2393,29 @@ public:
         }
         const unsigned w = exprWidth(e);
         if (w == 0 || loBit + bits > w) return "";
+        // Concat windows landing entirely inside one operand navigate to
+        // that operand regardless of total width: without this the w<=128
+        // delegation below prints the whole shift-or assembly and truncates
+        // -- exact but enormously verbose for simple lane reads. A failed
+        // navigation (unproven operand widths) falls through to the
+        // historical handling rather than failing the whole slice.
+        if (e->kind == Expr::Kind::Concat) {
+            const unsigned whi = concatHiPrintWidth(e);
+            const unsigned wlo = concatLoPrintWidth(e);
+            if (whi && wlo) {
+                if (loBit + bits <= wlo) {
+                    if (const std::string s =
+                            printWideSlice(e->rhs, loBit, bits, depth + 1);
+                        !s.empty())
+                        return s;
+                } else if (loBit >= wlo) {
+                    if (const std::string s =
+                            printWideSlice(e->lhs, loBit - wlo, bits, depth + 1);
+                        !s.empty())
+                        return s;
+                }
+            }
+        }
         if (w <= 128) {
             // Within scalar/vector-container width: the existing Extract
             // printing is exact for every shape it accepts.

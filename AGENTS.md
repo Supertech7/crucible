@@ -24,19 +24,19 @@
 ## KNOWN FOLLOW-ON: xmm lane narrowing (pre-existing, NOT caused by M4)
 extract(load256, 0, 128) assigned to an xmm reg becomes zext-to-128 of a 64-bit load somewhere in the simplify pipeline â€” the hi 64 bits of the low xmm lane are zeroed even when a wide concat consumes them (memcpy copies zeros into bytes [8,16) of each 32B block). Reproduced with synthetic IR in the unit harness, so it is a generic pass (not lifter-specific). Baseline binary shows identical behavior. Finding the exact narrowing pass (possible candidates: emit_prep FP-scalarism, possible-ones width narrowing in arith.cpp) is the next debugging task for full AVX memcpy correctness.
 
-## xmm narrowing bug — investigation state (in progress)
+## xmm narrowing bug ï¿½ investigation state (in progress)
 
 The pre-existing narrowing of xmm low-lane loads (bytes 8-15 lost) is now
 confirmed **not a lifter bug**: `libs/dc_x86/src/x64_lift.cpp` (NOTE: the x64
-lifter lives in libs/dc_x86/src/, NOT src/ — 9856 lines, Zydis-based) emits
+lifter lives in libs/dc_x86/src/, NOT src/ ï¿½ 9856 lines, Zydis-based) emits
 the correct shape `xmm0 = Extract(Load32, 0, 128)` via `assignVec` (ymm
 writes split xmmN <- bits[0,128), kYmmHiBase+N <- bits[128,256)). The
 narrowing to a 64-bit load happens in some pass.
 
 Evidence from real corpus output (algo_static_x64_O2): every xmm vector
-load narrows — `vtmp = (u128)(*(uint64_t*)(rdi))` feeding xmm lanes means
+load narrows ï¿½ `vtmp = (u128)(*(uint64_t*)(rdi))` feeding xmm lanes means
 xmm_hi = 0 always; ymmHi lanes correctly use dc_load128(+16). The narrowing
-is THE vector-correctness bottleneck — it poisons all xmm vector loads
+is THE vector-correctness bottleneck ï¿½ it poisons all xmm vector loads
 in real code, not just copies.
 
 Bisect harness: `testXmmNarrowBisect` in tests/tests.cpp constructs the
@@ -49,33 +49,33 @@ simplifyFunction -> foldConstDataLoads -> recoverFrame -> foldConstCalls ->
 foldPow2DivRem. Suspects for demand-driven narrowing: possible-bits logic in
 src/passes/arith.cpp (~line 584) or load forwarding in simplify.cpp.
 
-## xmm narrowing bug — ROOT CAUSE FOUND AND FIXED
+## xmm narrowing bug ï¿½ ROOT CAUSE FOUND AND FIXED
 
 Bisect verdict (testXmmNarrowBisect): the IR shape `xmm0 = extract(load32,0,128)`
 survives raw/prepareCalls/simplify intact; `foldRedundantMasks` (inside
 emitFunction's own pipeline) legitimately drops the extract because the xmm
-container is exactly 128 bits — `xmm0 = load32` is equivalent after container
+container is exactly 128 bits ï¿½ `xmm0 = load32` is equivalent after container
 truncation. The actual bug was emission-side: `print()` of the resulting
 256-bit load scalarizes to `*(uint64_t*)` (64 bits), zeroing bits [127:64].
 Fix: `vectorWideText` (src/emit/emit_internal.hpp) now routes over-wide values
-through `printWideSlice(e, 0, 128)` — the container keeps exactly the low 128
+through `printWideSlice(e, 0, 128)` ï¿½ the container keeps exactly the low 128
 bits sliced structurally (dc_load128 for memory shapes) instead of the scalar
 truncation. Lesson: emission of wide loads NEVER uses print() directly; slice
 first.
 
-## xmm narrowing — FULL FIX details (session 3)
+## xmm narrowing ï¿½ FULL FIX details (session 3)
 
 Two-part fix, both required:
 1. `vectorWideText` (src/emit/emit_internal.hpp): over-wide values (width >
-   128) now route through `printWideSlice(e, 0, 128)` — container keeps the
+   128) now route through `printWideSlice(e, 0, 128)` ï¿½ container keeps the
    low 128 bits exactly instead of scalar print truncation.
 2. Declaration-fold exclusion (src/emit/emit_emit.cpp ~line 4190): x64/AArch64
    FP (vector) registers no longer fold first-assignments into scalar
-   declarations — the fold prints plain scalar init and can't initialize the
+   declarations ï¿½ the fold prints plain scalar init and can't initialize the
    xmm_hi companion. Body assignments flow through the vtmp path which splits
    both lanes exactly.
 
-Result on copy1 probe: all 32 bytes of the ymm copy now exact — vtmp =
+Result on copy1 probe: all 32 bytes of the ymm copy now exact ï¿½ vtmp =
 dc_load128(rsi) for the low lane, tmp1568 = dc_load128(rsi+16) for the high,
 both store chunks width-exact. Regression test: testXmmNarrowBisect stage-5
 assertions in tests/tests.cpp. NOTE: the x64 lifter is libs/dc_x86/src/
@@ -88,55 +88,55 @@ double-returning because xmm0 is live-out with vector data. Fix in
 classifyExit (src/passes/detail_ssa.cpp): `wideVectorDataShape` disqualifies
 FP-return evidence when the defining value is (1) root-wide (Extract>64 /
 Concat>64 / Load>8 bytes) AND (2) free of scalar-FP semantic ops AND (3)
-free of FP-register reads. All three required — conservative. Validated
+free of FP-register reads. All three required ï¿½ conservative. Validated
 against lifter ground truth: movsd merge forms read the destination xmm
 (spared), FP arithmetic carries FAddD etc. (spared), xorpd idioms read xmm
 regs (spared); only pure vmovdqu-style memory copies match all three.
 
 Adjacent lifter gap found+fixed: `vmovsd/vmovss xmm, m64` LOAD forms and
-the corresponding stores (2-operand VEX forms) never lifted — body was
+the corresponding stores (2-operand VEX forms) never lifted ï¿½ body was
 `/* ebreak */`. liftVmovScalar now handles both 2-operand forms; the load
 form zeroes bits [127:64] per spec (Concat(Imm0, load)). ALSO: scalar FP
-move loads now carry fpSize (4/8) at all three load sites — x64 lifter
+move loads now carry fpSize (4/8) at all three load sites ï¿½ x64 lifter
 previously NEVER set fpSize, making scalar FP loads indistinguishable from
 vector/integer loads. Probe matrix all correct: fp_arith/fp_load/fp_neg =
 double; vcopy/copy1/zcopy/int_ret = void/int. fp_load now prints a typed
 `*(double*)` load. Regression test: testVectorReturnClassification.
 
-## Item 2 (lane-variable vector compute) — investigation state
+## Item 2 (lane-variable vector compute) ï¿½ investigation state
 
 Probe findings (build-rel/vlane, vpsllvd/vpermd intrinsics): per-lane
-variable shifts ALREADY flow through emission — the x64 lifter decomposes
+variable shifts ALREADY flow through emission ï¿½ the x64 lifter decomposes
 them lane-wise (liftSimdVarShift, libs/dc_x86/src/x64_lift.cpp ~3609).
 Output is verbose but substantially correct. REMAINING BUG being fixed:
 Extract windows landing inside [0,128) of a proven >128-bit source (the
 reconstructed 256-bit input vector concat) entered the 128-bit slice path,
-which prints the source via sliceOperandText — degrading wide concat trees
-to the truncating 64-bit `__dc_concat` macro (a bitwise-or with no shift —
+which prints the source via sliceOperandText ï¿½ degrading wide concat trees
+to the truncating 64-bit `__dc_concat` macro (a bitwise-or with no shift ï¿½
 deliberately-degraded placeholder). Bits [127:64) of the real value read
 as zero. FIX (uncommitted): Extract printing in emit_internal.hpp now
 routes proven-wide sources (exprWidth > 128) through printWideSlice FIRST
 for any window width, falling back to historical behavior on failure.
 Known accepted limitation: vector-COMPUTE shapes in xmm0 at exit still
-classify double (fp-neg-sparing means compute reads xmm regs — memcpy
-class is fixed, compute class needs lane-demand analysis — not worth it).
-vpermd permutes: cross-lane data-dependent movement — genuinely hard,
+classify double (fp-neg-sparing means compute reads xmm regs ï¿½ memcpy
+class is fixed, compute class needs lane-demand analysis ï¿½ not worth it).
+vpermd permutes: cross-lane data-dependent movement ï¿½ genuinely hard,
 untouched. `__dc_concat` macro semantics remain deliberately degraded for
 unsliceable wide shapes.
 
 ## Goal session (post-6384b65): high-value well-scoped items
 
 Committed: 6384b65 structural slicing for proven-wide extract sources.
-IN PROGRESS (uncommitted): zero-window folding in emit_internal.hpp —
+IN PROGRESS (uncommitted): zero-window folding in emit_internal.hpp ï¿½
 provablyZeroWindow helper (Imm zero-extend / Concat metadata navigate /
 And either-side), hooked at Extract print top; Imm constant-slice case in
 printWideSlice before width gate. Motivation: dominant remaining corpus
 fallback class is Concat(0,0) vector-zero idiom in glibc memcmp/strlen
-byte compares — __dc_concat(0,0) extracts correct-but-hideous, and nonzero
+byte compares ï¿½ __dc_concat(0,0) extracts correct-but-hideous, and nonzero
 lanes in unproven-width concats are still semantically lossy. NOT DONE
 YET: build/test/validate/commit. Remaining queue after this: (a) AVX-512
 masked-EVEX probe validation; (b) fp_load full-container ugly return
-cleanup; (c) unproven-width nonzero concat extracts — width inference gap;
+cleanup; (c) unproven-width nonzero concat extracts ï¿½ width inference gap;
 (d) lane-aware arithmetic distribution (vpadd/vpsub at aligned boundaries).
 
 ## fp-return cleanup state (uncommitted work after 4661642)
@@ -146,16 +146,16 @@ cleanup; (c) unproven-width nonzero concat extracts — width inference gap;
 low lane via printWideSlice + self-contained union pun (no dc_u64d helper
 dependency). fp_load now exact. fp_neg cosmetically verbose but exact.
 (2) concatOperandPrintWidth in emit_internal.hpp: concat width fallback
-infers FMv bit-move widths (XW/WX=32, XD/DX=64) — lets fp_arith-class
+infers FMv bit-move widths (XW/WX=32, XD/DX=64) ï¿½ lets fp_arith-class
 concat returns prove 64+64=128. NOTE: also affects concatUsesPlaceholder
-globally — more concats print real C instead of the macro (sound: widths
-are definitionally exact). UNVALIDATED — build in progress. If fp_arith
+globally ï¿½ more concats print real C instead of the macro (sound: widths
+are definitionally exact). UNVALIDATED ï¿½ build in progress. If fp_arith
 still doesn't wrap: the pun node may not be the direct rhs, or width
 inference still incomplete. Remaining queue: AVX-512 masked-EVEX probe
-(evxprobe.c source in /tmp on WSL side — may need recreation from this
+(evxprobe.c source in /tmp on WSL side ï¿½ may need recreation from this
 AGENTS.md pattern: masked_store/masked_load/mask_merge with _mm512_mask*
 intrinsics at -mavx512f -mavx512vl); SSA-fragmented concat trees (the 456
-remaining macro lines — print-time forward substitution, deep); fp_neg
+remaining macro lines ï¿½ print-time forward substitution, deep); fp_neg
 cosmetic verbosity.
 
 ## AVX-512 masked-EVEX probe verdict (evxprobe: mask_storeu/maskz_loadu/mask_add epi64)
@@ -164,19 +164,19 @@ Masked EVEX forms LIFT and decompose with exact structure: per-lane
 mask-bit conditionals `if ((mask >> n) & 1)` are correct; maskz_loadu
 lane memory windows are byte-exact (dc_load128(rdi+56) etc for lane 7).
 TWO gaps (neither EVEX-specific, both instances of known issues):
-(1) masked_store lanes all store the same truncated full-concat value —
+(1) masked_store lanes all store the same truncated full-concat value ï¿½
 Extract(zmm, n*64, 64) slicing fails because concat operand widths are
-unproven when operands are SSA temps/regs (dynamic width by design) —
+unproven when operands are SSA temps/regs (dynamic width by design) ï¿½
 the SSA-fragmentation problem; (2) input vector lanes above bit 64 live
 in ymmHi/zmmHi pseudos that function inputs never initialize, so they
-materialize as zero temps — vector input-boundary modeling gap. Both are
+materialize as zero temps ï¿½ vector input-boundary modeling gap. Both are
 the correct next correctness targets after the fp-return commit.
 mask_merge still misclassifies double (documented vector-compute gap).
 
 ## FP-arith concat width resolution (post-b917d16)
 
 ROOT CAUSE of fp_arith concat widths not proving: the concat rhs is not
-an FMvXD node at all — it is the raw FAddD binop, which sliceOperandText
+an FMvXD node at all ï¿½ it is the raw FAddD binop, which sliceOperandText
 pun-wraps at PRINT time via fpBitsText when bit-slice operands are
 FP-valued. Fix: concatOperandPrintWidth now infers FP-arithmetic widths
 (FAdd/Sub/Mul/Div/Min/Max D=64 S=32; comparisons/conversions excluded as
@@ -184,5 +184,50 @@ they produce integers). fp_arith return now bit-exact: union-pun of the
 uint64-truncated proper u128 shift-or concat. COSMETIC remaining: the
 slice of a concat window fitting entirely in the low operand still prints
 the whole concat shift-or then truncates, instead of navigating to the
-operand directly — printWideSlice delegates w<=128 to the scalar Extract
+operand directly ï¿½ printWideSlice delegates w<=128 to the scalar Extract
 print which never navigates Concat structurally. Exact but verbose.
+
+## UNCOMMITTED WORK IN TREE â€” concat navigation verbosity fix (DO NOT COMMIT YET)
+
+printWideSlice in emit_internal.hpp: added early Concat navigation for
+windows entirely inside one operand (before the w<=128 delegation) â€”
+exactness-preserving by construction. RESULTS: fp_load return now compact
+(pun of pun roundtrip but small). fp_arith REGRESSED: union-pun wrap
+missing again â€” returns bare u128 concat assembly = the value-conversion
+bug is back. THEORY: navigation recurses into rhs (FAddD); slice probably
+now returns EMPTY (perhaps exprWidth of the FP-binop subtree is 0 or the
+extract print path fails), so the returnStmt wrap no longer fires â€” and
+the raw concat print leaks through unwrapped. INVESTIGATE FIRST: print
+printWideSlice output for the fp_arith retVal shape (Concat(Extract(xmm0,
+64,64), FAddD, 64,64) at window [0,64)) â€” check whether recursion into
+the FAddD returns empty and why. Likely fix: exprWidth Bin case should
+use FP-arith widths (like concatOperandPrintWidth) OR slice of FP-valued
+nodes should print via fpBitsText directly. If unfixable quickly, revert
+the navigation (git diff to see it) â€” fp_load improvement is nice-to-have
+but correctness beats cosmetics. After resolution: validate + commit,
+then remaining goal items: vector input-boundary lane modeling (masked_
+store lanes read zeros â€” ymmHi/zmmHi pseudos uninitialized at function
+entry), SSA-fragmented concat trees (453 macro lines â€” print-time forward
+substitution of single-use temps).
+
+## RESOLVED + VALIDATION IN FLIGHT (supersedes "UNCOMMITTED WORK IN TREE")
+
+The concat-navigation verbosity fix IS in the tree uncommitted, WITH its
+companion fix, and probes confirm correct:
+- printWideSlice navigates Concat windows entirely inside one operand
+  (with empty-fallback to historical handling)
+- exprWidth Bin case: FP-arith result widths intrinsic to op (D=64,S=32)
+  â€” THE missing piece: FP-add operands are width-mismatched (128-bit xmm
+  container vs 64-bit memory load) so operand-width inference yielded 0
+  and slice recursion died empty, silently disabling the returnStmt wrap
+  (the fp_arith regression). Root cause chain fully understood.
+Probe results: fp_arith and fp_load both return compact exact union-pun
+forms. dc_tests/x64i running + realbench IN FLIGHT â€” WHEN GREEN: commit
+emit_internal.hpp + AGENTS.md as "decompiler: concat-operand navigation
+in wide slicing + intrinsic FP-result widths". THEN remaining goal items:
+(1) vector input-boundary lane modeling â€” masked_store lanes read zeros
+because ymmHi/zmmHi pseudos are uninitialized at function entry; fix is
+in lifter/emission boundary modeling; (2) SSA-fragmented concat trees â€”
+453 corpus macro lines â€” needs print-time forward substitution of
+single-use temps (deep, multi-session). Cosmetic verbosity item is DONE
+pending this commit.
