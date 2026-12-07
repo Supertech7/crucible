@@ -1324,6 +1324,25 @@ public:
                 // Non-exact widths (bitfield slices) keep their mask.
                 const bool exactW =
                     wb == 8 || wb == 16 || wb == 32 || wb == 64;
+                // Proven-wide sources must slice structurally regardless of
+                // where the window lands: the container paths below print
+                // the source through sliceOperandText, which degrades wide
+                // concat trees to the truncating 64-bit __dc_concat macro —
+                // bits [127:64] of the real value silently read as zero.
+                // printWideSlice navigates the source structure instead; a
+                // failure keeps the historical fallback exactly as before.
+                if (wb != 0 && wb <= 128 && exprWidth(expr->lhs) > 128) {
+                    if (const std::string ws =
+                            printWideSlice(expr->lhs, expr->loBit, wb);
+                        !ws.empty()) {
+                        const std::string rt =
+                            wb <= 64 ? std::string(uintTypeForWidth(wb))
+                                     : "unsigned __int128";
+                        text = "(" + rt + ")(" + ws + ")";
+                        precedence = 100;
+                        break;
+                    }
+                }
                 if (wb != 0 && wb <= 64 && expr->loBit + wb <= 64) {
                     if (expr->loBit == 0) {
                         if (exactW) {

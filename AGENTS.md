@@ -102,3 +102,24 @@ previously NEVER set fpSize, making scalar FP loads indistinguishable from
 vector/integer loads. Probe matrix all correct: fp_arith/fp_load/fp_neg =
 double; vcopy/copy1/zcopy/int_ret = void/int. fp_load now prints a typed
 `*(double*)` load. Regression test: testVectorReturnClassification.
+
+## Item 2 (lane-variable vector compute) — investigation state
+
+Probe findings (build-rel/vlane, vpsllvd/vpermd intrinsics): per-lane
+variable shifts ALREADY flow through emission — the x64 lifter decomposes
+them lane-wise (liftSimdVarShift, libs/dc_x86/src/x64_lift.cpp ~3609).
+Output is verbose but substantially correct. REMAINING BUG being fixed:
+Extract windows landing inside [0,128) of a proven >128-bit source (the
+reconstructed 256-bit input vector concat) entered the 128-bit slice path,
+which prints the source via sliceOperandText — degrading wide concat trees
+to the truncating 64-bit `__dc_concat` macro (a bitwise-or with no shift —
+deliberately-degraded placeholder). Bits [127:64) of the real value read
+as zero. FIX (uncommitted): Extract printing in emit_internal.hpp now
+routes proven-wide sources (exprWidth > 128) through printWideSlice FIRST
+for any window width, falling back to historical behavior on failure.
+Known accepted limitation: vector-COMPUTE shapes in xmm0 at exit still
+classify double (fp-neg-sparing means compute reads xmm regs — memcpy
+class is fixed, compute class needs lane-demand analysis — not worth it).
+vpermd permutes: cross-lane data-dependent movement — genuinely hard,
+untouched. `__dc_concat` macro semantics remain deliberately degraded for
+unsliceable wide shapes.
