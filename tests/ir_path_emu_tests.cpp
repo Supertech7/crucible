@@ -4,6 +4,7 @@
 // executable (dc_ir_path_emu_tests).
 
 #include "dc/elf.hpp"
+#include "dc/image.hpp"
 #include "dc/ir_path_emu.hpp"
 #include "dc/passes.hpp"
 
@@ -755,6 +756,255 @@ void testPicOffsetJump() {
     expectTargets(*site, {0x1010, 0x1020, 0x1030, 0x1040});
 }
 
+// ---------------------------------------------------------------------------
+// Memory-aware indirect resolution: read-only image constants and the
+// mutable store-tracking slot model.
+// ---------------------------------------------------------------------------
+
+// Three-region image: RX .text at 0x1000 (targets live at 0x1010..0x1040),
+// R-only .rodata at 0x2000 carrying `ro` bytes, RW .data at 0x3000.
+BinaryImage makeMemImage(const std::vector<uint8_t>& ro) {
+    BinaryImage img;
+    img.setArch(ArchId::RV32);
+    img.setImageBase(0x1000);
+    img.entryPoints.push_back(0x1000);
+    const auto addRegion = [&](Addr at, const char* name, size_t size,
+                               Perm perms, const std::vector<uint8_t>* bytes) {
+        std::vector<uint8_t> zero;
+        const std::vector<uint8_t>* data = bytes;
+        if (!data) {
+            zero.assign(size, 0);
+            data = &zero;
+        } else {
+            size = data->size();
+        }
+        ImageSegment seg;
+        seg.vaddr = at;
+        seg.memsz = size;
+        seg.filesz = size;
+        seg.perms = perms;
+        seg.space = AddrSpace::Ram;
+        img.addSegment(seg, std::span<const uint8_t>(data->data(), size));
+        ImageSection sec;
+        sec.name = name;
+        sec.addr = at;
+        sec.size = size;
+        sec.perms = perms;
+        sec.fileBacked = true;
+        img.sections.push_back(sec);
+    };
+    addRegion(0x1000, ".text", 0x100, Perm::Read | Perm::Exec, nullptr);
+    addRegion(0x2000, ".rodata", ro.size(), Perm::Read, &ro);
+    addRegion(0x3000, ".data", 0x100, Perm::Read | Perm::Write, nullptr);
+    return img;
+}
+
+std::vector<uint8_t> le32bytes(std::initializer_list<uint32_t> vals) {
+    std::vector<uint8_t> out;
+    for (uint32_t v : vals)
+        for (int i = 0; i < 4; ++i)
+            out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    return out;
+}
+
+ExprPtr immAddr(uint32_t a) { return Expr::makeImm(static_cast<int64_t>(a)); }
+
+void testReadOnlyConstantIndirectCall() {
+    // t1 = *(0x2000); call t1 — the classic constant-global indirect call.
+    // The .rodata bytes hold 0x1010 (inside .text): the image bytes are
+    // immutable, so the load folds to a singleton.
+    BinaryImage img = makeMemImage(le32bytes({0x1010}));
+    ImageProgramView view(img);
+
+    Function fn;
+    fn.name = "rocall";
+    fn.address = 0x5000;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x5000,
+        {loadTo(rv::T1, immAddr(0x2000)), callReg(rv::T1, 0x5008)},
+        retTerm(), {}));
+    const IrPathSites sites = resolveIndirectTargets(fn, view);
+    const IrPathSite* site = onlySite(sites);
+    CHECK(site != nullptr);
+    if (site) expectTargets(*site, {0x1010});
+}
+
+void testWritableMemoryNotFolded() {
+    // Negative control: the same load from WRITABLE memory must stay
+    // unresolved — the pre-entry content of mutable memory is unknown.
+    BinaryImage img;
+    img.setArch(ArchId::RV32);
+    img.setImageBase(0x1000);
+    img.entryPoints.push_back(0x1000);
+    const auto addRegion = [&](Addr at, const char* name,
+                               const std::vector<uint8_t>& bytes, Perm perms) {
+        ImageSegment seg;
+        seg.vaddr = at;
+        seg.memsz = bytes.size();
+        seg.filesz = bytes.size();
+        seg.perms = perms;
+        seg.space = AddrSpace::Ram;
+        img.addSegment(seg,
+                       std::span<const uint8_t>(bytes.data(), bytes.size()));
+        ImageSection sec;
+        sec.name = name;
+        sec.addr = at;
+        sec.size = bytes.size();
+        sec.perms = perms;
+        sec.fileBacked = true;
+        img.sections.push_back(sec);
+    };
+    addRegion(0x1000, ".text", std::vector<uint8_t>(0x100, 0),
+              Perm::Read | Perm::Exec);
+    addRegion(0x2000, ".data", le32bytes({0x1010}),
+              Perm::Read | Perm::Write);
+    ImageProgramView view(img);
+
+    Function fn;
+    fn.name = "wcall";
+    fn.address = 0x5000;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x5000,
+        {loadTo(rv::T1, immAddr(0x2000)), callReg(rv::T1, 0x5008)},
+        retTerm(), {}));
+    CHECK(resolveIndirectTargets(fn, view).empty());
+}
+
+void testStoreLoadMemoryFlow() {
+    // store *(0x3000) = 0x1010; t1 = *(0x3000); call t1 — the tracked slot
+    // resolves the reload even though 0x3000 is writable memory.
+    BinaryImage img = makeMemImage(le32bytes({0}));
+    ImageProgramView view(img);
+
+    Function fn;
+    fn.name = "memflow";
+    fn.address = 0x5000;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x5000,
+        {Stmt::makeStore(immAddr(0x3000), Expr::makeImm(0x1010), 4),
+         loadTo(rv::T1, immAddr(0x3000)), callReg(rv::T1, 0x5010)},
+        retTerm(), {}));
+    const IrPathSites sites = resolveIndirectTargets(fn, view);
+    const IrPathSite* site = onlySite(sites);
+    CHECK(site != nullptr);
+    if (site) expectTargets(*site, {0x1010});
+}
+
+void testMemoryKillRules() {
+    BinaryImage img = makeMemImage(le32bytes({0}));
+    ImageProgramView view(img);
+    const auto build = [&](std::vector<Stmt> stmts) {
+        stmts.push_back(loadTo(rv::T1, immAddr(0x3000)));
+        stmts.push_back(callReg(rv::T1, 0x5100));
+        Function fn;
+        fn.name = "killtest";
+        fn.address = 0x5000;
+        fn.entry = 0;
+        fn.blocks.push_back(
+            mkBlock(0, 0x5000, std::move(stmts), retTerm(), {}));
+        return fn;
+    };
+    // Killed by an intervening call (the callee may write memory).
+    {
+        Function fn = build({
+            Stmt::makeStore(immAddr(0x3000), Expr::makeImm(0x1010), 4),
+            Stmt::makeCall(Expr::makeImm(0x1020), {}),
+        });
+        CHECK(resolveIndirectTargets(fn, view).empty());
+    }
+    // Killed by a store through an unknown address.
+    {
+        Function fn = build({
+            Stmt::makeStore(immAddr(0x3000), Expr::makeImm(0x1010), 4),
+            Stmt::makeStore(Expr::makeReg(rv::A0), Expr::makeImm(0), 4),
+        });
+        CHECK(resolveIndirectTargets(fn, view).empty());
+    }
+    // Killed by an overlapping partial rewrite.
+    {
+        Function fn = build({
+            Stmt::makeStore(immAddr(0x3000), Expr::makeImm(0x1010), 4),
+            Stmt::makeStore(immAddr(0x3002), Expr::makeImm(0), 4),
+        });
+        CHECK(resolveIndirectTargets(fn, view).empty());
+    }
+    // Non-overlapping stores do NOT disturb the slot.
+    {
+        Function fn = build({
+            Stmt::makeStore(immAddr(0x3000), Expr::makeImm(0x1010), 4),
+            Stmt::makeStore(immAddr(0x3008), Expr::makeImm(0), 4),
+        });
+        const IrPathSites sites = resolveIndirectTargets(fn, view);
+        const IrPathSite* site = onlySite(sites);
+        CHECK(site != nullptr);
+        if (site) expectTargets(*site, {0x1010});
+    }
+}
+
+void testMemoryMergeUnion() {
+    // Branchy write: one path stores 0x1010, the other 0x1020 — at the
+    // join the slot's may-set unions and the indirect call proves both.
+    BinaryImage img = makeMemImage(le32bytes({0}));
+    ImageProgramView view(img);
+
+    Function fn;
+    fn.name = "memmerge";
+    fn.address = 0x5000;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x5000, {},
+        condTerm(BinOp::Eq, rv::A0, 0, 0x5010, 0x5020), {1, 2}));
+    fn.blocks.push_back(mkBlock(
+        1, 0x5010,
+        {Stmt::makeStore(immAddr(0x3000), Expr::makeImm(0x1010), 4)},
+        jumpTerm(0x5030), {3}));
+    fn.blocks.push_back(mkBlock(
+        2, 0x5020,
+        {Stmt::makeStore(immAddr(0x3000), Expr::makeImm(0x1020), 4)},
+        jumpTerm(0x5030), {3}));
+    fn.blocks.push_back(mkBlock(
+        3, 0x5030,
+        {loadTo(rv::T1, immAddr(0x3000)), callReg(rv::T1, 0x5038)},
+        retTerm(), {}));
+    const IrPathSites sites = resolveIndirectTargets(fn, view);
+    const IrPathSite* site = onlySite(sites);
+    CHECK(site != nullptr);
+    if (site) expectTargets(*site, {0x1010, 0x1020});
+
+    // Written on only one path: the join cannot know the other path's
+    // memory content, so the slot drops and the call stays unresolved.
+    Function fn2 = fn;
+    fn2.blocks[1].stmts.clear();
+    CHECK(resolveIndirectTargets(fn2, view).empty());
+}
+
+void testIndexThroughMemory() {
+    // Index value through memory: store idx=2, reload, use as a table
+    // index into the .rodata table at 0x2000 — entries 0x1010..0x1040.
+    BinaryImage img =
+        makeMemImage(le32bytes({0x1010, 0x1020, 0x1030, 0x1040}));
+    ImageProgramView view(img);
+
+    Function fn;
+    fn.name = "memidx";
+    fn.address = 0x5000;
+    fn.entry = 0;
+    fn.blocks.push_back(mkBlock(
+        0, 0x5000,
+        {Stmt::makeStore(immAddr(0x3000), Expr::makeImm(2), 4),
+         loadTo(rv::T0, immAddr(0x3000)),
+         loadTo(rv::T1, tableAddr(0x2000, Expr::makeReg(rv::T0))),
+         callReg(rv::T1, 0x5018)},
+        retTerm(), {}));
+    const IrPathSites sites = resolveIndirectTargets(fn, view);
+    const IrPathSite* site = onlySite(sites);
+    CHECK(site != nullptr);
+    if (site) expectTargets(*site, {0x1030});
+}
+
 void testRejects() {
     const char* path = "dc_test_irpathemu_e.elf";
     {
@@ -853,6 +1103,12 @@ int main() {
     testMergedCaseSetJump();
     testTwoLevelTable();
     testPicOffsetJump();
+    testReadOnlyConstantIndirectCall();
+    testWritableMemoryNotFolded();
+    testStoreLoadMemoryFlow();
+    testMemoryKillRules();
+    testMemoryMergeUnion();
+    testIndexThroughMemory();
     testRejects();
     if (failures == 0) {
         std::printf("dc_ir_path_emu_tests: all checks passed\n");

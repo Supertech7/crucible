@@ -1766,8 +1766,14 @@ private:
                         // as do cones larger than kMaxConeBlocks. Disabled
                         // inside a loop context: advance()'s
                         // break/continue/goto choice there is ambiguous
-                        // under a switch arm.
-                        constexpr int kMaxConeBlocks = 24;
+                        // under a switch arm. The cap is a compile-time
+                        // bound only — every correctness condition is a
+                        // separate explicit veto above, so a larger budget
+                        // cannot mis-structure; it merely spends more time
+                        // on big regions (each query is memoized linear in
+                        // the cone, and real compiler-generated case cones
+                        // from -O0/-O1 if-chains sit in the 24..96 range).
+                        constexpr int kMaxConeBlocks = 96;
                         const auto coneToJoin = [&](int e, int J) -> bool {
                             if (e == J || fwdToJoin(e, J)) return true;
                             if (!ctx_.empty()) return false;

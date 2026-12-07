@@ -79,6 +79,24 @@ struct EnumResult {
     std::vector<std::pair<uint32_t, Addr>> indexed;  // slot -> target
 };
 
+// Dataflow state: the register may-value-sets plus a mutable-memory model.
+// A Store whose address evaluates to exactly one constant records a slot
+// (overlapping slots are culled first — partial rewrites make the wider
+// content unknowable); a Store to anything else, a call, or a syscall
+// clears the memory model entirely because an uncontrolled write may
+// alias every slot. Loads resolve against the model through
+// evalCallTargetSet's memory-aware path, falling back to read-only image
+// bytes — writable memory never written inside the function is NOT
+// constant-folded because the pre-entry state is unknown.
+struct SlotEnv {
+    detail::CallTargetEnv regs;
+    detail::CallTargetMemEnv mem;
+    bool operator==(const SlotEnv& o) const {
+        return regs == o.regs && mem == o.mem;
+    }
+    bool operator!=(const SlotEnv& o) const { return !(*this == o); }
+};
+
 class PathEmu {
 public:
     PathEmu(const Function& f, const ProgramView& e, const ArchInfo& a)
@@ -110,7 +128,7 @@ private:
     std::vector<std::vector<int>> preds, succs;
     std::vector<char> reachable;
     bool guardsOk = false;
-    std::vector<std::optional<detail::CallTargetEnv>> in, outEnv;
+    std::vector<std::optional<SlotEnv>> in, outEnv;
     // Dominator bitsets over block ids (only when guardsOk).
     int domWords = 0;
     std::vector<std::vector<uint64_t>> dom;
@@ -162,26 +180,27 @@ private:
     // Transfer for one statement at use-point `up`. Mirrors the
     // resolveIndirectCallTargets transfer, extended so table-load assigns
     // prove their target sets through proveIndexSet.
-    void applyStmt(const Stmt& s, detail::CallTargetEnv& env,
+    void applyStmt(const Stmt& s, SlotEnv& env,
                    std::unordered_map<uint32_t, ExprPtr>& defs,
                    const UsePt& up) {
         using detail::CallTargetSet;
         switch (s.kind) {
             case StmtKind::Assign:
                 if (s.dst == arch.conv.zeroReg) {
-                    env[arch.conv.zeroReg] = CallTargetSet{0};
+                    env.regs[arch.conv.zeroReg] = CallTargetSet{0};
                 } else {
                     CallTargetSet vals;
-                    if (detail::evalCallTargetSet(s.value, env, vals, arch) &&
+                    if (detail::evalCallTargetSet(s.value, env.regs, vals,
+                                                  arch, &elf, &env.mem) &&
                         !vals.empty()) {
-                        env[s.dst] = std::move(vals);
+                        env.regs[s.dst] = std::move(vals);
                     } else {
                         EnumResult er;
                         if (tableProof(s.value, env, defs, up, er)) {
-                            env[s.dst] = CallTargetSet(er.targets.begin(),
-                                                       er.targets.end());
+                            env.regs[s.dst] = CallTargetSet(er.targets.begin(),
+                                                             er.targets.end());
                         } else {
-                            env.erase(s.dst);
+                            env.regs.erase(s.dst);
                         }
                     }
                     defs[s.dst] = s.value;
@@ -190,32 +209,74 @@ private:
             case StmtKind::Call:
                 for (uint32_t r : arch.regs.intIds())
                     if (isCallerSaved(r, arch)) {
-                        env.erase(r);
+                        env.regs.erase(r);
                         defs.erase(r);
                     }
+                // A call may write memory through any pointer it can
+                // reach — the slot model is intra-function only.
+                env.mem.clear();
                 return;
             case StmtKind::Syscall:
                 for (uint32_t r : arch.conv.intArgRegs) {
-                    env.erase(r);
+                    env.regs.erase(r);
                     defs.erase(r);
                 }
                 for (uint32_t r : arch.conv.scratchRegs) {
-                    env.erase(r);
+                    env.regs.erase(r);
                     defs.erase(r);
                 }
+                env.mem.clear();
                 return;
-            case StmtKind::Store:
+            case StmtKind::Store: {
+                // Unknown-address, atomic, and masked stores may write
+                // anywhere — conservatively drop every tracked slot.
+                // (Atomic/predicated forms are memory-affecting by their
+                // IR contract even when the address is constant.)
+                if (s.atomic || s.mask || s.width == 0) {
+                    env.mem.clear();
+                    return;
+                }
+                CallTargetSet addrs;
+                if (!detail::evalCallTargetSet(s.addr, env.regs, addrs,
+                                               arch, &elf, &env.mem) ||
+                    addrs.size() != 1) {
+                    env.mem.clear();
+                    return;
+                }
+                const Addr a = addrs[0];
+                // Overlap culling: any existing slot touching the written
+                // byte range is dropped entirely — a partial rewrite does
+                // not shift or truncate the old may-set, it destroys it.
+                const uint64_t lo = a, hi = a + static_cast<uint64_t>(s.width);
+                for (auto it = env.mem.begin(); it != env.mem.end();) {
+                    const uint64_t slo = it->first;
+                    const uint64_t shi = slo + it->second.width;
+                    if (slo < hi && lo < shi)
+                        it = env.mem.erase(it);
+                    else
+                        ++it;
+                }
+                // Unknown stored values still killed the slot above; only
+                // a provable value set (and a scalar width) is recorded.
+                CallTargetSet vals;
+                if (s.width <= 8 && !s.fpSize &&
+                    detail::evalCallTargetSet(s.value, env.regs, vals, arch,
+                                              &elf, &env.mem) &&
+                    !vals.empty())
+                    env.mem[a] = detail::CallTargetMemSlot{
+                        s.width, std::move(vals)};
                 return;
+            }
         }
     }
 
-    void transferBlock(int b, detail::CallTargetEnv& env) {
+    void transferBlock(int b, SlotEnv& env) {
         std::unordered_map<uint32_t, ExprPtr> defs;
         int i = 0;
         for (const auto& s : fn.blocks[b].stmts) {
             UsePt up{b, i, guardsOk};
             applyStmt(s, env, defs, up);
-            env[arch.conv.zeroReg] = detail::CallTargetSet{0};
+            env.regs[arch.conv.zeroReg] = detail::CallTargetSet{0};
             ++i;
         }
     }
@@ -224,8 +285,8 @@ private:
         const int entry = entryIdx();
         in.assign(n, std::nullopt);
         outEnv.assign(n, std::nullopt);
-        in[entry] = detail::CallTargetEnv{
-            {arch.conv.zeroReg, detail::CallTargetSet{0}}};
+        in[entry] = SlotEnv{
+            {{arch.conv.zeroReg, detail::CallTargetSet{0}}}, {}};
         std::vector<char> queued(n, 1);
         std::vector<int> wl;
         wl.reserve(n);
@@ -235,10 +296,10 @@ private:
             if (++steps > static_cast<size_t>(kMaxEmuWorklist)) return false;
             const int b = wl[head];
             queued[b] = 0;
-            std::optional<detail::CallTargetEnv> bin;
+            std::optional<SlotEnv> bin;
             if (b == entry) {
-                bin = detail::CallTargetEnv{
-                    {arch.conv.zeroReg, detail::CallTargetSet{0}}};
+                bin = SlotEnv{
+                    {{arch.conv.zeroReg, detail::CallTargetSet{0}}}, {}};
             } else {
                 for (int p : preds[b]) {
                     if (!outEnv[p] || !reachable[p]) continue;
@@ -246,23 +307,39 @@ private:
                         bin = *outEnv[p];
                         continue;
                     }
-                    for (auto it = bin->begin(); it != bin->end();) {
-                        const auto jt = outEnv[p]->find(it->first);
-                        if (jt == outEnv[p]->end() ||
+                    for (auto it = bin->regs.begin(); it != bin->regs.end();) {
+                        const auto jt = outEnv[p]->regs.find(it->first);
+                        if (jt == outEnv[p]->regs.end() ||
                             !detail::mergeCallTargetSets(it->second,
                                                          jt->second, arch))
-                            it = bin->erase(it);
+                            it = bin->regs.erase(it);
+                        else
+                            ++it;
+                    }
+                    // Memory slots merge like registers: present on every
+                    // predecessor with the same width, value sets unioned.
+                    // A slot written on only one path is dropped — the
+                    // other path's content there is unknowable from this
+                    // function alone.
+                    for (auto it = bin->mem.begin(); it != bin->mem.end();) {
+                        const auto jt = outEnv[p]->mem.find(it->first);
+                        if (jt == outEnv[p]->mem.end() ||
+                            jt->second.width != it->second.width ||
+                            !detail::mergeCallTargetSets(it->second.vals,
+                                                         jt->second.vals,
+                                                         arch))
+                            it = bin->mem.erase(it);
                         else
                             ++it;
                     }
                 }
             }
             in[b] = bin;
-            std::optional<detail::CallTargetEnv> res;
+            std::optional<SlotEnv> res;
             if (bin) {
-                detail::CallTargetEnv env = *bin;
+                SlotEnv env = *bin;
                 transferBlock(b, env);
-                env[arch.conv.zeroReg] = detail::CallTargetSet{0};
+                env.regs[arch.conv.zeroReg] = detail::CallTargetSet{0};
                 res = std::move(env);
             }
             if (res != outEnv[b]) {
@@ -589,11 +666,11 @@ private:
                 collectReads(gcond, reads);
                 std::unordered_map<uint32_t, ExprPtr> cdefs;
                 for (uint32_t r : reads) {
-                    const auto it = outEnv[g]->find(r);
+                    const auto it = outEnv[g]->regs.find(r);
                     // Index bounds live in the 32-bit slot space; wider
                     // singletons are left symbolic (they cannot bound a
                     // table index anyway).
-                    if (it != outEnv[g]->end() && it->second.size() == 1 &&
+                    if (it != outEnv[g]->regs.end() && it->second.size() == 1 &&
                         it->second[0] <= 0xFFFFFFFFull)
                         cdefs[r] = Expr::makeImm(
                             static_cast<int64_t>(it->second[0]));
@@ -719,11 +796,13 @@ private:
     // the inner index of a two-level table where guard context does not
     // apply).
     bool proveIndexShallow(const ExprPtr& idx,
-                           const detail::CallTargetEnv& env, const UsePt& up,
+                           const SlotEnv& env, const UsePt& up,
                            std::vector<uint32_t>& out) const {
         detail::CallTargetSet es;
         const detail::CallTargetSet* envSet = nullptr;
-        if (detail::evalCallTargetSet(idx, env, es, arch) && !es.empty())
+        if (detail::evalCallTargetSet(idx, env.regs, es, arch, &elf,
+                                      &env.mem) &&
+            !es.empty())
             envSet = &es;
         int64_t m = -1;
         bool haveMask = detail::callTableMaskBound(idx, m, arch);
@@ -739,7 +818,7 @@ private:
     // Proves the set of values the table index expression `idx` may take
     // at use-point `up`. Returns false when unproven.
     bool proveIndexSet(const ExprPtr& idx,
-                       const detail::CallTargetEnv& env, const UsePt& up,
+                       const SlotEnv& env, const UsePt& up,
                        std::vector<uint32_t>& out) const {
         out.clear();
         if (!idx) return false;
@@ -767,7 +846,9 @@ private:
         }
         detail::CallTargetSet es;
         const detail::CallTargetSet* envSet = nullptr;
-        if (detail::evalCallTargetSet(idx, env, es, arch) && !es.empty())
+        if (detail::evalCallTargetSet(idx, env.regs, es, arch, &elf,
+                                      &env.mem) &&
+            !es.empty())
             envSet = &es;
         int64_t m = -1;
         bool haveMask = detail::callTableMaskBound(idx, m, arch);
@@ -824,7 +905,7 @@ private:
     // Table-load proof for an Assign value (env transfer) or a use-point
     // expr: classify, prove the index, enumerate slots.
     bool tableProof(const ExprPtr& value,
-                    const detail::CallTargetEnv& env,
+                    const SlotEnv& env,
                     const std::unordered_map<uint32_t, ExprPtr>& defs,
                     const UsePt& up, EnumResult& res) const {
         const ExprPtr resolved = resolveRegExprs(value, defs);
@@ -841,7 +922,7 @@ private:
         IrPathSites sites;
         for (int b = 0; b < n; ++b) {
             if (!reachable[b] || !in[b]) continue;
-            detail::CallTargetEnv env = *in[b];
+            SlotEnv env = *in[b];
             std::unordered_map<uint32_t, ExprPtr> defs;
             int i = 0;
             for (const auto& s : fn.blocks[b].stmts) {
@@ -854,7 +935,7 @@ private:
                 }
                 UsePt up{b, i, guardsOk};
                 applyStmt(s, env, defs, up);
-                env[arch.conv.zeroReg] = detail::CallTargetSet{0};
+                env.regs[arch.conv.zeroReg] = detail::CallTargetSet{0};
                 ++i;
             }
             const Terminator& t = fn.blocks[b].term;
@@ -873,7 +954,7 @@ private:
     // Attempts both proofs for one dispatch expression: the table-load
     // path (indexed pairs) and the plain env value-set fallback.
     std::optional<IrPathSite> trySite(
-        const ExprPtr& rawExpr, const detail::CallTargetEnv& env,
+        const ExprPtr& rawExpr, const SlotEnv& env,
         const std::unordered_map<uint32_t, ExprPtr>& defs, const UsePt& up,
         IrPathSite::Kind kind, const Stmt* callStmt) const {
         std::optional<IrPathSite> best;
@@ -904,7 +985,8 @@ private:
             // def-inlined `resolved` form under the site env would be
             // unsound).
             detail::CallTargetSet vals;
-            if (detail::evalCallTargetSet(rawExpr, env, vals, arch) &&
+            if (detail::evalCallTargetSet(rawExpr, env.regs, vals, arch,
+                                          &elf, &env.mem) &&
                 !vals.empty() && vals.size() <= static_cast<size_t>(kMaxEmuTargets) &&
                 std::all_of(vals.begin(), vals.end(), [&](Addr a) {
                     return elf.isExecutableAddress(a);

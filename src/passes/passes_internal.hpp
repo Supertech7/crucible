@@ -430,12 +430,38 @@ using CallTargetSet = std::vector<Addr>;
 
 using CallTargetEnv = std::unordered_map<uint32_t, CallTargetSet>;
 
+// Mutable-memory value-set slot: one recorded store at a byte address.
+// `width` is the store width in bytes; `vals` is the may-set of the full
+// stored value (not truncated). Loads resolve against a slot only on an
+// exact (addr, width) match — narrower/wider reads of a written range are
+// conservatively unknown rather than shifted out of a partial overlap.
+struct CallTargetMemSlot {
+    uint32_t width = 0;
+    CallTargetSet vals;
+    bool operator==(const CallTargetMemSlot& o) const {
+        return width == o.width && vals == o.vals;
+    }
+};
+using CallTargetMemEnv = std::unordered_map<Addr, CallTargetMemSlot>;
+
 inline constexpr size_t kMaxCallTargetSet = 64;
 
 bool mergeCallTargetSets(CallTargetSet& a, const CallTargetSet& b, const ArchInfo& arch = rv32Arch());
 
+// Memory-aware extension: when `mem`/`elf` are given, a Load whose address
+// evaluates to a singleton resolves to (a) the tracked mutable slot on an
+// exact (addr, width) match — the most recent write wins over any image
+// content — or (b) the bytes the image carries there when the range is
+// proven read-only file-backed data (ProgramView::isReadOnlyData — the
+// same soundness gate constant folding already uses). Bytes assemble
+// little-endian, matching readTableWord and every in-tree evaluator. The
+// signExt flag sign-extends the narrow value into the set entries; width
+// is capped at 8 bytes (wide vector loads never form code targets).
+// Without memory context loads remain unprovable, exactly as before.
 bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
-                       CallTargetSet& out, const ArchInfo& arch = rv32Arch());
+                       CallTargetSet& out, const ArchInfo& arch = rv32Arch(),
+                       const ProgramView* elf = nullptr,
+                       const CallTargetMemEnv* mem = nullptr);
 
 bool callTableMaskBound(const ExprPtr& e, int64_t& m, const ArchInfo& arch = rv32Arch());
 

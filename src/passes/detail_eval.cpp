@@ -672,7 +672,9 @@ bool mergeCallTargetSets(CallTargetSet& a, const CallTargetSet& b, const ArchInf
 // with a multi-valued condition union both arms — a superset of the actual
 // outcomes, which is the safe direction for target collection.
 bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
-                       CallTargetSet& out, const ArchInfo& arch) {
+                       CallTargetSet& out, const ArchInfo& arch,
+                       const ProgramView* elf,
+                       const CallTargetMemEnv* mem) {
     if (!e) return false;
     switch (e->kind) {
         case Expr::Kind::Imm:
@@ -690,17 +692,67 @@ bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
             out = it->second;
             return true;
         }
+        case Expr::Kind::Load: {
+            // Memory-aware proof (see passes_internal.hpp): singleton
+            // constant address only. FP loads are not integer targets and
+            // wide vector loads never form code pointers.
+            if ((!elf && !mem) || e->fpSize != 0) return false;
+            if (e->width == 0 || e->width > 8) return false;
+            CallTargetSet addrs;
+            if (!evalCallTargetSet(e->lhs, env, addrs, arch, elf, mem) ||
+                addrs.size() != 1)
+                return false;
+            const Addr a = addrs[0];
+            std::optional<uint64_t> raw;
+            if (mem) {
+                const auto it = mem->find(a);
+                // Exact (addr, width) match only: a narrower/wider read
+                // of a written range is not a truncation or shift of the
+                // stored may-set (the high bytes could mix written and
+                // unwritten content), so it stays unknown.
+                if (it != mem->end() && it->second.width == e->width) {
+                    if (it->second.vals.empty()) return false;
+                    out = it->second.vals;
+                    return true;
+                }
+                // No tracked slot: the bytes still hold whatever the
+                // image carried IF the range is immutable — fall through
+                // to the read-only image probe. A slot that overlaps but
+                // mismatches does NOT veto the image probe: overlapping
+                // stores erase the slots they touch (see the transfer),
+                // so a surviving mismatch means no recorded write covers
+                // this exact range — but a partial overlap does make the
+                // image content unreliable, so veto on any overlap.
+                for (const auto& [sa, slot] : *mem) {
+                    const uint64_t slo = sa, shi = sa + slot.width;
+                    const uint64_t llo = a, lhi = a + static_cast<uint64_t>(e->width);
+                    if (slo < lhi && llo < shi) return false;
+                }
+            }
+            if (!elf || !elf->isReadOnlyData(a, e->width)) return false;
+            const auto bytes = elf->view(a, e->width);
+            if (!bytes) return false;
+            uint64_t v = 0;
+            for (uint32_t i = 0; i < e->width; ++i)
+                v |= static_cast<uint64_t>((*bytes)[i]) << (8 * i);
+            const uint32_t bits = e->width * 8;
+            if (e->signExt && bits < 64 && (v >> (bits - 1)) & 1)
+                v |= ~uint64_t{0} << bits;
+            out = {maskAddr(static_cast<Addr>(v), arch.addrBits)};
+            return true;
+        }
         case Expr::Kind::Select: {
             // The result is always one of the two arms, so an unproven or
             // multi-valued condition still yields the union of the arm
             // sets; only a proven singleton condition selects one arm.
             CallTargetSet cond;
-            if (evalCallTargetSet(e->lhs, env, cond, arch) && cond.size() == 1)
+            if (evalCallTargetSet(e->lhs, env, cond, arch, elf, mem) &&
+                cond.size() == 1)
                 return evalCallTargetSet(cond[0] != 0 ? e->rhs : e->selElse,
-                                         env, out, arch);
+                                         env, out, arch, elf, mem);
             CallTargetSet thenSet, elseSet;
-            if (!evalCallTargetSet(e->rhs, env, thenSet, arch) ||
-                !evalCallTargetSet(e->selElse, env, elseSet, arch))
+            if (!evalCallTargetSet(e->rhs, env, thenSet, arch, elf, mem) ||
+                !evalCallTargetSet(e->selElse, env, elseSet, arch, elf, mem))
                 return false;
             out = std::move(thenSet);
             return mergeCallTargetSets(out, elseSet, arch);
