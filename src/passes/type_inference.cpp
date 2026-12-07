@@ -1270,6 +1270,64 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             ptrBlocked->insert(r);
         }
     }
+    // Wide-lane temporaries: a temp whose assignments all carry provably
+    // 128-bit values (the ymm/zmm high-half pseudo lanes and their copy-propagated
+    // SSA temps) must be declared unsigned __int128 — otherwise emission
+    // truncates the container into the scalar word type and every downstream
+    // slice reads garbage. Only regs still carrying the default word type are
+    // eligible: FP lanes, pointer types, and narrow integer types are already
+    // correct or intentionally narrower. Constants are width-agnostic and do
+    // not veto; any non-constant non-128 definition does.
+    {
+        const std::function<bool(const ExprPtr&, int)> width128 =
+            [&width128](const ExprPtr& e, int depth) -> bool {
+            if (!e || depth > 6) return false;
+            switch (e->kind) {
+                case Expr::Kind::Extract:
+                    return e->bits == 128;
+                case Expr::Kind::ZeroExt:
+                case Expr::Kind::SignExt:
+                    return e->bits == 128;
+                case Expr::Kind::Load:
+                    return e->width == 16;
+                case Expr::Kind::Concat:
+                    return concatHiWidth(e) + concatLoWidth(e) == 128 &&
+                           concatHiWidth(e) != 0;
+                case Expr::Kind::Bin:
+                    if (e->binOp != BinOp::And && e->binOp != BinOp::Or &&
+                        e->binOp != BinOp::Xor)
+                        return false;
+                    return width128(e->lhs, depth + 1) ||
+                           width128(e->rhs, depth + 1);
+                default:
+                    return false;
+            }
+        };
+        std::unordered_map<uint32_t, int> wideVotes;  // 1 = 128-bit def seen, -1 = vetoed
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) {
+                if (s.kind != StmtKind::Assign || !s.value) continue;
+                const uint32_t r = s.dst;
+                if (arch.regs.isFp(r)) continue;
+                if (s.value->kind == Expr::Kind::Imm) continue;
+                int& v = wideVotes[r];
+                if (v == -1) continue;
+                if (width128(s.value, 0))
+                    v = 1;
+                else
+                    v = -1;
+            }
+        }
+        const std::string wordTy = wordIntType(arch);
+        for (const auto& [r, v] : wideVotes) {
+            if (v != 1) continue;
+            const auto it = out.find(r);
+            if (it != out.end() && it->second != wordTy &&
+                it->second != std::string("u") + wordTy)
+                continue;
+            out[r] = "unsigned __int128";
+        }
+    }
     return out;
 }
 

@@ -20681,6 +20681,82 @@ void testVector128Emission() {
     CHECK(gout.find("0xffffffffffffffffull)) &") == std::string::npos);
 }
 
+void testWideSliceEmission() {
+    using namespace dc;
+
+    // 256-bit memcpy shape: ymm load feeding a ymm store. The lifter splits
+    // ymm state into xmmN (low 128) and the 0x620+N hi pseudo; the wide
+    // store must decompose into two exact dc_store128 chunk stores — never
+    // the truncating narrow-store form — and the wide-load slices must
+    // re-base into byte-offset dc_load128 windows.
+    {
+        Function fn;
+        fn.name = "wcopy";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        const auto addrS = [] { return Expr::makeReg(9); };  // rsi
+        const auto addrD = [] { return Expr::makeReg(8); };  // rdi
+        const ExprPtr ld = Expr::makeLoad(addrS(), 32, false);
+        block.stmts.push_back(Stmt::makeAssign(
+            0x4000, Expr::makeExtract(ld, 0, 128)));   // xmm0 <- lo128
+        block.stmts.push_back(Stmt::makeAssign(
+            0x620, Expr::makeExtract(ld, 128, 128)));  // ymmHi0 <- hi128
+        const ExprPtr ymm = Expr::makeConcat(Expr::makeReg(0x620),
+                                             Expr::makeReg(0x4000), 128, 128);
+        block.stmts.push_back(Stmt::makeStore(addrD(), ymm, 32));
+        block.term.kind = TermKind::Return;
+        fn.blocks.push_back(block);
+        ElfFile elf;
+        const std::string out = emitFunction(
+            fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, x64Arch());
+        // Two chunk stores: bytes [0,16) and [16,32).
+        CHECK(out.find("dc_store128((uintptr_t)(rdi)") != std::string::npos);
+        CHECK(out.find("+ 16,") != std::string::npos);
+        // The hi-half extract of the 256-bit load reads bytes [16,32).
+        if (out.find("dc_load128((uintptr_t)(r8) + 16)") == std::string::npos)
+            std::fprintf(stderr, "--- wcopy emitted ---\n%s\n------------\n",
+                         out.c_str());
+        CHECK(out.find("dc_load128((uintptr_t)(r8) + 16)") != std::string::npos);
+        // No truncating narrow-store spelling survives for the wide store.
+        CHECK(out.find("*(int64_t *)(rdi)") == std::string::npos);
+        CHECK(out.find("unsigned __int128") != std::string::npos);
+    }
+
+    // Bitwise lane ops distribute over slicing: a 256-bit Or of two wide
+    // concats must slice both operands rather than bail out.
+    {
+        Function fn;
+        fn.name = "wor";
+        fn.address = 0x2000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x2000;
+        block.end = 0x2010;
+        const auto mkymm = [](uint32_t hiReg, uint32_t loReg) {
+            return Expr::makeConcat(Expr::makeReg(hiReg), Expr::makeReg(loReg),
+                                    128, 128);
+        };
+        const ExprPtr orn = Expr::makeBin(BinOp::Or, mkymm(0x620, 0x4000),
+                                          mkymm(0x621, 0x4001));
+        block.stmts.push_back(
+            Stmt::makeStore(Expr::makeReg(8), orn, 32));
+        block.term.kind = TermKind::Return;
+        fn.blocks.push_back(block);
+        ElfFile elf;
+        const std::string out = emitFunction(
+            fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, x64Arch());
+        CHECK(out.find("dc_store128((uintptr_t)(rdi)") != std::string::npos);
+        CHECK(out.find(" | ") != std::string::npos);
+    }
+}
+
 void testSignExtHonestPrint() {
     using namespace dc;
     // SignExt with a standard-width source prints the honest signed
@@ -21057,6 +21133,7 @@ int main() {
     testEmitAuditFixes();
     testFpAbi();
     testVector128Emission();
+    testWideSliceEmission();
     testSignExtHonestPrint();
     testConcatWidthMetadata();
     testCountOpEmission();

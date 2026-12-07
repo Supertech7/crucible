@@ -1390,6 +1390,22 @@ public:
                         }
                     }
                 } else {
+                    // Slice of a wide (>128-bit) base: navigate the value
+                    // structurally instead of truncating through the 64-bit
+                    // __dc_extract macro. Only wide bases route here — a
+                    // narrow base would re-enter this exact fallback.
+                    if (wb != 0 && wb <= 128 && exprWidth(expr->lhs) > 128) {
+                        if (const std::string ws =
+                                printWideSlice(expr->lhs, expr->loBit, wb);
+                            !ws.empty()) {
+                            const std::string rt =
+                                wb <= 64 ? std::string(uintTypeForWidth(wb))
+                                         : "unsigned __int128";
+                            text = "(" + rt + ")(" + ws + ")";
+                            precedence = 100;
+                            break;
+                        }
+                    }
                     text = "__dc_extract(" + print(expr->lhs, 0) + ", " +
                            std::to_string(expr->loBit) + ", " +
                            std::to_string(expr->bits) + ")";
@@ -2210,6 +2226,168 @@ public:
         if (exprFpValued(e))
             return "((unsigned __int128)" + fpBitsText(t) + ")";
         return "((unsigned __int128)(" + t + "))";
+    }
+
+    // Best-effort bit width of an expression (0 = unknown). Widths are
+    // structural: Concat metadata wins, arithmetic inherits operand width,
+    // memory uses the access width, vector registers are 128-bit containers.
+    // Scalar registers/temps report the architecture word — a temp that
+    // carries a wider value through a narrow C local is precisely the case
+    // the caller must keep rejecting, so there is no benefit in guessing.
+    unsigned exprWidth(const ExprPtr& e) const {
+        if (!e) return 0;
+        switch (e->kind) {
+            case Expr::Kind::Reg: {
+                if (vector128Reg(e->reg)) return 128;
+                // x64 ymm/zmm high-lane pseudos are 128-bit containers by
+                // construction (ids 0x620..0x67F — the same ranges the x64
+                // interpreter hardcodes): ymm hi [255:128], zmm hi2/hi3.
+                if (arch_.id == ArchId::X64 && e->reg >= 0x620 &&
+                    e->reg < 0x680)
+                    return 128;
+                if (types_) {
+                    const auto it = types_->find(e->reg);
+                    if (it != types_->end() &&
+                        it->second == "unsigned __int128")
+                        return 128;
+                }
+                return static_cast<unsigned>(arch_.addrBits);
+            }
+            case Expr::Kind::Imm: return 64;
+            case Expr::Kind::Concat: {
+                const unsigned hi = concatHiPrintWidth(e);
+                const unsigned lo = concatLoPrintWidth(e);
+                return (hi && lo) ? hi + lo : 0;
+            }
+            case Expr::Kind::Extract: return e->bits;
+            case Expr::Kind::ZeroExt:
+            case Expr::Kind::SignExt: return e->bits;
+            case Expr::Kind::Load: return e->width * 8;
+            case Expr::Kind::Bin: {
+                const unsigned a = exprWidth(e->lhs);
+                const unsigned b = exprWidth(e->rhs);
+                if (a && b) return a == b ? a : 0;
+                return a ? a : b;
+            }
+            case Expr::Kind::Un: return exprWidth(e->lhs);
+            case Expr::Kind::Select: {
+                const unsigned a = exprWidth(e->rhs);
+                const unsigned b = exprWidth(e->selElse);
+                return (a && a == b) ? a : 0;
+            }
+            default: return 0;
+        }
+    }
+
+    // Print bits [loBit, loBit+bits) of an arbitrary-width expression as an
+    // unsigned-__int128-typed C expression. Returns "" when the slice cannot
+    // be proven — callers fall back to the honest placeholder exactly as
+    // before. Sound rules only: Concat navigation follows lane metadata,
+    // bitwise ops distribute over slicing (bit-independent lanes), memory
+    // reads re-base to byte granularity, arithmetic carries do NOT
+    // distribute and are refused. Recursion terminates because every step
+    // either shrinks the width under inspection or hands a narrow slice to
+    // the existing Extract printing.
+    std::string printWideSlice(const ExprPtr& e, unsigned loBit,
+                               unsigned bits, int depth = 0) const {
+        if (!e || bits == 0 || bits > 128 || depth > 24) return "";
+        const unsigned w = exprWidth(e);
+        if (w == 0 || loBit + bits > w) return "";
+        if (w <= 128) {
+            // Within scalar/vector-container width: the existing Extract
+            // printing is exact for every shape it accepts.
+            if (loBit == 0 && bits == w && bits == 128)
+                return vectorWideText(e);
+            return print(Expr::makeExtract(e, loBit, bits), 0);
+        }
+        switch (e->kind) {
+            case Expr::Kind::Concat: {
+                const unsigned whi = concatHiPrintWidth(e);
+                const unsigned wlo = concatLoPrintWidth(e);
+                if (!whi || !wlo) return "";
+                if (loBit + bits <= wlo)
+                    return printWideSlice(e->rhs, loBit, bits, depth + 1);
+                if (loBit >= wlo)
+                    return printWideSlice(e->lhs, loBit - wlo, bits, depth + 1);
+                // Spanning the seam: assemble low and high parts in the
+                // 128-bit container. Both parts are strictly smaller than
+                // the slice, so recursion terminates.
+                const unsigned loBits = wlo - loBit;
+                const unsigned hiBits = bits - loBits;
+                const std::string loT =
+                    printWideSlice(e->rhs, loBit, loBits, depth + 1);
+                const std::string hiT =
+                    printWideSlice(e->lhs, 0, hiBits, depth + 1);
+                if (loT.empty() || hiT.empty()) return "";
+                std::string hiPart = "(((unsigned __int128)(" + hiT + "))";
+                if (hiBits < 128) hiPart += " & " + u128MaskText(hiBits);
+                hiPart += ")";
+                std::string loPart = "(((unsigned __int128)(" + loT + "))";
+                if (loBits < 128) loPart += " & " + u128MaskText(loBits);
+                loPart += ")";
+                return "((" + hiPart + " << " + std::to_string(loBits) + ") | " +
+                       loPart + ")";
+            }
+            case Expr::Kind::Bin: {
+                if (e->binOp != BinOp::And && e->binOp != BinOp::Or &&
+                    e->binOp != BinOp::Xor)
+                    return "";
+                const unsigned wa = exprWidth(e->lhs);
+                const unsigned wb = exprWidth(e->rhs);
+                if (!wa || wa != wb || wa != w) return "";
+                const std::string a = printWideSlice(e->lhs, loBit, bits, depth + 1);
+                const std::string b = printWideSlice(e->rhs, loBit, bits, depth + 1);
+                if (a.empty() || b.empty()) return "";
+                const char* op = e->binOp == BinOp::And ? "&"
+                                 : e->binOp == BinOp::Or ? "|" : "^";
+                return "(((" + a + ") " + op + " (" + b + ")) & " +
+                       u128MaskText(bits) + ")";
+            }
+            case Expr::Kind::Load: {
+                // dc_load128 is memcpy-based, so any byte-granular 16-byte
+                // window is readable regardless of machine alignment. The
+                // byte offset is exact (loBit is byte-granular), so the
+                // window starts exactly at the slice's first bit.
+                if (loBit % 8 != 0) return "";
+                const unsigned byteOff = loBit / 8;
+                const std::string addrT = print(e->lhs, 0);
+                std::string inner = "(uintptr_t)(" + addrT + ")";
+                if (byteOff) inner += " + " + std::to_string(byteOff);
+                const std::string base = "dc_load128(" + inner + ")";
+                if (bits == 128) return base;
+                return "((" + base + ") & " + u128MaskText(bits) + ")";
+            }
+            case Expr::Kind::Extract:
+                return printWideSlice(e->lhs, e->loBit + loBit, bits, depth + 1);
+            case Expr::Kind::ZeroExt: {
+                const unsigned inner = exprWidth(e->lhs);
+                if (!inner) return "";
+                if (loBit + bits <= inner)
+                    return printWideSlice(e->lhs, loBit, bits, depth + 1);
+                if (loBit >= inner) return "((unsigned __int128)0)";
+                // Spanning: low part from the operand, zero upper bits.
+                const unsigned loBits = inner - loBit;
+                const std::string loT =
+                    printWideSlice(e->lhs, loBit, loBits, depth + 1);
+                if (loT.empty()) return "";
+                return "(((unsigned __int128)(" + loT + ")) & " +
+                       u128MaskText(loBits) + ")";
+            }
+            case Expr::Kind::Select: {
+                const std::string a = printWideSlice(e->rhs, loBit, bits, depth + 1);
+                const std::string b = printWideSlice(e->selElse, loBit, bits, depth + 1);
+                if (a.empty() || b.empty()) return "";
+                return "((" + print(e->lhs, 0) + ") ? (" + a + ") : (" + b + "))";
+            }
+            case Expr::Kind::Imm: {
+                if (bits > 64) return "";
+                const uint64_t v = (static_cast<uint64_t>(e->imm) >> loBit) &
+                                   (bits == 64 ? ~0ull : ((1ull << bits) - 1));
+                std::string t = std::to_string(v);
+                return "((unsigned __int128)" + t + "ull)";
+            }
+            default: return "";
+        }
     }
 
 private:

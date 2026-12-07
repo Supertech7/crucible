@@ -5463,14 +5463,17 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     out += "static inline void dc_memcpy(void *d, const void *s, uint64_t n){"
            "unsigned char *dd=(unsigned char *)d;const unsigned char *ss=(const unsigned char *)s;"
            "for(uint64_t i=0;i<n;++i)dd[i]=ss[i];}\n\n";
+    // 128-bit memory access helpers are emitted for every architecture:
+    // wide-slice printing (vector memory decomposition) can reference them
+    // on any target whose lifter produces >64-bit memory accesses.
+    out += "static inline unsigned __int128 dc_load128(uintptr_t a){"
+           "uint64_t lo,hi;dc_memcpy(&lo,(const void *)a,8);"
+           "dc_memcpy(&hi,(const void *)(a+8),8);"
+           "return ((unsigned __int128)hi<<64)|(unsigned __int128)lo;}\n";
+    out += "static inline void dc_store128(uintptr_t a,unsigned __int128 v){"
+           "uint64_t lo=(uint64_t)v,hi=(uint64_t)(v>>64);"
+           "dc_memcpy((void *)a,&lo,8);dc_memcpy((void *)(a+8),&hi,8);}\n\n";
     if (arch.id == ArchId::X64 || arch.id == ArchId::AARCH64) {
-        out += "static inline unsigned __int128 dc_load128(uintptr_t a){"
-               "uint64_t lo,hi;dc_memcpy(&lo,(const void *)a,8);"
-               "dc_memcpy(&hi,(const void *)(a+8),8);"
-               "return ((unsigned __int128)hi<<64)|(unsigned __int128)lo;}\n";
-        out += "static inline void dc_store128(uintptr_t a,unsigned __int128 v){"
-               "uint64_t lo=(uint64_t)v,hi=(uint64_t)(v>>64);"
-               "dc_memcpy((void *)a,&lo,8);dc_memcpy((void *)(a+8),&hi,8);}\n\n";
         out += "static inline unsigned __int128 dc_splat8(uint64_t x){"
                "unsigned __int128 v=(uint8_t)x;v|=v<<8;v|=v<<16;v|=v<<32;v|=v<<64;return v;}\n";
         out += "static inline unsigned __int128 dc_splat16(uint64_t x){"

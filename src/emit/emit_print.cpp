@@ -908,6 +908,32 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 return "dc_store128((uintptr_t)(" + printer.print(stmt.addr, 0) +
                        "), " + printer.vectorWideText(stmt.value) + ");";
             }
+            // Wide vector stores (256/512-bit AVX/RVV): decompose into exact
+            // 128-bit chunk stores. Every persistent vector register is at
+            // most 128 bits wide, so the wide value only ever exists as a
+            // transient concat/bitwise forest the slice printer can navigate
+            // per chunk; anything else keeps the honest placeholder rather
+            // than truncating through a narrow integer type.
+            if (stmt.width == 32 || stmt.width == 64) {
+                const std::string addrT = printer.print(stmt.addr, 0);
+                const unsigned chunks = stmt.width / 16;
+                std::string out = "{ ";
+                bool ok = true;
+                for (unsigned c = 0; c < chunks && ok; ++c) {
+                    const std::string slice = printer.printWideSlice(
+                        stmt.value, c * 128, 128);
+                    if (slice.empty()) {
+                        ok = false;
+                        break;
+                    }
+                    if (c) out += " ";
+                    out += "dc_store128((uintptr_t)(" + addrT + ")";
+                    if (c) out += " + " + std::to_string(c * 16);
+                    out += ", " + slice + ");";
+                }
+                if (ok) return out + " }";
+                return "/* wide store: value shape not sliceable */ ;";
+            }
             // Zicsr CSR write: `csr_<name> = value;`
             if (stmt.addr && stmt.addr->kind == Expr::Kind::Un &&
                 stmt.addr->unOp == UnOp::CsrAddr) {
