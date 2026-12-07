@@ -766,13 +766,31 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
             // assignment is a full-register write, so split the coerced
             // 128-bit bit container exactly instead of silently dropping
             // bits [127:64] (the historical scalar-C approximation).
-            if (stmt.value && printer.vector128Reg(stmt.dst)) {
+            if (stmt.value && printer.vectorSplitReg(stmt.dst)) {
                 const std::string wide = printer.vectorWideText(stmt.value);
                 const std::string lo = nameOfReg(stmt.dst, names, arch);
                 return "{ unsigned __int128 vtmp = " + wide + "; " + lo +
                        " = dc_u64d((uint64_t)(vtmp)); " +
                        printer.vectorHighName(stmt.dst) +
                        " = (uint64_t)((vtmp) >> 64); }";
+            }
+            // Unsplit 128-bit container destinations (ymm/zmm lane
+            // pseudos, extended xmm chunks): foldRedundantMasks legally
+            // rewrites `dst = Extract(wide, 0, 128)` into `dst = wide`
+            // because the container truncates anyway -- but the generic
+            // print cannot represent a >128-bit value and emits the zero
+            // placeholder. Slice the container's low 128 bits exactly
+            // instead, mirroring the split-lane path's vectorWideText.
+            if (stmt.value && printer.vector128Reg(stmt.dst) &&
+                !printer.vectorSplitReg(stmt.dst)) {
+                const unsigned vw = printer.exprWidth(stmt.value);
+                if (vw > 128) {
+                    const std::string slice =
+                        printer.printWideSlice(stmt.value, 0, 128);
+                    if (!slice.empty())
+                        return nameOfReg(stmt.dst, names, arch) +
+                               " = (unsigned __int128)(" + slice + ");";
+                }
             }
             // `x = x + y` / `x = x - y` read better as compound assignment.
             // The rhs prints at top level: assignment RHS is an

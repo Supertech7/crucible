@@ -387,3 +387,24 @@ lifting + ext-chunk containers) — retry ssh signing, else report
 blocked. Goal items status: cosmetic verbosity DONE (324bc38), input-
 lane modeling DONE (validated), SSA-fragmentation item RESOLVED by
 reframe — the 455 lines were lifter gaps, not fragmentation.
+
+## Post-goal follow-up session — Not-distribution committed, ext-chunk slicing in validation
+
+COMMITTED 01b9073: UnOp::BitNot distribution in printWideSlice — vpandn
+shapes (~a & b) no longer fall to lossy macro; corpus concat 302 -> 34,
+extract-macro 135 -> 1, xmm high bits genuinely flow. THE FIX PATTERN
+for residual "wide value in narrow container" bugs (applied thrice now):
+foldRedundantMasks legally drops Extract(wide, 0, 128) on container
+writes — emission must re-slice at print time. Sites: vectorWideText
+(split path), unsplit-container assignment path in emit_print.cpp,
+decl-init wrap in emit_emit.cpp (Expr::makeExtract re-materialization).
+vectorSplitReg vs vector128Reg distinction: split = architectural fp
+regs (double-lo + companion-hi); unsplit = lane pseudos + ext xmm
+chunks (single u128 container, NO companion decl). IN VALIDATION
+(shell e796e1): ext-chunk assignment/decl slicing — memset xmm16 now
+dc_splat8-exact across ALL four chunks, corpus placeholders 4 -> 2.
+Concat lines stable at 34 (mostly benign zero-high lookup chains).
+WHEN GREEN: commit (unsigned, ssh-agent still down). REMAINING:
+vpermd-class cross-lane permutes (genuinely hard, data-dependent lane
+movement); concat(0, x) verbosity fold (benign); nested-cast verbosity
+in distributed bitwise output (cosmetic).

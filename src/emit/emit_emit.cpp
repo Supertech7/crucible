@@ -4552,7 +4552,19 @@ public:
                 // differential contract, not a claim about real callers.
                 std::string init = "0";
                 if (const auto it = declInitExprs_.find(reg); it != declInitExprs_.end()) {
-                    init = printer.print(it->second, 0);
+                    // Unsplit 128-bit containers (lane pseudos, extended xmm
+                    // chunks) can hold an over-wide initializer here:
+                    // foldRedundantMasks drops the redundant low-lane extract
+                    // because the container truncates anyway. Re-materialize
+                    // it at print time -- the extract printer navigates the
+                    // wide structure exactly instead of emitting the zero
+                    // placeholder through the scalar path.
+                    ExprPtr initE = it->second;
+                    if (printer.vector128Reg(reg) &&
+                        !printer.vectorSplitReg(reg) &&
+                        printer.exprWidth(initE) > 128)
+                        initE = Expr::makeExtract(std::move(initE), 0, 128);
+                    init = printer.print(initE, 0);
                     init = ptrObjAssignRhs(it->second, init, &types_, reg, arch_);
                     init = ptrArithIntDstRhs(it->second, init, printer, &types_, reg, arch_);
                     init = reconcilePtrScalarRhs(it->second, init, printer,
@@ -4578,7 +4590,7 @@ public:
             std::unordered_set<uint32_t> vecSeen;
             ExprPrinter printer{&types_, &elf_, &structs_, scalarObjs_, names_, slots_, arch_};
             const auto emitHigh = [&](uint32_t reg) {
-                if (!printer.vector128Reg(reg) || !vecSeen.insert(reg).second)
+                if (!printer.vectorSplitReg(reg) || !vecSeen.insert(reg).second)
                     return;
                 out += "  uint64_t " + printer.vectorHighName(reg) + " = 0;\n";
             };

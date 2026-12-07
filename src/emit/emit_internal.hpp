@@ -2226,6 +2226,16 @@ public:
 
     // True for the architectural 128-bit SIMD/FP registers currently
     // modeled as a low scalar-FP lane plus a high-lane companion local.
+    // Split-personality vector registers: the architectural xmm/FP regs
+    // whose 128 bits are modeled as a scalar-FP low lane plus a companion
+    // uint64 high lane in emitted C. Extended xmm chunks (EVEX lanes 16+)
+    // and lane pseudos are UNSPLIT 128-bit containers -- they must not
+    // grow companion decls or dc_u64d-split assignments.
+    bool vectorSplitReg(uint32_t reg) const {
+        return (arch_.id == ArchId::X64 || arch_.id == ArchId::AARCH64) &&
+               arch_.regs.isFp(reg);
+    }
+
     bool vector128Reg(uint32_t reg) const {
         if ((arch_.id == ArchId::X64 || arch_.id == ArchId::AARCH64) &&
             arch_.regs.isFp(reg))
