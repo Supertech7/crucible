@@ -172,3 +172,17 @@ in ymmHi/zmmHi pseudos that function inputs never initialize, so they
 materialize as zero temps — vector input-boundary modeling gap. Both are
 the correct next correctness targets after the fp-return commit.
 mask_merge still misclassifies double (documented vector-compute gap).
+
+## FP-arith concat width resolution (post-b917d16)
+
+ROOT CAUSE of fp_arith concat widths not proving: the concat rhs is not
+an FMvXD node at all — it is the raw FAddD binop, which sliceOperandText
+pun-wraps at PRINT time via fpBitsText when bit-slice operands are
+FP-valued. Fix: concatOperandPrintWidth now infers FP-arithmetic widths
+(FAdd/Sub/Mul/Div/Min/Max D=64 S=32; comparisons/conversions excluded as
+they produce integers). fp_arith return now bit-exact: union-pun of the
+uint64-truncated proper u128 shift-or concat. COSMETIC remaining: the
+slice of a concat window fitting entirely in the low operand still prints
+the whole concat shift-or then truncates, instead of navigating to the
+operand directly — printWideSlice delegates w<=128 to the scalar Extract
+print which never navigates Concat structurally. Exact but verbose.

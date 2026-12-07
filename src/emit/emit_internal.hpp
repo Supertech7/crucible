@@ -2618,6 +2618,21 @@ private:
                 default: return 0;
             }
         }
+        // FP arithmetic results are fixed-width by IR definition: the
+        // double-precision ops produce exactly 64 bits, single-precision 32.
+        // Comparisons/conversions/classify produce integer results and are
+        // deliberately excluded.
+        if (e->kind == Expr::Kind::Bin) {
+            switch (e->binOp) {
+                case BinOp::FAddD: case BinOp::FSubD: case BinOp::FMulD:
+                case BinOp::FDivD: case BinOp::FMinD: case BinOp::FMaxD:
+                    return 64;
+                case BinOp::FAddS: case BinOp::FSubS: case BinOp::FMulS:
+                case BinOp::FDivS: case BinOp::FMinS: case BinOp::FMaxS:
+                    return 32;
+                default: return 0;
+            }
+        }
         return 0;
     }
 
