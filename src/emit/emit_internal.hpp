@@ -2471,6 +2471,22 @@ public:
                 return "(((" + a + ") " + op + " (" + b + ")) & " +
                        u128MaskText(bits) + ")";
             }
+            case Expr::Kind::Un: {
+                // Bitwise-not is bit-independent: the slice of ~x is the
+                // inverse of the slice of x, masked back to the slice width
+                // (inverting the full 128-bit container would otherwise
+                // leak high ones past the lane end). Without this, vpandn-
+                // class shapes (~a & b) failed distribution at the inverted
+                // operand and fell to the lossy concat macro wholesale.
+                if (e->unOp != UnOp::BitNot) return "";
+                const unsigned wi = exprWidth(e->lhs);
+                if (!wi || wi != w) return "";
+                const std::string a =
+                    printWideSlice(e->lhs, loBit, bits, depth + 1);
+                if (a.empty()) return "";
+                return "((~((unsigned __int128)(" + a + "))) & " +
+                       u128MaskText(bits) + ")";
+            }
             case Expr::Kind::Load: {
                 // dc_load128 is memcpy-based, so any byte-granular 16-byte
                 // window is readable regardless of machine alignment. The
