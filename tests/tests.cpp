@@ -20755,6 +20755,58 @@ void testWideSliceEmission() {
         CHECK(out.find("dc_store128((uintptr_t)(rdi)") != std::string::npos);
         CHECK(out.find(" | ") != std::string::npos);
     }
+
+    // 512-bit memcpy shape: the zmm lifter split (xmm + three hi pseudo
+    // lanes at 0x620/0x640/0x660) reconstructing a 64-byte store. Every
+    // lane must slice out of the 64-byte load into its own width-exact
+    // dc_load128 window, and the store must decompose into four exact
+    // 16-byte chunks.
+    {
+        Function fn;
+        fn.name = "zcopy";
+        fn.address = 0x4000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x4000;
+        block.end = 0x4010;
+        const auto addrS = [] { return Expr::makeReg(9); };
+        const auto addrD = [] { return Expr::makeReg(8); };
+        const ExprPtr ld = Expr::makeLoad(addrS(), 64, false);
+        block.stmts.push_back(Stmt::makeAssign(
+            0x4000, Expr::makeExtract(ld, 0, 128)));    // xmm0  <- [0,128)
+        block.stmts.push_back(Stmt::makeAssign(
+            0x620, Expr::makeExtract(ld, 128, 128)));   // lane1 <- [128,256)
+        block.stmts.push_back(Stmt::makeAssign(
+            0x640, Expr::makeExtract(ld, 256, 128)));   // lane2 <- [256,384)
+        block.stmts.push_back(Stmt::makeAssign(
+            0x660, Expr::makeExtract(ld, 384, 128)));   // lane3 <- [384,512)
+        const auto lane = [](uint32_t hi, uint32_t lo) {
+            return Expr::makeConcat(Expr::makeReg(hi), Expr::makeReg(lo),
+                                    128, 128);
+        };
+        const ExprPtr lo256 = lane(0x620, 0x4000);
+        const ExprPtr hi256 = lane(0x660, 0x640);
+        const ExprPtr zmm = Expr::makeConcat(hi256, lo256, 256, 256);
+        block.stmts.push_back(Stmt::makeStore(addrD(), zmm, 64));
+        block.term.kind = TermKind::Return;
+        fn.blocks.push_back(block);
+        ElfFile elf;
+        const std::string out = emitFunction(
+            fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, x64Arch());
+        if (out.find("+ 48,") == std::string::npos)
+            std::fprintf(stderr, "--- zcopy emitted ---\n%s\n------\n",
+                         out.c_str());
+        // Four exact chunk stores at 16-byte strides.
+        CHECK(out.find("+ 48,") != std::string::npos);
+        CHECK(out.find("+ 32,") != std::string::npos);
+        CHECK(out.find("+ 16,") != std::string::npos);
+        // Lane loads re-base to byte-exact windows.
+        CHECK(out.find("dc_load128((uintptr_t)(r8) + 48)") != std::string::npos);
+        CHECK(out.find("dc_load128((uintptr_t)(r8) + 32)") != std::string::npos);
+        CHECK(out.find("__dc_wide_vector()") == std::string::npos);
+    }
 }
 
 void testXmmNarrowBisect() {
