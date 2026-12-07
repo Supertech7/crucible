@@ -7676,6 +7676,7 @@ struct Lifter {
         kEvAdd, kEvSub,                     // integer wrap
         kEvSatAddS, kEvSatAddU, kEvSatSubS, kEvSatSubU,
         kEvMulLo, kEvMulHiS, kEvMulHiU,
+        kEvMinU, kEvMaxU, kEvMinS, kEvMaxS,
         kEvFAdd, kEvFSub, kEvFMul, kEvFDiv,
         kEvFMin, kEvFMax,
     };
@@ -7724,6 +7725,23 @@ struct Lifter {
             // ---- multiplies ----
             case ZYDIS_MNEMONIC_VPMULLW: eb = 16; kind = kEvMulLo; return true;
             case ZYDIS_MNEMONIC_VPMULLD: eb = 32; kind = kEvMulLo; return true;
+            // ---- integer min/max (EVEX adds q forms) ----
+            case ZYDIS_MNEMONIC_VPMINUB: eb = 8;  kind = kEvMinU; return true;
+            case ZYDIS_MNEMONIC_VPMINUW: eb = 16; kind = kEvMinU; return true;
+            case ZYDIS_MNEMONIC_VPMINUD: eb = 32; kind = kEvMinU; return true;
+            case ZYDIS_MNEMONIC_VPMINUQ: eb = 64; kind = kEvMinU; return true;
+            case ZYDIS_MNEMONIC_VPMAXUB: eb = 8;  kind = kEvMaxU; return true;
+            case ZYDIS_MNEMONIC_VPMAXUW: eb = 16; kind = kEvMaxU; return true;
+            case ZYDIS_MNEMONIC_VPMAXUD: eb = 32; kind = kEvMaxU; return true;
+            case ZYDIS_MNEMONIC_VPMAXUQ: eb = 64; kind = kEvMaxU; return true;
+            case ZYDIS_MNEMONIC_VPMINSB: eb = 8;  kind = kEvMinS; return true;
+            case ZYDIS_MNEMONIC_VPMINSW: eb = 16; kind = kEvMinS; return true;
+            case ZYDIS_MNEMONIC_VPMINSD: eb = 32; kind = kEvMinS; return true;
+            case ZYDIS_MNEMONIC_VPMINSQ: eb = 64; kind = kEvMinS; return true;
+            case ZYDIS_MNEMONIC_VPMAXSB: eb = 8;  kind = kEvMaxS; return true;
+            case ZYDIS_MNEMONIC_VPMAXSW: eb = 16; kind = kEvMaxS; return true;
+            case ZYDIS_MNEMONIC_VPMAXSD: eb = 32; kind = kEvMaxS; return true;
+            case ZYDIS_MNEMONIC_VPMAXSQ: eb = 64; kind = kEvMaxS; return true;
             case ZYDIS_MNEMONIC_VPMULLQ: eb = 64; kind = kEvMulLo; return true;
             case ZYDIS_MNEMONIC_VPMULHW: eb = 16; kind = kEvMulHiS; return true;
             case ZYDIS_MNEMONIC_VPMULHUW: eb = 16; kind = kEvMulHiU; return true;
@@ -7798,6 +7816,27 @@ struct Lifter {
                 return Expr::makeExtract(
                     Expr::makeBin(BinOp::Mul, Expr::makeZeroExt(x, 64),
                                   Expr::makeZeroExt(y, 64)), 16, 16);
+            case kEvMinU: case kEvMaxU: case kEvMinS: case kEvMaxS: {
+                const bool isMin = (kind == kEvMinU || kind == kEvMinS);
+                const bool isSigned = (kind == kEvMinS || kind == kEvMaxS);
+                ExprPtr xe = isSigned ? Expr::makeSignExt(x, 64)
+                                      : Expr::makeZeroExt(x, 64);
+                ExprPtr ye = isSigned ? Expr::makeSignExt(y, 64)
+                                      : Expr::makeZeroExt(y, 64);
+                if (eb >= 64) { xe = x; ye = y; }
+                // Unsigned lanes need the unsigned compare ops outright:
+                // at eb == 64 there is no wider domain where the signed
+                // compare would agree, and narrow lanes already extend
+                // correctly either way — uniform per-signedness ops are
+                // simply the honest form.
+                const BinOp cmp =
+                    isMin ? (isSigned ? BinOp::Lt : BinOp::LtU)
+                          : (isSigned ? BinOp::Gt : BinOp::GtU);
+                return maskTo(Expr::makeSelect(
+                                  Expr::makeBin(cmp, xe, ye),
+                                  x, y),
+                              eb);
+            }
             case kEvFAdd:
                 return Expr::makeBin(eb == 32 ? BinOp::FAddS
                                               : BinOp::FAddD, x, y);
@@ -8033,6 +8072,59 @@ struct Lifter {
             if (!val) return false;
         }
         writeEvex(d, val, vl);
+        return true;
+    }
+
+    // vptestmb/w/d/q: mask bit i = ((src1_i & src2_i) != 0) — the
+    // nonzero test glibc uses to turn compare masks into branchable
+    // k-values. Same operand shape as the compares.
+    bool liftEvexTestM(uint32_t maskId, bool maskZero, bool hasBcast) {
+        int eb = 0;
+        switch (insn.mnemonic) {
+            case ZYDIS_MNEMONIC_VPTESTMB: eb = 8; break;
+            case ZYDIS_MNEMONIC_VPTESTMW: eb = 16; break;
+            case ZYDIS_MNEMONIC_VPTESTMD: eb = 32; break;
+            case ZYDIS_MNEMONIC_VPTESTMQ: eb = 64; break;
+            default: return false;
+        }
+        if (vis.size() != 3) return false;
+        const ZydisRegister kdst = vis[0]->reg.value;
+        const uint32_t kid = kMaskId(kdst);
+        if (kid == 0 || vis[0]->type != ZYDIS_OPERAND_TYPE_REGISTER)
+            return false;
+        const int vl = operandWidthBits(*vis[1]);
+        if (vl != 128 && vl != 256 && vl != 512) return false;
+        ExprPtr va = readEvex(*vis[1], vl, hasBcast);
+        ExprPtr vb = readEvex(*vis[2], vl, hasBcast);
+        if (!va || !vb) return false;
+        const int n = vl / eb;
+        if (n > 64) return false;
+        const ExprPtr oldK = regE(kid);
+        const ExprPtr maskV = maskId != 0 ? regE(maskId) : ExprPtr{};
+        ExprPtr acc = imm(0);
+        for (int i = 0; i < n; ++i) {
+            ExprPtr x = simdLane(va, i, eb);
+            ExprPtr y = simdLane(vb, i, eb);
+            ExprPtr hit = Expr::makeSelect(
+                Expr::makeBin(BinOp::Ne,
+                              Expr::makeBin(BinOp::And, std::move(x),
+                                            std::move(y)),
+                              imm(0)),
+                imm(1), imm(0));
+            if (maskId != 0) {
+                ExprPtr m = Expr::makeExtract(maskV, i, 1);
+                ExprPtr keep = maskZero
+                                   ? imm(0)
+                                   : Expr::makeZeroExt(
+                                         Expr::makeExtract(oldK, i, 1), 64);
+                hit = Expr::makeSelect(std::move(m), std::move(hit),
+                                       std::move(keep));
+            }
+            acc = Expr::makeBin(
+                BinOp::Or, std::move(acc),
+                Expr::makeBin(BinOp::Shl, std::move(hit), imm(i)));
+        }
+        assign(kid, std::move(acc));
         return true;
     }
 
@@ -8939,6 +9031,11 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VPCMPUD:
             case ZYDIS_MNEMONIC_VPCMPUQ:
                 return liftEvexKCompare(maskId, maskZero, hasBcast);
+            case ZYDIS_MNEMONIC_VPTESTMB:
+            case ZYDIS_MNEMONIC_VPTESTMW:
+            case ZYDIS_MNEMONIC_VPTESTMD:
+            case ZYDIS_MNEMONIC_VPTESTMQ:
+                return liftEvexTestM(maskId, maskZero, hasBcast);
             case ZYDIS_MNEMONIC_VPSLLW:
             case ZYDIS_MNEMONIC_VPSLLD:
             case ZYDIS_MNEMONIC_VPSLLQ:

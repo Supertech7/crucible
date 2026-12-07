@@ -453,3 +453,16 @@ ebreak count (was 12 in function / corpus total 1136), validation
 batch, corpus remeasure, commit. STILL OPEN after this: vpermd-class
 permutes (hard); seam-assembly verbosity (cosmetic); remaining ebreak
 inventory corpus-wide worth re-triaging after ternlog lands.
+
+## EVEX min/max + vptestm implemented (uncommitted, validation in flight — shell 1230f9)
+
+Committed 208f594 (vpternlog). EVEX integer min/max (kEvMinU/MaxU/
+MinS/MaxS kinds in evexAluInfo + lanes — UNSIGNED kinds must use
+LtU/GtU compare ops: at eb==64 there is no wider domain where signed
+compares agree — caught pre-build) and vptestmb/w/d/q (mask bit =
+per-lane AND-nonzero, liftEvexTestM modeled on liftEvexKCompare).
+RESULT: __memcmp_evex_movbe ebreaks 12 -> 0 — the glibc memcmp-evex
+hot path fully lifts; corpus ebreaks 1136 -> 987; function decompiles
+to a structured 200-line body. PENDING: validation gate then commit.
+REMAINING documented items: vpermd-class permutes (hard); seam
+verbosity (cosmetic); corpus ebreak inventory re-triage.
