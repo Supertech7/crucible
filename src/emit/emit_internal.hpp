@@ -2222,6 +2222,16 @@ public:
         if (!e) return "0";
         if (e->kind == Expr::Kind::Reg && vector128Reg(e->reg))
             return vectorReg128Text(e->reg);
+        // The destination container is exactly 128 bits, so an over-wide
+        // value keeps only bits [0,128). Slice them structurally: plain
+        // print() of a wide memory load scalarizes to uint64_t and would
+        // silently zero bits [127:64] of the lane (the ymm/xmm copy shape
+        // foldRedundantMasks produces when it drops the redundant extract
+        // of a 32-byte load).
+        if (exprWidth(e) > 128) {
+            if (const std::string s = printWideSlice(e, 0, 128); !s.empty())
+                return "((unsigned __int128)(" + s + "))";
+        }
         const std::string t = print(e, 0);
         if (exprFpValued(e))
             return "((unsigned __int128)" + fpBitsText(t) + ")";

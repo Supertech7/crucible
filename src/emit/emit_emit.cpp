@@ -4190,6 +4190,14 @@ public:
                 collectReads(s.value, ereads);
                 bool ok = !ereads.count(s.dst) &&
                           !(memBarrier && !isPure(s.value));
+                // Architectural 128-bit vector registers must NOT fold the
+                // first assignment into the scalar declaration: the
+                // declaration initializer prints through plain print() and
+                // cannot initialize the high-half companion, while the body
+                // assignment path (vtmp) splits both lanes exactly.
+                if ((arch_.id == ArchId::X64 || arch_.id == ArchId::AARCH64) &&
+                    arch_.regs.isFp(s.dst))
+                    ok = false;
                 for (uint32_t r : ereads) {
                     if (!ok) break;
                     if (definedEarly.count(r)) { ok = false; break; }

@@ -20757,6 +20757,119 @@ void testWideSliceEmission() {
     }
 }
 
+void testXmmNarrowBisect() {
+    using namespace dc;
+    // DIAGNOSTIC: the x64 lifter emits xmm0 = Extract(Load32,0,128) for the
+    // low half of a ymm load, yet emitted output narrows the low lane to a
+    // 64-bit scalar load. Bisect which pass narrows it.
+    const auto build = [] {
+        Function fn;
+        fn.name = "bisect";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        const auto addrS = [] { return Expr::makeReg(9); };
+        const auto addrD = [] { return Expr::makeReg(8); };
+        const ExprPtr ld = Expr::makeLoad(addrS(), 32, false);
+        block.stmts.push_back(Stmt::makeAssign(
+            0x4000, Expr::makeExtract(ld, 0, 128)));
+        block.stmts.push_back(Stmt::makeAssign(
+            0x620, Expr::makeExtract(ld, 128, 128)));
+        const ExprPtr ymm = Expr::makeConcat(Expr::makeReg(0x620),
+                                             Expr::makeReg(0x4000), 128, 128);
+        block.stmts.push_back(Stmt::makeStore(addrD(), ymm, 32));
+        block.term.kind = TermKind::Return;
+        fn.blocks.push_back(block);
+        return fn;
+    };
+    // Report: all load widths in the function + whether xmm0 (0x4000)
+    // assignment survives and the shape of its value.
+    const auto report = [](const Function& fn, const char* stage) {
+        std::string widths;
+        uint32_t maxw = 0;
+        std::string xmmShape = "absent";
+        const std::function<void(const ExprPtr&)> scan = [&](const ExprPtr& e) {
+            if (!e) return;
+            if (e->kind == Expr::Kind::Load) {
+                maxw = std::max(maxw, e->width);
+                widths += std::to_string(e->width) + ",";
+            }
+            scan(e->lhs); scan(e->rhs);
+        };
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) {
+                scan(s.value); scan(s.addr);
+                if (s.kind == StmtKind::Assign && s.dst == 0x4000 && s.value) {
+                    const ExprPtr& v = s.value;
+                    if (v->kind == Expr::Kind::Extract && v->lhs &&
+                        v->lhs->kind == Expr::Kind::Load)
+                        xmmShape = "extract(load" + std::to_string(v->lhs->width) +
+                                   "," + std::to_string(v->loBit) + "," +
+                                   std::to_string(v->bits) + ")";
+                    else if (v->kind == Expr::Kind::Load)
+                        xmmShape = "load" + std::to_string(v->width);
+                    else
+                        xmmShape = "kind" + std::to_string((int)v->kind);
+                }
+            }
+            scan(b.term.retVal); scan(b.term.cond); scan(b.term.targetExpr);
+        }
+        std::fprintf(stderr, "bisect[%s]: maxload=%u widths=[%s] xmm0=%s\n",
+                     stage, maxw, widths.c_str(), xmmShape.c_str());
+    };
+    {
+        Function fn = build();
+        report(fn, "raw");
+        ElfFile elf;
+        prepareCalls(fn, elf, x64Arch());
+        report(fn, "prepareCalls");
+        simplifyFunction(fn, x64Arch());
+        report(fn, "simplify");
+    }
+    // Phase 2: the emitFunction-internal pipeline.
+    for (int stage = 0; stage < 6; ++stage) {
+        Function fn = build();
+        ElfFile elf;
+        prepareCalls(fn, elf, x64Arch());
+        simplifyFunction(fn, x64Arch());
+        if (stage >= 1) foldTailCallArgs(fn, x64Arch());
+        if (stage >= 2) splitLoopSteps(fn, x64Arch());
+        if (stage >= 3) recoverArithIdioms(fn, x64Arch());
+        if (stage >= 4) foldRedundantMasks(fn, x64Arch());
+        const char* names[] = {"emit+none", "emit+tailcall", "emit+loopsteps",
+                               "emit+arithidioms", "emit+redundantmasks",
+                               "emit+full"};
+        if (stage == 5) {
+            // Regression assertions: the ymm-copy shape must carry exact
+            // semantics for every byte of the low xmm lane. The historical
+            // bug chain — foldRedundantMasks drops the (genuinely redundant)
+            // extract of the 32-byte load, then emission scalarized the
+            // 256-bit load to uint64_t and the declaration fold bypassed
+            // the companion split — zeroed bits [127:64].
+            ElfFile elf2;
+            const std::string out = emitFunction(
+                fn, elf2, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, x64Arch());
+            if (out.find("dc_load128((uintptr_t)(r8))") == std::string::npos)
+                std::fprintf(stderr, "--- bisect emitted ---\n%s\n------\n",
+                             out.c_str());
+            // The low 128 bits of the 32-byte load reach the lane split.
+            CHECK(out.find("dc_load128((uintptr_t)(r8))") != std::string::npos);
+            // Both lanes of xmm0 come from the split, not a zeroed companion.
+            CHECK(out.find("xmm0_hi = (uint64_t)((vtmp) >> 64)") !=
+                  std::string::npos);
+            // The scalarized narrowing form is gone.
+            CHECK(out.find("double xmm0 = dc_u64d((uint64_t)(uintptr_t)(*(uint64_t *)") ==
+                  std::string::npos);
+            continue;
+        }
+        report(fn, names[stage]);
+    }
+}
+
 void testSignExtHonestPrint() {
     using namespace dc;
     // SignExt with a standard-width source prints the honest signed
@@ -21134,6 +21247,7 @@ int main() {
     testFpAbi();
     testVector128Emission();
     testWideSliceEmission();
+    testXmmNarrowBisect();
     testSignExtHonestPrint();
     testConcatWidthMetadata();
     testCountOpEmission();

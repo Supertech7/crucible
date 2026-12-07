@@ -23,3 +23,60 @@
 
 ## KNOWN FOLLOW-ON: xmm lane narrowing (pre-existing, NOT caused by M4)
 extract(load256, 0, 128) assigned to an xmm reg becomes zext-to-128 of a 64-bit load somewhere in the simplify pipeline â€” the hi 64 bits of the low xmm lane are zeroed even when a wide concat consumes them (memcpy copies zeros into bytes [8,16) of each 32B block). Reproduced with synthetic IR in the unit harness, so it is a generic pass (not lifter-specific). Baseline binary shows identical behavior. Finding the exact narrowing pass (possible candidates: emit_prep FP-scalarism, possible-ones width narrowing in arith.cpp) is the next debugging task for full AVX memcpy correctness.
+
+## xmm narrowing bug — investigation state (in progress)
+
+The pre-existing narrowing of xmm low-lane loads (bytes 8-15 lost) is now
+confirmed **not a lifter bug**: `libs/dc_x86/src/x64_lift.cpp` (NOTE: the x64
+lifter lives in libs/dc_x86/src/, NOT src/ — 9856 lines, Zydis-based) emits
+the correct shape `xmm0 = Extract(Load32, 0, 128)` via `assignVec` (ymm
+writes split xmmN <- bits[0,128), kYmmHiBase+N <- bits[128,256)). The
+narrowing to a 64-bit load happens in some pass.
+
+Evidence from real corpus output (algo_static_x64_O2): every xmm vector
+load narrows — `vtmp = (u128)(*(uint64_t*)(rdi))` feeding xmm lanes means
+xmm_hi = 0 always; ymmHi lanes correctly use dc_load128(+16). The narrowing
+is THE vector-correctness bottleneck — it poisons all xmm vector loads
+in real code, not just copies.
+
+Bisect harness: `testXmmNarrowBisect` in tests/tests.cpp constructs the
+exact lifter shape and reports max load width + xmm0 assignment shape after
+each pipeline stage (raw/prepareCalls/simplify). Run dc_tests and read
+stderr lines starting with `bisect[`.
+
+Pipeline order (src/cli/imagepipe.cpp ~1938): prepareCalls ->
+simplifyFunction -> foldConstDataLoads -> recoverFrame -> foldConstCalls ->
+foldPow2DivRem. Suspects for demand-driven narrowing: possible-bits logic in
+src/passes/arith.cpp (~line 584) or load forwarding in simplify.cpp.
+
+## xmm narrowing bug — ROOT CAUSE FOUND AND FIXED
+
+Bisect verdict (testXmmNarrowBisect): the IR shape `xmm0 = extract(load32,0,128)`
+survives raw/prepareCalls/simplify intact; `foldRedundantMasks` (inside
+emitFunction's own pipeline) legitimately drops the extract because the xmm
+container is exactly 128 bits — `xmm0 = load32` is equivalent after container
+truncation. The actual bug was emission-side: `print()` of the resulting
+256-bit load scalarizes to `*(uint64_t*)` (64 bits), zeroing bits [127:64].
+Fix: `vectorWideText` (src/emit/emit_internal.hpp) now routes over-wide values
+through `printWideSlice(e, 0, 128)` — the container keeps exactly the low 128
+bits sliced structurally (dc_load128 for memory shapes) instead of the scalar
+truncation. Lesson: emission of wide loads NEVER uses print() directly; slice
+first.
+
+## xmm narrowing — FULL FIX details (session 3)
+
+Two-part fix, both required:
+1. `vectorWideText` (src/emit/emit_internal.hpp): over-wide values (width >
+   128) now route through `printWideSlice(e, 0, 128)` — container keeps the
+   low 128 bits exactly instead of scalar print truncation.
+2. Declaration-fold exclusion (src/emit/emit_emit.cpp ~line 4190): x64/AArch64
+   FP (vector) registers no longer fold first-assignments into scalar
+   declarations — the fold prints plain scalar init and can't initialize the
+   xmm_hi companion. Body assignments flow through the vtmp path which splits
+   both lanes exactly.
+
+Result on copy1 probe: all 32 bytes of the ymm copy now exact — vtmp =
+dc_load128(rsi) for the low lane, tmp1568 = dc_load128(rsi+16) for the high,
+both store chunks width-exact. Regression test: testXmmNarrowBisect stage-5
+assertions in tests/tests.cpp. NOTE: the x64 lifter is libs/dc_x86/src/
+x64_lift.cpp (Zydis-based), NOT in src/.
