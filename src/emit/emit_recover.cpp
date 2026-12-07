@@ -114,6 +114,11 @@ const CalleeTypes::Info* CalleeTypes::info(const ProgramView& elf, Addr addr) {
                     resolveIndirectCallTargets(*fn, elf, nullptr, ai);
                     prepareCalls(*fn, elf, ai, arityCache);
                     simplifyFunction(*fn, ai);
+                    // Post-simplify rerun (same rationale as the
+                    // pipeline build path): simplified guard shapes let
+                    // table dispatches resolve where raw x64 flag forms
+                    // could not; self-gated on remaining indirect calls.
+                    resolveIndirectCallTargets(*fn, elf, nullptr, ai);
                     foldConstDataLoads(*fn, elf, nullptr, ai);
                     recoverFrame(*fn, ai);
                     // Match emitProgram's signature-relevant transforms so the
@@ -1777,7 +1782,7 @@ struct ThisPosResolve {
                     e->binOp, resolve(e->lhs, b, i, depth + 1),
                     resolve(e->rhs, b, i, depth + 1));
             case Expr::Kind::Un:
-                return Expr::makeUn(e->unOp,
+                return remakeUn(e,
                                     resolve(e->lhs, b, i, depth + 1));
             case Expr::Kind::Load:
                 return Expr::makeLoad(
@@ -1798,15 +1803,16 @@ struct ThisPosResolve {
                 return Expr::makeExtract(
                     resolve(e->lhs, b, i, depth + 1), e->loBit, e->bits);
             case Expr::Kind::Concat:
-                return Expr::makeConcat(
-                    resolve(e->lhs, b, i, depth + 1),
+                return remakeConcat(
+                    e, resolve(e->lhs, b, i, depth + 1),
                     resolve(e->rhs, b, i, depth + 1));
             case Expr::Kind::ZeroExt:
                 return Expr::makeZeroExt(
                     resolve(e->lhs, b, i, depth + 1), e->bits);
             case Expr::Kind::SignExt:
                 return Expr::makeSignExt(
-                    resolve(e->lhs, b, i, depth + 1), e->bits);
+                    resolve(e->lhs, b, i, depth + 1), e->bits,
+                    signExtSourceWidth(e));
             case Expr::Kind::Flag:
                 return Expr::makeFlag(
                     static_cast<FlagOp>(e->auxOp),

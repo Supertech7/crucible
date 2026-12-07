@@ -703,6 +703,9 @@ Result<std::string> ScriptContext::decompile(const std::string& nameOrAddr) {
     resolveIndirectCallTargets(*fn, *impl_->view, nullptr, arch);
     prepareCalls(*fn, *impl_->view, arch);
     simplifyFunction(*fn, arch);
+    // Post-simplify rerun (same rationale as the pipeline build path);
+    // self-gated on remaining indirect calls.
+    resolveIndirectCallTargets(*fn, *impl_->view, nullptr, arch);
     foldConstDataLoads(*fn, *impl_->view, nullptr, arch);
     recoverFrame(*fn, arch);
     foldPow2DivRem(*fn, arch);

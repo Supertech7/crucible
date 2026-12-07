@@ -122,6 +122,14 @@ enum class UnOp {
 
 bool isFpUnOp(UnOp op);
 
+// Bit-count operations whose numerical result depends on the machine
+// operand width (not merely on the operand's value). Rev8 is grouped with
+// them in the emitter, but is not a count operation: its byte-reverse
+// semantics are defined separately by each backend.
+inline bool isCountUnOp(UnOp op) {
+    return op == UnOp::Clz || op == UnOp::Ctz || op == UnOp::CPop;
+}
+
 // Condition-flag operations (IR v2). A Flag node yields ONE 1-bit result —
 // the named flag of the corresponding binary arithmetic — while the
 // arithmetic result itself is a separate Expr node (e.g. `a + b` as Bin::Add
@@ -142,6 +150,12 @@ struct Expr;
 struct Stmt;
 using ExprPtr = std::shared_ptr<const Expr>;
 
+// makeConcat width argument meaning "capture structurally exact operand
+// width metadata". A literal 0 is different: it records an explicitly
+// unknown/dynamic lane width and prevents later reconstruction from
+// re-inferring layout from whatever expression a child was rewritten into.
+inline constexpr uint32_t kConcatWidthInfer = 0xffffffffu;
+
 struct Expr {
     // IR v2 kinds (additive infrastructure for future x86/ARM lifters —
     // the RV32 lifter never produces them):
@@ -149,7 +163,9 @@ struct Expr {
     //   Concat:    lhs (high) : rhs (low) join; `bits` = total width when
     //              both operands carry one, else 0
     //   ZeroExt:   zero-extend lhs to `bits` bits
-    //   SignExt:   sign-extend lhs to `bits` bits
+    //   SignExt:   sign-extend the low `srcBits` bits of lhs to `bits`
+    //              bits (`srcBits == 0` falls back to lhs->bits for
+    //              legacy/hand-built nodes)
     //   Intrinsic: opaque `auxOp` id applied to `args` (the only n-ary
     //              node; every other kind uses lhs/rhs/selElse)
     //   Flag:      1-bit flag result; `auxOp` = FlagOp, lhs/rhs = operands
@@ -177,6 +193,19 @@ struct Expr {
                           // the factories where unambiguous: Imm/Reg/Ssa
                           // -> 32, Load/FImm/Fma -> width*8, and the v2
                           // kinds per their width parameter.
+    uint16_t concatHiBits = 0; // Concat: semantic width of the high operand.
+    uint16_t concatLoBits = 0; // Concat: semantic width of the low operand.
+                               // These are recorded on the node because
+                               // rewrites may remove width-carrying children.
+    uint16_t srcBits = 0; // SignExt: explicit source width in bits. Width
+                          // metadata on the operand is optimization-lossy —
+                          // range rewrites may remove a width-carrying
+                          // Extract — so the extension records the width it
+                          // was built with. 0 = capture/fall back to lhs.
+    uint16_t countBits = 0; // Un Clz/Ctz/CPop: operand-domain width in bits.
+                            // Like srcBits, this is semantic because range
+                            // rewrites may remove width-carrying operands.
+                            // 0 = legacy/unspecified (arch/evaluator width).
     uint16_t loBit = 0;   // Extract: bit index of the slice's low end
     uint32_t auxOp = 0;   // Intrinsic: intrinsic id; Flag: FlagOp value
     // Intrinsic: argument list. Declared last so the hot scalar fields
@@ -217,7 +246,11 @@ struct Expr {
     static ExprPtr makeReg(uint32_t reg);
     static ExprPtr makeSsa(uint32_t id);
     static ExprPtr makeBin(BinOp op, ExprPtr lhs, ExprPtr rhs);
-    static ExprPtr makeUn(UnOp op, ExprPtr operand);
+    // countWidthBits is significant only for Clz/Ctz/CPop. Lifters pass
+    // the machine operand width explicitly because range rewrites may
+    // remove width-carrying Extract operands; 0 means legacy/infer.
+    static ExprPtr makeUn(UnOp op, ExprPtr operand,
+                          uint32_t countWidthBits = 0);
     static ExprPtr makeLoad(ExprPtr addr, uint32_t width, bool signExt,
                             uint32_t fpSize = 0);
     static ExprPtr makeSelect(ExprPtr cond, ExprPtr thenE, ExprPtr elseE);
@@ -233,15 +266,67 @@ struct Expr {
     // lifter never builds these, so they stay opaque to the folder).
     // Null/invalid operands yield makeOpaque(), matching the other makers.
     static ExprPtr makeExtract(ExprPtr src, int loBit, int widthBits);
-    static ExprPtr makeConcat(ExprPtr hi, ExprPtr lo);
+    // Optional widths are semantic overrides for operands whose Expr
+    // metadata is heuristic (notably raw registers). When omitted the
+    // factory captures only structurally exact width nodes; legacy scalar
+    // expressions remain dynamic/unknown rather than freezing Reg's
+    // inherited 32-bit metadata into the bit-vector layout.
+    static ExprPtr makeConcat(ExprPtr hi, ExprPtr lo,
+                              uint32_t hiWidthBits = kConcatWidthInfer,
+                              uint32_t loWidthBits = kConcatWidthInfer);
     static ExprPtr makeZeroExt(ExprPtr src, int toBits);
-    static ExprPtr makeSignExt(ExprPtr src, int toBits);
+    // `srcBits == 0` captures src->bits (the common lifter form wraps the
+    // operand in a width-carrying Extract). Pass an explicit width when
+    // rebuilding an existing SignExt whose operand has been rewritten.
+    static ExprPtr makeSignExt(ExprPtr src, int toBits, int srcBits = 0);
     static ExprPtr makeIntrinsic(uint32_t id, std::vector<ExprPtr> args);
     static ExprPtr makeFlag(FlagOp op, ExprPtr lhs, ExprPtr rhs);
 
 private:
     void copyFrom(const Expr& o) noexcept;
 };
+
+// Width SignExt sign-extends FROM. New nodes carry srcBits explicitly;
+// legacy/hand-built nodes fall back to the operand metadata (0 when both
+// are unknown, which evaluators treat as the machine container width).
+inline uint16_t signExtSourceWidth(const ExprPtr& e) {
+    if (!e || e->kind != Expr::Kind::SignExt) return 0;
+    if (e->srcBits != 0) return e->srcBits;
+    return e->lhs ? e->lhs->bits : 0;
+}
+
+// Explicit operand-domain width of a bit-count operation; 0 for legacy
+// nodes. This deliberately does not infer from the operand: Reg/Bin width
+// metadata is heuristic, and rewrites may remove exact width nodes.
+inline uint16_t countOpWidth(const ExprPtr& e) {
+    if (!e || e->kind != Expr::Kind::Un || !isCountUnOp(e->unOp)) return 0;
+    return e->countBits;
+}
+
+// Rebuild a unary node after replacing its operand, preserving semantic
+// metadata that is not part of the operand tree.
+inline ExprPtr remakeUn(const ExprPtr& e, ExprPtr operand) {
+    if (!e || e->kind != Expr::Kind::Un) return nullptr;
+    return Expr::makeUn(e->unOp, std::move(operand), countOpWidth(e));
+}
+
+// Explicit Concat operand widths. Zero means unknown/legacy dynamic width;
+// deliberately no fallback to child `bits`, because raw Reg/Bin metadata is
+// heuristic and must not become bit-vector layout semantics in evaluators.
+inline uint16_t concatHiWidth(const ExprPtr& e) {
+    return e && e->kind == Expr::Kind::Concat ? e->concatHiBits : 0;
+}
+inline uint16_t concatLoWidth(const ExprPtr& e) {
+    return e && e->kind == Expr::Kind::Concat ? e->concatLoBits : 0;
+}
+
+// Rebuild a Concat after replacing operands while preserving the lane
+// layout the node was constructed with.
+inline ExprPtr remakeConcat(const ExprPtr& e, ExprPtr hi, ExprPtr lo) {
+    if (!e || e->kind != Expr::Kind::Concat) return nullptr;
+    return Expr::makeConcat(std::move(hi), std::move(lo),
+                            concatHiWidth(e), concatLoWidth(e));
+}
 
 bool isPure(const ExprPtr& expr);
 bool exprReadsReg(const ExprPtr& expr, uint32_t reg);

@@ -563,19 +563,20 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 // Table address arithmetic in 64 bits: a `base` near the top
                 // of the 32-bit space must not wrap into a readable address.
                 const uint64_t entryAddr = static_cast<uint64_t>(td.base) +
-                                           static_cast<uint64_t>(slot) * 4;
+                                           static_cast<uint64_t>(slot) * td.entryBytes;
                 // The slot address must fit the image's address space
                 // (32-bit tables reject entries past 4 GiB; RV64 allows
                 // the full 64-bit range).
                 if (arch.addrBits < 64 && (entryAddr >> arch.addrBits) != 0)
                     return false;
-                const auto word = elf.readU32(entryAddr);
+                const auto word = detail::readTableWord(elf, entryAddr,
+                                                        td.entryBytes);
                 if (!word) return false;
-                // Address-width wrap: anchor+*word was machine-word
-                // arithmetic (32-bit on RV32, 64-bit on RV64).
+                // Address-width wrap: anchor+entry was machine-word
+                // arithmetic (32-bit on RV32, 64-bit on 64-bit targets).
                 tgts.push_back(td.offsetTable
-                    ? maskAddr(td.anchor + *word, arch.addrBits)
-                    : static_cast<Addr>(*word));
+                    ? maskAddr(td.anchor + static_cast<Addr>(*word), arch.addrBits)
+                    : maskAddr(static_cast<Addr>(*word), arch.addrBits));
             }
 
             // Non-leader table targets: a proven slot can point strictly

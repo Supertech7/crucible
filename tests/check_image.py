@@ -155,11 +155,36 @@ def main() -> int:
     #     emulate_image_checks and the RV64 leg below.
     for extra in (["--load", "x.reproj"],
                   ["--save", "x.reproj"], ["--search", "add"],
-                  ["--xrefs"], ["--list-callees"], ["--dot"],
+                  ["--xrefs"],
                   ["--db-decompile", "x.reproj"]):
         d = run(args.decomp, "--image", *extra, rv64)
         check(d.returncode != 0 and b"--image does not support" in d.stderr,
               f"--image {extra[0]} was not rejected: rc={d.returncode}")
+
+    # 11a2. Call-graph queries are supported on the image path (the graph
+    #       consumes ProgramView since the ELF32-only restriction was
+    #       lifted). The aarch64 fixture's `caller` calls `add` directly:
+    #       --list-callees/--list-callers/--dot must report that edge.
+    d = run(args.decomp, "--image", "--list-callees", "--func", "caller",
+            args.a64elf)
+    check(d.returncode == 0 and b"caller -> add" in d.stdout,
+          f"--image --list-callees failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+    d = run(args.decomp, "--image", "--list-callers", "--func", "add",
+            args.a64elf)
+    check(d.returncode == 0 and b"caller -> add" in d.stdout,
+          f"--image --list-callers failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+    d = run(args.decomp, "--image", "--dot", args.a64elf)
+    check(d.returncode == 0 and b"digraph calls" in d.stdout
+          and b"caller" in d.stdout and b"add" in d.stdout,
+          f"--image --dot failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
+    d = run(args.decomp, "--image", "--path", "caller", "add",
+            args.a64elf)
+    check(d.returncode == 0 and b"caller -> add" in d.stdout,
+          f"--image --path failed: rc={d.returncode} "
+          f"out={d.stdout.decode()!r} err={d.stderr.decode()!r}")
 
     # 11b. --emulate on RV64 runs Rv64Emu: `add` is add a0,a1,a2; ret
     #      reaches the ra halt sentinel. Args land a0..a2, so

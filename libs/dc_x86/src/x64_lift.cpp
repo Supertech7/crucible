@@ -185,8 +185,10 @@
 
 #include <Zydis.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <unordered_map>
 #include <vector>
 
 namespace dc {
@@ -324,7 +326,7 @@ struct Lifter {
     // has even parity. PF = (popcount(low8) & 1) == 0.
     static ExprPtr parityFlag(const ExprPtr& v) {
         ExprPtr low8 = Expr::makeExtract(v, 0, 8);
-        ExprPtr cnt = Expr::makeUn(UnOp::CPop, std::move(low8));
+        ExprPtr cnt = Expr::makeUn(UnOp::CPop, std::move(low8), 8);
         ExprPtr odd = Expr::makeBin(BinOp::And, std::move(cnt), imm(1));
         return isZero(std::move(odd));
     }
@@ -471,13 +473,15 @@ struct Lifter {
             case 16: {
                 ExprPtr hi = Expr::makeExtract(regE(id), 16, 48);
                 ExprPtr lo = zextTo(std::move(val), 16);
-                assign(id, Expr::makeConcat(std::move(hi), std::move(lo)));
+                assign(id, Expr::makeConcat(std::move(hi), std::move(lo),
+                                            48, 16));
                 break;
             }
             case 8: {
                 ExprPtr hi = Expr::makeExtract(regE(id), 8, 56);
                 ExprPtr lo = zextTo(std::move(val), 8);
-                assign(id, Expr::makeConcat(std::move(hi), std::move(lo)));
+                assign(id, Expr::makeConcat(std::move(hi), std::move(lo),
+                                            56, 8));
                 break;
             }
             default:
@@ -520,9 +524,13 @@ struct Lifter {
         ExprPtr hi;
         if (hiBits > 0)
             hi = Expr::makeExtract(regE(id), bitOff + w, hiBits);
-        ExprPtr body = hi ? Expr::makeConcat(std::move(hi), std::move(mid))
+        ExprPtr body = hi ? Expr::makeConcat(std::move(hi), std::move(mid),
+                                             static_cast<uint32_t>(hiBits),
+                                             static_cast<uint32_t>(w))
                           : std::move(mid);
-        assign(id, Expr::makeConcat(std::move(body), std::move(lo)));
+        assign(id, Expr::makeConcat(std::move(body), std::move(lo),
+                                    static_cast<uint32_t>(64 - bitOff),
+                                    static_cast<uint32_t>(bitOff)));
     }
 
     // Shift/rotate count operand: an IMMEDIATE (explicit or the implicit
@@ -1865,14 +1873,13 @@ struct Lifter {
                 assignFlag(kFlagPF, imm(0));
                 assignFlag(kFlagOF, imm(0));
                 // tzcnt counts trailing zeros, lzcnt leading zeros;
-                // both yield w when src==0. Clz/Ctz/CPop count within
-                // the operand's own nbits (= w), so they are
-                // width-exact for every w.
-                ExprPtr cnt = (m == ZYDIS_MNEMONIC_TZCNT)
-                    ? Expr::makeUn(UnOp::Ctz, p)
-                    : Expr::makeUn(UnOp::Clz, p);
-                ExprPtr val = Expr::makeSelect(isZero(p), imm(w),
-                                               std::move(cnt));
+                // both yield w when src==0. That is already the IR count
+                // operation's semantics for countBits=w, so no redundant
+                // zero-select is needed here. Explicit countBits keeps the
+                // domain exact even if rewrites alter the operand tree.
+                ExprPtr val = (m == ZYDIS_MNEMONIC_TZCNT)
+                    ? Expr::makeUn(UnOp::Ctz, p, w)
+                    : Expr::makeUn(UnOp::Clz, p, w);
                 // The oracle sets ZF from the RESULT (dst==0), which
                 // happens iff the count is 0 (src!=0 with the scanned
                 // bit at position 0) — verified vs Unicorn on reg and
@@ -1887,7 +1894,7 @@ struct Lifter {
                 assignFlag(kFlagCF, imm(0));
                 assignFlag(kFlagOF, imm(0));
                 return writeDst(d,
-                                Expr::makeUn(UnOp::CPop, std::move(p)), w);
+                                Expr::makeUn(UnOp::CPop, std::move(p), w), w);
             case ZYDIS_MNEMONIC_BSF:
             case ZYDIS_MNEMONIC_BSR: {
                 // dst = index of lowest/highest set bit; src==0 leaves
@@ -1897,11 +1904,11 @@ struct Lifter {
                 assignFlag(kFlagOF, imm(0));
                 ExprPtr idx;
                 if (m == ZYDIS_MNEMONIC_BSF) {
-                    idx = Expr::makeUn(UnOp::Ctz, p);
+                    idx = Expr::makeUn(UnOp::Ctz, p, w);
                 } else {
                     // bsr index = (w-1) - leading-zeros-within-w.
                     idx = Expr::makeBin(BinOp::Sub, imm(w - 1),
-                                        Expr::makeUn(UnOp::Clz, p));
+                                        Expr::makeUn(UnOp::Clz, p, w));
                 }
                 ExprPtr oldDst = readGprPattern(id, w);
                 ExprPtr val = Expr::makeSelect(isZero(p), std::move(oldDst),
@@ -2403,7 +2410,9 @@ struct Lifter {
             loP = readGprPattern(kRax, w);
             hiP = readGprPattern(kRdx, w);
         }
-        ExprPtr dividend = Expr::makeConcat(std::move(hiP), std::move(loP));
+        ExprPtr dividend = Expr::makeConcat(std::move(hiP), std::move(loP),
+                                            static_cast<uint32_t>(w),
+                                            static_cast<uint32_t>(w));
         // Widen to the 64-bit domain; idiv sign-extends the 2w-bit
         // dividend and the w-bit divisor, div zero-extends.
         ExprPtr dvd = isIdiv ? sextTo(std::move(dividend), 64)
@@ -2426,9 +2435,9 @@ struct Lifter {
             ExprPtr rW = maskTo(std::move(rem), 8);
             ExprPtr hi48 = Expr::makeExtract(regE(kRax), 16, 48);
             ExprPtr body = Expr::makeConcat(std::move(hi48),
-                                            std::move(rW));
+                                            std::move(rW), 48, 8);
             assign(kRax, Expr::makeConcat(std::move(body),
-                                          std::move(qW)));
+                                          std::move(qW), 56, 8));
         } else {
             writeGpr(kRax, maskTo(std::move(quot), w), w);
             writeGpr(kRdx, maskTo(std::move(rem), w), w);
@@ -2616,7 +2625,8 @@ struct Lifter {
         if (isYmmReg(op)) {
             const int n = ymmIndex(op.reg.value);
             return Expr::makeConcat(regE(kYmmHiBase + n),
-                                    regE(xmmId(static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0 + n))));
+                                    regE(xmmId(static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0 + n))),
+                                    128, 128);
         }
         const int w = vecBitsOf(op);
         if (w != 0) {
@@ -2639,7 +2649,7 @@ struct Lifter {
             const int n = static_cast<int>(op.reg.value -
                                            ZYDIS_REGISTER_XMM0);
             return Expr::makeConcat(
-                regE(kYmmHiBase + n), regE(xmmId(op.reg.value)));
+                regE(kYmmHiBase + n), regE(xmmId(op.reg.value)), 128, 128);
         }
         if (op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
             op.mem.type == ZYDIS_MEMOP_TYPE_MEM) {
@@ -2936,15 +2946,129 @@ struct Lifter {
     // eb-bit zero lane (keeps Concat lane widths uniform).
     static ExprPtr simdZero(int eb) { return maskTo(imm(0), eb); }
 
-    // Join per-lane exprs (element 0 first) into one 128-bit value.
-    static ExprPtr simdJoin(std::vector<ExprPtr> lanes) {
+    // Best-effort width of one uniform SIMD lane expression. Imm/Reg/Bin
+    // `bits` is legacy heuristic metadata, while Extract/extension/Load/FP
+    // nodes structurally define their width. Integer binops inherit the
+    // wider known operand width: lane constants commonly fold back to Imm
+    // when a width-carrying Extract/ZeroExt is constructed around them. The
+    // memo is shared across all lanes of one join because their Extract and
+    // arithmetic DAGs overlap heavily.
+    static unsigned simdLaneExprWidthRec(
+            const ExprPtr& e,
+            std::unordered_map<const Expr*, unsigned>& memo, int depth) {
+        if (!e || depth > 24) return 0;
+        const Expr* key = e.get();
+        if (const auto it = memo.find(key); it != memo.end()) return it->second;
+        unsigned result = 0;
+        switch (e->kind) {
+            case Expr::Kind::Extract:
+            case Expr::Kind::ZeroExt:
+            case Expr::Kind::SignExt:
+                result = e->bits;
+                break;
+            case Expr::Kind::Load:
+            case Expr::Kind::FImm:
+            case Expr::Kind::Fma:
+                result = e->width ? e->width * 8 : 0;
+                break;
+            case Expr::Kind::Select: {
+                const unsigned a = simdLaneExprWidthRec(e->rhs, memo, depth + 1);
+                const unsigned b = simdLaneExprWidthRec(e->selElse, memo, depth + 1);
+                if (a == 0) result = b;
+                else if (b == 0) result = a;
+                else result = std::max(a, b);
+                break;
+            }
+            case Expr::Kind::Bin: {
+                if (isFpBinOp(e->binOp)) {
+                    result = fpBinWidth(e->binOp) * 8;
+                    break;
+                }
+                const unsigned a = simdLaneExprWidthRec(e->lhs, memo, depth + 1);
+                if (e->binOp == BinOp::Shl || e->binOp == BinOp::Shr ||
+                    e->binOp == BinOp::Sar) {
+                    result = a;
+                    break;
+                }
+                const unsigned b = simdLaneExprWidthRec(e->rhs, memo, depth + 1);
+                if (a == 0) result = b;
+                else if (b == 0) result = a;
+                else result = std::max(a, b);
+                break;
+            }
+            case Expr::Kind::Un:
+                switch (e->unOp) {
+                    case UnOp::FCvtSH: case UnOp::FCvtSB:
+                    case UnOp::FCvtSD: case UnOp::FCvtSW:
+                    case UnOp::FCvtSWU: case UnOp::FCvtWS:
+                    case UnOp::FCvtWUS: case UnOp::FCvtTO:
+                    case UnOp::FSqrtS: case UnOp::FClassS:
+                    case UnOp::FClassD: case UnOp::FMvXW:
+                    case UnOp::FMvWX:
+                        result = 32;
+                        break;
+                    case UnOp::FCvtHS: case UnOp::FCvtBS:
+                        result = 16;
+                        break;
+                    case UnOp::FCvtDS: case UnOp::FCvtDW:
+                    case UnOp::FCvtDWU: case UnOp::FCvtWD:
+                    case UnOp::FCvtWUD: case UnOp::FSqrtD:
+                        result = 64;
+                        break;
+                    default:
+                        result = simdLaneExprWidthRec(e->lhs, memo, depth + 1);
+                        break;
+                }
+                break;
+            case Expr::Kind::Concat:
+                if (e->concatHiBits != 0 && e->concatLoBits != 0)
+                    result = static_cast<unsigned>(e->concatHiBits) +
+                             static_cast<unsigned>(e->concatLoBits);
+                break;
+            default:
+                break;
+        }
+        memo.emplace(key, result);
+        return result;
+    }
+
+    // Join per-lane exprs (element 0 first) into one vector value. The high
+    // operand of each nested Concat is the accumulated upper subvector, so
+    // its width grows by one lane per step. Recording that layout is what
+    // lets emission and evaluation survive width-wrapper constant folding.
+    static ExprPtr simdJoin(std::vector<ExprPtr> lanes, int laneBits = 0) {
+        if (laneBits == 0) {
+            unsigned uniform = 0;
+            bool conflict = false;
+            std::unordered_map<const Expr*, unsigned> widthMemo;
+            for (const auto& lane : lanes) {
+                const unsigned w = simdLaneExprWidthRec(lane, widthMemo, 0);
+                if (w == 0) continue;
+                if (uniform == 0) {
+                    uniform = w;
+                } else if (uniform != w) {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (!conflict) laneBits = static_cast<int>(uniform);
+        }
         ExprPtr acc;
+        uint32_t accBits = 0;
         for (size_t i = lanes.size(); i-- > 0;) {
             if (!acc) {
                 acc = std::move(lanes[i]);
+                accBits = static_cast<uint32_t>(laneBits);
+            } else if (laneBits != 0 && accBits != 0 &&
+                       accBits + static_cast<uint32_t>(laneBits) <= 0xffff) {
+                acc = Expr::makeConcat(std::move(acc),
+                                       std::move(lanes[i]), accBits,
+                                       static_cast<uint32_t>(laneBits));
+                accBits += static_cast<uint32_t>(laneBits);
             } else {
                 acc = Expr::makeConcat(std::move(acc),
                                        std::move(lanes[i]));
+                accBits = 0;
             }
         }
         return acc ? acc : imm(0);
@@ -3796,7 +3920,7 @@ struct Lifter {
                 // Preserve bits [63:32] of the 64-bit destination.
                 ExprPtr hi = Expr::makeExtract(regE(id), 32, 32);
                 assign(id, Expr::makeConcat(std::move(hi),
-                                            std::move(val)));
+                                            std::move(val), 32, 32));
                 return true;
             }
             writeGpr(id, std::move(val), dw == 64 ? 32 : dw);
@@ -4078,7 +4202,7 @@ struct Lifter {
             // vbroadcasti128: both 128-bit lanes <- src xmm/m128.
             ExprPtr v = readSimd128(*sOp);
             if (!v) return false;
-            ExprPtr res = Expr::makeConcat(v, v);
+            ExprPtr res = Expr::makeConcat(v, v, 128, 128);
             assignVec(*dOp, std::move(res));
             return true;
         }
@@ -6770,7 +6894,7 @@ struct Lifter {
     // imm(0) alone would carry a 32-bit `bits` tag).
     static ExprPtr simdZero128() {
         return simdJoin({simdZero(32), simdZero(32),
-                         simdZero(32), simdZero(32)});
+                         simdZero(32), simdZero(32)}, 32);
     }
 
     // Mux `elems` (element 0 first, count = 1<<nbits) by the low `nbits`
@@ -7394,10 +7518,13 @@ struct Lifter {
     ExprPtr readVecReg(int lane, int contBits) const {
         ExprPtr v = regE(xmmChunkId(lane));
         if (contBits >= 256)
-            v = Expr::makeConcat(regE(kYmmHiBase + lane), std::move(v));
+            v = Expr::makeConcat(regE(kYmmHiBase + lane), std::move(v),
+                                 128, 128);
         if (contBits >= 512) {
-            v = Expr::makeConcat(regE(kZmmHi2Base + lane), std::move(v));
-            v = Expr::makeConcat(regE(kZmmHi3Base + lane), std::move(v));
+            v = Expr::makeConcat(regE(kZmmHi2Base + lane), std::move(v),
+                                 128, 256);
+            v = Expr::makeConcat(regE(kZmmHi3Base + lane), std::move(v),
+                                 128, 384);
         }
         return v;
     }
@@ -7408,7 +7535,7 @@ struct Lifter {
         const int half = total / 2;
         ExprPtr hi = evexSplat(e, eb, half);
         ExprPtr lo = evexSplat(e, eb, half);
-        return Expr::makeConcat(std::move(hi), std::move(lo));
+        return Expr::makeConcat(std::move(hi), std::move(lo), half, half);
     }
 
     // EVEX operand read at container width `vl` (128/256/512).
@@ -9710,13 +9837,19 @@ struct Lifter {
 LiftedInsn liftInstruction(Addr pc, std::span<const uint8_t> bytes) {
     ZydisDecodedInstruction insn;
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    LiftedInsn out;
     if (!decodeFull(bytes, pc, insn, ops)) {
-        LiftedInsn out;
         out.stmts.push_back(Stmt::makeSyscall(kUnsupportedSyscall));
-        return out;
+    } else {
+        Lifter lifter(insn, ops, pc);
+        out = lifter.run();
     }
-    Lifter lifter(insn, ops, pc);
-    return lifter.run();
+    // Every statement/terminator of one instruction shares its insnAddr
+    // (ir.hpp contract) — the RV lifters stamp per-instruction already;
+    // db xrefs and the IR path emulator's siteAddr depend on it.
+    for (auto& s : out.stmts) s.insnAddr = pc;
+    out.term.insnAddr = pc;
+    return out;
 }
 
 }  // namespace x64

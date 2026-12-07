@@ -9,6 +9,23 @@ void resolveIndirectCallTargets(Function& fn, const ProgramView& elf,
                                 IndirectCallTargets* multiTargets, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;
+    // Cheap gate: with no non-immediate callee there is nothing to rewrite
+    // or record, so the dataflow/env work is pure cost. This is what makes
+    // the post-simplify rerun (pipelines resolve once on raw IR and again
+    // after simplifyFunction propagates x64 flag definitions into guard
+    // conditions) nearly free for functions without indirect calls.
+    bool anyIndirect = false;
+    for (const auto& b : fn.blocks) {
+        for (const auto& s : b.stmts) {
+            if (s.kind == StmtKind::Call && s.callee &&
+                s.callee->kind != Expr::Kind::Imm) {
+                anyIndirect = true;
+                break;
+            }
+        }
+        if (anyIndirect) break;
+    }
+    if (!anyIndirect) return;
     std::vector<std::vector<int>> pred(n);
     for (const auto& b : fn.blocks)
         for (int s : b.succ)

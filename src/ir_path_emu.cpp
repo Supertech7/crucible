@@ -40,6 +40,22 @@ constexpr int kMaxEmuRegion = 2048;      // freshness-region DFS budget
 constexpr int kMaxEmuWorklist = 65536;   // env fixpoint step budget
 constexpr int kMaxEmuBoundAlts = 64;     // merged alternatives across guards
 
+// Sign extension is not a no-op, so guard proofs cannot simply equate
+// sext32(x) with x. For table indices we may use x as the proof variable
+// when the final proven slot range is entirely inside the non-negative
+// signed source-width half; there the sign extension is numerically the
+// identity. guardRanges records the width here and rejects wider ranges
+// after interval folding rather than risking a wrap-sized table index.
+ExprPtr stripSignExtProofVariable(const ExprPtr& e, uint32_t& sourceWidth) {
+    const ExprPtr z = detail::stripRedundantZeroExt(e);
+    if (!z || z->kind != Expr::Kind::SignExt) return z;
+    uint32_t sw = signExtSourceWidth(z);
+    if (sw == 0 && z->lhs) sw = z->lhs->bits;
+    if (sw == 0 || sw >= 63) return z;
+    sourceWidth = sw;
+    return detail::stripRedundantZeroExt(z->lhs);
+}
+
 // The DNF guard-bound helpers (BoundAlt/BoundAlts, collectBoundLeaf,
 // collectBoundsDnfRec, collectBoundsDnf, normalizeRanges) are shared with
 // src/passes/switch.cpp via detail:: in passes/bounds_dnf.hpp — formerly
@@ -529,6 +545,8 @@ private:
         int64_t delta = 0;
         detail::splitSwitchIndex(idxResolved ? idxResolved : idxRaw, value,
                                  delta);
+        uint32_t signExtSource = 0;
+        value = stripSignExtProofVariable(value, signExtSource);
         std::unordered_set<uint32_t> leafRegs;
         collectReads(idxRaw, leafRegs);
         if (idxResolved) collectReads(idxResolved, leafRegs);
@@ -621,6 +639,16 @@ private:
             if (lo <= hi) ranges.push_back({lo, hi});
         }
         normalizeRanges(ranges);
+        if (signExtSource != 0) {
+            // Affine sign-extended indices involve modular addition after
+            // the extension; handle only the direct delta-zero form rather
+            // than approximating that wrap-sensitive composition.
+            if (delta != 0) return false;
+            const int64_t signedMax =
+                (int64_t{1} << (signExtSource - 1)) - 1;
+            for (const auto& r : ranges)
+                if (r.second > signedMax) return false;
+        }
         return !ranges.empty();
     }
 
@@ -726,10 +754,10 @@ private:
             std::set<uint32_t> vals;
             for (uint32_t j : jset) {
                 const uint64_t a = static_cast<uint64_t>(inner.base) +
-                                   static_cast<uint64_t>(j) * 4;
+                                   static_cast<uint64_t>(j) * inner.entryBytes;
                 if (arch.addrBits < 64 && (a >> arch.addrBits)) return false;
-                const auto w = elf.readU32(a);
-                if (!w) return false;
+                const auto w = detail::readTableWord(elf, a, inner.entryBytes);
+                if (!w || *w > 0xffffffffull) return false;
                 vals.insert(static_cast<uint32_t>(*w));
                 if (vals.size() > static_cast<size_t>(kMaxEmuCandidates)) return false;
             }
@@ -773,14 +801,16 @@ private:
         res.indexed.clear();
         for (uint32_t idx : indices) {
             const uint64_t entryAddr = static_cast<uint64_t>(td.base) +
-                                       static_cast<uint64_t>(idx) * 4;
+                                       static_cast<uint64_t>(idx) * td.entryBytes;
             if (arch.addrBits < 64 && (entryAddr >> arch.addrBits))
                 return false;
-            const auto word = elf.readU32(entryAddr);
+            const auto word = detail::readTableWord(elf, entryAddr,
+                                                    td.entryBytes);
             if (!word) return false;
             const Addr t = td.offsetTable
-                ? maskAddr(static_cast<Addr>(td.anchor) + *word, arch)
-                : static_cast<Addr>(*word);
+                ? maskAddr(static_cast<Addr>(td.anchor) +
+                               static_cast<Addr>(*word), arch)
+                : maskAddr(static_cast<Addr>(*word), arch);
             res.indexed.emplace_back(idx, t);
             const auto it = std::lower_bound(res.targets.begin(),
                                              res.targets.end(), t);

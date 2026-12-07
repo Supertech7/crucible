@@ -1287,13 +1287,13 @@ LiftedInsn liftInsn(const Insn& insn) {
                 Expr::makeBin(BinOp::Xor, reg(insn.rs1), reg(insn.rs2))));
             break;
         case InsnId::Clz:
-            assign(insn.rd, Expr::makeUn(UnOp::Clz, reg(insn.rs1)));
+            assign(insn.rd, Expr::makeUn(UnOp::Clz, reg(insn.rs1), 32));
             break;
         case InsnId::Ctz:
-            assign(insn.rd, Expr::makeUn(UnOp::Ctz, reg(insn.rs1)));
+            assign(insn.rd, Expr::makeUn(UnOp::Ctz, reg(insn.rs1), 32));
             break;
         case InsnId::CPop:
-            assign(insn.rd, Expr::makeUn(UnOp::CPop, reg(insn.rs1)));
+            assign(insn.rd, Expr::makeUn(UnOp::CPop, reg(insn.rs1), 32));
             break;
         case InsnId::Max:
             assign(insn.rd, Expr::makeSelect(

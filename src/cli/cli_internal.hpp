@@ -21,6 +21,7 @@
 #include "dc/passes.hpp"
 #include "dc/pdb.hpp"
 #include "dc/plugin.hpp"
+#include "dc/program_view.hpp"
 #include "dc/project.hpp"
 #include "dc/retrace.hpp"
 #include "dc/resig.hpp"
@@ -88,7 +89,7 @@ struct DataRef {
     const dc::ElfString* str = nullptr;
 };
 
-DataRef describeDataRef(const dc::ElfFile& elf, Addr addr);
+DataRef describeDataRef(const dc::ProgramView& elf, Addr addr);
 
 struct CallGraph {
     std::unordered_map<Addr, std::vector<Addr>> callees;
@@ -98,14 +99,22 @@ struct CallGraph {
     Addr nextIndirect = 0x80000000;
 };
 
-CallGraph buildCallGraph(const dc::ElfFile& elf,
+CallGraph buildCallGraph(const dc::ProgramView& elf,
                          const std::vector<const dc::ElfSymbol*>& functions);
+
+// Shared --list-callees/--list-callers/--path/--dot query handling for
+// the ELF and --image pipelines (extracted from pipeline.cpp). Answers
+// against an already-built graph; returns the process exit code.
+struct CliOptions;  // fwd: defined below (also fwd-declared again later)
+int runCallGraphQueries(const CliOptions& opt, CallGraph& graph,
+                        const dc::ProgramView& view,
+                        const std::vector<const dc::ElfSymbol*>& functions);
 
 std::string nodeName(const CallGraph& graph, Addr addr);
 void printEdge(const CallGraph& graph, Addr from, Addr to);
 
 const dc::ElfSymbol* resolveFunction(const std::vector<const dc::ElfSymbol*>& functions,
-                                     const dc::ElfFile& elf, const std::string& wanted,
+                                     const dc::ProgramView& elf, const std::string& wanted,
                                      int& exitCode);
 
 // ---------------------------------------------------------------------------

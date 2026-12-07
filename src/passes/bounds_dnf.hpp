@@ -20,6 +20,7 @@
 #include "dc/ir.hpp"  // sameExpr
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -61,12 +62,68 @@ inline bool collectBoundLeaf(const ExprPtr& cond, bool truth,
     }
     if (!*valSide) return false;
 
+    // Width-carrying zero extensions are no-ops when their operand is
+    // already exact-width (notably x64's zext64(extract32(index))). Strip
+    // only those proven no-ops before expression identity; never equate a
+    // raw full-width register with a narrow extract merely because they
+    // share a leaf register.
+    const ExprPtr valCanon = stripRedundantZeroExt(*valSide);
+    const ExprPtr valueCanon = stripRedundantZeroExt(value);
+    const ExprPtr idxRawCanon = stripRedundantZeroExt(idxRaw);
+    const ExprPtr indexCanon = stripRedundantZeroExt(indexExpr);
+    const auto spaceOf = [&](const ExprPtr& e,
+                             BoundSpace& space) {
+        if (sameExpr(e, valueCanon)) {
+            space = BoundSpace::kValue;
+            return true;
+        }
+        if (sameExpr(e, idxRawCanon) || sameExpr(e, indexCanon)) {
+            space = BoundSpace::kIndex;
+            return true;
+        }
+        return false;
+    };
+
     BoundSpace space;
-    if (sameExpr(*valSide, value)) {
-        space = BoundSpace::kValue;
-    } else if (sameExpr(*valSide, idxRaw) || sameExpr(*valSide, indexExpr)) {
-        space = BoundSpace::kIndex;
-    } else {
+    if (!spaceOf(valCanon, space)) {
+        // cmp x,k on x86/AArch64 is often visible as `(x - k) == 0`
+        // rather than `x == k`, possibly with an explicit narrow Extract
+        // around the subtraction. In the subtraction's modular domain the
+        // zero test still proves x == k (mod the domain); when the matched
+        // index expression is itself confined to that domain this is the
+        // exact table index value. Decode that equality point here.
+        if ((cop == BinOp::Eq || cop == BinOp::Ne) && k == 0) {
+            const bool equal = (cop == BinOp::Eq) == truth;
+            if (!equal) return false;
+            ExprPtr arith = valCanon;
+            uint32_t domainBits = arch.addrBits;
+            if (arith && arith->kind == Expr::Kind::Extract &&
+                arith->loBit == 0 && arith->bits != 0) {
+                domainBits = arith->bits;
+                arith = arith->lhs;
+            }
+            if (!arith || arith->kind != Expr::Kind::Bin ||
+                arith->binOp != BinOp::Sub || !arith->rhs ||
+                arith->rhs->kind != Expr::Kind::Imm)
+                return false;
+            const ExprPtr base = stripRedundantZeroExt(arith->lhs);
+            if (!spaceOf(base, space)) return false;
+            int64_t point = arith->rhs->imm;
+            if (domainBits < 64) {
+                const uint64_t mask = domainBits >= 64
+                    ? std::numeric_limits<uint64_t>::max()
+                    : ((uint64_t{1} << domainBits) - 1);
+                point = static_cast<int64_t>(
+                    static_cast<uint64_t>(point) & mask);
+            } else if (point < 0) {
+                // int64 cannot name unsigned64 constants in the upper
+                // half; reject rather than truncating them into small
+                // positive table indices.
+                return false;
+            }
+            out = {space, BinOp::Eq, point, true};
+            return true;
+        }
         return false;
     }
 
@@ -80,6 +137,19 @@ inline bool collectBoundLeaf(const ExprPtr& cond, bool truth,
     if (!truth) cop = boundNegateCmp(cop, arch);
     out = {space, cop, k, false};
     return true;
+}
+
+// True for expressions whose value is boolean-shaped in guard position:
+// comparisons, logical not, and And/Or trees whose leaves are eventually
+// required to be comparisons. This prevents the `(cmp) == 0` unwrapper
+// from swallowing arithmetic equalities such as `(x - 3) == 0`.
+inline bool boolLikeGuardExpr(const ExprPtr& e, const ArchInfo& arch) {
+    if (!e) return false;
+    if (e->kind == Expr::Kind::Un)
+        return e->unOp == UnOp::LogNot;
+    if (e->kind != Expr::Kind::Bin) return false;
+    return e->binOp == BinOp::And || e->binOp == BinOp::Or ||
+           isIntCompare(e->binOp, arch);
 }
 
 // DNF recursive worker: appends the alternatives proving `cond == truth`
@@ -132,6 +202,16 @@ inline bool collectBoundsDnfRec(const ExprPtr& cond, bool truth,
              cond->rhs->imm == 0)
                 ? cond->lhs
                 : cond->rhs;
+        if (!boolLikeGuardExpr(inner, arch)) {
+            // Arithmetic equality (for example `(x - 3) == 0`) is a leaf
+            // comparison, not a boolean-wrapper cancellation.
+            RawBound b;
+            if (!collectBoundLeaf(cond, truth, idxRaw, indexExpr, value, b,
+                                  arch))
+                return false;
+            out.push_back({b});
+            return true;
+        }
         // cond == truth  <=>  inner == (op == Ne ? truth : !truth)
         return collectBoundsDnfRec(inner, op == BinOp::Ne ? truth : !truth,
                                    idxRaw, indexExpr, value, out, arch);

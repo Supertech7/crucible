@@ -39,7 +39,7 @@ ExprPtr dedupLoads(const ExprPtr& e, const std::vector<LoadFact>& facts,
             return Expr::makeBin(e->binOp, dedupLoads(e->lhs, facts, depth + 1),
                                  dedupLoads(e->rhs, facts, depth + 1));
         case Expr::Kind::Un:
-            return Expr::makeUn(e->unOp, dedupLoads(e->lhs, facts, depth + 1));
+            return remakeUn(e, dedupLoads(e->lhs, facts, depth + 1));
         case Expr::Kind::Select:
             return Expr::makeSelect(dedupLoads(e->lhs, facts, depth + 1),
                                     dedupLoads(e->rhs, facts, depth + 1),
@@ -292,7 +292,7 @@ ExprPtr replaceRegReads(const ExprPtr& e, uint32_t r, const ExprPtr& repl, const
         return Expr::makeBin(e->binOp, replaceRegReads(e->lhs, r, repl, arch),
                              replaceRegReads(e->rhs, r, repl, arch));
     if (e->kind == Expr::Kind::Un)
-        return Expr::makeUn(e->unOp, replaceRegReads(e->lhs, r, repl, arch));
+        return remakeUn(e, replaceRegReads(e->lhs, r, repl, arch));
     if (e->kind == Expr::Kind::Load)
         return Expr::makeLoad(replaceRegReads(e->lhs, r, repl, arch), e->width, e->signExt, e->fpSize);
     if (e->kind == Expr::Kind::Select)
@@ -308,12 +308,13 @@ ExprPtr replaceRegReads(const ExprPtr& e, uint32_t r, const ExprPtr& repl, const
         return Expr::makeExtract(replaceRegReads(e->lhs, r, repl, arch),
                                  e->loBit, e->bits);
     if (e->kind == Expr::Kind::Concat)
-        return Expr::makeConcat(replaceRegReads(e->lhs, r, repl, arch),
-                                replaceRegReads(e->rhs, r, repl, arch));
+        return remakeConcat(e, replaceRegReads(e->lhs, r, repl, arch),
+                            replaceRegReads(e->rhs, r, repl, arch));
     if (e->kind == Expr::Kind::ZeroExt)
         return Expr::makeZeroExt(replaceRegReads(e->lhs, r, repl, arch), e->bits);
     if (e->kind == Expr::Kind::SignExt)
-        return Expr::makeSignExt(replaceRegReads(e->lhs, r, repl, arch), e->bits);
+        return Expr::makeSignExt(replaceRegReads(e->lhs, r, repl, arch),
+                                 e->bits, signExtSourceWidth(e));
     if (e->kind == Expr::Kind::Flag)
         return Expr::makeFlag(static_cast<FlagOp>(e->auxOp),
                               replaceRegReads(e->lhs, r, repl, arch),
@@ -1480,8 +1481,10 @@ InvVal analyzeInvUn(const ExprPtr& e, const ArchInfo& arch, int depth,
         case UnOp::Clz:
         case UnOp::Ctz:
         case UnOp::CPop: {
+            const unsigned domain =
+                countOpWidth(e) ? countOpWidth(e) : wordBits(arch);
             const unsigned w = wordBits(arch);
-            return invRange(w, 0, w);
+            return invRange(w, 0, domain);
         }
         case UnOp::Rev8:
             return invUnknown(wordBits(arch));
@@ -1566,22 +1569,21 @@ InvVal analyzeInvBody(const ExprPtr& e, const ArchInfo& arch, int depth,
             return invFromKnown(w, k0, k1);
         }
         case Expr::Kind::SignExt: {
-            // RV64/ARM64 sign-extension reads the operand's `bits` field,
-            // which is unreliable for legacy leaves; only x64 (which uses
-            // the evaluated width) is modeled here.
-            if (arch.id != ArchId::X64) return InvVal{};
+            // Explicit source width is semantic: it survives rewrites that
+            // remove width-carrying Extract children. Legacy nodes fall back
+            // to the analyzed operand width.
             const unsigned tw = e->bits ? e->bits : 64;
             if (tw == 0 || tw > 64) return InvVal{};
             const InvVal s = analyzeInv(e->lhs, arch, depth + 1, memo);
             if (!s.ok) return InvVal{};
-            const unsigned sw = s.bits;
+            const unsigned sw = signExtSourceWidth(e) ? signExtSourceWidth(e) : s.bits;
+            if (sw == 0 || sw > 64) return InvVal{};
             if (s.isConst) {
-                const unsigned lo = sw < tw ? sw : tw;
-                const uint64_t base = s.value & invMask(lo);
-                if (sw >= tw) return invConst(tw, base & invMask(tw));
+                const uint64_t src = s.value & invMask(sw);
+                if (sw >= tw) return invConst(tw, src & invMask(tw));
                 const uint64_t sign = 1ull << (sw - 1);
                 const int64_t sv =
-                    static_cast<int64_t>((base ^ sign) - sign);
+                    static_cast<int64_t>((src ^ sign) - sign);
                 return invConst(tw, static_cast<uint64_t>(sv) & invMask(tw));
             }
             return invUnknown(tw);

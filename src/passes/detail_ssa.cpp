@@ -258,7 +258,7 @@ ExprPtr substituteSsa(const ExprPtr& expr, int block, int stmtIdx, const SsaForm
                                  substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
                                  substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
         case Expr::Kind::Un:
-            return Expr::makeUn(expr->unOp, substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
+            return remakeUn(expr, substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
         case Expr::Kind::Load:
             return Expr::makeLoad(substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
                                   expr->width, expr->signExt, expr->fpSize);
@@ -417,7 +417,7 @@ ExprPtr forwardLoadsWithFacts(const ExprPtr& e, const std::vector<MemFact>& fact
             return Expr::makeBin(e->binOp, forwardLoadsWithFacts(e->lhs, facts, depth + 1),
                                  forwardLoadsWithFacts(e->rhs, facts, depth + 1));
         case Expr::Kind::Un:
-            return Expr::makeUn(e->unOp, forwardLoadsWithFacts(e->lhs, facts, depth + 1));
+            return remakeUn(e, forwardLoadsWithFacts(e->lhs, facts, depth + 1));
         case Expr::Kind::Load:
             return Expr::makeLoad(forwardLoadsWithFacts(e->lhs, facts, depth + 1),
                                   e->width, e->signExt, e->fpSize);

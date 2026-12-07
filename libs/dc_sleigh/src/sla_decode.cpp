@@ -2998,7 +2998,9 @@ ExprPtr binOp(LiftCtx& cx, BinOp op, const SlaVarNode& a,
     return Expr::makeBin(op, cx.varExpr(a, 0), cx.varExpr(b, 0));
 }
 ExprPtr unOp(LiftCtx& cx, UnOp op, const SlaVarNode& a) {
-    return Expr::makeUn(op, cx.varExpr(a, 0));
+    const uint32_t countBits =
+        isCountUnOp(op) ? static_cast<uint32_t>(a.size) * 8 : 0;
+    return Expr::makeUn(op, cx.varExpr(a, 0), countBits);
 }
 ExprPtr cmpOp(LiftCtx& cx, BinOp op, const SlaVarNode& a,
               const SlaVarNode& b) {
@@ -3302,14 +3304,15 @@ ExprPtr liftExpr(LiftCtx& cx, int opcode,
                 mid = Expr::makeConcat(
                     Expr::makeExtract(cont, (int)hiLo,
                                       (int)(total - hiLo)),
-                    std::move(ins));
+                    std::move(ins), total - hiLo, sz);
             } else {
                 mid = std::move(ins);
             }
             if (lo != 0) {
                 return Expr::makeConcat(
                     std::move(mid),
-                    Expr::makeExtract(cont, 0, (int)lo));
+                    Expr::makeExtract(cont, 0, (int)lo),
+                    total - lo, lo);
             }
             return mid;
         }

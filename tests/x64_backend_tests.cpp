@@ -299,6 +299,26 @@ int main() {
         lifted({0xF3, 0x0F, 0xBC, 0xC1}, 0x10066);  // tzcnt
         lifted({0xF3, 0x0F, 0xBD, 0xC1}, 0x1006A);  // lzcnt
         lifted({0xF3, 0x0F, 0xB8, 0xC1}, 0x1006E);  // popcnt
+        // 16-bit tzcnt writes only cx and preserves rax-style upper bits
+        // through Concat(hi48, low16). The lane widths are semantic IR
+        // metadata, not merely the mutable width of the low expression.
+        {
+            LiftedInsn l = lifted({0x66, 0xF3, 0x0F, 0xBC, 0xC8}, 0x10072);
+            const dc::Expr* cat = nullptr;
+            for (const auto& st : l.stmts) {
+                if (st.kind == StmtKind::Assign && st.dst == 2 &&  // rcx
+                    st.value && st.value->kind == dc::Expr::Kind::Concat) {
+                    cat = st.value.get();
+                    break;
+                }
+            }
+            CHECK(cat != nullptr);
+            if (cat) {
+                CHECK(cat->concatHiBits == 48);
+                CHECK(cat->concatLoBits == 16);
+                CHECK(cat->bits == 64);
+            }
+        }
         // bswap rax (48 0F C8) / bswap eax (0F C8).
         lifted({0x48, 0x0F, 0xC8}, 0x10072);
         lifted({0x0F, 0xC8}, 0x10075);
@@ -395,6 +415,44 @@ int main() {
         lifted({0x66, 0x0F, 0x38, 0x37, 0xC1}, 0x10254); // pcmpgtq
         lifted({0xC5, 0xF1, 0xFC, 0xC2}, 0x10258);       // vpaddb xmm0,xmm1,xmm2
         lifted({0xC5, 0xF1, 0x76, 0xC2}, 0x1025C);       // vpcmpeqd
+        // Packed lane joining records the accumulated subvector width at
+        // every nested Concat. paddb is upper-15-bytes : byte0; psubq is
+        // qword1 : qword0. These layouts must survive even when lane
+        // expressions are rewritten or their width wrappers fold away.
+        {
+            LiftedInsn l = lifted({0x66, 0x0F, 0xFC, 0xC1}, 0x10240);
+            const dc::Expr* cat = nullptr;
+            for (const auto& st : l.stmts) {
+                if (st.kind == StmtKind::Assign && st.dst == 0x4000 &&
+                    st.value && st.value->kind == dc::Expr::Kind::Concat) {
+                    cat = st.value.get();
+                    break;
+                }
+            }
+            CHECK(cat != nullptr);
+            if (cat) {
+                CHECK(cat->concatHiBits == 120);
+                CHECK(cat->concatLoBits == 8);
+                CHECK(cat->bits == 128);
+            }
+        }
+        {
+            LiftedInsn l = lifted({0x66, 0x0F, 0xFB, 0xC1}, 0x10244);
+            const dc::Expr* cat = nullptr;
+            for (const auto& st : l.stmts) {
+                if (st.kind == StmtKind::Assign && st.dst == 0x4000 &&
+                    st.value && st.value->kind == dc::Expr::Kind::Concat) {
+                    cat = st.value.get();
+                    break;
+                }
+            }
+            CHECK(cat != nullptr);
+            if (cat) {
+                CHECK(cat->concatHiBits == 64);
+                CHECK(cat->concatLoBits == 64);
+                CHECK(cat->bits == 128);
+            }
+        }
         // packed shifts (imm + register count, byte shifts).
         lifted({0x66, 0x0F, 0x71, 0xF0, 0x05}, 0x10260); // psllw xmm0,5
         lifted({0x66, 0x0F, 0xE1, 0xC1}, 0x10266);       // psraw xmm0,xmm1

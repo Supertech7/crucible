@@ -784,7 +784,7 @@ bool evalBin64(BinOp op, const Val& a, const Val& b, uint32_t resN,
 }
 
 // Unary op semantics — mirrors X64Emu::evalUn for the int set.
-bool evalUn64(UnOp op, const Val& v, Val& out) {
+bool evalUn64(UnOp op, const Val& v, Val& out, unsigned countWidth = 0) {
     const uint32_t resN = v.nbits ? v.nbits : 64;
     if (resN > 64) return false;
     const uint64_t x = v.w & maskBits(resN);
@@ -799,23 +799,32 @@ bool evalUn64(UnOp op, const Val& v, Val& out) {
             out = valOf(~x & maskBits(resN), resN);
             return true;
         case UnOp::Clz: {
-            // Count within v.nbits (X64Emu::clzBits).
-            if (v.nbits == 0) { out = valOf(0, 64); return true; }
-            if (x == 0) { out = valOf(v.nbits, 64); return true; }
+            // Count within the explicit machine width when present; legacy
+            // nodes use the evaluated operand width (X64Emu::clzBits).
+            const unsigned w = countWidth ? countWidth : v.nbits;
+            if (w == 0) { out = valOf(0, 64); return true; }
+            const uint64_t cx = v.w & maskBits(w);
+            if (cx == 0) { out = valOf(w, 64); return true; }
             const uint64_t c =
-                static_cast<uint64_t>(std::countl_zero(x));
-            out = valOf(c - (64 - v.nbits), 64);
+                static_cast<uint64_t>(std::countl_zero(cx));
+            out = valOf(c - (64 - w), 64);
             return true;
         }
         case UnOp::Ctz: {
-            if (v.nbits == 0) { out = valOf(0, 64); return true; }
-            if (x == 0) { out = valOf(v.nbits, 64); return true; }
-            out = valOf(static_cast<uint64_t>(std::countr_zero(x)), 64);
+            const unsigned w = countWidth ? countWidth : v.nbits;
+            if (w == 0) { out = valOf(0, 64); return true; }
+            const uint64_t cx = v.w & maskBits(w);
+            if (cx == 0) { out = valOf(w, 64); return true; }
+            out = valOf(static_cast<uint64_t>(std::countr_zero(cx)), 64);
             return true;
         }
-        case UnOp::CPop:
-            out = valOf(static_cast<uint64_t>(std::popcount(x)), 64);
+        case UnOp::CPop: {
+            const unsigned w = countWidth ? countWidth : v.nbits;
+            out = valOf(static_cast<uint64_t>(
+                            std::popcount(v.w & maskBits(w))),
+                        64);
             return true;
+        }
         case UnOp::Rev8:
 #if defined(_MSC_VER)
             out = valOf(_byteswap_uint64(v.w), 64);
@@ -881,7 +890,8 @@ EvalR evalExprX64(const ExprPtr& e, const Env& env,
             const EvalR r = evalExprX64(e->lhs, env, shadow, mem, v,
                                         depth + 1);
             if (r != EvalR::Ok) return r;
-            if (!evalUn64(e->unOp, v, out)) return EvalR::Uneval;
+            if (!evalUn64(e->unOp, v, out, countOpWidth(e)))
+                return EvalR::Uneval;
             return EvalR::Ok;
         }
         case Expr::Kind::Load: {
@@ -935,6 +945,8 @@ EvalR evalExprX64(const ExprPtr& e, const Env& env,
             if (r != EvalR::Ok) return r;
             r = evalExprX64(e->rhs, env, shadow, mem, lo, depth + 1);
             if (r != EvalR::Ok) return r;
+            if (const uint32_t hw = concatHiWidth(e)) hi = valOf(hi.w, hw);
+            if (const uint32_t lw = concatLoWidth(e)) lo = valOf(lo.w, lw);
             const uint64_t n =
                 static_cast<uint64_t>(hi.nbits) + lo.nbits;
             if (n == 0 || n > 64) return EvalR::Uneval;
@@ -965,15 +977,23 @@ EvalR evalExprX64(const ExprPtr& e, const Env& env,
             if (r != EvalR::Ok) return r;
             const uint32_t to = e->bits ? e->bits : 64;
             if (to > 64) return EvalR::Uneval;
-            // bitsSext: sign-extend FROM v.nbits TO `to`.
-            if (v.nbits == 0 || v.nbits >= to) {
-                out = valOf(v.w, to);
+            // Explicit SignExt source width wins; legacy nodes use the
+            // evaluated value width. The input is truncated to that source
+            // width before its top bit is replicated.
+            uint32_t from = v.nbits;
+            uint64_t bits = v.w;
+            if (e->srcBits != 0) {
+                from = e->srcBits;
+                bits &= maskBits(from);
+            }
+            if (from == 0 || from >= to) {
+                out = valOf(bits, to);
                 return EvalR::Ok;
             }
-            const uint64_t m = 1ull << (v.nbits - 1);
-            const uint64_t sv = v.w & maskBits(v.nbits);
-            const int64_t s = static_cast<int64_t>((sv ^ m) - m);
-            out = valOf(static_cast<uint64_t>(s), to);
+            const uint64_t m = 1ull << (from - 1);
+            const uint64_t sv = bits & maskBits(from);
+            const int64_t svv = static_cast<int64_t>((sv ^ m) - m);
+            out = valOf(static_cast<uint64_t>(svv), to);
             return EvalR::Ok;
         }
         case Expr::Kind::Flag:

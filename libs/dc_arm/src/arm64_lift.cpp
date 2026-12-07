@@ -40,6 +40,7 @@
 
 #include "dc/arch.hpp"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -77,12 +78,99 @@ ExprPtr vLane(const ExprPtr& v, int i, int eb) {
 ExprPtr vZero(int eb) {
     return Expr::makeZeroExt(Expr::makeImm(0), static_cast<uint32_t>(eb));
 }
-// Join per-lane exprs (element 0 first) into one vector value.
-ExprPtr vJoin(std::vector<ExprPtr> lanes) {
+// Best-effort width of a uniform lane expression. This mirrors the
+// natural-width reasoning needed by vector evaluation without treating
+// legacy Imm/Reg/Bin `bits` metadata as authoritative. Integer binops
+// inherit a known operand width: lane constants are often immediate nodes
+// because width-carrying wrappers intentionally constant-fold.
+unsigned vLaneExprWidth(const ExprPtr& e, int depth = 0) {
+    if (!e || depth > 24) return 0;
+    switch (e->kind) {
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            return e->bits;
+        case Expr::Kind::Load:
+            return e->width ? e->width * 8 : 0;
+        case Expr::Kind::FImm:
+        case Expr::Kind::Fma:
+            return e->width ? e->width * 8 : 0;
+        case Expr::Kind::Select: {
+            const unsigned a = vLaneExprWidth(e->rhs, depth + 1);
+            const unsigned b = vLaneExprWidth(e->selElse, depth + 1);
+            if (a == 0) return b;
+            if (b == 0) return a;
+            return std::max(a, b);
+        }
+        case Expr::Kind::Bin: {
+            if (isFpBinOp(e->binOp)) return fpBinWidth(e->binOp) * 8;
+            const unsigned a = vLaneExprWidth(e->lhs, depth + 1);
+            if (e->binOp == BinOp::Shl || e->binOp == BinOp::Shr ||
+                e->binOp == BinOp::Sar)
+                return a;
+            const unsigned b = vLaneExprWidth(e->rhs, depth + 1);
+            if (a == 0) return b;
+            if (b == 0) return a;
+            return std::max(a, b);
+        }
+        case Expr::Kind::Un:
+            switch (e->unOp) {
+                case UnOp::FCvtSH: case UnOp::FCvtSB:
+                case UnOp::FCvtSD: case UnOp::FCvtSW:
+                case UnOp::FCvtSWU: case UnOp::FCvtWS:
+                case UnOp::FCvtWUS: case UnOp::FCvtTO:
+                case UnOp::FSqrtS: case UnOp::FClassS:
+                case UnOp::FClassD: case UnOp::FMvXW:
+                case UnOp::FMvWX:
+                    return 32;
+                case UnOp::FCvtHS: case UnOp::FCvtBS:
+                    return 16;
+                case UnOp::FCvtDS: case UnOp::FCvtDW:
+                case UnOp::FCvtDWU: case UnOp::FCvtWD:
+                case UnOp::FCvtWUD: case UnOp::FSqrtD:
+                    return 64;
+                default:
+                    return vLaneExprWidth(e->lhs, depth + 1);
+            }
+        case Expr::Kind::Concat:
+            return (e->concatHiBits != 0 && e->concatLoBits != 0)
+                       ? static_cast<unsigned>(e->concatHiBits) +
+                             static_cast<unsigned>(e->concatLoBits)
+                       : 0;
+        default:
+            return 0;
+    }
+}
+
+// Join per-lane exprs (element 0 first) into one vector value. Lane widths
+// are semantic Concat layout: the high operand of every nested Concat is
+// the accumulated upper subvector, so its width grows by one lane at each
+// step. Width-carrying immediate wrappers intentionally fold away in the
+// IR factories, making these explicit widths necessary for constant lanes.
+ExprPtr vJoin(std::vector<ExprPtr> lanes, int laneBits = 0) {
+    if (laneBits == 0 && !lanes.empty()) {
+        const unsigned w = vLaneExprWidth(lanes.front());
+        bool uniform = w != 0;
+        for (const auto& lane : lanes)
+            uniform = uniform && vLaneExprWidth(lane) == w;
+        if (uniform) laneBits = static_cast<int>(w);
+    }
     ExprPtr acc;
+    uint32_t accBits = 0;
     for (size_t i = lanes.size(); i-- > 0;) {
-        if (!acc) acc = std::move(lanes[i]);
-        else acc = Expr::makeConcat(std::move(acc), std::move(lanes[i]));
+        if (!acc) {
+            acc = std::move(lanes[i]);
+            accBits = static_cast<uint32_t>(laneBits);
+        } else if (laneBits != 0 && accBits != 0 &&
+                   accBits + static_cast<uint32_t>(laneBits) <= 0xffff) {
+            acc = Expr::makeConcat(std::move(acc), std::move(lanes[i]),
+                                   accBits,
+                                   static_cast<uint32_t>(laneBits));
+            accBits += static_cast<uint32_t>(laneBits);
+        } else {
+            acc = Expr::makeConcat(std::move(acc), std::move(lanes[i]));
+            accBits = 0;
+        }
     }
     return acc ? acc : immE(0);
 }
@@ -558,11 +646,11 @@ bool vecModImmLane(const Insn& in, LiftedInsn& out) {
         }
         lr.push_back(std::move(r));
     }
-    ExprPtr res = vJoin(std::move(lr));
+    ExprPtr res = vJoin(std::move(lr), eb);
     if (scalarD) {
         // 64-bit result in the low half of the 128-bit register.
         res = Expr::makeConcat(Expr::makeZeroExt(Expr::makeImm(0), 64),
-                               std::move(res));
+                               std::move(res), 64, 64);
     }
     out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd, std::move(res)));
     return true;
@@ -2662,6 +2750,9 @@ LiftedInsn liftInsn(const Insn& in) {
             break;
     }
 
+    // Same per-instruction insnAddr stamping contract as the RV/x64
+    // lifters (db xrefs and the IR path emulator's siteAddr use it).
+    for (auto& s : out.stmts) s.insnAddr = in.pc;
     out.term.insnAddr = in.pc;
     return out;
 }

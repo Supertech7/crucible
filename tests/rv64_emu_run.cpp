@@ -320,15 +320,24 @@ struct Interp {
                     case dc::UnOp::Neg: out = 0ull - a; return true;
                     case dc::UnOp::LogNot: out = a == 0 ? 1 : 0; return true;
                     case dc::UnOp::BitNot: out = ~a; return true;
-                    case dc::UnOp::Clz:
-                        out = a == 0 ? 64 : std::countl_zero(a);
+                    case dc::UnOp::Clz: {
+                        const unsigned w = dc::countOpWidth(e) ? dc::countOpWidth(e) : 64;
+                        const uint64_t x = a & maskBits(w);
+                        out = x == 0 ? w : static_cast<uint64_t>(std::countl_zero(x)) -
+                                       (64 - w);
                         return true;
-                    case dc::UnOp::Ctz:
-                        out = a == 0 ? 64 : std::countr_zero(a);
+                    }
+                    case dc::UnOp::Ctz: {
+                        const unsigned w = dc::countOpWidth(e) ? dc::countOpWidth(e) : 64;
+                        const uint64_t x = a & maskBits(w);
+                        out = x == 0 ? w : static_cast<uint64_t>(std::countr_zero(x));
                         return true;
-                    case dc::UnOp::CPop:
-                        out = static_cast<uint64_t>(std::popcount(a));
+                    }
+                    case dc::UnOp::CPop: {
+                        const unsigned w = dc::countOpWidth(e) ? dc::countOpWidth(e) : 64;
+                        out = static_cast<uint64_t>(std::popcount(a & maskBits(w)));
                         return true;
+                    }
                     default: return false;  // CsrRead/Rev8/FP — unused
                 }
             }
@@ -370,7 +379,7 @@ struct Interp {
                 // `bits` on the node is the destination width.
                 uint64_t v;
                 if (!evalExpr(e->lhs, v, depth + 1)) return false;
-                const unsigned sw = e->lhs->bits ? e->lhs->bits : 64;
+                const unsigned sw = signExtSourceWidth(e);
                 const unsigned tw = e->bits ? e->bits : 64;
                 if (sw == 0 || sw >= 64) {
                     out = (tw >= 64) ? v : (v & maskBits(tw));

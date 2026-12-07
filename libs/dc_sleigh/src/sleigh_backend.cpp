@@ -269,7 +269,7 @@ bool bitRangeWriteStmt(TranslateCtx& cx, const PStmt& st,
         mid = Expr::makeConcat(
             Expr::makeExtract(baseE, static_cast<int>(hiLo),
                               static_cast<int>(hiBits)),
-            std::move(ins));
+            std::move(ins), hiBits, v.bitSizeBits);
     } else {
         mid = std::move(ins);
     }
@@ -277,7 +277,8 @@ bool bitRangeWriteStmt(TranslateCtx& cx, const PStmt& st,
     if (v.bitLoBit != 0) {
         res = Expr::makeConcat(
             std::move(mid),
-            Expr::makeExtract(baseE, 0, static_cast<int>(v.bitLoBit)));
+            Expr::makeExtract(baseE, 0, static_cast<int>(v.bitLoBit)),
+            baseBits - v.bitLoBit, v.bitLoBit);
     } else {
         res = std::move(mid);
     }

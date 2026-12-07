@@ -396,15 +396,24 @@ bool Rv64Emu::evalExpr(const ExprPtr& e, uint64_t& out, int depth) {
                 case UnOp::Neg: out = 0ull - a; return true;
                 case UnOp::LogNot: out = a == 0 ? 1 : 0; return true;
                 case UnOp::BitNot: out = ~a; return true;
-                case UnOp::Clz:
-                    out = a == 0 ? 64 : static_cast<uint64_t>(std::countl_zero(a));
+                case UnOp::Clz: {
+                    const unsigned w = countOpWidth(e) ? countOpWidth(e) : 64;
+                    const uint64_t x = a & maskBits(w);
+                    out = x == 0 ? w : static_cast<uint64_t>(std::countl_zero(x)) -
+                                   (64 - w);
                     return true;
-                case UnOp::Ctz:
-                    out = a == 0 ? 64 : static_cast<uint64_t>(std::countr_zero(a));
+                }
+                case UnOp::Ctz: {
+                    const unsigned w = countOpWidth(e) ? countOpWidth(e) : 64;
+                    const uint64_t x = a & maskBits(w);
+                    out = x == 0 ? w : static_cast<uint64_t>(std::countr_zero(x));
                     return true;
-                case UnOp::CPop:
-                    out = static_cast<uint64_t>(std::popcount(a));
+                }
+                case UnOp::CPop: {
+                    const unsigned w = countOpWidth(e) ? countOpWidth(e) : 64;
+                    out = static_cast<uint64_t>(std::popcount(a & maskBits(w)));
                     return true;
+                }
                 case UnOp::CsrRead:
                     // Zicsr read — the operand is Imm(csr number);
                     // reads see the live file including writes made
@@ -460,7 +469,7 @@ bool Rv64Emu::evalExpr(const ExprPtr& e, uint64_t& out, int depth) {
             // `bits` on the node is the destination width.
             uint64_t v;
             if (!evalExpr(e->lhs, v, depth + 1)) return false;
-            const unsigned sw = e->lhs->bits ? e->lhs->bits : 64;
+            const unsigned sw = signExtSourceWidth(e);
             const unsigned tw = e->bits ? e->bits : 64;
             if (sw == 0 || sw >= 64) {
                 out = (tw >= 64) ? v : (v & maskBits(tw));

@@ -967,29 +967,22 @@ public:
                     precedence = 100;
                     break;
                 }
-                // Zbb bitmanip unary ops print as GCC builtins. clz/ctz are
-                // undefined at 0 in C, so they get an explicit guard
-                // (clz(0) == ctz(0) == 32 per the spec).
-                if (expr->unOp == UnOp::Clz || expr->unOp == UnOp::Ctz ||
-                    expr->unOp == UnOp::CPop || expr->unOp == UnOp::Rev8) {
+                // Bitmanip unary ops print as GCC builtins. Count
+                // operations are width-sensitive: ctz/clz/popcount of zero
+                // and clz's leading-zero count differ between 16/32/64-bit
+                // machine operands. The IR carries the domain width
+                // explicitly because emission-prep rewrites can remove the
+                // width-carrying Extract that originally showed it.
+                if (isCountUnOp(expr->unOp) || expr->unOp == UnOp::Rev8) {
                     const std::string arg = print(expr->lhs, 0);
-                    switch (expr->unOp) {
-                        case UnOp::Clz:
-                            text = "((" + arg + ") ? __builtin_clz((unsigned int)(" +
-                                   arg + ")) : 32)";
-                            break;
-                        case UnOp::Ctz:
-                            text = "((" + arg + ") ? __builtin_ctz((unsigned int)(" +
-                                   arg + ")) : 32)";
-                            break;
-                        case UnOp::CPop:
-                            text = "__builtin_popcount((unsigned int)(" + arg + "))";
-                            break;
-                        case UnOp::Rev8:
-                            text = "__builtin_bswap32((unsigned int)(" + arg + "))";
-                            break;
-                        default:
-                            break;
+                    if (isCountUnOp(expr->unOp)) {
+                        text = countOpText(expr->unOp, arg,
+                                           countDomainWidth(expr));
+                    } else if (wordBits(arch_) == 64) {
+                        text = "__builtin_bswap64((unsigned long long)(" + arg +
+                               "))";
+                    } else {
+                        text = "__builtin_bswap32((unsigned int)(" + arg + "))";
                     }
                     precedence = 100;
                     break;
@@ -1405,8 +1398,8 @@ public:
                 break;
             }
             case Expr::Kind::Concat: {
-                const unsigned whi = expr->lhs ? expr->lhs->bits : 0;
-                const unsigned wlo = expr->rhs ? expr->rhs->bits : 0;
+                const unsigned whi = concatHiPrintWidth(expr);
+                const unsigned wlo = concatLoPrintWidth(expr);
                 // whi/wlo > 0 is implied by the <=64 sum check below only
                 // when both are nonzero; unknown widths keep the
                 // placeholder (same honesty rule as ZeroExt).
@@ -1505,54 +1498,58 @@ public:
                 }
                 precedence = 100;
                 break;
-            case Expr::Kind::SignExt:
-                // Sign extension is a signed widening conversion: print the
-                // honest C cast chain when the source width is a standard
-                // machine width. The placeholder macro cannot sign-extend at
-                // all (its argument list carries no source width — it prints
-                // a ZERO extension, which is simply wrong for the signed
-                // overflow-detection idioms the x64 lifter generates), so it
-                // is kept only for unknown/non-standard widths where even
-                // honest C cannot express the machine semantics.
-                if (expr->lhs &&
-                    (expr->lhs->bits == 8 || expr->lhs->bits == 16 ||
-                     expr->lhs->bits == 32) &&
-                    expr->bits > expr->lhs->bits && expr->bits <= 64) {
+            case Expr::Kind::SignExt: {
+                // Sign extension is a signed widening conversion. The node
+                // carries its source width explicitly: range rewrites are
+                // allowed to remove width-carrying Extract children, so the
+                // operand's current `bits` metadata is not a reliable sign
+                // position. Standard widths print as C cast chains; exact
+                // non-standard widths print the shift idiom. The placeholder
+                // is kept only when the source width is genuinely unknown.
+                const unsigned sw = signExtSourceWidth(expr);
+                const bool standardTarget =
+                    expr->bits == 8 || expr->bits == 16 || expr->bits == 32 ||
+                    expr->bits == 64;
+                if (expr->lhs && (sw == 8 || sw == 16 || sw == 32) &&
+                    expr->bits > sw && standardTarget) {
                     text = "(" + std::string(intTypeForWidth(expr->bits)) + ")(" +
-                           std::string(intTypeForWidth(expr->lhs->bits)) + ")(" +
+                           std::string(intTypeForWidth(sw)) + ")(" +
                            print(expr->lhs, 0) + ")";
-                } else if (expr->lhs && expr->lhs->bits == expr->bits &&
-                           expr->bits != 0 && expr->bits <= 64) {
+                } else if (expr->lhs && sw == expr->bits && standardTarget) {
                     // Identity-width SignExt is a pure signedness
                     // reinterpretation of the same container.
                     text = "(" + std::string(intTypeForWidth(expr->bits)) + ")(" +
                            print(expr->lhs, 0) + ")";
+                } else if (expr->lhs && sw != 0 && sw < expr->bits &&
+                           standardTarget) {
+                    // Exact non-standard source width (lane/bitfield slices):
+                    // shift the sign bit to the container top and arithmetically
+                    // shift it back down. Bits above the source width are
+                    // discarded by the left shift, exactly as the IR node
+                    // specifies.
+                    const std::string sh = std::to_string(expr->bits - sw);
+                    const std::string it = std::string(intTypeForWidth(expr->bits));
+                    const std::string ut = std::string(uintTypeForWidth(expr->bits));
+                    text = "((" + it + ")((" + ut + ")(" + print(expr->lhs, 0) +
+                           ") << " + sh + ") >> " + sh + ")";
                 } else if ((expr->bits == 64 || expr->bits == 32) &&
                            expr->lhs && lowBitsWidthOf(expr->lhs) > 0 &&
                            lowBitsWidthOf(expr->lhs) < expr->bits) {
-                    // Operand provably zero in every bit at or above k —
-                    // through an explicit low-mask, a zero-extension, or a
-                    // width-carrying Extract — so the sign extension the
-                    // lifter intends is from bit k-1 (the node width is
-                    // inaccurate metadata: Imm/And width propagation
-                    // inflates it). Standard C expresses sign extension
-                    // from ANY width via the shift idiom: bits above k-1
-                    // shift out on the left shift, and the arithmetic
-                    // right shift (C++20 guarantees arithmetic; Sar
-                    // printing already relies on it) replicates the sign
-                    // bit back down.
-                    const std::string s =
+                    // Legacy nodes without srcBits: recover the intended width
+                    // when the operand is structurally zero above it.
+                    const std::string sh =
                         std::to_string(expr->bits - lowBitsWidthOf(expr->lhs));
                     const std::string it = std::string(intTypeForWidth(expr->bits));
                     const std::string ut = std::string(uintTypeForWidth(expr->bits));
                     text = "((" + it + ")((" + ut + ")(" + print(expr->lhs, 0) +
-                           ") << " + s + ") >> " + s + ")";
+                           ") << " + sh + ") >> " + sh + ")";
                 } else {
                     text = "__dc_sext(" + print(expr->lhs, 0) + ", " +
                            std::to_string(expr->bits) + ")";
                 }
                 precedence = 100;
                 break;
+            }
             case Expr::Kind::Intrinsic: {
                 std::string t = "__dc_intrinsic_" +
                                 std::to_string(expr->auxOp) + "(";
@@ -2228,19 +2225,29 @@ private:
     // every leaf; otherwise the lane layout is unknowable and recognition
     // conservatively fails. Returns false after a small leaf cap as a DAG
     // sharing blow-up guard.
-    static bool flattenConcatLeaves(const ExprPtr& e,
-                                    std::vector<std::pair<ExprPtr, unsigned>>& out,
-                                    unsigned& totalBits) {
+    static bool flattenConcatLeavesImpl(
+        const ExprPtr& e, unsigned inheritedWidth,
+        std::vector<std::pair<ExprPtr, unsigned>>& out,
+        unsigned& totalBits) {
         if (!e) return false;
         if (e->kind == Expr::Kind::Concat) {
-            return flattenConcatLeaves(e->lhs, out, totalBits) &&
-                   flattenConcatLeaves(e->rhs, out, totalBits);
+            return flattenConcatLeavesImpl(e->lhs, concatHiPrintWidth(e),
+                                           out, totalBits) &&
+                   flattenConcatLeavesImpl(e->rhs, concatLoPrintWidth(e),
+                                           out, totalBits);
         }
-        const unsigned w = e->bits ? e->bits : e->width;
+        unsigned w = inheritedWidth;
+        if (w == 0) w = e->bits ? e->bits : e->width;
         if (w == 0 || out.size() >= 128) return false;
         out.emplace_back(e, w);
         totalBits += w;
         return totalBits <= 128;
+    }
+
+    static bool flattenConcatLeaves(const ExprPtr& e,
+                                    std::vector<std::pair<ExprPtr, unsigned>>& out,
+                                    unsigned& totalBits) {
+        return flattenConcatLeavesImpl(e, 0, out, totalBits);
     }
 
     static bool laneExtractOf(const ExprPtr& e, int lane, unsigned width,
@@ -2307,8 +2314,8 @@ private:
     static std::pair<ExprPtr, unsigned> repeatedSplatBase(const ExprPtr& e) {
         ExprPtr cur = e;
         while (cur && cur->kind == Expr::Kind::Concat && cur->lhs && cur->rhs) {
-            const unsigned whi = cur->lhs->bits ? cur->lhs->bits : cur->lhs->width;
-            const unsigned wlo = cur->rhs->bits ? cur->rhs->bits : cur->rhs->width;
+            const unsigned whi = concatHiPrintWidth(cur);
+            const unsigned wlo = concatLoPrintWidth(cur);
             if (whi == 0 || whi != wlo || !sameExpr(cur->lhs, cur->rhs)) break;
             cur = cur->lhs;
         }
@@ -2318,14 +2325,35 @@ private:
 
     static std::string u128MaskText(unsigned bits) {
         if (bits >= 128) return "~(unsigned __int128)0";
-        if (bits >= 64) return "((unsigned __int128)0xffffffffffffffffull)";
+        // Widths 65..127 are common for the accumulated high half of a
+        // nested vector Concat. A 64-bit constant mask would silently drop
+        // those upper lanes; the shift must happen in unsigned __int128.
+        if (bits > 64)
+            return "((((unsigned __int128)1) << " + std::to_string(bits) +
+                   ") - 1)";
+        if (bits == 64) return "((unsigned __int128)0xffffffffffffffffull)";
         return "((unsigned __int128)0x" + hexDigits((1ull << bits) - 1) + "ull)";
+    }
+
+    // Best available lane widths for emission. Explicit Concat metadata is
+    // authoritative because it survives rewrites; child bits remain only as
+    // the legacy fallback for hand-built/dynamic-width nodes.
+    static unsigned concatHiPrintWidth(const ExprPtr& expr) {
+        if (!expr || expr->kind != Expr::Kind::Concat) return 0;
+        if (const unsigned w = concatHiWidth(expr)) return w;
+        return expr->lhs ? expr->lhs->bits : 0;
+    }
+
+    static unsigned concatLoPrintWidth(const ExprPtr& expr) {
+        if (!expr || expr->kind != Expr::Kind::Concat) return 0;
+        if (const unsigned w = concatLoWidth(expr)) return w;
+        return expr->rhs ? expr->rhs->bits : 0;
     }
 
     static bool concatUsesPlaceholder(const ExprPtr& expr) {
         if (!expr || expr->kind != Expr::Kind::Concat) return false;
-        const unsigned whi = expr->lhs ? expr->lhs->bits : 0;
-        const unsigned wlo = expr->rhs ? expr->rhs->bits : 0;
+        const unsigned whi = concatHiPrintWidth(expr);
+        const unsigned wlo = concatLoPrintWidth(expr);
         return whi == 0 || wlo == 0 || whi + wlo > 64 || wlo >= 64;
     }
 
@@ -2604,6 +2632,61 @@ private:
             return w;
         }
         return 0;
+    }
+
+    // Operand-domain width for a bit-count operation. Explicit IR metadata
+    // wins; legacy nodes count over the target machine word (the historical
+    // evaluator behavior outside x64's dynamic-width interpreter).
+    unsigned countDomainWidth(const ExprPtr& e) const {
+        const unsigned explicitW = countOpWidth(e);
+        if (explicitW != 0) return explicitW > 64 ? 64 : explicitW;
+        return wordBits(arch_) == 64 ? 64 : 32;
+    }
+
+    // Canonical unsigned operand text truncated to the count domain. The
+    // guard must test this truncated value, not the raw operand: a width-16
+    // TZCNT with zero low bits is zero even when upper register bits are
+    // nonzero.
+    static std::string countOperandText(const std::string& arg, unsigned w) {
+        if (w >= 64) return "(unsigned long long)(" + arg + ")";
+        if (w > 32)
+            return "((unsigned long long)(" + arg + ") & 0x" +
+                   hexDigits((1ull << w) - 1) + "ull)";
+        if (w == 32) return "(unsigned int)(" + arg + ")";
+        return "((unsigned int)(" + arg + ") & 0x" +
+               hexDigits((1ull << w) - 1) + "u)";
+    }
+
+    // Width-exact C rendering of Clz/Ctz/CPop. GCC's narrow builtins are
+    // undefined at zero and count in unsigned-int/long-long domains, so
+    // narrow machine widths use an explicit zero guard and CLZ shifts the
+    // truncated value up to the builtin's top bit.
+    static std::string countOpText(UnOp op, const std::string& arg,
+                                   unsigned w) {
+        if (w == 0 || w > 64) w = 64;
+        const std::string v = countOperandText(arg, w);
+        const std::string ws = std::to_string(w);
+        if (op == UnOp::CPop) {
+            return std::string(w <= 32 ? "__builtin_popcount("
+                                       : "__builtin_popcountll(") +
+                   v + ")";
+        }
+        const bool lz = op == UnOp::Clz;
+        std::string call;
+        if (w <= 32) {
+            std::string bits = v;
+            if (lz && w < 32)
+                bits += " << " + std::to_string(32 - w);
+            call = std::string(lz ? "__builtin_clz(" : "__builtin_ctz(") +
+                   bits + ")";
+        } else {
+            std::string bits = v;
+            if (lz && w < 64)
+                bits += " << " + std::to_string(64 - w);
+            call = std::string(lz ? "__builtin_clzll(" : "__builtin_ctzll(") +
+                   bits + ")";
+        }
+        return "((" + v + ") ? " + call + " : " + ws + ")";
     }
 
     // Integer lane operations whose operands are raw bit patterns. Vector

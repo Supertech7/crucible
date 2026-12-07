@@ -782,7 +782,7 @@ ExprPtr resolveLoads(const ExprPtr& e, const Env& env, dc::MemAccess* mem,
                 }
                 return Expr::makeImm(csrReadVal(id));
             }
-            return Expr::makeUn(e->unOp, l);
+            return remakeUn(e, l);
         }
         case Expr::Kind::Select: {
             ExprPtr c = resolveLoads(e->lhs, env, mem, arch, st, depth + 1);
@@ -1127,7 +1127,7 @@ EvalR evalWide(const ExprPtr& e, const Env& env, FpEnv& fenv,
                 return EvalR::Ok;
             }
             if (a.isFp) return EvalR::Uneval;
-            ExprPtr re = Expr::makeUn(e->unOp,
+            ExprPtr re = remakeUn(e,
                 Expr::makeImm(static_cast<int64_t>(a.bits)));
             uint32_t v = 0;
             if (!dc::detail::evalConst(re, env, v, arch))

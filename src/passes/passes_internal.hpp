@@ -217,6 +217,12 @@ bool fpOffsetOf(const ExprPtr& addr, uint32_t fpReg, int64_t fpOff,
 
 bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, bool& trueInRange, const ArchInfo& arch = rv32Arch());
 
+// Removes zero-extension wrappers whose operand width is no wider than
+// the extension target (notably ZeroExt64(Extract32(x))). This is used
+// only for range-proof expression identity; it is not a structural
+// SIMD/Concat lane-layout width decision.
+ExprPtr stripRedundantZeroExt(const ExprPtr& e);
+
 void splitSwitchIndex(const ExprPtr& idx, ExprPtr& value, int64_t& delta, const ArchInfo& arch = rv32Arch());
 
 bool switchIndexFresh(const ExprPtr& e, const std::vector<Stmt>& winA,
@@ -228,9 +234,14 @@ struct TableDispatch {
     Addr anchor = 0;
     Addr base = 0;             // byte address of table slot 0
     ExprPtr idx;               // raw table index expression
+    uint32_t entryBytes = 4;   // bytes per table entry (4 or word size)
 };
 
-bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx, const ArchInfo& arch = rv32Arch());
+std::optional<uint64_t> readTableWord(const ProgramView& elf, Addr addr,
+                                      uint32_t width);
+
+bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx,
+                    uint32_t entryBytes, const ArchInfo& arch = rv32Arch());
 
 bool classifyTableTarget(const ExprPtr& target, TableDispatch& td, const ArchInfo& arch = rv32Arch());
 

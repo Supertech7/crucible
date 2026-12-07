@@ -1825,6 +1825,15 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         CHECK(l.stmts.size() == 1);
         CHECK(l.stmts[0].kind == StmtKind::Assign);
         CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(l.stmts[0].value &&
+              l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+        if (l.stmts[0].value &&
+            l.stmts[0].value->kind == dc::Expr::Kind::Concat) {
+            // 16 byte lanes: the root is upper-15-lanes : lane0.
+            CHECK(l.stmts[0].value->concatHiBits == 120);
+            CHECK(l.stmts[0].value->concatLoBits == 8);
+            CHECK(l.stmts[0].value->bits == 128);
+        }
     }
     {
         // uzp1 (lane-wise tier 2) -> Concat-built assign to v0.
@@ -1894,12 +1903,21 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
     }
     {
         // movi v0.16b -> lane-wise splat (Assign of Concat/Imm tree, no
-        // intrinsic call).
+        // intrinsic call). Constant lanes fold to Imm nodes, so the Concat
+        // itself must carry the byte-lane layout.
         DecodedInsn d = decWord(be, 0x4F00E400);   // movi v0.16b, #0
         LiftedInsn l = be.liftDecoded(d);
         CHECK(l.stmts.size() == 1);
         CHECK(l.stmts[0].kind == StmtKind::Assign);
         CHECK(l.stmts[0].dst == 0x4000);
+        CHECK(l.stmts[0].value &&
+              l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+        if (l.stmts[0].value &&
+            l.stmts[0].value->kind == dc::Expr::Kind::Concat) {
+            CHECK(l.stmts[0].value->concatHiBits == 120);
+            CHECK(l.stmts[0].value->concatLoBits == 8);
+            CHECK(l.stmts[0].value->bits == 128);
+        }
     }
     {
         // sshr v0.16b, v1.16b, #8 -> lane-wise Sar assigns.

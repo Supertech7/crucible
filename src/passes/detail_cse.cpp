@@ -21,7 +21,7 @@ ExprPtr cseReplace(const ExprPtr& e, const ExprPtr& target, uint32_t temp, int d
                                  cseReplace(e->lhs, target, temp, depth + 1),
                                  cseReplace(e->rhs, target, temp, depth + 1));
         case Expr::Kind::Un:
-            return Expr::makeUn(e->unOp, cseReplace(e->lhs, target, temp, depth + 1));
+            return remakeUn(e, cseReplace(e->lhs, target, temp, depth + 1));
         case Expr::Kind::Select:
             return Expr::makeSelect(cseReplace(e->lhs, target, temp, depth + 1),
                                     cseReplace(e->rhs, target, temp, depth + 1),
@@ -262,7 +262,7 @@ ExprPtr xcseRewrite(const ExprPtr& e, const XcseAvail& avail,
         case Expr::Kind::Un: {
             ExprPtr l = xcseRewrite(e->lhs, avail, cand, depth + 1);
             if (l == e->lhs) return e;
-            return Expr::makeUn(e->unOp, l);
+            return remakeUn(e, l);
         }
         case Expr::Kind::Select: {
             ExprPtr c = xcseRewrite(e->lhs, avail, cand, depth + 1);

@@ -349,7 +349,7 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                 return Expr::makeBin(e->binOp, rewrite(e->lhs, delta), rewrite(e->rhs, delta));
             }
             case Expr::Kind::Un:
-                return Expr::makeUn(e->unOp, rewrite(e->lhs, delta));
+                return remakeUn(e, rewrite(e->lhs, delta));
             default:
                 return e;
         }

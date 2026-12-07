@@ -2,6 +2,7 @@
 
 #include "dc/cfg.hpp"
 #include "dc/passes.hpp"
+#include "dc/ir_path_emu.hpp"
 #include "dc/rust.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <map>
 #include <queue>
 #include <set>
+#include <unordered_map>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -228,8 +230,15 @@ struct XrefEdge {
 // Collects the function's outgoing xrefs from terminators and Call
 // stmts. `multi` is the resolveIndirectCallTargets map (Stmt* keys stay
 // valid — fn's vectors are not reallocated during collection).
+// `multiByInsn` is an optional fallback keyed by call instruction
+// address: sites the raw-IR pass could not prove but the IR path
+// emulator proved on a simplified copy of the same function (the copy
+// restructures statements, so Stmt* keys cannot be shared — insnAddr
+// survives simplification on the surviving Call stmts).
 std::vector<XrefEdge> collectXrefs(const Function& fn,
-                                   const IndirectCallTargets& multi) {
+                                   const IndirectCallTargets& multi,
+                                   const std::unordered_map<Addr, std::vector<Addr>>*
+                                       multiByInsn = nullptr) {
     std::vector<XrefEdge> out;
     std::set<std::tuple<Addr, Addr, uint8_t>> seen;
     const Addr fnEnd = fn.address + fn.size;
@@ -256,10 +265,19 @@ std::vector<XrefEdge> collectXrefs(const Function& fn,
             // edges; unresolved ones record to=0 (the "?indirect?"
             // placeholder analogue — see disasm.hpp).
             const auto mi = multi.find(&stmt);
-            if (mi == multi.end()) {
+            if (mi != multi.end()) {
+                for (Addr t : mi->second) push(from, t, kXrefCall);
+                continue;
+            }
+            const std::vector<Addr>* insnTargets = nullptr;
+            if (multiByInsn && stmt.insnAddr != 0) {
+                const auto ii = multiByInsn->find(stmt.insnAddr);
+                if (ii != multiByInsn->end()) insnTargets = &ii->second;
+            }
+            if (!insnTargets) {
                 push(from, 0, kXrefCall);
             } else {
-                for (Addr t : mi->second) push(from, t, kXrefCall);
+                for (Addr t : *insnTargets) push(from, t, kXrefCall);
             }
         }
         const Terminator& term = block.term;
@@ -414,7 +432,38 @@ FnBuild buildFnRows(const ProgramView& elf, const ElfSymbol& sym) {
     const dc::ArchInfo* viewAi = dc::archById(elf.arch());
     const dc::ArchInfo& arch = viewAi ? *viewAi : dc::rv32Arch();
     resolveIndirectCallTargets(out.fn, elf, &multi, arch);
-    out.xrefs = collectXrefs(out.fn, multi);
+    // Post-simplify enrichment: raw x64 IR keeps cmp results in flag
+    // pseudo-registers, so table-dispatch guards only become parseable
+    // after copy propagation. The rewrite pass cannot rerun here —
+    // simplification invalidates its Stmt* keys — so the read-only IR
+    // path emulator runs on a simplified copy instead and its sites are
+    // keyed by instruction address (preserved on surviving Call stmts;
+    // every lifter stamps insnAddr per instruction). Only functions with
+    // still-unresolved indirect calls pay for the copy.
+    std::unordered_map<Addr, std::vector<Addr>> multiByInsn;
+    bool anyUnresolved = false;
+    for (const auto& b : out.fn.blocks) {
+        for (const auto& s : b.stmts) {
+            if (s.kind == StmtKind::Call && s.callee &&
+                s.callee->kind != Expr::Kind::Imm &&
+                multi.find(&s) == multi.end()) {
+                anyUnresolved = true;
+                break;
+            }
+        }
+        if (anyUnresolved) break;
+    }
+    if (anyUnresolved) {
+        Function simplified = out.fn;
+        simplifyFunction(simplified, arch);
+        for (const auto& site : resolveIndirectTargets(simplified, elf, arch)) {
+            if (site.kind == IrPathSite::Kind::Call && site.siteAddr != 0 &&
+                !site.targets.empty() &&
+                multiByInsn.find(site.siteAddr) == multiByInsn.end())
+                multiByInsn[site.siteAddr] = site.targets;
+        }
+    }
+    out.xrefs = collectXrefs(out.fn, multi, &multiByInsn);
     out.symSize = sym.size;
     out.state = FnBuild::State::kOk;
     return out;

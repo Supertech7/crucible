@@ -580,7 +580,7 @@ unsigned exprNatBits64(const ExprPtr& e) {
                 256, std::max(exprNatBits64(e->lhs),
                               exprNatBits64(e->rhs)));
         case Expr::Kind::Un: {
-            const unsigned sw = exprNatBits64(e->lhs);
+            const unsigned sw = e->srcBits ? e->srcBits : exprNatBits64(e->lhs);
             switch (e->unOp) {
                 case UnOp::FCvtSH: case UnOp::FCvtSB:
                 case UnOp::FCvtSD: case UnOp::FCvtSW:
@@ -1015,13 +1015,18 @@ struct Arm64EvalTr {
         r = dtd64::evalExpr64Impl<Arm64EvalTr>(
             e->rhs, env, mem, lo, depth + 1);
         if (r != EvalR::Ok) return r;
-        unsigned loW = e->rhs->bits ? e->rhs->bits : 64;
-        if (!e->rhs->bits && e->bits && e->bits < 128)
+        unsigned loW = concatLoWidth(e);
+        if (loW == 0) loW = e->rhs->bits ? e->rhs->bits : 64;
+        if (loW == 64 && concatLoWidth(e) == 0 && !e->rhs->bits &&
+            e->bits && e->bits < 128)
             loW = e->bits / 2;    // best-effort split of total width
         if (loW >= 64) {
             out = lo;
         } else {
-            out = ((hi & maskBits(64 - loW)) << loW) |
+            unsigned hiLaneW = 64 - loW;
+            if (const unsigned hw = concatHiWidth(e))
+                hiLaneW = std::min(hiLaneW, hw);
+            out = ((hi & maskBits(hiLaneW)) << loW) |
                   (lo & maskBits(loW));
         }
         return EvalR::Ok;
@@ -1346,7 +1351,7 @@ EvalR evalFpVal64(const ExprPtr& e, const Env& env, const Mem* mem,
             uint64_t c;
             EvalR r = evalFpVal64<Mem>(e->lhs, env, mem, c, depth + 1);
             if (r != EvalR::Ok) return r;
-            const unsigned sw = exprNatBits64(e->lhs);
+            const unsigned sw = e->srcBits ? e->srcBits : exprNatBits64(e->lhs);
             const unsigned tw = e->bits ? e->bits : 64;
             // Mirror evalWide SignExt on the low limb: sign-extend
             // from sw to tw when the sign bit is set; widths past 64
@@ -1652,9 +1657,11 @@ EvalR evalVec64(const ExprPtr& e, const Env& env, const Mem* mem,
             W256 rr{}, h{};
             std::memcpy(rr.w, lo, sizeof(rr.w));
             std::memcpy(h.w, hi, sizeof(h.w));
-            unsigned lw = exprNatBits64(e->rhs);
+            unsigned lw = concatLoWidth(e);
+            if (lw == 0) lw = exprNatBits64(e->rhs);
             if (lw > 255) lw = 255;
             w256mask(rr.w, lw);
+            if (const unsigned hw = concatHiWidth(e)) w256mask(h.w, hw);
             h = w256shl(h, lw);
             for (int i = 0; i < 4; ++i) rr.w[i] |= h.w[i];
             std::memcpy(out, rr.w, sizeof(rr.w));
@@ -1673,7 +1680,7 @@ EvalR evalVec64(const ExprPtr& e, const Env& env, const Mem* mem,
             EvalR r = evalVec64(e->lhs, env, mem, c, depth + 1);
             if (r != EvalR::Ok) return r;
             std::memcpy(out, c, sizeof(c));
-            const unsigned sw = exprNatBits64(e->lhs);
+            const unsigned sw = e->srcBits ? e->srcBits : exprNatBits64(e->lhs);
             const unsigned tw = e->bits ? e->bits : 64;
             if (sw < 256 && tw > sw && sw > 0 &&
                 ((c[(sw - 1) >> 6] >> ((sw - 1) & 63)) & 1)) {
@@ -1845,15 +1852,17 @@ EvalR evalVec64(const ExprPtr& e, const Env& env, const Mem* mem,
             // Integer unary at operand width sw.
             if (exprNatBits64(e->lhs) > 64 && op != UnOp::BitNot)
                 return EvalR::Uneval;
-            const uint64_t v = c[0] & maskBits(sw);
+            const unsigned cw =
+                isCountUnOp(op) && countOpWidth(e) ? countOpWidth(e) : sw;
+            const uint64_t v = c[0] & maskBits(cw);
             uint64_t rr = 0;
             switch (op) {
                 case UnOp::Neg:    rr = (0 - v) & maskBits(sw); break;
                 case UnOp::BitNot: rr = ~v & maskBits(sw); break;
                 case UnOp::LogNot: rr = v == 0 ? 1 : 0; break;
-                case UnOp::Clz:    rr = clzN64(v, sw); break;
-                case UnOp::Ctz:    rr = ctzN64(v, sw); break;
-                case UnOp::CPop:   rr = popcN64(v, sw); break;
+                case UnOp::Clz:    rr = clzN64(v, cw); break;
+                case UnOp::Ctz:    rr = ctzN64(v, cw); break;
+                case UnOp::CPop:   rr = popcN64(v, cw); break;
                 case UnOp::Rev8: {
                     // Byte-reverse within sw bits.
                     rr = 0;

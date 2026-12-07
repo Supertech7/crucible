@@ -709,7 +709,7 @@ ExprPtr substRegReads(const ExprPtr& e, uint32_t reg, const ExprPtr& repl,
                                  substRegReads(e->lhs, reg, repl, count, depth + 1),
                                  substRegReads(e->rhs, reg, repl, count, depth + 1));
         case Expr::Kind::Un:
-            return Expr::makeUn(e->unOp,
+            return remakeUn(e,
                                 substRegReads(e->lhs, reg, repl, count, depth + 1));
         case Expr::Kind::Load:
             return Expr::makeLoad(substRegReads(e->lhs, reg, repl, count, depth + 1),

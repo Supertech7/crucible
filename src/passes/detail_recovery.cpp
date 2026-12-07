@@ -125,28 +125,71 @@ bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, b
     return false;
 }
 
+namespace {
+
+// Width query for stripRedundantZeroExt's numeric no-op test. Structural
+// widths are preferred; the final fallback is the expression's current IR
+// width metadata because that is the same width zero-extension evaluation
+// uses. It is not treated as a structural SIMD/Concat lane layout.
+uint32_t exactExprWidth(const ExprPtr& e, int depth = 0) {
+    if (!e || depth > 8) return 0;
+    switch (e->kind) {
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+            return e->bits;
+        case Expr::Kind::Load:
+            return e->fpSize ? 0 : e->width * 8;
+        case Expr::Kind::Concat: {
+            const uint32_t hi = concatHiWidth(e);
+            const uint32_t lo = concatLoWidth(e);
+            return hi && lo ? hi + lo : 0;
+        }
+        default:
+            // ZeroExt evaluation itself uses the operand's current IR
+            // bit-vector width (including the legacy Reg/Bin metadata), so
+            // that width is authoritative for this narrow no-op test even
+            // though it is not trusted as a structural lane layout.
+            return e->bits;
+    }
+}
+
+}  // namespace
+
+ExprPtr stripRedundantZeroExt(const ExprPtr& e) {
+    ExprPtr out = e;
+    for (int depth = 0; out && out->kind == Expr::Kind::ZeroExt && depth < 8;
+         ++depth) {
+        const uint32_t sourceWidth = exactExprWidth(out->lhs);
+        if (sourceWidth == 0 || sourceWidth > out->bits) break;
+        out = out->lhs;
+    }
+    return out;
+}
+
 // Split `idx` into `value + delta` (mod 2^32) when it is an affine +1 form
 // (`x - k`, `x + k`, `k + x`). Table slot i then corresponds to switch value
 // i - delta, so offset/ranged cases keep their original labels. Non-affine or
 // negative-coefficient forms keep idx as the value with delta 0.
 void splitSwitchIndex(const ExprPtr& idx, ExprPtr& value, int64_t& delta, const ArchInfo& arch) {
-    value = idx;
+    const ExprPtr canonIdx = stripRedundantZeroExt(idx);
+    value = canonIdx;
     delta = 0;
-    if (!idx || idx->kind != Expr::Kind::Bin) return;
+    if (!canonIdx || canonIdx->kind != Expr::Kind::Bin) return;
+    const ExprPtr& node = canonIdx;
     const auto immOf = [](const ExprPtr& e) -> const Expr* {
         return e && e->kind == Expr::Kind::Imm ? e.get() : nullptr;
     };
-    if (idx->binOp == BinOp::Add) {
-        if (const Expr* r = immOf(idx->rhs)) {
-            value = idx->lhs;
+    if (node->binOp == BinOp::Add) {
+        if (const Expr* r = immOf(node->rhs)) {
+            value = stripRedundantZeroExt(node->lhs);
             delta = r->imm;
-        } else if (const Expr* l = immOf(idx->lhs)) {
-            value = idx->rhs;
+        } else if (const Expr* l = immOf(node->lhs)) {
+            value = stripRedundantZeroExt(node->rhs);
             delta = l->imm;
         }
-    } else if (idx->binOp == BinOp::Sub) {
-        if (const Expr* r = immOf(idx->rhs)) {
-            value = idx->lhs;
+    } else if (node->binOp == BinOp::Sub) {
+        if (const Expr* r = immOf(node->rhs)) {
+            value = stripRedundantZeroExt(node->lhs);
             delta = -r->imm;
         }
     }
@@ -190,9 +233,11 @@ bool switchIndexFresh(const ExprPtr& e, const std::vector<Stmt>& winA,
 // Everything recoverSwitches needs once the indirect-jump target has been
 // classified as a word-indexed jump-table load.
 
-// Matches `Imm base + idx*4` (either operand order; a Mul-by-4 is accepted
-// for hand-built IR even though makeBin canonicalizes it to <<2).
-bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx, const ArchInfo& arch) {
+// Matches `Imm base + idx*entryBytes` (either operand order; a Mul by the
+// byte stride is accepted for hand-built IR even though makeBin usually
+// canonicalizes power-of-two strides to shifts).
+bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx,
+                    uint32_t entryBytes, const ArchInfo& arch) {
     if (!addr || addr->kind != Expr::Kind::Bin || addr->binOp != BinOp::Add)
         return false;
     ExprPtr baseE, scaled;
@@ -208,15 +253,18 @@ bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx, const ArchInf
     if (!scaled || scaled->kind != Expr::Kind::Bin) return false;
     ExprPtr index;
     if (scaled->binOp == BinOp::Shl) {
-        if (!scaled->rhs || scaled->rhs->kind != Expr::Kind::Imm ||
-            scaled->rhs->imm != 2)
+        const int64_t wantShift = entryBytes == 8 ? 3 : entryBytes == 4 ? 2 :
+                                  entryBytes == 2 ? 1 : entryBytes == 1 ? 0 : -1;
+        if (wantShift < 0 || !scaled->rhs ||
+            scaled->rhs->kind != Expr::Kind::Imm ||
+            scaled->rhs->imm != wantShift)
             return false;
         index = scaled->lhs;
     } else if (scaled->binOp == BinOp::Mul) {
         const bool rhsImm = scaled->rhs && scaled->rhs->kind == Expr::Kind::Imm &&
-                            scaled->rhs->imm == 4;
+                            scaled->rhs->imm == static_cast<int64_t>(entryBytes);
         const bool lhsImm = scaled->lhs && scaled->lhs->kind == Expr::Kind::Imm &&
-                            scaled->lhs->imm == 4;
+                            scaled->lhs->imm == static_cast<int64_t>(entryBytes);
         if (!rhsImm && !lhsImm) return false;
         index = rhsImm ? scaled->lhs : scaled->rhs;
     } else {
@@ -229,13 +277,23 @@ bool matchTableAddr(const ExprPtr& addr, Addr& base, ExprPtr& idx, const ArchInf
 }
 
 // Classifies a resolved indirect-jump target: absolute table load
-// (`*(base + idx*4)`), PIC/offset table (`anchor + *(base + idx*4)`), or
-// neither (tableless affine dispatch is handled by tryAffineSwitch).
+// (`*(base + idx*entryBytes)`), PIC/offset table
+// (`anchor + *(base + idx*entryBytes)`), or neither (tableless affine
+// dispatch is handled by tryAffineSwitch). Thirty-two-bit entries are
+// accepted on every target; architecture-word entries make x64/RV64/
+// AArch64 absolute function-pointer tables recognizable as well.
 bool classifyTableTarget(const ExprPtr& target, TableDispatch& td, const ArchInfo& arch) {
     if (!target) return false;
+    const uint32_t wordBytes = arch.addrBits >= 64 ? 8u : 4u;
+    const auto entryWidthOk = [&](uint32_t width, bool fpSize) {
+        return !fpSize && (width == 4 || width == wordBytes);
+    };
     if (target->kind == Expr::Kind::Load) {
-        if (target->width != 4 || target->fpSize) return false;
-        if (!matchTableAddr(target->lhs, td.base, td.idx, arch)) return false;
+        if (!entryWidthOk(target->width, target->fpSize)) return false;
+        td.entryBytes = target->width;
+        if (!matchTableAddr(target->lhs, td.base, td.idx, td.entryBytes,
+                            arch))
+            return false;
         td.offsetTable = false;
         return true;
     }
@@ -251,9 +309,12 @@ bool classifyTableTarget(const ExprPtr& target, TableDispatch& td, const ArchInf
         }
         if (!immE || !loadE || !*loadE) return false;
         const ExprPtr& load = *loadE;
-        if (load->kind != Expr::Kind::Load || load->width != 4 || load->fpSize)
+        if (load->kind != Expr::Kind::Load ||
+            !entryWidthOk(load->width, load->fpSize))
             return false;
-        if (!matchTableAddr(load->lhs, td.base, td.idx, arch)) return false;
+        td.entryBytes = load->width;
+        if (!matchTableAddr(load->lhs, td.base, td.idx, td.entryBytes, arch))
+            return false;
         td.offsetTable = true;
         td.anchor = maskAddr(static_cast<Addr>((*immE)->imm), arch.addrBits);
         return true;
@@ -402,6 +463,21 @@ bool boundsToIndexRange(const std::vector<RawBound>& bounds, int64_t delta,
     bool vSet = false, vSigned = false, vInit = false;
     int64_t vlo = 0, vhi = 0;
     for (const RawBound& b : bounds) {
+        // The slot proof domain is uint32 (see the header contract). On
+        // 64-bit targets, immediates outside that domain must not be
+        // truncated into small slots: `x == 0x100000000` is not a proof
+        // that a qword index is slot 0. Signed32 constants remain
+        // available to signed compares; ambiguous unsigned/point constants
+        // with the sign bit set are rejected conservatively.
+        if (arch.addrBits > 32) {
+            const bool sgn = (b.op == BinOp::Lt || b.op == BinOp::Le ||
+                              b.op == BinOp::Gt || b.op == BinOp::Ge);
+            if (b.point || !sgn) {
+                if (b.imm < 0 || b.imm > 0xFFFFFFFFll) return false;
+            } else if (b.imm < -2147483648ll || b.imm > 2147483647ll) {
+                return false;
+            }
+        }
         if (b.space == BoundSpace::kIndex) {
             iSet = true;
             if (b.point) {
@@ -1085,7 +1161,7 @@ ExprPtr foldConstDataLoad(const ExprPtr& e, const ProgramView& elf, int depth,
             return Expr::makeBin(e->binOp, foldConstDataLoad(e->lhs, elf, depth + 1, widths),
                                  foldConstDataLoad(e->rhs, elf, depth + 1, widths));
         case Expr::Kind::Un:
-            return Expr::makeUn(e->unOp, foldConstDataLoad(e->lhs, elf, depth + 1, widths));
+            return remakeUn(e, foldConstDataLoad(e->lhs, elf, depth + 1, widths));
         case Expr::Kind::Load: {
             const ExprPtr addr = foldConstDataLoad(e->lhs, elf, depth + 1, widths);
             const bool addrOk =

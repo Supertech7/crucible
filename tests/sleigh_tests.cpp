@@ -4221,6 +4221,8 @@ void testSlaDecodeSpec() {
                                       : lr.insn.stmts[0].value.get();
             CHECK(e && e->kind == dc::Expr::Kind::Concat);
             if (e && e->kind == dc::Expr::Kind::Concat) {
+                CHECK(e->concatHiBits == 60);
+                CHECK(e->concatLoBits == 4);
                 CHECK(e->rhs && e->rhs->kind == dc::Expr::Kind::Extract);
                 if (e->rhs && e->rhs->kind == dc::Expr::Kind::Extract) {
                     CHECK(e->rhs->loBit == 0);
@@ -4228,6 +4230,8 @@ void testSlaDecodeSpec() {
                 }
                 CHECK(e->lhs && e->lhs->kind == dc::Expr::Kind::Concat);
                 if (e->lhs && e->lhs->kind == dc::Expr::Kind::Concat) {
+                    CHECK(e->lhs->concatHiBits == 48);
+                    CHECK(e->lhs->concatLoBits == 12);
                     CHECK(e->lhs->lhs &&
                           e->lhs->lhs->kind == dc::Expr::Kind::Extract);
                     if (e->lhs->lhs &&
@@ -4235,8 +4239,13 @@ void testSlaDecodeSpec() {
                         CHECK(e->lhs->lhs->loBit == 16);
                         CHECK(e->lhs->lhs->bits == 48);
                     }
+                    // Width-carrying extraction of an immediate folds to
+                    // the immediate at construction; the explicit Concat
+                    // lane widths above are what preserve the 12-bit field
+                    // layout after that fold.
                     CHECK(e->lhs->rhs &&
-                          e->lhs->rhs->kind == dc::Expr::Kind::Extract);
+                          (e->lhs->rhs->kind == dc::Expr::Kind::Extract ||
+                           e->lhs->rhs->kind == dc::Expr::Kind::Imm));
                     if (e->lhs->rhs &&
                         e->lhs->rhs->kind == dc::Expr::Kind::Extract) {
                         CHECK(e->lhs->rhs->bits == 12);
@@ -4247,6 +4256,9 @@ void testSlaDecodeSpec() {
                             e->lhs->rhs->lhs->kind ==
                                 dc::Expr::Kind::Imm)
                             CHECK(e->lhs->rhs->lhs->imm == 0xFF);
+                    } else if (e->lhs->rhs &&
+                               e->lhs->rhs->kind == dc::Expr::Kind::Imm) {
+                        CHECK(e->lhs->rhs->imm == 0xFF);
                     }
                 }
             }

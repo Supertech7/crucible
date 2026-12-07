@@ -768,6 +768,7 @@ uint64_t exprHash(const Expr& e) {
             break;
         case Expr::Kind::Un:
             h = mixHash(h, static_cast<uint64_t>(e.unOp));
+            if (isCountUnOp(e.unOp)) h = mixHash(h, e.countBits);
             h = mixHash(h, hashChild(e.lhs));
             break;
         case Expr::Kind::Load:
@@ -793,11 +794,16 @@ uint64_t exprHash(const Expr& e) {
             h = mixHash(h, hashChild(e.lhs));
             break;
         case Expr::Kind::Concat:
+            h = mixHash(h, e.concatHiBits);
+            h = mixHash(h, e.concatLoBits);
             h = mixHash(h, hashChild(e.lhs));
             h = mixHash(h, hashChild(e.rhs));
             break;
         case Expr::Kind::ZeroExt:
+            h = mixHash(h, hashChild(e.lhs));
+            break;
         case Expr::Kind::SignExt:
+            h = mixHash(h, e.srcBits);
             h = mixHash(h, hashChild(e.lhs));
             break;
         case Expr::Kind::Flag:
@@ -840,7 +846,8 @@ bool exprFieldsEqual(const Expr& a, const Expr& b) {
             return a.binOp == b.binOp && sameExpr(a.lhs, b.lhs) &&
                    sameExpr(a.rhs, b.rhs);
         case Expr::Kind::Un:
-            return a.unOp == b.unOp && sameExpr(a.lhs, b.lhs);
+            return a.unOp == b.unOp && a.countBits == b.countBits &&
+                   sameExpr(a.lhs, b.lhs);
         case Expr::Kind::Load:
             return a.width == b.width && a.signExt == b.signExt &&
                    a.fpSize == b.fpSize && sameExpr(a.lhs, b.lhs);
@@ -854,10 +861,13 @@ bool exprFieldsEqual(const Expr& a, const Expr& b) {
         case Expr::Kind::Extract:
             return a.loBit == b.loBit && sameExpr(a.lhs, b.lhs);
         case Expr::Kind::Concat:
-            return sameExpr(a.lhs, b.lhs) && sameExpr(a.rhs, b.rhs);
+            return a.concatHiBits == b.concatHiBits &&
+                   a.concatLoBits == b.concatLoBits &&
+                   sameExpr(a.lhs, b.lhs) && sameExpr(a.rhs, b.rhs);
         case Expr::Kind::ZeroExt:
-        case Expr::Kind::SignExt:
             return sameExpr(a.lhs, b.lhs);
+        case Expr::Kind::SignExt:
+            return a.srcBits == b.srcBits && sameExpr(a.lhs, b.lhs);
         case Expr::Kind::Flag:
             return a.auxOp == b.auxOp && sameExpr(a.lhs, b.lhs) &&
                    sameExpr(a.rhs, b.rhs);
@@ -890,6 +900,10 @@ void Expr::copyFrom(const Expr& o) noexcept {
     fpSize = o.fpSize;
     fmaOp = o.fmaOp;
     bits = o.bits;
+    concatHiBits = o.concatHiBits;
+    concatLoBits = o.concatLoBits;
+    srcBits = o.srcBits;
+    countBits = o.countBits;
     loBit = o.loBit;
     auxOp = o.auxOp;
     args = o.args;
@@ -1429,8 +1443,27 @@ ExprPtr Expr::makeBin(BinOp op, ExprPtr lhs, ExprPtr rhs) {
     return intern(std::move(e));
 }
 
-ExprPtr Expr::makeUn(UnOp op, ExprPtr operand) {
+ExprPtr Expr::makeUn(UnOp op, ExprPtr operand, uint32_t countWidthBits) {
     if (!operand) return makeOpaque();
+    if (isCountUnOp(op) && countWidthBits == 0) {
+        // Capture only structurally exact widths. Raw Reg/Bin `bits` is
+        // legacy heuristic metadata, but width nodes and Loads define the
+        // width of the bit pattern the lifter intended to count over.
+        switch (operand->kind) {
+        case Kind::Load:
+            countWidthBits = operand->width * 8;
+            break;
+        case Kind::Extract:
+        case Kind::Concat:
+        case Kind::ZeroExt:
+        case Kind::SignExt:
+            countWidthBits = operand->bits;
+            break;
+        default:
+            break;
+        }
+    }
+    if (countWidthBits > 0xffff) countWidthBits = 0;
     // FP unary ops fold on FImm (FP source) or Imm (int source) operands.
     if (isFpUnOp(op) &&
         ((operand->kind == Kind::FImm) || (operand->kind == Kind::Imm))) {
@@ -1450,25 +1483,35 @@ ExprPtr Expr::makeUn(UnOp op, ExprPtr operand) {
             case UnOp::LogNot: return makeImm(operand->imm == 0 ? 1 : 0);
             case UnOp::BitNot: return makeImm(~operand->imm);
             case UnOp::Clz: {
-                // clz(0) == 32 per the Zbb spec.
-                const uint32_t v = static_cast<uint32_t>(operand->imm);
+                // clz(0) is the operand-domain width. Legacy nodes are
+                // RV32-shaped; explicit countWidthBits preserves the
+                // lifter's machine width (x64 tzcnt/lzcnt, RV64 Zbb).
+                const unsigned w = countWidthBits ? countWidthBits : 32;
+                if (w == 0 || w > 64) break;
+                const uint64_t m = w >= 64 ? ~0ull : ((1ull << w) - 1);
+                const uint64_t v = static_cast<uint64_t>(operand->imm) & m;
                 int n = 0;
-                for (int i = 31; i >= 0; --i)
-                    if ((v >> i) & 1u) break; else ++n;
+                for (int i = static_cast<int>(w) - 1; i >= 0; --i)
+                    if ((v >> i) & 1ull) break; else ++n;
                 return makeImm(n);
             }
             case UnOp::Ctz: {
-                // ctz(0) == 32 per the Zbb spec.
-                const uint32_t v = static_cast<uint32_t>(operand->imm);
+                const unsigned w = countWidthBits ? countWidthBits : 32;
+                if (w == 0 || w > 64) break;
+                const uint64_t m = w >= 64 ? ~0ull : ((1ull << w) - 1);
+                const uint64_t v = static_cast<uint64_t>(operand->imm) & m;
                 int n = 0;
-                for (int i = 0; i < 32; ++i)
-                    if ((v >> i) & 1u) break; else ++n;
+                for (unsigned i = 0; i < w; ++i)
+                    if ((v >> i) & 1ull) break; else ++n;
                 return makeImm(n);
             }
             case UnOp::CPop: {
-                const uint32_t v = static_cast<uint32_t>(operand->imm);
+                const unsigned w = countWidthBits ? countWidthBits : 32;
+                if (w == 0 || w > 64) break;
+                const uint64_t m = w >= 64 ? ~0ull : ((1ull << w) - 1);
+                uint64_t v = static_cast<uint64_t>(operand->imm) & m;
                 int n = 0;
-                for (uint32_t t = v; t; t >>= 1) n += t & 1u;
+                for (; v; v >>= 1) n += static_cast<int>(v & 1ull);
                 return makeImm(n);
             }
             case UnOp::Rev8: {
@@ -1511,6 +1554,8 @@ ExprPtr Expr::makeUn(UnOp op, ExprPtr operand) {
     e.kind = Kind::Un;
     e.unOp = op;
     e.lhs = std::move(operand);
+    if (isCountUnOp(op))
+        e.countBits = static_cast<uint16_t>(countWidthBits);
     return intern(std::move(e));
 }
 
@@ -1623,14 +1668,57 @@ ExprPtr Expr::makeExtract(ExprPtr src, int loBit, int widthBits) {
     return intern(std::move(e));
 }
 
-ExprPtr Expr::makeConcat(ExprPtr hi, ExprPtr lo) {
+namespace {
+
+// Width metadata that is structurally exact for bit-vector layout. Reg,
+// Ssa, Bin, Un, Select, and Imm widths are legacy/heuristic (Reg/Imm are
+// hard-coded 32 even on 64-bit backends), so they must not silently become
+// Concat lane widths. Lifters that know the width of such an operand pass
+// it explicitly to makeConcat or wrap it in an exact width node.
+uint32_t concatStructuralWidth(const ExprPtr& e) {
+    if (!e) return 0;
+    switch (e->kind) {
+        case Expr::Kind::Load:
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+        case Expr::Kind::Flag:
+        case Expr::Kind::FImm:
+        case Expr::Kind::Fma:
+            return e->bits;
+        case Expr::Kind::Concat:
+            // A nested concat is exact only when its own lane widths were
+            // recorded; a legacy total inferred from raw Reg bits is not.
+            return (e->concatHiBits != 0 && e->concatLoBits != 0)
+                       ? e->bits : 0;
+        default:
+            return 0;
+    }
+}
+
+}  // namespace
+
+ExprPtr Expr::makeConcat(ExprPtr hi, ExprPtr lo, uint32_t hiWidthBits,
+                         uint32_t loWidthBits) {
     if (!hi || !lo) return makeOpaque();
+    if (hiWidthBits == kConcatWidthInfer)
+        hiWidthBits = concatStructuralWidth(hi);
+    if (loWidthBits == kConcatWidthInfer)
+        loWidthBits = concatStructuralWidth(lo);
+    if (hiWidthBits > 0xffff || loWidthBits > 0xffff) return makeOpaque();
     Expr e;
     e.kind = Kind::Concat;
-    // Result width is known only when both halves carry one.
-    if (hi->bits != 0 && lo->bits != 0 &&
-        hi->bits + lo->bits <= 0xffff) {
-        e.bits = static_cast<uint16_t>(hi->bits + lo->bits);
+    e.concatHiBits = static_cast<uint16_t>(hiWidthBits);
+    e.concatLoBits = static_cast<uint16_t>(loWidthBits);
+    // Preserve the legacy result-width inference for scalar nodes while
+    // also using the explicit lane widths when they are known. The latter
+    // is what survives child rewrites; the former keeps hand-built/legacy
+    // trees behaving as they did before lane metadata existed.
+    const uint32_t legacyHi = hiWidthBits ? hiWidthBits : hi->bits;
+    const uint32_t legacyLo = loWidthBits ? loWidthBits : lo->bits;
+    if (legacyHi != 0 && legacyLo != 0 &&
+        legacyHi + legacyLo <= 0xffff) {
+        e.bits = static_cast<uint16_t>(legacyHi + legacyLo);
     }
     e.lhs = std::move(hi);  // high bits
     e.rhs = std::move(lo);  // low bits
@@ -1651,13 +1739,36 @@ ExprPtr Expr::makeZeroExt(ExprPtr src, int toBits) {
     return intern(std::move(e));
 }
 
-ExprPtr Expr::makeSignExt(ExprPtr src, int toBits) {
+ExprPtr Expr::makeSignExt(ExprPtr src, int toBits, int srcBits) {
     if (!src || toBits <= 0 || toBits > 0xffff) return makeOpaque();
-    if (src->kind == Kind::Imm && src->bits != 0 && src->bits <= 64) {
+    if (srcBits <= 0 || srcBits > 0xffff) {
+        // Capture only structurally exact width metadata. Reg/Ssa/Bin/Un
+        // widths are legacy heuristic metadata (often hard-coded 32), while
+        // these nodes either define their result width directly or already
+        // carry explicit extension semantics. Raw x64 operands in
+        // particular rely on the legacy evaluated-width fallback.
+        switch (src->kind) {
+        case Kind::Imm:
+        case Kind::Load:
+        case Kind::Extract:
+        case Kind::Concat:
+        case Kind::ZeroExt:
+        case Kind::SignExt:
+        case Kind::Flag:
+        case Kind::FImm:
+        case Kind::Fma:
+            srcBits = src->bits;
+            break;
+        default:
+            srcBits = 0;
+            break;
+        }
+    }
+    if (src->kind == Kind::Imm && srcBits != 0 && srcBits <= 64) {
         // Sign extension of a known-width constant: replicate bit
         // (srcBits-1) upward. Skip unknown widths — the sign position is
         // unknowable and the node must survive.
-        const int sb = src->bits;
+        const int sb = srcBits;
         const uint64_t v = static_cast<uint64_t>(src->imm);
         const uint64_t mask = sb >= 64 ? ~0ull : (1ull << sb) - 1;
         uint64_t r = v & mask;
@@ -1668,9 +1779,9 @@ ExprPtr Expr::makeSignExt(ExprPtr src, int toBits) {
     e.kind = Kind::SignExt;
     e.lhs = std::move(src);
     e.bits = static_cast<uint16_t>(toBits);
+    e.srcBits = static_cast<uint16_t>(srcBits);
     return intern(std::move(e));
 }
-
 ExprPtr Expr::makeIntrinsic(uint32_t id, std::vector<ExprPtr> args) {
     Expr e;
     e.kind = Kind::Intrinsic;
@@ -1820,9 +1931,8 @@ ExprPtr resolveRegExprsImpl(
                                  resolveRegExprsImpl(e->rhs, defs, depth + 1,
                                                      budget));
         case Expr::Kind::Un:
-            return Expr::makeUn(e->unOp,
-                                resolveRegExprsImpl(e->lhs, defs, depth + 1,
-                                                    budget));
+            return remakeUn(e, resolveRegExprsImpl(e->lhs, defs, depth + 1,
+                                                   budget));
         case Expr::Kind::Load:
             return Expr::makeLoad(
                 resolveRegExprsImpl(e->lhs, defs, depth + 1, budget),
@@ -1845,8 +1955,8 @@ ExprPtr resolveRegExprsImpl(
                 resolveRegExprsImpl(e->lhs, defs, depth + 1, budget),
                 e->loBit, e->bits);
         case Expr::Kind::Concat:
-            return Expr::makeConcat(
-                resolveRegExprsImpl(e->lhs, defs, depth + 1, budget),
+            return remakeConcat(
+                e, resolveRegExprsImpl(e->lhs, defs, depth + 1, budget),
                 resolveRegExprsImpl(e->rhs, defs, depth + 1, budget));
         case Expr::Kind::ZeroExt:
             return Expr::makeZeroExt(
@@ -1855,7 +1965,7 @@ ExprPtr resolveRegExprsImpl(
         case Expr::Kind::SignExt:
             return Expr::makeSignExt(
                 resolveRegExprsImpl(e->lhs, defs, depth + 1, budget),
-                e->bits);
+                e->bits, signExtSourceWidth(e));
         case Expr::Kind::Flag:
             return Expr::makeFlag(static_cast<FlagOp>(e->auxOp),
                                   resolveRegExprsImpl(e->lhs, defs, depth + 1,

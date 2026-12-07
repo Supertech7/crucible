@@ -217,6 +217,38 @@ void testExpressions() {
     auto load = Expr::makeLoad(Expr::makeBin(BinOp::Add, Expr::makeReg(dc::rv::SP), Expr::makeImm(12)), 4, true);
     CHECK(!dc::isPure(load));
     CHECK(dc::exprReadsReg(load, dc::rv::SP));
+
+    // Count operations carry an explicit operand-domain width. In
+    // particular, RV64/x64 ctz(0) is 64, not the legacy RV32 answer 32,
+    // and narrow x86 counts ignore bits above their machine operand width.
+    auto ctz64Zero = Expr::makeUn(dc::UnOp::Ctz, Expr::makeImm(0), 64);
+    CHECK(ctz64Zero->kind == Expr::Kind::Imm && ctz64Zero->imm == 64);
+    auto ctz64Bit33 = Expr::makeUn(dc::UnOp::Ctz,
+                                   Expr::makeImm(1ull << 33), 64);
+    CHECK(ctz64Bit33->kind == Expr::Kind::Imm && ctz64Bit33->imm == 33);
+    auto clz64Bit32 = Expr::makeUn(dc::UnOp::Clz,
+                                   Expr::makeImm(1ll << 32), 64);
+    CHECK(clz64Bit32->kind == Expr::Kind::Imm && clz64Bit32->imm == 31);
+    auto ctz16ZeroLow = Expr::makeUn(dc::UnOp::Ctz,
+                                     Expr::makeImm(1ll << 16), 16);
+    CHECK(ctz16ZeroLow->kind == Expr::Kind::Imm && ctz16ZeroLow->imm == 16);
+    auto cpop64High = Expr::makeUn(dc::UnOp::CPop,
+                                   Expr::makeImm(1ll << 63), 64);
+    CHECK(cpop64High->kind == Expr::Kind::Imm && cpop64High->imm == 1);
+
+    // Width-carrying operands seed the metadata automatically; distinct
+    // count domains must remain distinct under hash-consing.
+    auto c16 = Expr::makeUn(dc::UnOp::Ctz,
+                            Expr::makeExtract(reg, 0, 16));
+    auto c16b = Expr::makeUn(dc::UnOp::Ctz,
+                             Expr::makeExtract(reg, 0, 16));
+    auto c32 = Expr::makeUn(dc::UnOp::Ctz,
+                            Expr::makeExtract(reg, 0, 32));
+    CHECK(dc::countOpWidth(c16) == 16);
+    CHECK(c16.get() == c16b.get());
+    CHECK(!dc::sameExpr(c16, c32));
+    auto rebuilt = dc::remakeUn(c16, Expr::makeReg(dc::rv::A1));
+    CHECK(dc::countOpWidth(rebuilt) == 16);
 }
 
 // IR v2 node kinds (Extract/Concat/ZeroExt/SignExt/Intrinsic/Flag):
@@ -20608,6 +20640,45 @@ void testVector128Emission() {
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, x64Arch());
     CHECK(eqout.find("dc_pcmpeq8x128(") != std::string::npos);
+
+    // A non-splat 16-byte concatenation has a 120-bit accumulated high lane
+    // at the root. Its mask must be formed in unsigned __int128; masking with
+    // only 0xffffffffffffffff would silently discard bytes 8..14.
+    Function gfn;
+    gfn.name = "vecbytes";
+    gfn.address = 0x3000;
+    gfn.entry = 0;
+    BasicBlock gblock;
+    gblock.id = 0;
+    gblock.start = 0x3000;
+    gblock.end = 0x3010;
+    std::vector<ExprPtr> bytes;
+    for (int i = 0; i < 16; ++i)
+        bytes.push_back(Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8));
+    ExprPtr acc;
+    uint32_t accBits = 0;
+    for (size_t i = bytes.size(); i-- > 0;) {
+        if (!acc) {
+            acc = bytes[i];
+            accBits = 8;
+        } else {
+            acc = Expr::makeConcat(acc, bytes[i], accBits, 8);
+            accBits += 8;
+        }
+    }
+    gblock.stmts.push_back(Stmt::makeAssign(0x4002, acc));
+    gblock.stmts.push_back(Stmt::makeStore(
+        Expr::makeReg(8), Expr::makeReg(0x4002), 16));
+    gblock.term.kind = TermKind::Return;
+    gfn.blocks.push_back(gblock);
+    const std::string gout = emitFunction(
+        gfn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, x64Arch());
+    CHECK(gout.find("__dc_concat") == std::string::npos);
+    CHECK(gout.find("<< 120") != std::string::npos);
+    CHECK(gout.find("(unsigned __int128)1) << 120") != std::string::npos);
+    CHECK(gout.find("0xffffffffffffffffull)) &") == std::string::npos);
 }
 
 void testSignExtHonestPrint() {
@@ -20641,6 +20712,19 @@ void testSignExtHonestPrint() {
                           Expr::makeImm(0xFFFFFF)),
             64),
         8));
+    // Width-metadata survival regression: emission-prep range folding can
+    // prove the count fits in 32 bits and remove the width-carrying Extract
+    // child. The SignExt node itself must still remember that its source
+    // width is 32; otherwise the printer loses the sign position and falls
+    // back to the placeholder even though the lifter's W-op semantics are
+    // exact here.
+    block.stmts.push_back(Stmt::makeStore(
+        addr(),
+        Expr::makeSignExt(
+            Expr::makeExtract(
+                Expr::makeUn(UnOp::Ctz, Expr::makeReg(4)), 0, 32),
+            64),
+        8));
     block.term.kind = TermKind::Return;
     fn.blocks.push_back(block);
 
@@ -20649,7 +20733,11 @@ void testSignExtHonestPrint() {
         fn, emptyElf, true,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, x64Arch());
-    CHECK(out.find("(int64_t)(int32_t)") != std::string::npos);
+    size_t i32Casts = 0;
+    for (size_t pos = out.find("(int64_t)(int32_t)"); pos != std::string::npos;
+         pos = out.find("(int64_t)(int32_t)", pos + 1))
+        ++i32Casts;
+    CHECK(i32Casts >= 2);  // direct 32-bit source + rewritten ctz source
     CHECK(out.find("(int64_t)(int8_t)") != std::string::npos);
     // 24-bit masked operand: sign extension from bit 23 via the shift
     // idiom — `(int64_t)((uint64_t)(v) << 40) >> 40`.
@@ -20657,6 +20745,132 @@ void testSignExtHonestPrint() {
     // Negative control: no placeholder for standard-width or
     // masked-width sources.
     CHECK(out.find("__dc_sext") == std::string::npos);
+}
+
+void testCountOpEmission() {
+    using namespace dc;
+    const auto emitCount = [](const ArchInfo& arch, const ExprPtr& value,
+                              uint32_t storeWidth) {
+        Function fn;
+        fn.name = "countops";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        block.stmts.push_back(Stmt::makeStore(Expr::makeReg(8), value,
+                                              storeWidth));
+        block.term.kind = TermKind::Return;
+        fn.blocks.push_back(block);
+        ElfFile emptyElf;
+        return emitFunction(fn, emptyElf, true,
+                            nullptr, nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr, arch);
+    };
+
+    // RV64 Zbb counts the full XLEN domain even when the low 32 bits are
+    // zero. The printer must use the long-long builtin and 64 zero case.
+    const std::string rv64Out = emitCount(
+        rv64Arch(), Expr::makeUn(UnOp::Ctz, Expr::makeReg(3), 64), 8);
+    CHECK(rv64Out.find("__builtin_ctzll") != std::string::npos);
+    CHECK(rv64Out.find(": 64)") != std::string::npos);
+    CHECK(rv64Out.find("__builtin_ctz((unsigned int)") ==
+          std::string::npos);
+
+    // Narrow x86 bit scans count only the low machine operand bits. Range
+    // folding is allowed to delete the Extract, but countBits preserves
+    // the 16-bit domain for both the zero guard and the fallback.
+    const std::string x16Out = emitCount(
+        x64Arch(),
+        Expr::makeUn(UnOp::Ctz,
+                     Expr::makeExtract(Expr::makeReg(3), 0, 16), 16),
+        2);
+    CHECK(x16Out.find("__builtin_ctz") != std::string::npos);
+    CHECK(x16Out.find("0xffffu") != std::string::npos);
+    CHECK(x16Out.find(": 16)") != std::string::npos);
+    CHECK(x16Out.find("__builtin_ctzll") == std::string::npos);
+
+    // Narrow CLZ shifts the truncated value into the unsigned-int top bit;
+    // using the raw 32-bit builtin without the adjustment would count the
+    // upper zero padding as machine leading zeros.
+    const std::string clz16Out = emitCount(
+        x64Arch(),
+        Expr::makeUn(UnOp::Clz,
+                     Expr::makeExtract(Expr::makeReg(3), 0, 16), 16),
+        2);
+    CHECK(clz16Out.find("__builtin_clz") != std::string::npos);
+    CHECK(clz16Out.find("<< 16") != std::string::npos);
+    CHECK(clz16Out.find(": 16)") != std::string::npos);
+
+    // Legacy/RV32-width counts keep the original 32-bit rendering.
+    const std::string rv32Out = emitCount(
+        rv32Arch(), Expr::makeUn(UnOp::Ctz, Expr::makeReg(3), 32), 4);
+    CHECK(rv32Out.find("__builtin_ctz((unsigned int)") !=
+          std::string::npos);
+    CHECK(rv32Out.find(": 32)") != std::string::npos);
+}
+
+void testConcatWidthMetadata() {
+    using namespace dc;
+    // A 16-bit x86 partial-register write is hi[63:16] : low[15:0].
+    // Range folding may delete the low ZeroExt because the masked count
+    // already fits in 16 bits; Concat must retain the lane layout itself.
+    const ExprPtr hi = Expr::makeExtract(Expr::makeReg(1), 16, 48);  // rax
+    const ExprPtr lowBase = Expr::makeBin(
+        BinOp::And, Expr::makeReg(8), Expr::makeImm(0xffff));        // rdi
+    const ExprPtr lo = Expr::makeZeroExt(lowBase, 16);
+    const ExprPtr cat = Expr::makeConcat(hi, lo);
+    CHECK(cat->kind == Expr::Kind::Concat);
+    CHECK(concatHiWidth(cat) == 48);
+    CHECK(concatLoWidth(cat) == 16);
+    CHECK(cat->bits == 64);
+
+    Function fn;
+    fn.name = "concat16";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock block;
+    block.id = 0;
+    block.start = 0x1000;
+    block.end = 0x1010;
+    block.stmts.push_back(Stmt::makeAssign(1, cat));
+    block.term.kind = TermKind::Return;
+    fn.blocks.push_back(block);
+
+    foldRedundantMasks(fn, x64Arch());
+    const ExprPtr& folded = fn.blocks[0].stmts[0].value;
+    CHECK(folded && folded->kind == Expr::Kind::Concat);
+    if (!folded || folded->kind != Expr::Kind::Concat) return;
+    CHECK(folded->rhs != lo);  // slice_range removed the redundant ZeroExt
+    CHECK(sameExpr(folded->rhs, lowBase));
+    CHECK(concatHiWidth(folded) == 48);
+    CHECK(concatLoWidth(folded) == 16);
+    CHECK(folded->bits == 64);
+
+    // Reconstruction APIs preserve the same metadata when substituting a
+    // register inside either lane.
+    std::unordered_map<uint32_t, ExprPtr> defs;
+    defs.emplace(8, Expr::makeReg(7));
+    const ExprPtr subst = resolveRegExprs(folded, defs);
+    CHECK(subst && subst->kind == Expr::Kind::Concat);
+    CHECK(concatHiWidth(subst) == 48);
+    CHECK(concatLoWidth(subst) == 16);
+    CHECK(subst->bits == 64);
+
+    // The printer uses the preserved low-lane width as the shift count and
+    // therefore does not fall back to the layout-less placeholder.
+    const std::string text = formatExpr(folded, x64Arch());
+    CHECK(text.find("__dc_concat") == std::string::npos);
+    CHECK(text.find("<< 16") != std::string::npos);
+    CHECK(text.find("0xffffull") != std::string::npos);
+
+    // Lane widths are semantic identity: otherwise identical nodes with
+    // different low widths must not hash-cons together.
+    const ExprPtr a16 = Expr::makeConcat(hi, lowBase, 48, 16);
+    const ExprPtr a24 = Expr::makeConcat(hi, lowBase, 40, 24);
+    CHECK(!sameExpr(a16, a24));
+    CHECK(a16.get() != a24.get());
 }
 
 void testExtractPrintCompaction() {
@@ -20844,6 +21058,8 @@ int main() {
     testFpAbi();
     testVector128Emission();
     testSignExtHonestPrint();
+    testConcatWidthMetadata();
+    testCountOpEmission();
     testExtractPrintCompaction();
     testFpCallSignatures();
     testBitfieldRecovery();

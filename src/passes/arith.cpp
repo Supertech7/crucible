@@ -292,7 +292,7 @@ ExprPtr ruleExtCollapse(const ExprPtr& e, const ArchInfo& arch) {
     if (x->bits != 0 && x->bits > inner->bits) return nullptr;
     return e->kind == Expr::Kind::ZeroExt
                ? Expr::makeZeroExt(x, e->bits)
-               : Expr::makeSignExt(x, e->bits);
+               : Expr::makeSignExt(x, e->bits, signExtSourceWidth(inner));
 }
 
 // ---------------------------------------------------------------------------
@@ -559,10 +559,19 @@ uint64_t possOnesImpl(const ExprPtr& e, int dbits, uint64_t domain,
             const uint64_t l = sub(e->lhs);
             switch (e->unOp) {
                 case UnOp::LogNot: r = 1; break;
-                // clz/ctz/cpop results are <= dbits <= 64 -> 7 bits.
-                case UnOp::Clz: case UnOp::Ctz: case UnOp::CPop:
-                    r = 0x7f & domain;
+                // clz/ctz/cpop results range from 0 through their operand
+                // domain width. Values are dense in that interval, so the
+                // possible-one mask is every bit below the next power of
+                // two above the maximum.
+                case UnOp::Clz: case UnOp::Ctz: case UnOp::CPop: {
+                    const unsigned w =
+                        countOpWidth(e) ? countOpWidth(e) : dbits;
+                    uint64_t mask = 0;
+                    for (unsigned v = 0; v <= w && v <= 64; ++v)
+                        mask |= static_cast<uint64_t>(v);
+                    r = mask & domain;
                     break;
+                }
                 case UnOp::Neg: r = l == 0 ? 0 : domain; break;
                 default: r = domain; break;
             }
@@ -582,10 +591,21 @@ uint64_t possOnesImpl(const ExprPtr& e, int dbits, uint64_t domain,
         case Expr::Kind::Concat: {
             const uint64_t hi = sub(e->lhs);
             const uint64_t lo = sub(e->rhs);
-            if (e->bits != 0 && e->rhs->bits != 0 &&
-                e->bits > e->rhs->bits && e->bits - e->rhs->bits < 64) {
-                const int sh = e->bits - e->rhs->bits;
-                r = (((hi << sh) | lo) & possWidthMask(e->bits)) & domain;
+            unsigned loW = concatLoWidth(e);
+            if (loW == 0 && e->rhs) loW = e->rhs->bits;  // legacy fallback
+            unsigned hiW = concatHiWidth(e);
+            if (hiW == 0 && e->bits != 0 && loW != 0 && e->bits > loW)
+                hiW = e->bits - loW;
+            if (e->bits != 0 && loW != 0 && loW < 64) {
+                // Only the lane-width-low bits of each operand participate.
+                // This matters after rewrites remove a width-carrying child:
+                // the child's broader possible-one bits are outside the
+                // concatenated lane, not inside the result.
+                const uint64_t hiLane =
+                    hiW == 0 ? hi : (hi & possWidthMask(hiW));
+                const uint64_t loLane = lo & possWidthMask(loW);
+                r = (((hiLane << loW) | loLane) &
+                     possWidthMask(e->bits)) & domain;
             } else {
                 r = domain;
             }
@@ -603,7 +623,7 @@ uint64_t possOnesImpl(const ExprPtr& e, int dbits, uint64_t domain,
             // the sign position is unknown -> full domain. A provably-clear
             // sign bit makes it a plain narrow value.
             const uint64_t l = sub(e->lhs);
-            const int sw = e->lhs ? e->lhs->bits : 0;
+            const int sw = signExtSourceWidth(e);
             if (sw <= 0 || sw >= dbits) {
                 r = domain;
             } else {

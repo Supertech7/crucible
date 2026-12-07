@@ -1,5 +1,7 @@
 #include "cli_internal.hpp"
 
+#include "dc/passes.hpp"
+
 namespace dc {
 namespace clidetail {
 
@@ -48,7 +50,7 @@ std::string hexPlain(Addr addr) {
     return buf;
 }
 
-DataRef describeDataRef(const dc::ElfFile& elf, Addr addr) {
+DataRef describeDataRef(const dc::ProgramView& elf, Addr addr) {
     DataRef ref;
     if (const dc::ElfSymbol* obj = elf.objectAt(addr)) {
         ref.obj = obj;
@@ -64,7 +66,7 @@ DataRef describeDataRef(const dc::ElfFile& elf, Addr addr) {
     }
     return ref;
 }
-CallGraph buildCallGraph(const dc::ElfFile& elf,
+CallGraph buildCallGraph(const dc::ProgramView& elf,
                          const std::vector<const dc::ElfSymbol*>& functions) {
     CallGraph graph;
     std::vector<Addr> pendingIndirect;  // callers with indirect call sites
@@ -73,11 +75,37 @@ CallGraph buildCallGraph(const dc::ElfFile& elf,
         auto fn = dc::buildFunction(elf, *sym);
         if (!fn) continue;
         dc::IndirectCallTargets multiTargets;
-        // ElfFile inputs are RV32 today; resolve through archById anyway
-        // so the call-graph pass follows the view's descriptor.
+        // Resolve through the view's arch descriptor so RV64/x64 images
+        // resolve call targets with the right address width.
         const dc::ArchInfo* viewAi = dc::archById(elf.arch());
         const dc::ArchInfo& arch = viewAi ? *viewAi : dc::rv32Arch();
         dc::resolveIndirectCallTargets(*fn, elf, &multiTargets, arch);
+        // Post-simplify rerun: raw x64 IR keeps cmp results in flag
+        // pseudo-registers, so table-dispatch guards only become
+        // parseable after copy propagation. Unlike the db xref path the
+        // whole fn object is mutable here and every multiTargets consumer
+        // below scans the final IR, so simplification can run in place:
+        // the pass-1 map is discarded (its Stmt* keys die with the
+        // restructured statements) and re-resolution on simplified IR is
+        // authoritative. Only functions with still-unresolved indirect
+        // calls pay for it — the pass self-gates cheaply either way.
+        bool anyUnresolved = false;
+        for (const auto& b : fn->blocks) {
+            for (const auto& s : b.stmts) {
+                if (s.kind == dc::StmtKind::Call && s.callee &&
+                    s.callee->kind != dc::Expr::Kind::Imm &&
+                    multiTargets.find(&s) == multiTargets.end()) {
+                    anyUnresolved = true;
+                    break;
+                }
+            }
+            if (anyUnresolved) break;
+        }
+        if (anyUnresolved) {
+            dc::simplifyFunction(*fn, arch);
+            multiTargets.clear();
+            dc::resolveIndirectCallTargets(*fn, elf, &multiTargets, arch);
+        }
         std::vector<Addr> targets;
         collectCallTargets(*fn, targets);
         std::unordered_set<Addr> seen;
@@ -150,6 +178,172 @@ CallGraph buildCallGraph(const dc::ElfFile& elf,
     return graph;
 }
 
+// Shared call-graph query handling for the ELF and --image pipelines.
+// Answers --dot/--list-callees/--list-callers/--path against an
+// already-built graph; returns the process exit code. The graph build
+// stays at the call sites because the ELF pipeline caches it per
+// context while --image builds it once.
+int runCallGraphQueries(const CliOptions& opt, CallGraph& graph,
+                        const dc::ProgramView& view,
+                        const std::vector<const dc::ElfSymbol*>& functions) {
+    if (opt.dotOut) {
+        std::cout << "digraph calls {\n  rankdir=LR;\n";
+        for (const auto& [addr, edges] : graph.callees) {
+            const std::string from = "n" + hexPlain(addr);
+            std::cout << "  \"" << from << "\" [label=\""
+                      << dotEscape(nodeName(graph, addr)) << "\\n0x" << hexPlain(addr)
+                      << "\"];\n";
+            for (Addr callee : edges) {
+                const std::string to = "n" + hexPlain(callee);
+                std::cout << "  \"" << from << "\" -> \"" << to
+                          << "\" [label=\"" << dotEscape(nodeName(graph, callee))
+                          << "\"];\n";
+            }
+        }
+        // Callee-only nodes (no outgoing edges) still need declarations.
+        for (const auto& [addr, sym] : graph.byAddr) {
+            if (!graph.callees.count(addr)) {
+                std::cout << "  \"n" << hexPlain(addr) << "\" [label=\""
+                          << dotEscape(nodeName(graph, addr)) << "\\n0x" << hexPlain(addr)
+                          << "\"];\n";
+            }
+        }
+        for (const auto& [site, label] : graph.labels) {
+            std::cout << "  \"n" << hexPlain(site) << "\" [label=\""
+                      << dotEscape(label) << "\", shape=box];\n";
+        }
+        std::cout << "}\n";
+        return 0;
+    }
+    if (opt.listCallees) {
+        std::vector<const dc::ElfSymbol*> query;
+        if (opt.all) {
+            query = functions;
+        } else if (!opt.wanted.empty()) {
+            int code = 0;
+            if (const dc::ElfSymbol* sym = resolveFunction(functions, view, opt.wanted, code)) {
+                graph.byAddr[sym->value] = sym;
+                query = {sym};
+            } else {
+                return code;
+            }
+        } else if (functions.size() == 1) {
+            query = functions;
+        } else {
+            std::cerr << "error: --list-callees requires --func or --all\n";
+            return 2;
+        }
+        if (opt.transitive && !opt.all) {
+            std::unordered_set<Addr> seen;
+            std::vector<std::pair<Addr, int>> queue;
+            for (const dc::ElfSymbol* sym : query) {
+                seen.insert(sym->value);
+                queue.push_back({sym->value, 0});
+            }
+            for (size_t qi = 0; qi < queue.size(); ++qi) {
+                const Addr cur = queue[qi].first;
+                const int depth = queue[qi].second;
+                if (opt.maxDepth >= 0 && depth >= opt.maxDepth) continue;
+                const auto it = graph.callees.find(cur);
+                if (it == graph.callees.end()) continue;
+                for (Addr next : it->second) {
+                    if (seen.insert(next).second) {
+                        queue.push_back({next, depth + 1});
+                        std::cout << nodeName(graph, next) << " @ " << hexAddr(next) << "\n";
+                    }
+                }
+            }
+            return 0;
+        }
+        for (const dc::ElfSymbol* sym : query) {
+            const auto it = graph.callees.find(sym->value);
+            if (it == graph.callees.end()) continue;
+            for (Addr callee : it->second) printEdge(graph, sym->value, callee);
+        }
+        return 0;
+    }
+    if (opt.listCallers) {
+        if (opt.wanted.empty()) {
+            std::cerr << "error: --list-callers requires --func NAME|ADDR\n";
+            return 2;
+        }
+        int code = 0;
+        const dc::ElfSymbol* target = resolveFunction(functions, view, opt.wanted, code);
+        if (!target) return code;
+        graph.byAddr[target->value] = target;
+        if (opt.transitive) {
+            std::unordered_set<Addr> seen{target->value};
+            std::vector<std::pair<Addr, int>> queue{{target->value, 0}};
+            for (size_t qi = 0; qi < queue.size(); ++qi) {
+                const Addr cur = queue[qi].first;
+                const int depth = queue[qi].second;
+                if (opt.maxDepth >= 0 && depth >= opt.maxDepth) continue;
+                const auto it = graph.callers.find(cur);
+                if (it == graph.callers.end()) continue;
+                for (Addr next : it->second) {
+                    if (seen.insert(next).second) {
+                        queue.push_back({next, depth + 1});
+                        std::cout << nodeName(graph, next) << " @ " << hexAddr(next) << "\n";
+                    }
+                }
+            }
+            return 0;
+        }
+        const auto it = graph.callers.find(target->value);
+        if (it != graph.callers.end()) {
+            for (Addr caller : it->second) printEdge(graph, caller, target->value);
+        }
+        return 0;
+    }
+
+    int code = 0;
+    const dc::ElfSymbol* from = resolveFunction(functions, view, opt.pathFrom, code);
+    if (!from) return code;
+    graph.byAddr[from->value] = from;
+    const dc::ElfSymbol* to = resolveFunction(functions, view, opt.pathTo, code);
+    if (!to) return code;
+    graph.byAddr[to->value] = to;
+
+    std::unordered_map<Addr, Addr> parent;
+    std::unordered_set<Addr> seen;
+    std::vector<Addr> queue{from->value};
+    seen.insert(from->value);
+    parent[from->value] = from->value;
+    bool found = false;
+    for (size_t qi = 0; qi < queue.size() && !found; ++qi) {
+        const Addr cur = queue[qi];
+        if (cur == to->value) {
+            found = true;
+            break;
+        }
+        const auto it = graph.callees.find(cur);
+        if (it == graph.callees.end()) continue;
+        for (Addr next : it->second) {
+            if (seen.insert(next).second) {
+                parent[next] = cur;
+                queue.push_back(next);
+            }
+        }
+    }
+    if (!found) {
+        std::cout << "no path from " << nodeName(graph, from->value)
+                  << " to " << nodeName(graph, to->value) << "\n";
+        return 1;
+    }
+    std::vector<Addr> path;
+    for (Addr cur = to->value;; cur = parent[cur]) {
+        path.push_back(cur);
+        if (cur == from->value) break;
+    }
+    std::reverse(path.begin(), path.end());
+    for (size_t i = 0; i < path.size(); ++i) {
+        if (i != 0) std::cout << " -> ";
+        std::cout << nodeName(graph, path[i]);
+    }
+    std::cout << "\n";
+    return 0;
+}
+
 std::string nodeName(const CallGraph& graph, Addr addr) {
     const auto label = graph.labels.find(addr);
     if (label != graph.labels.end()) return label->second;
@@ -190,7 +384,7 @@ std::string trimSpaces(const std::string& s) {
 // functionAt fallback, then unique substring. Returns nullptr with exitCode
 // set (2 ambiguous after printing matches, 1 no match).
 const dc::ElfSymbol* resolveFunction(const std::vector<const dc::ElfSymbol*>& functions,
-                                     const dc::ElfFile& elf, const std::string& wanted,
+                                     const dc::ProgramView& elf, const std::string& wanted,
                                      int& exitCode) {
     exitCode = 0;
     Addr address = 0;

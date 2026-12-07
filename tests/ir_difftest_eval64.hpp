@@ -961,17 +961,24 @@ EvalR evalExpr64Impl(const ExprPtr& e, const Env& env,
                 case UnOp::Neg: out = 0ull - a; return EvalR::Ok;
                 case UnOp::LogNot: out = a == 0 ? 1 : 0; return EvalR::Ok;
                 case UnOp::BitNot: out = ~a; return EvalR::Ok;
-                case UnOp::Clz:
-                    out = a == 0 ? 64 :
-                          static_cast<uint64_t>(std::countl_zero(a));
+                case UnOp::Clz: {
+                    const unsigned w = countOpWidth(e) ? countOpWidth(e) : 64;
+                    const uint64_t x = a & maskBits(w);
+                    out = x == 0 ? w : static_cast<uint64_t>(std::countl_zero(x)) -
+                                   (64 - w);
                     return EvalR::Ok;
-                case UnOp::Ctz:
-                    out = a == 0 ? 64 :
-                          static_cast<uint64_t>(std::countr_zero(a));
+                }
+                case UnOp::Ctz: {
+                    const unsigned w = countOpWidth(e) ? countOpWidth(e) : 64;
+                    const uint64_t x = a & maskBits(w);
+                    out = x == 0 ? w : static_cast<uint64_t>(std::countr_zero(x));
                     return EvalR::Ok;
-                case UnOp::CPop:
-                    out = static_cast<uint64_t>(std::popcount(a));
+                }
+                case UnOp::CPop: {
+                    const unsigned w = countOpWidth(e) ? countOpWidth(e) : 64;
+                    out = static_cast<uint64_t>(std::popcount(a & maskBits(w)));
                     return EvalR::Ok;
+                }
                 default:
                     if (Tr::unOpExtra(e->unOp, a, out))
                         return EvalR::Ok;
@@ -1020,7 +1027,7 @@ EvalR evalExpr64Impl(const ExprPtr& e, const Env& env,
             const EvalR r = evalExpr64Impl<Tr>(e->lhs, env, mem, v,
                                                depth + 1);
             if (r != EvalR::Ok) return r;
-            const unsigned sw = e->lhs->bits ? e->lhs->bits : 64;
+            const unsigned sw = signExtSourceWidth(e);
             const unsigned tw = e->bits ? e->bits : 64;
             if (sw == 0 || sw >= 64) {
                 out = (tw >= 64) ? v : (v & maskBits(tw));

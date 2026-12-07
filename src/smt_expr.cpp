@@ -279,14 +279,30 @@ bool SmtExprTranslator::nat(const ExprPtr& e, Node& out) {
         case Expr::Kind::Concat: {
             Node hi, lo;
             if (!nat(e->lhs, hi) || !nat(e->rhs, lo)) return false;
+            const auto canonicalize = [&](Node& n, unsigned w) -> bool {
+                if (w == 0 || w > kMaxBits) return false;
+                if (n.bits == w) return true;
+                if (n.bits < w) {
+                    n.ast = solver_.bvZeroExt(w - n.bits, n.ast);
+                } else {
+                    n.ast = solver_.bvExtract(w - 1, 0, n.ast);
+                }
+                n.bits = w;
+                return true;
+            };
+            // Recorded lane widths are authoritative. Without them keep
+            // the legacy natural-width translation exactly as before.
+            if (const unsigned hw = concatHiWidth(e))
+                if (!canonicalize(hi, hw)) return false;
+            if (const unsigned lw = concatLoWidth(e))
+                if (!canonicalize(lo, lw)) return false;
             if (hi.bits > kMaxBits || lo.bits > kMaxBits - hi.bits)
                 return false;
             out.ast = solver_.bvConcat(hi.ast, lo.ast);
             out.bits = hi.bits + lo.bits;
             return out.bits != 0 && out.bits <= kMaxBits;
         }
-        case Expr::Kind::ZeroExt:
-        case Expr::Kind::SignExt: {
+        case Expr::Kind::ZeroExt: {
             const unsigned to = e->bits;
             if (to == 0 || to > kMaxBits) return false;
             Node src;
@@ -296,9 +312,35 @@ bool SmtExprTranslator::nat(const ExprPtr& e, Node& out) {
                 out = src;
                 return true;
             }
-            out.ast = e->kind == Expr::Kind::ZeroExt
-                          ? solver_.bvZeroExt(to - src.bits, src.ast)
-                          : solver_.bvSignExt(to - src.bits, src.ast);
+            out.ast = solver_.bvZeroExt(to - src.bits, src.ast);
+            out.bits = to;
+            return true;
+        }
+        case Expr::Kind::SignExt: {
+            const unsigned to = e->bits;
+            if (to == 0 || to > kMaxBits) return false;
+            Node src;
+            if (!nat(e->lhs, src)) return false;
+            unsigned sw = signExtSourceWidth(e);
+            if (sw == 0) sw = src.bits;
+            if (sw == 0 || sw > kMaxBits) return false;
+            // The extension reads exactly the low sw bits of its operand.
+            // Natural translation width and explicit source width normally
+            // agree; range rewrites can make them diverge, so canonicalize
+            // the input bitvector before replicating its sign bit.
+            if (sw < src.bits) {
+                src.ast = solver_.bvExtract(sw - 1, 0, src.ast);
+                src.bits = sw;
+            } else if (sw > src.bits) {
+                src.ast = solver_.bvZeroExt(sw - src.bits, src.ast);
+                src.bits = sw;
+            }
+            if (to <= sw) {
+                out.ast = to == sw ? src.ast : solver_.bvExtract(to - 1, 0, src.ast);
+                out.bits = to;
+                return true;
+            }
+            out.ast = solver_.bvSignExt(to - sw, src.ast);
             out.bits = to;
             return true;
         }

@@ -21,8 +21,7 @@
 //     serialize through the arch-generic section-5 payload
 //     (src/retrace64.cpp). RV32 --image inputs reject them — the ELF32
 //     retrace path is ElfFile-bound. --search and the call-graph queries
-//     (--list-callees/--list-callers/--path/--dot/--transitive —
-//     buildCallGraph/describeDataRef/runSearch take ElfFile&),
+//     runSearch takes ElfFile&),
 //     --xrefs/--refs, --db-decompile (db renames apply through
 //     ElfFile::renameSymbolAt) — all rejected at entry.
 //   * --emulate IS supported for arches with an execution engine:
@@ -140,10 +139,6 @@ int rejectUnsupportedImageFlags(const CliOptions& opt) {
         return bad("--search-in", "runSearch consumes ElfFile");
     if (opt.xrefsOut || opt.refsTarget)
         return bad("--xrefs/--refs", "data-ref queries consume ElfFile");
-    if (opt.listCallees || opt.listCallers || opt.pathQuery || opt.dotOut ||
-        opt.transitive)
-        return bad("--list-callees/--list-callers/--path/--dot/--transitive",
-                   "the call graph consumes ElfFile");
     if (!opt.dbDecompilePath.empty())
         return bad("--db-decompile", "db renames apply through ElfFile");
     return 0;
@@ -1674,6 +1669,15 @@ int runImagePipeline(const CliOptions& opt,
         printEntropyReport(view);
         return 0;
     }
+
+    // ---- call-graph queries: buildCallGraph/runCallGraphQueries consume
+    // the ProgramView directly (same shared handling as the ELF
+    // pipeline). The graph is built once here — unlike the ELF pipeline's
+    // per-context cache there is exactly one query per invocation.
+    if (opt.listCallees || opt.listCallers || opt.pathQuery || opt.dotOut) {
+        CallGraph graph = buildCallGraph(view, functions);
+        return runCallGraphQueries(opt, graph, view, functions);
+    }
     if (opt.rttiReport) {
         // Native path: `img` is already the BinaryImage scanRtti wants
         // (string scan over materialized segments + symbol fold-in +
@@ -1933,6 +1937,12 @@ int runImagePipeline(const CliOptions& opt,
         dc::resolveIndirectCallTargets(*fn, view, nullptr, arch);
         dc::prepareCalls(*fn, view, arch, &buildArityCache);
         dc::simplifyFunction(*fn, arch);
+        // Post-simplify rerun: simplification propagates x64 flag
+        // definitions into guard conditions (cmp/jcc shapes), making
+        // table-dispatch guards parseable that the raw-IR pass above
+        // could not. The pass self-gates on remaining indirect calls,
+        // so functions without them skip the dataflow entirely.
+        dc::resolveIndirectCallTargets(*fn, view, nullptr, arch);
         dc::ObjectAccessWidths ownAccesses;
         dc::foldConstDataLoads(*fn, view, &ownAccesses, arch);
         dc::recoverFrame(*fn, arch);

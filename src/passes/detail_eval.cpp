@@ -36,22 +36,34 @@ bool evalConst(const ExprPtr& e, const std::unordered_map<uint32_t, uint32_t>& e
                 case UnOp::LogNot: out = v == 0 ? 1u : 0u; return true;
                 case UnOp::BitNot: out = ~v; return true;
                 case UnOp::Clz: {
-                    // clz(0) == 32 per the Zbb spec.
+                    // clz(0) is the operand-domain width; legacy nodes in
+                    // this RV32 const-folder count over 32 bits.
+                    const unsigned w = countOpWidth(e) ? countOpWidth(e) : 32;
+                    if (w > 32) return false;  // this evaluator is u32-only
+                    const uint32_t m = w >= 32 ? ~0u : ((1u << w) - 1u);
+                    const uint32_t x = v & m;
                     int n = 0;
-                    for (int i = 31; i >= 0 && !((v >> i) & 1u); --i) ++n;
+                    for (int i = static_cast<int>(w) - 1;
+                         i >= 0 && !((x >> i) & 1u); --i) ++n;
                     out = static_cast<uint32_t>(n);
                     return true;
                 }
                 case UnOp::Ctz: {
-                    // ctz(0) == 32 per the Zbb spec.
+                    const unsigned w = countOpWidth(e) ? countOpWidth(e) : 32;
+                    if (w > 32) return false;
+                    const uint32_t m = w >= 32 ? ~0u : ((1u << w) - 1u);
+                    const uint32_t x = v & m;
                     int n = 0;
-                    for (int i = 0; i < 32 && !((v >> i) & 1u); ++i) ++n;
+                    for (unsigned i = 0; i < w && !((x >> i) & 1u); ++i) ++n;
                     out = static_cast<uint32_t>(n);
                     return true;
                 }
                 case UnOp::CPop: {
+                    const unsigned w = countOpWidth(e) ? countOpWidth(e) : 32;
+                    if (w > 32) return false;
+                    const uint32_t m = w >= 32 ? ~0u : ((1u << w) - 1u);
                     uint32_t n = 0;
-                    for (uint32_t t = v; t; t >>= 1) n += t & 1u;
+                    for (uint32_t t = v & m; t; t >>= 1) n += t & 1u;
                     out = n;
                     return true;
                 }
@@ -272,7 +284,7 @@ ExprPtr substRegEnv(const ExprPtr& e,
         return Expr::makeBin(e->binOp, substRegEnv(e->lhs, env),
                              substRegEnv(e->rhs, env));
     if (e->kind == Expr::Kind::Un)
-        return Expr::makeUn(e->unOp, substRegEnv(e->lhs, env));
+        return remakeUn(e, substRegEnv(e->lhs, env));
     if (e->kind == Expr::Kind::Load)
         return Expr::makeLoad(substRegEnv(e->lhs, env), e->width, e->signExt, e->fpSize);
     if (e->kind == Expr::Kind::Select)
@@ -307,7 +319,7 @@ ExprPtr substRegEnvTaintedRec(
         out = (l && r) ? Expr::makeBin(e->binOp, l, r) : nullptr;
     } else if (e->kind == Expr::Kind::Un) {
         ExprPtr l = substRegEnvTaintedRec(e->lhs, env, memo, arch);
-        out = l ? Expr::makeUn(e->unOp, l) : nullptr;
+        out = l ? remakeUn(e, l) : nullptr;
     } else if (e->kind == Expr::Kind::Load) {
         ExprPtr l = substRegEnvTaintedRec(e->lhs, env, memo, arch);
         out = l ? Expr::makeLoad(l, e->width, e->signExt, e->fpSize) : nullptr;
@@ -742,9 +754,24 @@ bool callTableMaskBound(const ExprPtr& e, int64_t& m, const ArchInfo& arch) {
     return m >= 0 && m <= 1023;
 }
 
+// Reads one little-endian table entry through the image view. ProgramView's
+// readU32 helper is word-specific; table entries may be either 32-bit
+// offsets/indices or architecture-word absolute pointers.
+std::optional<uint64_t> readTableWord(const ProgramView& elf, Addr addr,
+                                      uint32_t width) {
+    if (width == 0 || width > 8) return std::nullopt;
+    const auto bytes = elf.view(addr, width);
+    if (!bytes) return std::nullopt;
+    uint64_t out = 0;
+    for (uint32_t i = 0; i < width; ++i)
+        out |= static_cast<uint64_t>((*bytes)[i]) << (8 * i);
+    return out;
+}
+
 // Table-mediated indirect-call target resolution: when an assignment's
-// value is a word table load (`*(base + idx*4)`, or the PIC/offset form
-// `anchor + *(base + idx*4)`) and the index is provably bounded — either an
+// value is a table load (`*(base + idx*entryBytes)`, or the PIC/offset
+// form `anchor + *(base + idx*entryBytes)`) and the index is provably
+// bounded — either an
 // env-proven value set (constants, merged singletons) or a mask-bounded
 // `x & m` index covering [0, m] — every slot in the proven range is read
 // and the resulting target set over-approximates the register. Returns
@@ -777,18 +804,19 @@ bool evalTableCallTargets(const ExprPtr& value, const CallTargetEnv& env,
         // must not wrap into a readable address (same rule as
         // recoverSwitches).
         const uint64_t entryAddr =
-            static_cast<uint64_t>(td.base) + static_cast<uint64_t>(idx) * 4;
+            static_cast<uint64_t>(td.base) +
+                           static_cast<uint64_t>(idx) * td.entryBytes;
         // The slot address must fit the image's address space (32-bit
         // tables reject entries past 4 GiB; RV64 allows the full range).
         if (arch.addrBits < 64 && (entryAddr >> arch.addrBits) != 0)
             return false;
-        const auto word = elf.readU32(entryAddr);
+        const auto word = readTableWord(elf, entryAddr, td.entryBytes);
         if (!word) return false;
-        // Address-width wrap: anchor+*word was machine-word arithmetic.
+        // Address-width wrap: anchor+entry was machine-word arithmetic.
         const Addr t =
             td.offsetTable
-                ? maskAddr(td.anchor + *word, arch.addrBits)
-                : static_cast<Addr>(*word);
+                ? maskAddr(td.anchor + static_cast<Addr>(*word), arch.addrBits)
+                : maskAddr(static_cast<Addr>(*word), arch.addrBits);
         const auto it =
             std::lower_bound(targets.begin(), targets.end(), t);
         if (it != targets.end() && *it == t) return true;

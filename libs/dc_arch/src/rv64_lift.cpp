@@ -343,15 +343,15 @@ LiftedInsn liftInsnRv64(const Insn& insn) {
                 Expr::makeBin(BinOp::Xor, reg(insn.rs1), reg(insn.rs2))));
             break;
         case InsnId::Clz:
-            // Width is arch-determined (64-bit clz on RV64); the UnOp
-            // carries no width tag — documented IR assumption.
-            assign(insn.rd, Expr::makeUn(UnOp::Clz, reg(insn.rs1)));
+            // Width is arch-determined (64-bit clz on RV64) and is semantic:
+            // countBits preserves it if rewrites change the operand tree.
+            assign(insn.rd, Expr::makeUn(UnOp::Clz, reg(insn.rs1), 64));
             break;
         case InsnId::Ctz:
-            assign(insn.rd, Expr::makeUn(UnOp::Ctz, reg(insn.rs1)));
+            assign(insn.rd, Expr::makeUn(UnOp::Ctz, reg(insn.rs1), 64));
             break;
         case InsnId::CPop:
-            assign(insn.rd, Expr::makeUn(UnOp::CPop, reg(insn.rs1)));
+            assign(insn.rd, Expr::makeUn(UnOp::CPop, reg(insn.rs1), 64));
             break;
         case InsnId::Max:
             assign(insn.rd, Expr::makeSelect(

@@ -356,7 +356,7 @@ ExprPtr aliasDedupLoads(const ExprPtr& e, std::vector<AliasLoadFact>& facts,
         case Expr::Kind::Un: {
             const ExprPtr l = aliasDedupLoads(e->lhs, facts, st, arch, stats, depth + 1);
             if (l == e->lhs) return e;
-            return Expr::makeUn(e->unOp, l);
+            return remakeUn(e, l);
         }
         case Expr::Kind::Select: {
             const ExprPtr c = aliasDedupLoads(e->lhs, facts, st, arch, stats, depth + 1);

@@ -512,13 +512,16 @@ bool exprHasSubexpr(const ExprPtr& e, const ExprPtr& needle, int depth = 0) {
 }
 
 // True when `e` contains a word Load whose address matches the
-// `base + idx*4` table shape (either absolute or anchor-relative).
+// `base + idx*entryBytes` table shape (either absolute or anchor-relative).
 bool exprHasTableLoad(const ExprPtr& e, const ArchInfo& arch, int depth = 0) {
     if (!e || depth > 16) return false;
     if (e->kind == Expr::Kind::Load) {
         Addr base = 0;
         ExprPtr idx;
-        if (matchTableAddr(e->lhs, base, idx, arch)) return true;
+        const uint32_t wordBytes = arch.addrBits >= 64 ? 8u : 4u;
+        if ((e->width == 4 || e->width == wordBytes) &&
+            matchTableAddr(e->lhs, base, idx, e->width, arch))
+            return true;
     }
     for (const auto& a : e->args)
         if (exprHasTableLoad(a, arch, depth + 1)) return true;

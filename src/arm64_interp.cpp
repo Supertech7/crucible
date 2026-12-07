@@ -10,9 +10,11 @@
 #include "dc/arm64_interp.hpp"
 #include "dc/arm64_simd_tables.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
+
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -738,13 +740,18 @@ bool Arm64Emu::evalExprDepth(const ExprPtr& e, uint64_t& out, int depth) {
             uint64_t hi = 0, lo = 0;
             if (!evalExprDepth(e->lhs, hi, depth + 1)) return false;
             if (!evalExprDepth(e->rhs, lo, depth + 1)) return false;
-            unsigned loW = e->rhs->bits ? e->rhs->bits : 64;
-            if (!e->rhs->bits && e->bits && e->bits < 128)
+            unsigned loW = concatLoWidth(e);
+            if (loW == 0) loW = e->rhs->bits ? e->rhs->bits : 64;
+            if (loW == 64 && concatLoWidth(e) == 0 && !e->rhs->bits &&
+                e->bits && e->bits < 128)
                 loW = e->bits / 2;    // best-effort split of total width
             if (loW >= 64) {
                 out = lo;
             } else {
-                out = ((hi & maskBits(64 - loW)) << loW) |
+                unsigned hiLaneW = 64 - loW;
+                if (const unsigned hw = concatHiWidth(e))
+                    hiLaneW = std::min(hiLaneW, hw);
+                out = ((hi & maskBits(hiLaneW)) << loW) |
                       (lo & maskBits(loW));
             }
             return true;
@@ -759,7 +766,7 @@ bool Arm64Emu::evalExprDepth(const ExprPtr& e, uint64_t& out, int depth) {
         case Expr::Kind::SignExt: {
             uint64_t v = 0;
             if (!evalExprDepth(e->lhs, v, depth + 1)) return false;
-            const unsigned sw = e->lhs->bits ? e->lhs->bits : 64;
+            const unsigned sw = signExtSourceWidth(e);
             const unsigned tw = e->bits ? e->bits : 64;
             if (sw == 0 || sw >= 64) {
                 out = (tw >= 64) ? v : (v & maskBits(tw));
@@ -1020,9 +1027,15 @@ bool Arm64Emu::evalUn(const ExprPtr& e, uint64_t& out, int depth) {
         case UnOp::Neg:     out = 0 - v; return true;
         case UnOp::LogNot:  out = (v == 0) ? 1 : 0; return true;
         case UnOp::BitNot:  out = ~v; return true;
-        case UnOp::Clz:     out = clzN(v, 64); return true;
-        case UnOp::Ctz:     out = ctzN(v, 64); return true;
-        case UnOp::CPop:    out = popcN(v, 64); return true;
+        case UnOp::Clz:
+            out = clzN(v, countOpWidth(e) ? countOpWidth(e) : 64);
+            return true;
+        case UnOp::Ctz:
+            out = ctzN(v, countOpWidth(e) ? countOpWidth(e) : 64);
+            return true;
+        case UnOp::CPop:
+            out = popcN(v, countOpWidth(e) ? countOpWidth(e) : 64);
+            return true;
         case UnOp::Rev8:
 #if defined(_MSC_VER)
             out = _byteswap_uint64(v);
@@ -1836,9 +1849,11 @@ bool Arm64Emu::evalWide(const ExprPtr& e, uint64_t out[4], int depth) {
             W256 r{}, h{};
             std::memcpy(r.w, lo, sizeof(r.w));
             std::memcpy(h.w, hi, sizeof(h.w));
-            unsigned lw = exprNatBits(e->rhs);
+            unsigned lw = concatLoWidth(e);
+            if (lw == 0) lw = exprNatBits(e->rhs);
             if (lw > 255) lw = 255;
             w256mask(r.w, lw);
+            if (const unsigned hw = concatHiWidth(e)) w256mask(h.w, hw);
             h = w256shl(h, lw);
             for (int i = 0; i < 4; ++i) r.w[i] |= h.w[i];
             std::memcpy(out, r.w, sizeof(r.w));
@@ -1856,7 +1871,7 @@ bool Arm64Emu::evalWide(const ExprPtr& e, uint64_t out[4], int depth) {
             uint64_t c[4];
             if (!evalWide(e->lhs, c, depth + 1)) return false;
             std::memcpy(out, c, sizeof(c));
-            const unsigned sw = exprNatBits(e->lhs);
+            const unsigned sw = e->srcBits ? e->srcBits : exprNatBits(e->lhs);
             const unsigned tw = e->bits ? e->bits : 64;
             if (sw < 256 && tw > sw && sw > 0 &&
                 ((c[(sw - 1) >> 6] >> ((sw - 1) & 63)) & 1)) {
@@ -2029,15 +2044,17 @@ bool Arm64Emu::evalWide(const ExprPtr& e, uint64_t out[4], int depth) {
                 lastError_ = "arm64 emu: wide unop unsupported";
                 return false;
             }
-            const uint64_t v = c[0] & maskBits(sw);
+            const unsigned cw =
+                isCountUnOp(op) && countOpWidth(e) ? countOpWidth(e) : sw;
+            const uint64_t v = c[0] & maskBits(cw);
             uint64_t r = 0;
             switch (op) {
                 case UnOp::Neg:    r = (0 - v) & maskBits(sw); break;
                 case UnOp::BitNot: r = ~v & maskBits(sw); break;
                 case UnOp::LogNot: r = v == 0 ? 1 : 0; break;
-                case UnOp::Clz:    r = clzN(v, sw); break;
-                case UnOp::Ctz:    r = ctzN(v, sw); break;
-                case UnOp::CPop:   r = popcN(v, sw); break;
+                case UnOp::Clz:    r = clzN(v, cw); break;
+                case UnOp::Ctz:    r = ctzN(v, cw); break;
+                case UnOp::CPop:   r = popcN(v, cw); break;
                 case UnOp::Rev8: {
                     // Byte-reverse within sw bits.
                     r = 0;

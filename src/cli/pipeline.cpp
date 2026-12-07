@@ -1341,169 +1341,13 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
 
     // Call-graph queries build the edge set once over every discovered
     // function, then answer caller/callee/path/dot questions without
-    // emitting C.
+    // emitting C. The graph is a pure function of elf + functions (both
+    // fixed per context), so build it once per session instead of per
+    // query — each build lifts every function. The query handling is
+    // shared with the --image pipeline (runCallGraphQueries).
     if (listCallees || listCallers || pathQuery || dotOut) {
-        // The graph is a pure function of elf + functions (both fixed per
-        // context), so build it once per session instead of per query —
-        // each build lifts every function.
         if (!ctx.callGraph) ctx.callGraph = buildCallGraph(*elf, functions);
-        CallGraph& graph = *ctx.callGraph;
-        if (dotOut) {
-            std::cout << "digraph calls {\n  rankdir=LR;\n";
-            for (const auto& [addr, edges] : graph.callees) {
-                const std::string from = "n" + hexPlain(addr);
-                std::cout << "  \"" << from << "\" [label=\""
-                          << dotEscape(nodeName(graph, addr)) << "\\n0x" << hexPlain(addr)
-                          << "\"];\n";
-                for (Addr callee : edges) {
-                    const std::string to = "n" + hexPlain(callee);
-                    std::cout << "  \"" << from << "\" -> \"" << to
-                              << "\" [label=\"" << dotEscape(nodeName(graph, callee))
-                              << "\"];\n";
-                }
-            }
-            // Callee-only nodes (no outgoing edges) still need declarations.
-            for (const auto& [addr, sym] : graph.byAddr) {
-                if (!graph.callees.count(addr)) {
-                    std::cout << "  \"n" << hexPlain(addr) << "\" [label=\""
-                              << dotEscape(nodeName(graph, addr)) << "\\n0x" << hexPlain(addr)
-                              << "\"];\n";
-                }
-            }
-            for (const auto& [site, label] : graph.labels) {
-                std::cout << "  \"n" << hexPlain(site) << "\" [label=\""
-                          << dotEscape(label) << "\", shape=box];\n";
-            }
-            std::cout << "}\n";
-            return 0;
-        }
-        if (listCallees) {
-            std::vector<const dc::ElfSymbol*> query;
-            if (all) {
-                query = functions;
-            } else if (!wanted.empty()) {
-                int code = 0;
-                if (const dc::ElfSymbol* sym = resolveFunction(functions, *elf, wanted, code)) {
-                    graph.byAddr[sym->value] = sym;
-                    query = {sym};
-                } else {
-                    return code;
-                }
-            } else if (functions.size() == 1) {
-                query = functions;
-            } else {
-                std::cerr << "error: --list-callees requires --func or --all\n";
-                return 2;
-            }
-            if (transitive && !all) {
-                std::unordered_set<Addr> seen;
-                std::vector<std::pair<Addr, int>> queue;
-                for (const dc::ElfSymbol* sym : query) {
-                    seen.insert(sym->value);
-                    queue.push_back({sym->value, 0});
-                }
-                for (size_t qi = 0; qi < queue.size(); ++qi) {
-                    const Addr cur = queue[qi].first;
-                    const int depth = queue[qi].second;
-                    if (maxDepth >= 0 && depth >= maxDepth) continue;
-                    const auto it = graph.callees.find(cur);
-                    if (it == graph.callees.end()) continue;
-                    for (Addr next : it->second) {
-                        if (seen.insert(next).second) {
-                            queue.push_back({next, depth + 1});
-                            std::cout << nodeName(graph, next) << " @ " << hexAddr(next) << "\n";
-                        }
-                    }
-                }
-                return 0;
-            }
-            for (const dc::ElfSymbol* sym : query) {
-                const auto it = graph.callees.find(sym->value);
-                if (it == graph.callees.end()) continue;
-                for (Addr callee : it->second) printEdge(graph, sym->value, callee);
-            }
-            return 0;
-        }
-        if (listCallers) {
-            if (wanted.empty()) {
-                std::cerr << "error: --list-callers requires --func NAME|ADDR\n";
-                return 2;
-            }
-            int code = 0;
-            const dc::ElfSymbol* target = resolveFunction(functions, *elf, wanted, code);
-            if (!target) return code;
-            graph.byAddr[target->value] = target;
-            if (transitive) {
-                std::unordered_set<Addr> seen{target->value};
-                std::vector<std::pair<Addr, int>> queue{{target->value, 0}};
-                for (size_t qi = 0; qi < queue.size(); ++qi) {
-                    const Addr cur = queue[qi].first;
-                    const int depth = queue[qi].second;
-                    if (maxDepth >= 0 && depth >= maxDepth) continue;
-                    const auto it = graph.callers.find(cur);
-                    if (it == graph.callers.end()) continue;
-                    for (Addr next : it->second) {
-                        if (seen.insert(next).second) {
-                            queue.push_back({next, depth + 1});
-                            std::cout << nodeName(graph, next) << " @ " << hexAddr(next) << "\n";
-                        }
-                    }
-                }
-                return 0;
-            }
-            const auto it = graph.callers.find(target->value);
-            if (it != graph.callers.end()) {
-                for (Addr caller : it->second) printEdge(graph, caller, target->value);
-            }
-            return 0;
-        }
-
-        int code = 0;
-        const dc::ElfSymbol* from = resolveFunction(functions, *elf, pathFrom, code);
-        if (!from) return code;
-        graph.byAddr[from->value] = from;
-        const dc::ElfSymbol* to = resolveFunction(functions, *elf, pathTo, code);
-        if (!to) return code;
-        graph.byAddr[to->value] = to;
-
-        std::unordered_map<Addr, Addr> parent;
-        std::unordered_set<Addr> seen;
-        std::vector<Addr> queue{from->value};
-        seen.insert(from->value);
-        parent[from->value] = from->value;
-        bool found = false;
-        for (size_t qi = 0; qi < queue.size() && !found; ++qi) {
-            const Addr cur = queue[qi];
-            if (cur == to->value) {
-                found = true;
-                break;
-            }
-            const auto it = graph.callees.find(cur);
-            if (it == graph.callees.end()) continue;
-            for (Addr next : it->second) {
-                if (seen.insert(next).second) {
-                    parent[next] = cur;
-                    queue.push_back(next);
-                }
-            }
-        }
-        if (!found) {
-            std::cout << "no path from " << nodeName(graph, from->value)
-                      << " to " << nodeName(graph, to->value) << "\n";
-            return 1;
-        }
-        std::vector<Addr> path;
-        for (Addr cur = to->value;; cur = parent[cur]) {
-            path.push_back(cur);
-            if (cur == from->value) break;
-        }
-        std::reverse(path.begin(), path.end());
-        for (size_t i = 0; i < path.size(); ++i) {
-            if (i != 0) std::cout << " -> ";
-            std::cout << nodeName(graph, path[i]);
-        }
-        std::cout << "\n";
-        return 0;
+        return runCallGraphQueries(opt, *ctx.callGraph, *elf, functions);
     }
 
     // --reproj FILE: build/refresh the .reproj project database for this
@@ -1678,6 +1522,12 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         dc::resolveIndirectCallTargets(*fn, *elf, nullptr, viewArch);
         dc::prepareCalls(*fn, *elf, viewArch, &buildArityCache);
         dc::simplifyFunction(*fn, viewArch);
+        // Post-simplify rerun: simplification propagates x64 flag
+        // definitions into guard conditions (cmp/jcc shapes), making
+        // table-dispatch guards parseable that the raw-IR pass above
+        // could not. The pass self-gates on remaining indirect calls,
+        // so functions without them skip the dataflow entirely.
+        dc::resolveIndirectCallTargets(*fn, *elf, nullptr, viewArch);
         // After simplify (lui+addi pairs are folded to absolute
         // addresses) but before foldConstDataLoads erases the load
         // address immediates it consumes.

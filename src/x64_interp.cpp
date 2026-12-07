@@ -1101,6 +1101,12 @@ bool X64Emu::evalExprDepth(const ExprPtr& e, Bits& out, int depth) {
             if (!evalExprDepth(e->lhs, hi, depth + 1) ||
                 !evalExprDepth(e->rhs, lo, depth + 1))
                 return false;
+            // Explicit lane widths are semantic layout metadata: rewrites
+            // may remove the width-carrying child that originally made the
+            // evaluated width correct. Canonicalize only when the lifter
+            // recorded a width; raw/dynamic operands keep legacy behavior.
+            if (const uint32_t hw = concatHiWidth(e)) hi = bitsZext(hi, hw);
+            if (const uint32_t lw = concatLoWidth(e)) lo = bitsZext(lo, lw);
             if (!bitsConcat(hi, lo, out)) {
                 lastError_ = "x64 emu: concat wider than 512 bits";
                 return false;
@@ -1116,6 +1122,8 @@ bool X64Emu::evalExprDepth(const ExprPtr& e, Bits& out, int depth) {
         case Expr::Kind::SignExt: {
             Bits v;
             if (!evalExprDepth(e->lhs, v, depth + 1)) return false;
+            const uint32_t sw = e->srcBits;
+            if (sw != 0) v = bitsZext(v, sw);
             out = bitsSext(v, e->bits ? e->bits : 64);
             return true;
         }
@@ -1341,15 +1349,24 @@ bool X64Emu::evalUn(const ExprPtr& e, Bits& out, int depth) {
             out = r;
             return true;
         }
-        case UnOp::Clz:
-            out = bitsOf(clzBits(v), 64);
+        case UnOp::Clz: {
+            Bits input = v;
+            if (countOpWidth(e) != 0) input = bitsZext(v, countOpWidth(e));
+            out = bitsOf(clzBits(input), 64);
             return true;
-        case UnOp::Ctz:
-            out = bitsOf(ctzBits(v), 64);
+        }
+        case UnOp::Ctz: {
+            Bits input = v;
+            if (countOpWidth(e) != 0) input = bitsZext(v, countOpWidth(e));
+            out = bitsOf(ctzBits(input), 64);
             return true;
-        case UnOp::CPop:
-            out = bitsOf(popcBits(v), 64);
+        }
+        case UnOp::CPop: {
+            Bits input = v;
+            if (countOpWidth(e) != 0) input = bitsZext(v, countOpWidth(e));
+            out = bitsOf(popcBits(input), 64);
             return true;
+        }
         case UnOp::Rev8: {
 #if defined(_MSC_VER)
             out = bitsOf(_byteswap_uint64(x), 64);
