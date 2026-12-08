@@ -405,6 +405,55 @@ void testNeon() {
 
 // FP vector ops: scvtf/fadd/fmul/fmla/fcvtzs/fabs/fneg through the
 // lane-wise IR and/or evalVecInsn paths.
+void testNeonCmpMasks() {
+    // cmgt-family lane masks must be FULL-WIDTH all-ones per lane (difftest
+    // divergences showed zero or narrow-truncated masks). Uniform lanes
+    // suffice: the mask width is data-independent.
+    const char* text =
+        "movi v0.16b, #5;"
+        "movi v1.16b, #3;"
+        "cmgt v2.2d, v0.2d, v1.2d;"    // 5>3 -> all-ones per 64-bit lane
+        "cmgt v3.4s, v0.4s, v1.4s;"    // all-ones per 32-bit lane
+        "cmgt v4.8h, v0.8h, v1.8h;"    // all-ones per 16-bit lane
+        "cmgt v5.16b, v0.16b, v1.16b;" // all-ones per byte lane
+        "cmgt v6.8b, v0.8b, v1.8b;"    // Q=0: low 4 bytes ones, hi zeroed
+        "cmeq v7.2d, v0.2d, v1.2d;"    // 5!=3 -> all-zero
+        "movi v8.16b, #3;"
+        "cmeq v9.2d, v1.2d, v8.2d;"    // 3==3 -> all-ones
+        "movz x30, #0x7fff, lsl #16;"
+        "ret";
+    const auto code = assembleOrDie(text, kCode);
+    CHECK(!code.empty());
+    if (code.empty()) return;
+    Arm64Emu emu = makeMachine(code, kCode);
+    const auto res = emu.run(kCode);
+    CHECK(res.ok);
+    if (!res.ok) {
+        std::fprintf(stderr, "cmgt-mask run failed: err=%s\n",
+                     emu.lastError().c_str());
+        return;
+    }
+    CHECK(emu.vlo(2) == ~uint64_t{0} && emu.vhi(2) == ~uint64_t{0});
+    CHECK(emu.vlo(3) == 0xffffffffffffffffull);   // 2x32-bit lanes of ones
+    CHECK(emu.vlo(4) == 0xffffffffffffffffull);   // 4x16-bit lanes of ones
+    CHECK(emu.vlo(5) == 0xffffffffffffffffull);   // 8 byte lanes of ones
+    CHECK(emu.vhi(5) == 0xffffffffffffffffull);
+    CHECK(emu.vlo(6) == 0xffffffffffffffffull && emu.vhi(6) == 0);
+    CHECK(emu.vlo(7) == 0 && emu.vhi(7) == 0);
+    CHECK(emu.vlo(9) == ~uint64_t{0} && emu.vhi(9) == ~uint64_t{0});
+    if (emu.vlo(2) != ~uint64_t{0})
+        std::fprintf(stderr, "cmgt.2d v2lo=%llx v2hi=%llx\n",
+                     (unsigned long long)emu.vlo(2),
+                     (unsigned long long)emu.vhi(2));
+    if (emu.vlo(3) != 0xffffffffffffffffull)
+        std::fprintf(stderr, "cmgt.4s v3lo=%llx\n",
+                     (unsigned long long)emu.vlo(3));
+    if (emu.vlo(5) != 0xffffffffffffffffull)
+        std::fprintf(stderr, "cmgt.16b v5lo=%llx v5hi=%llx\n",
+                     (unsigned long long)emu.vlo(5),
+                     (unsigned long long)emu.vhi(5));
+}
+
 void testNeonFp() {
     const char* text =
         "movi v0.4s, #3;"
@@ -723,6 +772,7 @@ int main() {
     testArgsAndWForms();
     testStopConditions();
     testNeon();
+    testNeonCmpMasks();
     testNeonFp();
     testTraceRewind();
     testWritebackZeroAliasing();

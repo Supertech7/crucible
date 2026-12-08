@@ -176,7 +176,13 @@ ExprPtr vJoin(std::vector<ExprPtr> lanes, int laneBits = 0) {
 }
 // all-ones mask of `eb` bits (for compare/select lanes).
 ExprPtr vOnes(int eb) {
-    return Expr::makeZeroExt(Expr::makeImm(-1ll), static_cast<uint32_t>(eb));
+    // Exact-value lane constant as a bare Imm: the makeZeroExt constant
+    // fold masks Imm operands to their legacy 32-bit tag, so the zext form
+    // can neither carry the lane width nor even represent all-ones values
+    // above 32 bits. Lane width is carried structurally by the explicit
+    // vJoin laneBits metadata at every construction site instead.
+    if (eb >= 64) return immE(-1ll);
+    return immE(static_cast<int64_t>((1ull << eb) - 1));
 }
 // `eb`-bit constant (zero-extended so lane ops keep lane width).
 ExprPtr vImm(uint64_t v, int eb) {
@@ -196,7 +202,7 @@ ExprPtr vDup(const ExprPtr& v, int idx, int eb, int n) {
     ExprPtr lane = vLane(v, idx, eb);
     std::vector<ExprPtr> ls;
     for (int i = 0; i < n; ++i) ls.push_back(Expr::makeExtract(lane, 0, eb));
-    return vJoin(std::move(ls));
+    return vJoin(std::move(ls), eb);
 }
 
 // Emit one vector intrinsic: args = source regs/values followed by the
@@ -436,7 +442,7 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
             lr.push_back(std::move(r));
         }
         out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
-                                             vJoin(std::move(lr))));
+                                             vJoin(std::move(lr), beb)));
         return true;
     }
 
@@ -474,7 +480,7 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
                 z.push_back(Expr::makeBin(fb, x[i], y[i]));
         }
         out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
-                                             vJoin(std::move(z))));
+                                             vJoin(std::move(z), fes)));
         return true;
     }
 
@@ -491,7 +497,7 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
                 vLane(src, base + 1, esz)));
         }
         out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
-                                             vJoin(std::move(pr))));
+                                             vJoin(std::move(pr), esz)));
         return true;
     }
 
@@ -564,7 +570,7 @@ bool vecThreeSameLane(const Insn& in, LiftedInsn& out) {
         lr.push_back(std::move(r));
     }
     out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
-                                         vJoin(std::move(lr))));
+                                         vJoin(std::move(lr), esz)));
     return true;
 }
 
