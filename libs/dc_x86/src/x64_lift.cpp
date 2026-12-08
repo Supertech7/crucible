@@ -8769,6 +8769,37 @@ struct Lifter {
     // kmov: move between a k register and a GPR/memory operand.
     // Width comes from the mnemonic suffix (b=8, w=16, d=32, q=64).
     // Works for both the VEX encodings (kmovb/w) and EVEX (kmovd/q).
+    // EVEX vmovd/vmovq xmm<->GPR/memory forms. Extraction reads the low
+    // 32/64 bits of the xmm lane (xmmId now resolves xmm16+ into the
+    // kXmmExtBase pseudos); insertion zeroes bits [ebits,128) of the xmm
+    // chunk AND every upper container chunk (EVEX zeroes to MAXVL).
+    // These forms never carry writemasks.
+    bool liftEvexMovdq(ZydisMnemonic m) {
+        if (vis.size() != 2) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        const ZydisDecodedOperand& s = *vis[1];
+        const int eb = (m == ZYDIS_MNEMONIC_VMOVD) ? 4 : 8;
+        const int ebits = eb * 8;
+        if (isXmmReg(d)) {
+            if (operandWidthBits(s) != ebits) return false;
+            ExprPtr v = readOpPattern(s, ebits);
+            if (!v) return false;
+            assign(xmmId(d.reg.value), zextTo(std::move(v), 128));
+            const int lane =
+                static_cast<int>(d.reg.value - ZYDIS_REGISTER_XMM0);
+            assign(kYmmHiBase + static_cast<uint32_t>(lane), imm(0));
+            assign(kZmmHi2Base + static_cast<uint32_t>(lane), imm(0));
+            assign(kZmmHi3Base + static_cast<uint32_t>(lane), imm(0));
+            return true;
+        }
+        if (isXmmReg(s)) {
+            ExprPtr v = Expr::makeExtract(regE(xmmId(s.reg.value)), 0,
+                                          ebits);
+            return writeDst(d, std::move(v), ebits);
+        }
+        return false;
+    }
+
     bool liftKmov(ZydisMnemonic m) {
         int w = 0;
         switch (m) {
@@ -9353,6 +9384,9 @@ struct Lifter {
             case ZYDIS_MNEMONIC_KMOVD:
             case ZYDIS_MNEMONIC_KMOVQ:
                 return liftKmov(m);
+            case ZYDIS_MNEMONIC_VMOVD:
+            case ZYDIS_MNEMONIC_VMOVQ:
+                return liftEvexMovdq(m);
             case ZYDIS_MNEMONIC_VMOVDQU8:
             case ZYDIS_MNEMONIC_VMOVDQU16:
             case ZYDIS_MNEMONIC_VMOVDQU32:

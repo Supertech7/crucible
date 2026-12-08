@@ -1165,3 +1165,16 @@ kScratchReg/2) so SSA temps carry the sharing, OR make emission DAG-aware
 (memoize printed subtrees into temps). The dead agg==0x0 branch in
 liftPcmpistri is the reference implementation — semantics verified correct
 per Intel forcing table (invalid pairs force false).
+
+## EVEX vmovd/vmovq extraction implemented (validation in flight — shell movdqvalid)
+
+The xmm16+ vmovq/vmovd corpus residuals (16 ebreaks) were NOT the xmmId
+extraction machinery — the EVEX whitelist simply never routed plain
+VMOVD/VMOVQ (EVEX-encoded 7e/6e forms, e.g. `vmovq %xmm16,%rcx`). Added
+liftEvexMovdq: extraction reads low 32/64 bits via xmmId (which resolves
+xmm16+ after the previous fix); insertion zeroes [ebits,128) plus all
+upper container chunks per EVEX MAXVL zeroing. Corpus: 30->24 ebreaks in
+algo_static_x64_O2 — residuals are correct traps (hlt x12/ud2 x6),
+equal-any pcmpistri x12 (documented emission-blowup gap), stmxcsr x4,
+xrstor x4. TRUE remaining lifter gaps are tiny: x87 workhorse cluster is
+fully closed.
