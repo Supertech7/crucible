@@ -3010,6 +3010,12 @@ private:
                     return false;
                 cx = cx->lhs;
                 cy = cy->lhs;
+            } else {
+                // Compare-widening passes zero-extend the narrow lane
+                // extracts to a uniform width: strip the extension (the
+                // zero-extended lane value is bit-identical).
+                if (cx && cx->kind == Expr::Kind::ZeroExt) cx = cx->lhs;
+                if (cy && cy->kind == Expr::Kind::ZeroExt) cy = cy->lhs;
             }
             // The select arms must be the SAME lane extracts the compare
             // reads: min picks x when x<y else y, max picks x when x>y.

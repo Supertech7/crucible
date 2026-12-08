@@ -1835,3 +1835,27 @@ PREREQUISITE INVESTIGATION: why operand width proof stops at 32 bits for
 the vector operand temps - bytes 0-3 extract cleanly, byte 4+ degrades.
 Likely the temp declaration types or inferRegTypes coverage. Solve this
 first - it also unblocks the min/max lane operand fragmentation.
+
+## minmax residual non-compression - investigation state (session 4 end)
+
+The 290 clean pure-register lt-lines (1.5MB) are 16-lane unsigned minmax
+trees on xmm16+ EVEX extended registers (xmm18/xmm19 observed). Lif shape
+matches the matcher exactly; regression test passes; yet corpus lines do
+not compress. Diagnostic run (DC_MMDEBUG instrumentation, since reverted)
+showed failure histogram dominated by noise (non-minmax concat trees):
+coreshape/Bin 10101 (addsub lanes etc - correct rejections),
+laneextract/Extract 7511 at pos 0, coreshape/Select 3531. KEY DEDUCTION:
+pos-0 laneextract failures with Extract-kind cx can only be extraction
+position/width mismatches (base is null at pos 0 so unification cannot
+fail there). Print evidence shows correct positions (xmmN_hi >> 56 =
+bits[120,128) lane 15). UNRESOLVED PARADOX - next investigation steps:
+(1) re-instrument printing cx->loBit/cx->bits/base reg id in the
+laneextract failure, but filter noise by only logging trees where 4+
+lanes match (pos >= 3 signal: 168 occurrences - real minmax trees
+progressing then failing at lane <= 12);
+(2) check whether xmm16+ EVEX registers extract through a different IR
+base form than xmm0-15 (extended chunk pseudos 0x688-0x698);
+(3) the 24-vs-32 select-arm count discrepancy suggests partial lane
+sharing or different arm shapes in real trees.
+The sound zext-strip on unsigned compare operands is retained in the
+matcher (compare-widening defense) even though it was not the blocker.
