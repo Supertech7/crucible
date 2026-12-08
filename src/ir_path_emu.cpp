@@ -888,10 +888,15 @@ private:
             const auto word = detail::readTableWord(elf, entryAddr,
                                                     td.entryBytes);
             if (!word) return false;
+            uint64_t entry = *word;
+            if (td.signEntries && td.entryBytes < 8) {
+                const unsigned sb = td.entryBytes * 8;
+                if (entry & (1ull << (sb - 1))) entry |= ~0ull << sb;
+            }
             const Addr t = td.offsetTable
                 ? maskAddr(static_cast<Addr>(td.anchor) +
-                               static_cast<Addr>(*word), arch)
-                : maskAddr(static_cast<Addr>(*word), arch);
+                               static_cast<Addr>(entry), arch)
+                : maskAddr(static_cast<Addr>(entry), arch);
             res.indexed.emplace_back(idx, t);
             const auto it = std::lower_bound(res.targets.begin(),
                                              res.targets.end(), t);

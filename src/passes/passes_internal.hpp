@@ -239,6 +239,12 @@ struct TableDispatch {
     Addr base = 0;             // byte address of table slot 0
     ExprPtr idx;               // raw table index expression
     uint32_t entryBytes = 4;   // bytes per table entry (4 or word size)
+    // Entries are SIGN-extended offsets (the x86-64 movslq PIC-table
+    // idiom): readTableWord zero-extends, so consumers must sign-extend
+    // entryBytes-wide slots before the anchor add — negative offsets
+    // (backward jumps) are common and zero-extension would wrap them
+    // past the top of memory.
+    bool signEntries = false;
 };
 
 std::optional<uint64_t> readTableWord(const ProgramView& elf, Addr addr,

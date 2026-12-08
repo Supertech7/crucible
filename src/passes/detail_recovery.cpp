@@ -308,10 +308,25 @@ bool classifyTableTarget(const ExprPtr& target, TableDispatch& td, const ArchInf
             loadE = &target->lhs;
         }
         if (!immE || !loadE || !*loadE) return false;
-        const ExprPtr& load = *loadE;
+        const ExprPtr* loadP = loadE;
+        bool signEntries = false;
+        // movslq idiom: the table load reaches the anchor add wrapped as
+        // SignExt(Extract[0,32)(Load32)) — the standard x86-64 PIC
+        // jump-table form. Unwrap when the Extract is the identity
+        // window for the load width; anything else stays unclassified.
+        if ((*loadP)->kind == Expr::Kind::SignExt && (*loadP)->lhs &&
+            (*loadP)->lhs->kind == Expr::Kind::Extract &&
+            (*loadP)->lhs->loBit == 0 && (*loadP)->lhs->lhs &&
+            (*loadP)->lhs->lhs->kind == Expr::Kind::Load &&
+            (*loadP)->lhs->bits == (*loadP)->lhs->lhs->width * 8) {
+            loadP = &(*loadP)->lhs->lhs;
+            signEntries = true;
+        }
+        const ExprPtr& load = *loadP;
         if (load->kind != Expr::Kind::Load ||
             !entryWidthOk(load->width, load->fpSize))
             return false;
+        td.signEntries = signEntries;
         td.entryBytes = load->width;
         if (!matchTableAddr(load->lhs, td.base, td.idx, td.entryBytes, arch))
             return false;

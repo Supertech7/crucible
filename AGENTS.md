@@ -579,3 +579,144 @@ why no Jump site proves). ALSO OPEN: passes1-3 wrapper inversion
 (guard vs idx zext forms mismatch sameExpr; pass4 converges — works
 but fragile); orphan goto-label chains cosmetic; enum case labels
 cosmetic.
+
+## movslq PIC-table unblock implemented (uncommitted, corpus test in shell 09db75)
+
+Committed fdfa7d0 (guard normalization + external defaults). Corpus
+investigation found modern gcc -static x86-64 has ZERO jmp *mem(,%r,8)
+memory-operand tables — everything is movslq+add+notrack jmp *%reg,
+e.g. handle_amd @ 401c60: cmp $0x7/ja/lea base/movslq (%rdx,%rsi,4)/
+add %rdx/notrack jmp. The movslq wraps the load as
+SignExt(Extract[0,32)(Load32)) which classifyTableTarget's
+kind==Load check never matched — THE corpus-wide blocker for the
+dominant PIC table form. FIX (3+1 sites): TableDispatch.signEntries
+field; classifyTableTarget unwraps the SignExt(Extract) when Extract
+is the identity window; slot readers sign-extend entries before the
+anchor add (commitSwitch in switch.cpp, ir_path_emu.cpp emu engine,
+detail_eval.cpp call tables — negative offsets are backward jumps and
+zero-extension would wrap them to top-of-memory). NOTE many corpus
+`goto *(rax)` are NOT switches — _start callback tails, init/fini
+arrays — the movslq-table subset is the real target population.
+PENDING: corpus switch count measurement, validation, commit.
+
+## ROOT CAUSE chain for corpus switches — precise (movslq fix insufficient alone)
+
+movslq unwrap implemented (uncommitted, 4 files) but corpus still 0 —
+trace evidence (DC_TRACE_SW+DC_TRACE_SWFN=handle_amd, dumpSwT tree
+dumper in switch.cpp — RE-ADDED, currently in tree): the resolved jump
+target is Bin(Add, Reg(r1), Imm(0x488300)) — the lea anchor DOES
+substitute (pure arithmetic) but the movslq result register NEVER does.
+substRegEnvTaintedRec DOES recurse into Load nodes — so the block is in
+exprEnvFromStmts env CONSTRUCTION: it must exclude or null load-valued
+defs (sound in general: moving a load past intervening stores changes
+semantics). NEXT STEP: read exprEnvFromStmts (detail_eval.cpp:426) —
+confirm the load exclusion, then implement the rodata-aware exception:
+within-block load defs whose substituted address is a pure constant AND
+whose memory the image marks read-only MAY substitute soundly (rodata
+can't be stored to — it faults — so position independence holds).
+ProgramView has isReadOnlyData-style queries (see proveVtablePtr usage
+in emit_recover.cpp). VERIFY the exact env-builder mechanism first —
+maybe loads are included but only once, or excluded by a purity check.
+Trace infrastructure in tree is TEMPORARY — remove before commit.
+
+## substRegEnvTainted v2-recursion fix (uncommitted, verify in shell 114a80)
+
+CONFIRMED ROOT CAUSE for corpus movslq tables (stmt-dump evidence):
+the movslq assign st1 is Sext(->64)(Ext[0,32)(Load32(Add(Reg(r3),
+Shl(Reg(r7),2))))) — the table-base register hides behind THREE v2
+wrapper layers. substRegEnvTaintedRec (detail_eval.cpp) only recursed
+Reg/Bin/Un/Load/Select/Fma — everything else hit `else { out = e; }`
+pass-through, so base registers inside SignExt/Extract/ZeroExt/Concat/
+Flag nodes NEVER resolved and matchTableAddr could never prove a
+constant base. FIX: recursor now descends Extract/ZeroExt/SignExt/
+Concat/Flag with correct remakes (makeExtract(l,loBit,bits),
+makeZeroExt(l,bits), makeSignExt(l,bits,srcBits), makeConcat(l,r,
+concatHiBits,concatLoBits), makeFlag(auxOp,l,r)). GENERIC fix — every
+consumer of the substitution machinery benefits. PENDING: verify
+classification succeeds on handle_amd, corpus measurement, unit
+validation, realbench, REMOVE TRACE INFRASTRUCTURE (dumpSwT/swtg/
+DC_TRACE_SW in switch.cpp — currently in tree), commit. Trace stmt
+dump also showed block layout: st0=lea imm, st1=movslq, st2-6=flag
+writes (r600-604), st7=final add — flags use pseudo-regs as expected.
+
+## CLASSIFICATION FIXED but attempts still failing — state at compaction point
+
+v2-recursion fix VERIFIED: all 3 handle_amd dispatch sites classify
+(base 488300/488320/488360 eb4 sign1). BUT corpus output still has 0
+switches — parse/commit/attempts downstream still fail. UNKNOWN why.
+NEXT: extend DC_TRACE_SW tracing into Attempt A outcome for the movslq
+sites (parsed? edgeOk? commit vetoes?) — same pattern as before
+(swattA/swcommit trace points were removed; re-add minimal versions).
+Trace infra currently in tree: dumpSwT + swtg dumps gated on
+DC_TRACE_SW + DC_TRACE_SWFN (substring match on fn name).
+handle_amd guard shape: `cmp $0x7,%esi (after sub 0xbd rebase); ja
+default` — direct-predecessor Attempt-A shape. The rebased index means
+td.idx is Sub(rsi,0xbd) or a rebased reg — sameExpr matching against
+the normalized guard operand may be the next failure. ALSO the prior
+session note applies: wrapper-inversion across passes fragile.
+Uncommitted files: switch.cpp (trace+signEntries slot fix),
+detail_eval.cpp (v2 recursion+signEntries), detail_recovery.cpp
+(classify unwrap+signEntries), passes_internal.hpp (signEntries field),
+ir_path_emu.cpp (signEntries), AGENTS.md. Realbench was green BEFORE
+the v2-recursion fix — needs revalidation after. Tests must pass:
+dc_tests, dc_ir_path_switch_tests, dc_switch_ranges_tests.
+REMAINING GOAL: corpus switches > 0, then vector mop-up
+(vpmovmskb/vmovntdq), then done.
+
+## DOUBLE-COUNTING BUG in recovery substitution — the commit blocker (analysis complete)
+
+Trace evidence: substituted target became Add(Sext(Ext(Load)),
+Imm(0x910600)) — the table base 0x488300 DOUBLED. Root cause: the hop
+loop in recoverSwitches first expands the terminator register through
+RAW defs (target = Add(Reg(rax), Reg(rdx)) where inner rax is the
+PRE-add value), then substRegEnvTainted resolves those inner regs
+through benv — but benv[rax] is the END-OF-BLOCK composed value (the
+POST-add Add(movslq,imm)), so rdx/imm gets counted twice. End-of-block
+env substitution is only sound for registers never redefined in the
+block; the defs-hop expansion deliberately exposes mid-block positions
+where it is WRONG. CONSEQUENCE: td.anchor doubles, computed slot
+targets are wrong addresses, target-not-leader vetoes fire — nothing
+commits even when classification+parse succeed. CORRECT FIX: the
+end-of-block benv already contains the correctly-composed final value
+of the terminator register (env composition at exprEnvFromStmts:379
+eagerly substitutes each assign in order) — substitute the terminator
+targetExpr DIRECTLY through benv FIRST (no hop expansion); use the
+defs-hop only as fallback for regs missing/tainted in env, and when
+falling back do NOT re-substitute the result through benv for
+redefined registers (or restrict to regs defined exactly once in the
+block — single-definition regs are substitution-safe). Implement in
+recoverSwitches dispatch processing in switch.cpp. NOTE the python
+edit for swA parse tracing FAILED to apply (assertion) in the last
+batch but build ran anyway — trace shows classification working;
+swA/swCOMMIT traces NOT in tree. The dumpSwT/swtg infra IS in tree.
+
+## Double-count fix IMPLEMENTED (uncommitted, unbuilt at time of writing)
+
+recoverSwitches now substitutes the terminator targetExpr directly
+through the end-of-block env FIRST (sound: env composition is
+order-correct), with the legacy hop+benv path retained only when every
+register in the hopped target is defined at most once in the block
+(single-definition = substitution-stable). Files uncommitted:
+switch.cpp detail_eval.cpp detail_recovery.cpp passes_internal.hpp
+ir_path_emu.cpp AGENTS.md. PENDING: build, handle_amd trace verify
+(anchor should be 488300 NOT 910600), corpus switch count, unit tests,
+realbench, strip trace infra, commit.
+
+## CORPUS SWITCHES ACHIEVED — validation in shell 6c2738, commit pending
+
+Full unblock chain (all required, all in tree uncommitted, trace infra
+STRIPPED — verified 0 fprintf/traceSw refs in switch.cpp):
+1. v2-recursion in substRegEnvTaintedRec (detail_eval.cpp)
+2. movslq SignExt(Extract) unwrap + signEntries slot sign-extension
+   (detail_recovery.cpp, passes_internal.hpp, switch.cpp, ir_path_emu,
+   detail_eval call tables)
+3. double-count fix: direct end-of-block env substitution first,
+   single-definition-only fallback (switch.cpp)
+MEASURED: corpus 0 -> 6 switches, indirect gotos 163 -> 157. handle_amd
+has 2 structured switches incl mask-bounded forms. REMAINING 157 gotos
+need per-shape triage (many are non-switch indirect tails: _start
+callbacks, init/fini; some are residual table shapes — one site in
+handle_amd still printed `goto *((void*)(rax + 0x488300))` — partial
+substitution residue worth investigating). VALIDATION PENDING then
+commit. AFTER COMMIT — remaining goal items: vector mop-up
+(vpmovmskb forms/vmovntdq), then per-shape switch triage round 2.

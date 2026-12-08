@@ -502,7 +502,45 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
         // block: the substituted expr observes defs anywhere in it.
         TableDispatch td;
         if (!classifyTableTarget(target, td, arch)) {
-            if (target) {
+            // Prefer substituting the terminator's OWN register expression
+            // through the block env: exprEnvFromStmts composes each assign
+            // in order, so the env entry for the terminator register is the
+            // correctly composed END value. Expanding the raw defs chain
+            // first and then substituting is unsound for redefined
+            // registers — the inner reads are mid-block values but the env
+            // holds end-of-block compositions, double-counting any shared
+            // operand (observed: x86-64 movslq+add PIC tables anchored at
+            // twice the table base).
+            if (term.targetExpr) {
+                const auto benv = exprEnvFromStmts(block.stmts, arch);
+                ExprPtr direct = substRegEnvTainted(term.targetExpr, benv, arch);
+                if (direct && classifyTableTarget(direct, td, arch)) {
+                    target = std::move(direct);
+                    targetDefIdx = 0;
+                }
+            }
+        }
+        if (!classifyTableTarget(target, td, arch) && target &&
+            !sameExpr(target, term.targetExpr)) {
+            // Legacy fallback retained only for shapes the hop expansion
+            // already exposed without any redefined-register hazard: the
+            // registers in the hopped target must each be defined at most
+            // once in this block (single-definition reads are stable, so
+            // end-of-block env substitution is sound for them).
+            bool multiDef = false;
+            std::unordered_map<uint32_t, int> defCount;
+            for (const auto& s : block.stmts)
+                if (s.kind == StmtKind::Assign) ++defCount[s.dst];
+            std::function<bool(const ExprPtr&)> chk = [&](const ExprPtr& e) -> bool {
+                if (!e) return true;
+                if (e->kind == Expr::Kind::Reg && defCount[e->reg] > 1) return false;
+                for (const ExprPtr& c : {e->lhs, e->rhs, e->selElse})
+                    if (!chk(c)) return false;
+                for (const ExprPtr& a : e->args)
+                    if (!chk(a)) return false;
+                return true;
+            };
+            if (chk(target)) {
                 const auto benv = exprEnvFromStmts(block.stmts, arch);
                 ExprPtr resolved = substRegEnvTainted(target, benv, arch);
                 if (resolved && classifyTableTarget(resolved, td, arch)) {
@@ -512,18 +550,10 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             }
         }
         if (!classifyTableTarget(target, td, arch)) {
-                std::fprintf(stderr,
-                             "sw[%s] block%x: classify FAIL kind%d\n",
-                             fn.name.c_str(), (unsigned)block.start,
-                             target ? (int)target->kind : -1);
             // Not a table load — try the tableless affine form.
             if (tryAffineSwitch(block, defs, blockAt, arch)) recoveredAny = true;
             continue;
         }
-            std::fprintf(stderr,
-                         "sw[%s] block%x: classified base%lx eb%d\n",
-                         fn.name.c_str(), (unsigned)block.start,
-                         (unsigned long)td.base, (int)td.entryBytes);
 
         // Shared commit for every recovery attempt: validates the proven
         // index interval SET (a sorted list of disjoint inclusive ranges —
@@ -589,9 +619,16 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 }
                 // Address-width wrap: anchor+entry was machine-word
                 // arithmetic (32-bit on RV32, 64-bit on 64-bit targets).
+                uint64_t entry = *word;
+                if (td.signEntries && td.entryBytes < 8) {
+                    const unsigned sb = td.entryBytes * 8;
+                    const uint64_t signBit = 1ull << (sb - 1);
+                    if (entry & signBit)
+                        entry |= ~0ull << sb;
+                }
                 tgts.push_back(td.offsetTable
-                    ? maskAddr(td.anchor + static_cast<Addr>(*word), arch.addrBits)
-                    : maskAddr(static_cast<Addr>(*word), arch.addrBits));
+                    ? maskAddr(td.anchor + static_cast<Addr>(entry), arch.addrBits)
+                    : maskAddr(static_cast<Addr>(entry), arch.addrBits));
             }
 
             // Non-leader table targets: a proven slot can point strictly

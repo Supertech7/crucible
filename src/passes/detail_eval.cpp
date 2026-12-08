@@ -323,6 +323,32 @@ ExprPtr substRegEnvTaintedRec(
     } else if (e->kind == Expr::Kind::Load) {
         ExprPtr l = substRegEnvTaintedRec(e->lhs, env, memo, arch);
         out = l ? Expr::makeLoad(l, e->width, e->signExt, e->fpSize) : nullptr;
+    } else if (e->kind == Expr::Kind::Extract) {
+        // v2 IR kinds must recurse too: registers inside SignExt/Extract/
+        // Concat/Flag wrappers otherwise never resolve, which is what
+        // kept the x86-64 movslq jump-table idiom opaque — the table
+        // base register inside SignExt(Extract(Load(base+idx*4)))
+        // stayed a bare register and matchTableAddr could not prove
+        // the constant base.
+        ExprPtr l = substRegEnvTaintedRec(e->lhs, env, memo, arch);
+        out = l ? Expr::makeExtract(l, e->loBit, e->bits) : nullptr;
+    } else if (e->kind == Expr::Kind::ZeroExt) {
+        ExprPtr l = substRegEnvTaintedRec(e->lhs, env, memo, arch);
+        out = l ? Expr::makeZeroExt(l, e->bits) : nullptr;
+    } else if (e->kind == Expr::Kind::SignExt) {
+        ExprPtr l = substRegEnvTaintedRec(e->lhs, env, memo, arch);
+        out = l ? Expr::makeSignExt(l, e->bits, e->srcBits) : nullptr;
+    } else if (e->kind == Expr::Kind::Concat) {
+        ExprPtr l = substRegEnvTaintedRec(e->lhs, env, memo, arch);
+        ExprPtr r = substRegEnvTaintedRec(e->rhs, env, memo, arch);
+        out = (l && r) ? Expr::makeConcat(l, r, e->concatHiBits,
+                                          e->concatLoBits)
+                       : nullptr;
+    } else if (e->kind == Expr::Kind::Flag) {
+        ExprPtr l = substRegEnvTaintedRec(e->lhs, env, memo, arch);
+        ExprPtr r = substRegEnvTaintedRec(e->rhs, env, memo, arch);
+        out = (l && r) ? Expr::makeFlag(static_cast<FlagOp>(e->auxOp), l, r)
+                       : nullptr;
     } else if (e->kind == Expr::Kind::Select) {
         ExprPtr c = substRegEnvTaintedRec(e->lhs, env, memo, arch);
         ExprPtr t = substRegEnvTaintedRec(e->rhs, env, memo, arch);
@@ -865,10 +891,15 @@ bool evalTableCallTargets(const ExprPtr& value, const CallTargetEnv& env,
         const auto word = readTableWord(elf, entryAddr, td.entryBytes);
         if (!word) return false;
         // Address-width wrap: anchor+entry was machine-word arithmetic.
+        uint64_t entry = *word;
+        if (td.signEntries && td.entryBytes < 8) {
+            const unsigned sb = td.entryBytes * 8;
+            if (entry & (1ull << (sb - 1))) entry |= ~0ull << sb;
+        }
         const Addr t =
             td.offsetTable
-                ? maskAddr(td.anchor + static_cast<Addr>(*word), arch.addrBits)
-                : maskAddr(static_cast<Addr>(*word), arch.addrBits);
+                ? maskAddr(td.anchor + static_cast<Addr>(entry), arch.addrBits)
+                : maskAddr(static_cast<Addr>(entry), arch.addrBits);
         const auto it =
             std::lower_bound(targets.begin(), targets.end(), t);
         if (it != targets.end() && *it == t) return true;
