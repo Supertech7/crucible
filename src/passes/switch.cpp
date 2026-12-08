@@ -337,6 +337,7 @@ bool splitBlockAtLeader(Function& fn, const ProgramView& elf,
     // instruction boundary that produced IR.
     const std::vector<Stmt>& hstmts = host->stmts;
     size_t cut = hstmts.size();
+    bool termEntry = false;
     {
         Addr prev = 0;
         for (size_t i = 0; i < hstmts.size(); ++i) {
@@ -351,16 +352,18 @@ bool splitBlockAtLeader(Function& fn, const ProgramView& elf,
         }
         if (cut == hstmts.size()) {
             // No stmt-producing instruction starts at addr: the split point
-            // can only be the host's terminator instruction itself (gcc
-            // targets a shared `ret` directly for empty cases). The CFG-side
-            // transformation for these is understood (duplicate the
-            // terminator into the head rather than sharing a fallthrough
-            // tail), but emission-time case-arm resolution still resolves
-            // the arm body through the head's statements — a miscompile
-            // (observed: the empty-case arm prints the skipped lea). Until
-            // the emission-side resolution is fixed, these tables are left
-            // unrecovered rather than wrong.
-            return false;
+            // is the host's terminator instruction itself (gcc targets a
+            // shared `ret` directly for empty cases). Splitting here means
+            // DUPLICATING the terminator: the head keeps its own copy (its
+            // path executes the head statements then the terminator), and
+            // the tail is a statementless block whose only content is the
+            // terminator copy — entering at addr skips the head entirely.
+            // Terminators are pure control-flow + value reads, so the
+            // duplication is semantically exact, and SSA renaming gives the
+            // two copies the correct per-path reaching versions. Emission
+            // resolves each case arm through its own target block, so the
+            // empty-case arm prints the tail's unmodified values.
+            termEntry = true;
         }
     }
 
@@ -369,6 +372,7 @@ bool splitBlockAtLeader(Function& fn, const ProgramView& elf,
     // against the actual byte stream (same fetch/decode discipline as
     // buildFunction).
     size_t headLines = 0;
+    bool boundaryProven = false;
     if (!host->disasm.empty()) {
         const IArchBackend* backend = backendFor(elf.arch());
         if (!backend) return false;
@@ -406,6 +410,16 @@ bool splitBlockAtLeader(Function& fn, const ProgramView& elf,
         }
         if (!hit || pc != host->end || total != host->disasm.size())
             return false;
+        boundaryProven = true;
+    }
+    if (termEntry && !boundaryProven) {
+        // The terminator-entry duplication is only sound when addr is a
+        // proven instruction boundary: the stmt scan necessarily leaves
+        // cut == size for BOTH the true terminator-entry shape AND any
+        // mid-instruction/provenance-less target, and only the re-decode
+        // distinguishes them. Without disasm provenance there is no
+        // evidence the target is the terminator — leave it unrecovered.
+        return false;
     }
 
     const int tailId = static_cast<int>(fn.blocks.size());
@@ -427,11 +441,13 @@ bool splitBlockAtLeader(Function& fn, const ProgramView& elf,
     tail.term = host->term;
     tail.succ = host->succ;
     host->end = addr;
-    Terminator jt;
-    jt.kind = TermKind::Jump;
-    jt.target = addr;
-    host->term = jt;
-    host->succ.assign(1, tailId);
+    if (!termEntry) {
+        Terminator jt;
+        jt.kind = TermKind::Jump;
+        jt.target = addr;
+        host->term = jt;
+        host->succ.assign(1, tailId);
+    }
     blockAt[addr] = tailId;
     fn.blocks.push_back(std::move(tail));
     return true;

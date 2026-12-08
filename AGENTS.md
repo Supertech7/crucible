@@ -1516,3 +1516,68 @@ Volume result on algo_static_x64_O2: 49.5MB -> 24MB (strncmp_sse42
 sse2/avx2/evex strcasecmp variants (~1.3-1.6MB each) — DIFFERENT
 decomposition class (vpcmpeqb+vpmovmskb lanes + lowercase arithmetic),
 not pcmpistri-matrix.
+
+
+## Item 2 RESOLVED — terminator-targeted switch entries (uncommitted, validation in flight)
+
+The splitBlockAtLeader terminator-entry veto is LIFTED: when a case target
+lands exactly on the host block's terminator instruction (gcc/asm probes
+target a shared `ret` for empty/identity cases), the split now DUPLICATES
+the terminator: the head keeps its own copy (head stmts + terminator), the
+tail is a statementless block holding only the terminator copy. Terminators
+are pure control flow + value reads, so duplication is semantically exact;
+SSA renaming gives the two copies correct per-path reaching versions. The
+historically-observed miscompile (empty-case arm prints the skipped lea)
+does NOT reproduce — emission resolves each case arm through its own target
+block, proven by testTerminatorSplitEmission in tests/tests.cpp (harness
+pins: case 141 prints `return rax` of the unmodified input, never the
+head's arithmetic).
+
+VALIDATION on a hand-written asm probe (WSL ~/swtest/swprobe — gas probe,
+16-entry jump table, cases 2/5/9 target the shared ret terminator of case
+0's lea fragment directly; gcc -O2 constant-folding does NOT produce this
+shape from C source, so asm is the reliable probe path): full end-to-end
+correct output — identity cases emit `return rax`, arithmetic cases emit
+their lea arithmetic, all 16 cases + default recovered. Cosmetic noise:
+the fragment blocks print AGAIN as dead unreachable labels after the
+structured switch (their content duplicates the inlined arms) — harmless
+dead code, standard unconsumed-block behavior.
+
+PROBE RECIPE hard-won: gcc -O2 constant-folds per-case arithmetic on the
+switch index (n==i known in case i), so C probes never produce the
+terminator-entry shape — jump table entries always target fragment STARTS.
+The shape requires dispatch-exit register state to already be correct for
+the empty cases; write it in asm: index in rax, `jmp *swtab(,%rax,8)`,
+identity entries `.quad .Lshared_ret` pointing at another fragment's ret.
+
+x64 decompile invocation: `riscv-decomp.exe --image <binary> --all --stats
+--progress --output out.c` — x64 REQUIRES --image (the plain path is the
+legacy ELF32-riscv loader, fails with "only 32-bit ELF files are supported").
+--func NAME does not restrict decompilation scope (decompiles everything).
+
+
+## Lane-vector volume arc — precise post-memoization shape analysis (measured)
+
+After DAG memoization, the strcasecmp-family volume (x64 corpus: evex 1.64MB,
+sse2 1.48MB, avx2 x2 ~1.38MB, sse42 1.28MB of the 24MB total) decomposes as:
+dc_d64u concat reassembly 40%, per-lane ternary selects 30%, shift/extract
+chains 27%. Typical giant statement: nested ternaries keyed on mask bits
+`((tmp >> 7) & 1) ? (uint8_t)(FULL-CONCAT-REASSEMBLY-A) : ...` where each
+arm reprints the entire u128 vector concat tree. These are EVEX vpcmpb-class
+compare-to-mask and masked-move lane decompositions.
+
+MEASURED DEAD END: vpmovmskb re-raising is NOT worth it — post-memoization
+the corpus output contains only ~12 bit-7-mod-8 extract patterns total;
+pmovmskb chains already compress adequately (or were never the driver).
+Do not implement it.
+
+The real arc (multi-session): re-raise the vpcmpb/vpcmpub compare-to-mask
+family as intrinsics (same template as kIntrinsicPcmpistri = 21 — evaluator
++ lifter + demand-driven emission helper + wide-arg printing). The EVEX
+compare family is finite: vpcmpb/w/d/q + unsigned variants x 6 predicates.
+Adjacent needed piece: why concat navigation does not collapse the per-arm
+reassembly — the arms print the whole concat tree then extract a byte;
+printWideSlice navigation exists but fails when concat operand widths are
+unproven (the SSA-fragmentation documented gap — temps/regs have dynamic
+width). Both pieces are required for the big win; either alone leaves the
+ternary-arm trees intact.

@@ -21037,11 +21037,11 @@ void testVectorReturnClassification() {
         return analyzeSignature(fn, x64Arch()).fpReturn;
     };
     const auto addrS = [] { return Expr::makeReg(9); };
-    // Vector memcpy lane: extract of a wide plain load — disqualified.
+    // Vector memcpy lane: extract of a wide plain load ï¿½ disqualified.
     CHECK(!sigOf(Expr::makeExtract(Expr::makeLoad(addrS(), 32, false), 0, 128)));
-    // Bare wide load (the foldRedundantMasks form) — disqualified.
+    // Bare wide load (the foldRedundantMasks form) ï¿½ disqualified.
     CHECK(!sigOf(Expr::makeLoad(addrS(), 32, false)));
-    // Wide concat of two plain memory lanes — disqualified.
+    // Wide concat of two plain memory lanes ï¿½ disqualified.
     CHECK(!sigOf(Expr::makeConcat(
         Expr::makeExtract(Expr::makeLoad(addrS(), 16, false), 0, 128),
         Expr::makeImm(0), 128, 64)));
@@ -21283,6 +21283,68 @@ void testPshufbMaskBisect() {
             std::fprintf(stderr, "pshufb mask-drop regression: masked=%d\n",
                          maskedFinal);
     }
+}
+
+void testTerminatorSplitEmission() {
+    using namespace dc;
+    // Scratch repro for the terminator-targeted switch emission issue:
+    // case 141 enters a shared tail that is ONLY a return; the head
+    // fragment computes rax = rax*3+798 before its own duplicated
+    // return. Correct output: case 141 must return the UNMODIFIED input.
+    Function fn;
+    fn.name = "tsplit"; fn.address = 0x1000; fn.entry = 0;
+    BasicBlock bd;
+    bd.id = 0; bd.start = 0x1000; bd.end = 0x1010;
+    bd.term.kind = TermKind::IndirectJump;
+    bd.term.isSwitch = true;
+    bd.term.switchIndex = Expr::makeReg(1);
+    bd.term.switchCases = {{0, 0x1040}, {141, 0x1043}};
+    bd.term.switchDefault = 0x1060;
+    bd.succ = {1, 2, 3};
+    // head fragment @0x1040: lea arithmetic then its duplicated ret.
+    BasicBlock bh;
+    bh.id = 1; bh.start = 0x1040; bh.end = 0x1043;
+    bh.stmts.push_back(Stmt::makeAssign(
+        1, Expr::makeBin(BinOp::Add,
+                         Expr::makeBin(BinOp::Mul, Expr::makeReg(1),
+                                       Expr::makeImm(3)),
+                         Expr::makeImm(798))));
+    bh.term.kind = TermKind::Return;
+    bh.term.retVal = Expr::makeReg(1);
+    // shared tail @0x1043: just the return of the unmodified input.
+    BasicBlock bt;
+    bt.id = 2; bt.start = 0x1043; bt.end = 0x1044;
+    bt.term.kind = TermKind::Return;
+    bt.term.retVal = Expr::makeReg(1);
+    // default @0x1060.
+    BasicBlock bdf;
+    bdf.id = 3; bdf.start = 0x1060; bdf.end = 0x1064;
+    bdf.term.kind = TermKind::Return;
+    bdf.term.retVal = Expr::makeReg(1);
+    fn.blocks = {bd, bh, bt, bdf};
+    ElfFile elf;
+    const std::string out = emitFunction(
+        fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, x64Arch());
+    // The terminator-entered arm (case 141) must print the UNMODIFIED
+    // input: the head fragment's arithmetic belongs only to case 0.
+    // Regression pin for the emission-side case-arm resolution that the
+    // splitBlockAtLeader terminator-entry veto historically guarded.
+    const std::string headArith = "rax * (int64_t)(3) + 798";
+    const size_t c0 = out.find("case 0:");
+    const size_t c141 = out.find("case 141:");
+    const size_t dflt = out.find("default:");
+    CHECK(c0 != std::string::npos && c141 != std::string::npos &&
+              dflt != std::string::npos,
+          "tsplit: all switch arms present");
+    CHECK(out.find(headArith, c0) < c141,
+          "tsplit: case 0 computes the lea arithmetic");
+    const size_t ret141 = out.find("return rax;", c141);
+    CHECK(ret141 != std::string::npos && ret141 < dflt,
+          "tsplit: case 141 returns the unmodified input");
+    CHECK(out.find(headArith, c141) == std::string::npos ||
+              out.find(headArith, c141) > dflt,
+          "tsplit: case 141 does NOT print the head arithmetic");
 }
 
 void testDagMemoization() {
@@ -21794,6 +21856,7 @@ int main() {
     testEmitAuditFixes();
     testFpAbi();
     testVector128Emission();
+    testTerminatorSplitEmission();
     testDagMemoization();
     testPshufbMaskBisect();
     testByteSelectChainCompaction();
