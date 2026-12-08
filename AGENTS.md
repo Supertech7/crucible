@@ -1859,3 +1859,27 @@ base form than xmm0-15 (extended chunk pseudos 0x688-0x698);
 sharing or different arm shapes in real trees.
 The sound zext-strip on unsigned compare operands is retained in the
 matcher (compare-widening defense) even though it was not the blocker.
+
+## vpcmpb mask-computation compression - IMPLEMENTED (xmm forms)
+
+matchVpcmpbMask128 (emit_internal.hpp) + dc_vpcmpb8x128_msk helper compress
+the EVEX vpcmpb k-mask assembly or-chain (16 input-mask-gated per-lane
+equality compares). Wired in print() BinOr case. Fires 51x on corpus.
+IMPORTANT MEASUREMENT CORRECTION: the "mask-assembly" line class measured
+by textual regex actually MIXES two shapes: (a) the true k-mask or-chains
+(now compressed), and (b) pcmpeq-FAMILY VECTOR compare trees
+(eq ? -1 : 0 per lane, concat-assembled) which dominate the remainder
+(1002 sixteen-compare lines). Class (b) is matchPackedEq128 territory but
+fails there for the SAME unified reason as the minmax residual:
+
+THE UNIFIED REMAINING BLOCKER - memory-lane operands + companion splits:
+lane B in real corpus code is a per-lane memory byte
+(dc_load128(membase + lane) & 0xff in print; IR form needs verification,
+probably Extract(Load16/Load32(membase), lane*8, 8) rebased at print).
+laneExtractOf/laneByteOf require uniform register-extract bases and never
+match memory lanes. Extending the lane-matcher family to unify memory
+lanes (same load base expression, lane-indexed extraction offsets,
+printing the reconstructed dc_load128 operand in the helper call) is the
+highest-value single extension: it unlocks eq + minmax + gt + vpcmp
+residuals simultaneously. xmm_hi companion extraction is print-time only
+(IR positions ARE uniform) - NOT a blocker, confirmed.

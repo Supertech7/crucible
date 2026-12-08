@@ -1030,6 +1030,19 @@ public:
             }
             case Expr::Kind::Bin: {
                 const BinOp op = expr->binOp;
+                // EVEX vpcmpb mask-computation or-chains compress to the
+                // lane-compare helper: the lifter's per-lane bit assembly
+                // is exact but enormous (~200 chars per lane).
+                if (op == BinOp::Or) {
+                    ExprPtr vva, vvb, vkm;
+                    if (matchVpcmpbMask128(expr, vva, vvb, vkm)) {
+                        text = "dc_vpcmpb8x128_msk(" + vectorWideText(vva) +
+                               ", " + vectorWideText(vvb) + ", (uint64_t)(" +
+                               print(vkm, 0) + "))";
+                        precedence = 100;
+                        break;
+                    }
+                }
                 // Bitfield extract on a recovered aggregate word: prints as
                 // the synthesized bitfield member (atomic, never parens).
                 if (const std::string bf = bitfieldExtractText(expr);
@@ -3069,6 +3082,78 @@ private:
         opOut = op;
         laneBits = w;
         return va && vb;
+    }
+
+    // Recognize the EVEX vpcmpb mask-computation or-chain:
+    //   Or-nested chain of exactly 16 lane terms, lane i:
+    //   Shl(Select(Extract(kmask,i,1), cmp, imm0), i) — lane 0 unshifted.
+    // cmp is either bare Eq(x,y) (post boolean-fold) or
+    // Select(Eq(x,y),imm1,imm0); x/y are uniform lane extracts.
+    // xmm/128-bit zero-masked forms only; prints dc_vpcmpb8x128_msk.
+    static bool laneByteOf(const ExprPtr& e, int lane, ExprPtr& base) {
+        if (!e || e->kind != Expr::Kind::Extract || !e->lhs ||
+            e->loBit != lane * 8 || e->bits != 8)
+            return false;
+        if (!base) { base = e->lhs; return true; }
+        return sameExpr(base, e->lhs);
+    }
+    bool matchVpcmpbMask128(const ExprPtr& root, ExprPtr& va,
+                            ExprPtr& vb, ExprPtr& kmask) const {
+        if (!root || root->kind != Expr::Kind::Bin ||
+            root->binOp != BinOp::Or)
+            return false;
+        // Collect terms from the left-nested Or chain.
+        std::vector<const Expr*> terms;
+        const Expr* cur = root.get();
+        while (cur && cur->kind == Expr::Kind::Bin &&
+               cur->binOp == BinOp::Or) {
+            terms.push_back(cur->rhs.get());
+            cur = cur->lhs.get();
+        }
+        // The lifter accumulates from imm(0): drop the innermost zero leaf
+        // when it survives construction-time identity folding.
+        if (cur && !(cur->kind == Expr::Kind::Imm && cur->imm == 0))
+            terms.push_back(cur);
+        // terms are in reverse lane order (innermost = lane 0 last).
+        if (terms.size() != 16) return false;
+        std::reverse(terms.begin(), terms.end());
+        for (int i = 0; i < 16; ++i) {
+            // raw pointers borrow from root, which outlives the match
+            const Expr* t = terms[static_cast<size_t>(i)];
+            if (!t) return false;
+            // Strip the lane shift: Shl(x, i) — lane 0 may be unshifted.
+            if (t->kind == Expr::Kind::Bin && t->binOp == BinOp::Shl) {
+                if (!t->rhs || t->rhs->kind != Expr::Kind::Imm ||
+                    t->rhs->imm != i)
+                    return false;
+                t = t->lhs.get();
+            } else if (i != 0) return false;
+            // Mask wrapper: Select(Extract(kmask,i,1), cmp, imm0)
+            if (!t || t->kind != Expr::Kind::Select || !t->lhs ||
+                !t->rhs || !t->selElse)
+                return false;
+            if (t->selElse->kind != Expr::Kind::Imm || t->selElse->imm != 0)
+                return false;
+            const ExprPtr& mb = t->lhs;
+            if (!mb || mb->kind != Expr::Kind::Extract || !mb->lhs ||
+                mb->loBit != i || mb->bits != 1)
+                return false;
+            if (!kmask) kmask = mb->lhs;
+            else if (!sameExpr(kmask, mb->lhs)) return false;
+            // cmp: bare Eq(x,y) or Select(Eq(x,y),1,0)
+            ExprPtr c = t->rhs;
+            if (c->kind == Expr::Kind::Select && c->lhs &&
+                c->rhs && c->selElse &&
+                c->rhs->kind == Expr::Kind::Imm && c->rhs->imm == 1 &&
+                c->selElse->kind == Expr::Kind::Imm && c->selElse->imm == 0)
+                c = c->lhs;
+            if (!c || c->kind != Expr::Kind::Bin || c->binOp != BinOp::Eq)
+                return false;
+            if (!laneByteOf(c->lhs, i, va) ||
+                !laneByteOf(c->rhs, i, vb))
+                return false;
+        }
+        return va && vb && kmask;
     }
 
     // Recognize the pshufb lifter shape: per byte-lane
