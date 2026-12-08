@@ -1468,6 +1468,12 @@ recognize the lifter's pcmpistri decomposition template post-lift and
 rewrite to a compact intrinsic/helper form. Constraint: difftests
 evaluate lifter IR directly, so either the evaluator must implement the
 intrinsic's semantics or re-raising must happen in a post-emu pass.
-Multi-session arc. Secondary residual arcs: block-level (cross-statement)
-memoization for straight-line matrix blocks; declaration-fold path
-coverage (first assignments bypass stmtText entirely).
+Multi-session arc. Secondary residual arc: block-level (cross-statement)
+memoization for straight-line matrix blocks. MEASURED AND ELIMINATED:
+declaration-fold path coverage — census of all 300 lines >8KB in the
+corpus shows 99.4% of big-line bytes are ALREADY inside braced memoized
+blocks, zero bytes in folded declarations; the fold-coverage gap is
+irrelevant to volume and should not be pursued. Similarly byte-test
+idiom compression (dc_byte-style helpers) was considered and rejected as
+cosmetic compression of matrix noise — the matrix re-raising arc is the
+only honest fix.
