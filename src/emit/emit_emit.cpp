@@ -5325,6 +5325,16 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     // Irreducible-entry node splitting runs truly last: it analyzes the
     // final CFG (post compare-switch recovery) and only appends blocks /
     // retargets edges, which no later transform depends on.
+    // Join-arm entry splitting: trampolines arm entries that double as
+    // continuation targets so the convergence block can establish as the
+    // switch join. Runs before tail duplication so its reach analysis sees
+    // the final arm structure.
+    if (structure) splitJoinArmEntries(fn, arch);
+    // Jump-threading reversal for switch arms: duplicates partially-shared
+    // case-tail regions per arm so the structurer's cone reasoning sees
+    // disjoint per-case regions. Runs before irreducible-entry splitting so
+    // that pass analyzes the post-duplication graph.
+    if (structure) duplicateThreadedTails(fn, arch);
     if (structure) splitIrreducibleEntries(fn, arch);
     // Provably-redundant mask/extension cleanup is the final expression
     // transform: it only deletes or narrows And/ZeroExt/Extract nodes whose
@@ -6421,6 +6431,10 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         // unconditionally so stale vcall sets are cleared on re-emission.
         static const std::vector<VtableInfo> kNoVtables;
         stage("vtable-calls", [&] { annotateVtableCalls(fn, elf, vtables ? *vtables : kNoVtables, arch); });
+        // Same join-arm splitting + jump-threading reversal emitFunction
+        // runs — kept in lockstep so bodies stay byte-identical.
+        stage("join-arm-entries", [&] { if (structure) splitJoinArmEntries(fn, arch); });
+        stage("threaded-tails", [&] { if (structure) duplicateThreadedTails(fn, arch); });
         stage("irreducible-entries", [&] { if (structure) splitIrreducibleEntries(fn, arch); });
         // Same final expression cleanup emitFunction runs — kept in
         // lockstep so bodies stay byte-identical.

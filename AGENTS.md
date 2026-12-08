@@ -1026,3 +1026,78 @@ fstp x87 (16+10), pcmpistri equal-any 0x02/0x12 (12 uses, 256-compare
 matrix), hlt/ud2 (correct as opaque traps). NOTE: ir.hpp edit forces
 near-full rebuild (~8min); zombie riscv-decomp.exe processes can hold
 the exe lock mid-build — taskkill before linking if LNK1104.
+
+## M3 tail duplication — duplicateThreadedTails IMPLEMENTED (validation in flight)
+
+Pass lives in src/passes/emit_prep.cpp (duplicateThreadedTails +
+duplicateRegionForEntries + forwardReach), declared in passes.hpp, hooked
+in emitFunction before splitIrreducibleEntries at BOTH sites (emitFunction
++ emitProgram lockstep path, stage("threaded-tails")). Reverses gcc
+jump-threading: per-arm clipped forward reach (stop at dispatch + other
+arm entries — CRITICAL, unclipped reach degenerates to universal for
+switches in loops) partitions blocks into private/universal/partial;
+non-keeper arms get private verbatim copies of their partial region with
+entry edges retargeted (copy mechanics cloned from splitBadEdgeLoop:
+synthetic 0xefff addresses, addrMap remap, succ fixups). One attempt per
+arm (done-set) — failure is shape-deterministic, retry never helps.
+Correctness unconditional: copies execute identically for ANY entrant;
+exclusivity analysis affects structuring quality only.
+
+PROVEN: fixture 9 in tests/badedge_tests.cpp (threaded chain entered at
+two depths) — case arms inline with duplicated tails, join emits once.
+Corpus: +168 synthetic-label references in algo_static (duplication fires)
+but arms still print `goto L_join` — see next entry for why.
+
+## KEY STRUCTURER FINDING — join-consumption artifact (the NEXT fix)
+
+Even with perfect duplication, switch arms emit `goto L_<join>` instead of
+`break` whenever the join block is itself a case-arm target — commonly the
+DEFAULT arm (default: falls straight into the continuation). The join gets
+consumed inside the switch as the default arm's body, so (a) it can't
+emit after the switch, (b) every other arm's `r == joinBlock` check fails
+or the break would land wrong. Corpus evidence: `default: L_401c3f:` in
+handle_amd-class shapes; fixture 9 shows identical shape. THE FIX (not yet
+implemented): in the arm emission loop (emit_emit.cpp ~line 2207-2250),
+bodies whose body.id == joinBlock should emit as bare break/empty — the
+join belongs after the switch, never inside. Verify against: what happens
+when default == join but the join is also reached by fallthrough arms;
+check emitSeq return protocol. Multi-session structuring work continues
+from there. Join machinery: joinG global + joinOf[] per-body via
+candidatesFor/joinable/coneToJoin postdominator reasoning ~line 1900-2050.
+
+## M3 corpus-gap analysis (post-validation, the NEXT session's starting point)
+
+splitJoinArmEntries + duplicateThreadedTails PROVEN on fixture 9 but
+NEUTRAL on real corpus shapes (algo_static label-gotos 13046→13047).
+Evidence from handle_amd (x64 corpus): the dominant real shape differs
+from the fixture in THREE compounding ways:
+1. The default arm does REAL WORK (rdi = rcx>>14 etc.) then joins — it is
+   not a bare jump to the continuation, so join-arm trampoline splitting
+   never applies (the continuation isn't an arm entry at all).
+2. Arms contain NESTED SWITCHES (case 3 embeds a full inner jump-table
+   switch with its own labels) — the nested arms' exits must cone-prove
+   through the inner switch emission for the outer joinG to establish.
+3. The threading shape: cases enter continuation chains at different
+   depths (duplication fires — synthetic labels up 814→982) but the join
+   STILL doesn't establish — so the remaining veto is inside the
+   structurer's joinG/viableAll/coneToJoin reasoning (~emit_emit.cpp
+   1900-2050), not the CFG shape. Debug path: instrument joinG rejection
+   for a corpus switch (which viableAll exit fails coneToJoin and why),
+   possibly the consumed_/loopBlocks exclusions in coneToJoin's reachJ.
+Also unknown: whether L_<join> postdominates the corpus dispatch at all —
+if not (some arms return early), joinG is architecturally impossible and
+the answer is strengthening per-arm joinOf fallback emission instead.
+Fixture for next session: outer switch + nested inner switch in one arm +
+working default — reproduce the exact veto chain in miniature.
+
+CORRECTION to hypothesis 1: fixture 10 (working default — default arm does
+real work then joins) STRUCTURES PERFECTLY: `default: t4 = 5; break;` with
+the join after the switch. The working default is NOT the corpus blocker.
+Remaining suspects, in order: (a) nested switches inside arms — cone proofs
+must thread the inner switch's emission, exits of the inner arms become
+the outer body's exits; (b) the corpus switch is inside a LOOP (handle_amd
+is a cpu-features dispatch loop?) — loopBlocks exclusion in coneToJoin
+reachJ vetoes everything; (c) join doesn't postdominate (early-returning
+arms) making joinG architecturally impossible — answer would be per-arm
+joinOf strengthening. Next experiment: fixture 11 = fixture 10 + inner
+switch inside one arm; then fixture 12 = whole switch inside a while loop.

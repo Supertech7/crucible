@@ -327,6 +327,26 @@ void splitLoopSteps(Function& fn, const ArchInfo& arch = rv32Arch());
 // computed gotos keep the fallback. Semantics-preserving.
 void splitIrreducibleEntries(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// Emission aid: jump-threading reversal (tail duplication) for switch arms.
+// gcc jump-threading merges switch-case if-chain tails into shared
+// continuation blocks several arms enter at different depths, defeating the
+// structurer's per-case cone reasoning. This pass gives every non-keeper
+// arm a private copy of the partially-shared region it reaches so case
+// cones become disjoint and arms can structure inline; the genuine join
+// (blocks every arm reaches) stays shared and emits once after the switch.
+// Semantics-preserving; budget-capped; unresolved computed gotos keep the
+// honest goto fallback.
+void duplicateThreadedTails(Function& fn, const ArchInfo& arch = rv32Arch());
+
+// Emission aid: join-arm entry splitting. Arm entries doubling as
+// continuation targets (the default arm targeting the convergence block
+// directly — the common gcc shape) can never establish as the switch join
+// because the structurer excludes arm entries from join candidacy. This
+// pass inserts an empty trampoline per such entry so the real block
+// leaves the arm-entry set and the join can emit after the switch, turning
+// arm-end `goto L_<join>` chains into `break`. Semantics-preserving.
+void splitJoinArmEntries(Function& fn, const ArchInfo& arch = rv32Arch());
+
 // Emission aid: folds trailing a0..a7 arg-setup assigns before a TailCall
 // into Terminator::tailArgs so the emitter prints `return f(exprs)`.
 void foldTailCallArgs(Function& fn, const ArchInfo& arch = rv32Arch());

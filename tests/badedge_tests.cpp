@@ -516,6 +516,169 @@ std::string emitNestedIrreducible() {
     return dc::emitFunction(fn, elf).text;
 }
 
+// ---------------------------------------------------------------------------
+// Fixture 9: jump-threaded switch — gcc's classic shared case tails. Two
+// case arms enter a shared continuation chain at DIFFERENT depths:
+//
+//   b0:  switch (a0): 1 -> P1, 2 -> P2, 3 -> A3, default -> J
+//   P1:  t0 = 1; goto B1          // case 1 enters the chain at its head
+//   P2:  t0 = 2; goto B2          // case 2 enters mid-chain (threading!)
+//   A3:  t0 = 3; goto J           // case 3 private, straight to the join
+//   B1:  t1 += 1; goto B2
+//   B2:  t2 += 1; goto B3         // shared by cases 1 and 2
+//   B3:  t3 += 1; goto J          // shared by cases 1 and 2
+//   J:   return                   // universal join — must emit exactly once
+//
+// Without tail duplication B2/B3 belong to two case cones at once and the
+// structurer falls back to goto arms. duplicateThreadedTails gives case 2
+// private copies so both arms can structure inline.
+// ---------------------------------------------------------------------------
+std::string emitThreadedTailSwitch() {
+    ElfFile elf;
+    Function fn;
+    fn.name = "threaded";
+    fn.address = 0x4000;
+    fn.entry = 0;
+    fn.hasIndirectJump = true;
+
+    auto b0 = blk(0, 0x4000, 0x4004);  // dispatch
+    b0.term.kind = TermKind::IndirectJump;
+    b0.term.isSwitch = true;
+    b0.term.switchIndex = reg(dc::rv::A0);
+    b0.term.switchCases = {{1, 0x4010}, {2, 0x4020}, {3, 0x4030}};
+    b0.term.switchDefault = 0x4100;
+    b0.succ = {1, 2, 3, 7};
+
+    auto b1 = blk(1, 0x4010, 0x4014);  // P1
+    b1.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(1)));
+    b1.term.kind = TermKind::Jump;
+    b1.term.target = 0x4040;
+    b1.succ = {4};
+
+    auto b2 = blk(2, 0x4020, 0x4024);  // P2
+    b2.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(2)));
+    b2.term.kind = TermKind::Jump;
+    b2.term.target = 0x4050;
+    b2.succ = {5};
+
+    auto b3 = blk(3, 0x4030, 0x4034);  // A3
+    b3.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(3)));
+    b3.term.kind = TermKind::Jump;
+    b3.term.target = 0x4100;
+    b3.succ = {7};
+
+    auto b4 = blk(4, 0x4040, 0x4044);  // B1 chain head
+    b4.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T1, Expr::makeBin(BinOp::Add, reg(dc::rv::T1), imm(1))));
+    b4.term.kind = TermKind::Jump;
+    b4.term.target = 0x4050;
+    b4.succ = {5};
+
+    auto b5 = blk(5, 0x4050, 0x4054);  // B2 shared mid-chain
+    b5.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T2, Expr::makeBin(BinOp::Add, reg(dc::rv::T2), imm(1))));
+    b5.term.kind = TermKind::Jump;
+    b5.term.target = 0x4060;
+    b5.succ = {6};
+
+    auto b6 = blk(6, 0x4060, 0x4064);  // B3 shared tail
+    b6.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T3, Expr::makeBin(BinOp::Add, reg(dc::rv::T3), imm(1))));
+    b6.term.kind = TermKind::Jump;
+    b6.term.target = 0x4100;
+    b6.succ = {7};
+
+    auto b7 = blk(7, 0x4100, 0x4104);  // J join
+    b7.term.kind = TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3, b4, b5, b6, b7};
+    return dc::emitFunction(fn, elf).text;
+}
+
+// ---------------------------------------------------------------------------
+// Fixture 10: corpus-shaped threaded switch — like fixture 9 but the
+// DEFAULT arm does real work before joining (the dominant corpus shape:
+// default is not a bare jump to the continuation, so no trampoline
+// applies and the join must establish purely through cone reasoning).
+//
+//   b0:  switch (a0): 1 -> P1, 2 -> P2, 3 -> A3, default -> DW
+//   P1:  t0 = 1; goto B1
+//   P2:  t0 = 2; goto B2
+//   A3:  t0 = 3; goto J
+//   DW:  t4 = 5; goto J            // default WORKS then joins
+//   B1:  t1 += 1; goto B2
+//   B2:  t2 += 1; goto B3
+//   B3:  t3 += 1; goto J
+//   J:   return
+// ---------------------------------------------------------------------------
+std::string emitWorkingDefaultSwitch() {
+    ElfFile elf;
+    Function fn;
+    fn.name = "workdef";
+    fn.address = 0x4000;
+    fn.entry = 0;
+    fn.hasIndirectJump = true;
+
+    auto b0 = blk(0, 0x4000, 0x4004);  // dispatch
+    b0.term.kind = TermKind::IndirectJump;
+    b0.term.isSwitch = true;
+    b0.term.switchIndex = reg(dc::rv::A0);
+    b0.term.switchCases = {{1, 0x4010}, {2, 0x4020}, {3, 0x4030}};
+    b0.term.switchDefault = 0x4080;
+    b0.succ = {1, 2, 3, 4};
+
+    auto b1 = blk(1, 0x4010, 0x4014);  // P1
+    b1.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(1)));
+    b1.term.kind = TermKind::Jump;
+    b1.term.target = 0x4040;
+    b1.succ = {5};
+
+    auto b2 = blk(2, 0x4020, 0x4024);  // P2
+    b2.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(2)));
+    b2.term.kind = TermKind::Jump;
+    b2.term.target = 0x4050;
+    b2.succ = {6};
+
+    auto b3 = blk(3, 0x4030, 0x4034);  // A3
+    b3.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(3)));
+    b3.term.kind = TermKind::Jump;
+    b3.term.target = 0x4100;
+    b3.succ = {8};
+
+    auto b4 = blk(4, 0x4080, 0x4084);  // DW — working default
+    b4.stmts.push_back(Stmt::makeAssign(dc::rv::T4, imm(5)));
+    b4.term.kind = TermKind::Jump;
+    b4.term.target = 0x4100;
+    b4.succ = {8};
+
+    auto b5 = blk(5, 0x4040, 0x4044);  // B1 chain head
+    b5.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T1, Expr::makeBin(BinOp::Add, reg(dc::rv::T1), imm(1))));
+    b5.term.kind = TermKind::Jump;
+    b5.term.target = 0x4050;
+    b5.succ = {6};
+
+    auto b6 = blk(6, 0x4050, 0x4054);  // B2 shared mid-chain
+    b6.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T2, Expr::makeBin(BinOp::Add, reg(dc::rv::T2), imm(1))));
+    b6.term.kind = TermKind::Jump;
+    b6.term.target = 0x4060;
+    b6.succ = {7};
+
+    auto b7 = blk(7, 0x4060, 0x4064);  // B3 shared tail
+    b7.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T3, Expr::makeBin(BinOp::Add, reg(dc::rv::T3), imm(1))));
+    b7.term.kind = TermKind::Jump;
+    b7.term.target = 0x4100;
+    b7.succ = {8};
+
+    auto b8 = blk(8, 0x4100, 0x4104);  // J join
+    b8.term.kind = TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3, b4, b5, b6, b7, b8};
+    return dc::emitFunction(fn, elf).text;
+}
+
 }  // namespace
 
 int main() {
@@ -620,6 +783,47 @@ int main() {
     // Vetoed: the unsplit irreducible entry survives as a mid-loop goto.
     CHECK(cgirr.find("goto L_1010") != std::string::npos ||
           cgirr.find("goto L_100c") != std::string::npos);
+
+    // Fixture 9: jump-threaded switch — case arms sharing tail blocks at
+    // different depths must structure after tail duplication. Evidence:
+    // the shared-tail statements (`t2 += 1` / `t3 += 1`) appear twice —
+    // once in the keeper arm's originals, once in case 2's private copies —
+    // and the threading goto chain into mid-chain blocks is gone.
+    const std::string thr = emitThreadedTailSwitch();
+    std::fprintf(stderr, "=== threaded tail switch ===\n%s\n", thr.c_str());
+    CHECK(thr.find("switch (") != std::string::npos);
+    CHECK(thr.find("goto *") == std::string::npos);
+    int t2copies = 0;
+    for (size_t p = thr.find("t2 += 1"); p != std::string::npos;
+         p = thr.find("t2 += 1", p + 1))
+        ++t2copies;
+    CHECK(t2copies == 2);
+    int t3copies = 0;
+    for (size_t p = thr.find("t3 += 1"); p != std::string::npos;
+         p = thr.find("t3 += 1", p + 1))
+        ++t3copies;
+    CHECK(t3copies == 2);
+    // The join (return) still emits exactly once — duplication never
+    // crosses into universal blocks.
+    int rets = 0;
+    for (size_t p = thr.find("return"); p != std::string::npos;
+         p = thr.find("return", p + 1))
+        ++rets;
+    CHECK(rets == 1);
+    // Join-arm splitting: the default edge targeted the convergence block
+    // directly, so after trampoline insertion the join establishes AFTER
+    // the switch and arms exit with `break` — no arm jumps to the join
+    // label inside the switch.
+    CHECK(thr.find("goto L_4100") == std::string::npos);
+    CHECK(thr.find("break;") != std::string::npos);
+
+    // Fixture 10: corpus shape — working default. Diagnostic: report how
+    // the arms terminate so the join-establishment gap is visible in test
+    // output (no hard assertions yet — the corpus vetoes are uncharacterized).
+    const std::string wd = emitWorkingDefaultSwitch();
+    std::fprintf(stderr, "=== working default switch ===\n%s\n", wd.c_str());
+    CHECK(wd.find("switch (") != std::string::npos);
+    CHECK(wd.find("goto *") == std::string::npos);
 
     if (failures == 0) std::printf("dc_badedge_tests: all checks passed\n");
     return failures == 0 ? 0 : 1;

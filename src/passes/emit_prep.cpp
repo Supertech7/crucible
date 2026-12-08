@@ -715,6 +715,190 @@ bool splitBadEdgeLoop(Function& fn, int u, int v,
     return true;
 }
 
+// Forward-reachable block-id set from `start`, bounded to `budget` blocks,
+// never traversing INTO any block in `stop` (the start itself is exempt).
+// The stop set clips the walk to the within-iteration slice: without it, a
+// switch inside a loop overapproximates — paths flowing through the join,
+// around the back-edge and through the dispatch again would reach every
+// arm, degenerating all blocks to universal and disabling duplication.
+// Truncation/clipping is a quality bound, never a correctness risk:
+// duplication is semantics-preserving regardless of reach-set completeness.
+std::set<int> forwardReach(const std::vector<BasicBlock>& blocks, int start,
+                           const std::set<int>& stop, size_t budget) {
+    std::set<int> out;
+    const int n = static_cast<int>(blocks.size());
+    if (start < 0 || start >= n) return out;
+    std::vector<int> wl{start};
+    out.insert(start);
+    while (!wl.empty() && out.size() < budget) {
+        const int x = wl.back();
+        wl.pop_back();
+        if (x < 0 || x >= n) continue;
+        for (int s : blocks[x].succ) {
+            if (s < 0 || s >= n || out.count(s)) continue;
+            if (stop.count(s)) continue;
+            out.insert(s);
+            wl.push_back(s);
+        }
+    }
+    return out;
+}
+
+// Duplicates `region` blocks as private copies and retargets every edge
+// from a block in `enterFrom` (outside the region) that points at a region
+// block onto that block's copy. Modeled on splitBadEdgeLoop: copies are
+// verbatim statement/terminator duplicates with synthetic addresses, every
+// in-region successor remapped to its copy, every exit left pointing at
+// the original. Returns false — CFG untouched — when any region block
+// carries an unresolved computed goto, the region exceeds budget, or no
+// entry edge exists.
+bool duplicateRegionForEntries(Function& fn, const std::set<int>& region,
+                               const std::set<int>& enterFrom,
+                               size_t dupBudget) {
+    const int n = static_cast<int>(fn.blocks.size());
+    if (region.empty() || region.size() > dupBudget) return false;
+    for (int x : region) {
+        if (x < 0 || x >= n) return false;
+        const Terminator& t = fn.blocks[x].term;
+        if (t.kind == TermKind::IndirectJump &&
+            (!t.isSwitch || !t.switchIndex))
+            return false;
+    }
+
+    // Entry edges: succ arcs (u -> v) with u in enterFrom outside the
+    // region and v inside. Without at least one there is nothing to do.
+    std::vector<std::pair<int, int>> entries;
+    for (int u : enterFrom) {
+        if (u < 0 || u >= n || region.count(u)) continue;
+        for (int s : fn.blocks[u].succ) {
+            if (region.count(s)) entries.push_back({u, s});
+        }
+    }
+    if (entries.empty()) return false;
+
+    // Every source terminator must be able to express the retarget; the
+    // edge must actually be representable (address-matched) — same shapes
+    // splitBadEdgeLoop admits.
+    for (const auto& [u, v] : entries) {
+        const Terminator& t = fn.blocks[u].term;
+        const Addr vStart = fn.blocks[v].start;
+        bool matched = false;
+        switch (t.kind) {
+            case TermKind::Jump:
+                matched = t.target == vStart;
+                break;
+            case TermKind::CondJump:
+                matched = t.target == vStart || t.fallthrough == vStart;
+                break;
+            case TermKind::Fall:
+                matched = fn.blocks[u].end == vStart;
+                break;
+            case TermKind::IndirectJump:
+                if (!t.isSwitch || !t.switchIndex) return false;
+                if (t.switchDefault == vStart) matched = true;
+                if (t.fallthrough == vStart) matched = true;
+                for (const auto& c : t.switchCases)
+                    if (c.second == vStart) matched = true;
+                break;
+            default:
+                return false;
+        }
+        if (!matched) return false;
+    }
+
+    // Copy set in deterministic (id) order; synthetic addresses skip every
+    // address any terminator can name — same collision discipline as
+    // splitBadEdgeLoop.
+    std::vector<int> copyset(region.begin(), region.end());
+    std::unordered_set<Addr> used;
+    used.reserve(fn.blocks.size() * 4);
+    for (const auto& b : fn.blocks) {
+        used.insert(b.start);
+        used.insert(b.end);
+        used.insert(b.term.target);
+        used.insert(b.term.fallthrough);
+        used.insert(b.term.switchDefault);
+        for (const auto& c : b.term.switchCases) used.insert(c.second);
+    }
+    Addr synth = 0xefff0000;
+    const int n0 = n;
+    std::unordered_map<int, int> idMap;
+    std::unordered_map<Addr, Addr> addrMap;
+    for (size_t i = 0; i < copyset.size(); ++i) {
+        const int x = copyset[i];
+        while (used.count(synth)) ++synth;
+        const int nid = n0 + static_cast<int>(i);
+        idMap[x] = nid;
+        addrMap[fn.blocks[x].start] = synth;
+        used.insert(synth);
+        ++synth;
+    }
+    const auto mapAddr = [&](Addr a) {
+        const auto it = addrMap.find(a);
+        return it != addrMap.end() ? it->second : a;
+    };
+
+    // Retarget each entry edge onto the copy of its target. Terminator-kind
+    // mechanics mirror splitBadEdgeLoop exactly, including the Fall-end
+    // rewrite and multi-edge terminators (every matching field moves).
+    for (const auto& [u, v] : entries) {
+        BasicBlock& ub = fn.blocks[u];
+        const Addr vStart = fn.blocks[v].start;
+        const Addr vCopyStart = addrMap[vStart];
+        const int vCopy = idMap[v];
+        const auto retarget = [&](Addr& f) {
+            if (f == vStart) f = vCopyStart;
+        };
+        switch (ub.term.kind) {
+            case TermKind::Jump:
+                retarget(ub.term.target);
+                break;
+            case TermKind::CondJump:
+                retarget(ub.term.target);
+                retarget(ub.term.fallthrough);
+                break;
+            case TermKind::Fall:
+                retarget(ub.end);
+                break;
+            case TermKind::IndirectJump:
+                retarget(ub.term.fallthrough);
+                for (auto& c : ub.term.switchCases) {
+                    if (c.second == vStart) c.second = vCopyStart;
+                }
+                if (ub.term.switchDefault == vStart)
+                    ub.term.switchDefault = vCopyStart;
+                break;
+            default:
+                break;
+        }
+        for (int& s : ub.succ)
+            if (s == v) s = vCopy;
+    }
+
+    // Append the private copies: identical statements/terminator shape with
+    // every in-region successor remapped to its copy and every exit left
+    // pointing at the original block.
+    std::vector<BasicBlock> copies;
+    copies.reserve(copyset.size());
+    for (int x : copyset) {
+        BasicBlock c = fn.blocks[x];  // stmts/disasm/term copy verbatim
+        c.id = idMap[x];
+        c.start = addrMap[fn.blocks[x].start];
+        c.end = mapAddr(c.end);
+        c.term.target = mapAddr(c.term.target);
+        c.term.fallthrough = mapAddr(c.term.fallthrough);
+        c.term.switchDefault = mapAddr(c.term.switchDefault);
+        for (auto& cs : c.term.switchCases) cs.second = mapAddr(cs.second);
+        for (int& s : c.succ) {
+            const auto it = idMap.find(s);
+            if (it != idMap.end()) s = it->second;
+        }
+        copies.push_back(std::move(c));
+    }
+    for (auto& c : copies) fn.blocks.push_back(std::move(c));
+    return true;
+}
+
 }  // namespace
 
 // Emission aid: bounded node splitting for irreducible loops. Each bad
@@ -764,6 +948,335 @@ void splitIrreducibleEntries(Function& fn, const ArchInfo& arch) {
             }
         }
         if (!progressed) break;
+    }
+}
+
+// Emission aid: jump-threading reversal (tail duplication) for switch arms.
+//
+// gcc jump-threading merges switch-case if-chain tails into SHARED
+// continuation blocks that several case arms enter at different depths:
+// case 3 falls into the chain at B1, case 5 enters mid-chain at B3, and the
+// shared suffix B3->B4->... is reachable from both. The structurer's
+// per-case cone reasoning then vetoes every arm — the shared blocks
+// genuinely belong to several cones — and the whole switch degrades to
+// goto arms.
+//
+// This pass reverses the threading exactly: for each switch dispatch,
+// forward-reachability partitions the post-dispatch graph into private
+// blocks (one arm), universal blocks (every arm — the genuine join, left
+// shared so it emits once after the switch), and partially-shared blocks
+// (2..k-1 arms — the threading artifact). The arm reaching the most
+// partial blocks (the earliest entrant) keeps the originals; every other
+// arm gets a private copy of the portion it reaches, with its entry edges
+// retargeted onto the copies. Copy exits share the original join blocks,
+// so the post-switch continuation still emits exactly once.
+//
+// Correctness notes:
+//   * Entry-edge exclusivity: an edge (u -> v) with v in arm i's copy
+//     region and u outside it is traversed ONLY by arm i. Proof: u is in
+//     R_i (or is the dispatch); were u in any other arm's reach set it
+//     would be partially shared and hence inside the copy region.
+//   * Copies are verbatim; duplication is always semantics-preserving.
+//   * The region never contains the dispatch itself and never crosses into
+//     universal (join) blocks.
+//   * One arm duplication per round with full recompute — reachability
+//     changes as copies land, so no stale-set retargeting.
+// Budget-capped like splitIrreducibleEntries; functions with unresolved
+// computed gotos keep the honest goto form (a hidden indirect target
+// inside a copied region could otherwise become unreachable).
+void duplicateThreadedTails(Function& fn, const ArchInfo& arch) {
+    (void)arch;
+    if (fn.hasIndirectJump && !indirectTargetsResolved(fn)) return;
+    constexpr int kMaxRounds = 64;
+    constexpr size_t kMaxDupTotal = 192;
+    constexpr size_t kReachBudget = 96;
+    size_t dupTotal = 0;
+    // (dispatch, arm-entry) pairs already duplicated. Pathological shapes —
+    // universal blocks edging back into the shared region — leave some
+    // entries unretargeted, so the same arm would re-select every round and
+    // duplicate itself until the budget cap filled the function with dead
+    // copies. One duplication per arm is the useful maximum regardless.
+    std::set<std::pair<int, int>> done;
+    for (int round = 0; round < kMaxRounds; ++round) {
+        const int n = static_cast<int>(fn.blocks.size());
+        std::unordered_map<Addr, int> byStart;
+        byStart.reserve(n * 2);
+        for (int i = 0; i < n; ++i) byStart[fn.blocks[i].start] = i;
+
+        bool progressed = false;
+        for (int d = 0; d < n && !progressed; ++d) {
+            const Terminator& dt = fn.blocks[d].term;
+            if (dt.kind != TermKind::IndirectJump || !dt.isSwitch ||
+                !dt.switchIndex)
+                continue;
+            // Distinct arm entry blocks (multiple case values aliasing one
+            // target form ONE arm; the default edge is an arm too). Arms
+            // targeting the dispatch itself (loop-back cases) are
+            // pathological for slicing — skip the dispatch entirely.
+            std::vector<int> arms;
+            std::set<int> armSet;
+            const auto addArm = [&](Addr a) {
+                const auto it = byStart.find(a);
+                if (it == byStart.end() || it->second == d) return;
+                if (armSet.insert(it->second).second) arms.push_back(it->second);
+            };
+            for (const auto& c : dt.switchCases) addArm(c.second);
+            addArm(dt.switchDefault);
+            if (arms.size() < 2) continue;
+
+            const size_t k = arms.size();
+            std::vector<std::set<int>> reach;
+            reach.reserve(k);
+            std::unordered_map<int, size_t> rcount;
+            for (size_t i = 0; i < k; ++i) {
+                // Clip the walk at the dispatch and every OTHER arm entry:
+                // paths completing a loop iteration pass through the
+                // dispatch, and paths crossing another arm's entry are
+                // threaded shapes the per-arm slice must not claim.
+                std::set<int> stop;
+                stop.insert(d);
+                for (size_t j = 0; j < k; ++j)
+                    if (j != i) stop.insert(arms[j]);
+                reach.push_back(forwardReach(fn.blocks, arms[i], stop, kReachBudget));
+                for (int x : reach.back()) ++rcount[x];
+            }
+            // Partially-shared blocks: reached by 2..k-1 arms. Universal
+            // blocks (all k) are the genuine join — never duplicated.
+            std::set<int> partial;
+            for (const auto& [x, c] : rcount) {
+                if (c >= 2 && c < k) partial.insert(x);
+            }
+            if (partial.empty()) continue;
+            // The dispatch never participates in copy regions.
+            partial.erase(d);
+
+            // Keeper: the arm reaching the most partial blocks enters the
+            // shared chain earliest — its paths stay on the originals.
+            size_t best = 0;
+            int keeper = 0;
+            std::vector<size_t> partialCount(k, 0);
+            for (size_t i = 0; i < k; ++i) {
+                for (int x : partial)
+                    if (reach[i].count(x)) ++partialCount[i];
+                if (partialCount[i] > best) {
+                    best = partialCount[i];
+                    keeper = static_cast<int>(i);
+                }
+            }
+
+            // First duplicable non-keeper arm wins this round.
+            for (size_t i = 0; i < k && !progressed; ++i) {
+                if (static_cast<int>(i) == keeper || partialCount[i] == 0)
+                    continue;
+                if (done.count({d, arms[i]})) continue;
+                std::set<int> region;
+                for (int x : partial)
+                    if (reach[i].count(x)) region.insert(x);
+                if (region.empty()) continue;
+                const size_t budget = kMaxDupTotal - dupTotal;
+                if (region.size() > budget) continue;
+                // Entry sources: blocks in reach[i] outside the region plus
+                // the dispatch itself (arms entering the shared chain
+                // directly from the switch edge — the common gcc shape).
+                // Universal (post-join) blocks are excluded: retargeting a
+                // join block's edge would misroute the other arms' genuine
+                // post-switch paths. (Correctness never depends on this —
+                // copies execute identically for any entrant — but
+                // structuring quality does.)
+                std::set<int> enterFrom;
+                for (int x : reach[i])
+                    if (!region.count(x) && rcount[x] < k) enterFrom.insert(x);
+                enterFrom.insert(d);
+                // One attempt per arm: failure is shape-deterministic —
+                // retrying the same arm next round never helps.
+                done.insert({d, arms[i]});
+                const size_t before = fn.blocks.size();
+                if (duplicateRegionForEntries(fn, region, enterFrom, budget)) {
+                    dupTotal += fn.blocks.size() - before;
+                    progressed = true;  // recompute on the mutated graph
+                }
+            }
+        }
+        if (!progressed) break;
+        if (dupTotal >= kMaxDupTotal) break;
+    }
+}
+
+// Emission aid: join-arm entry splitting for switch structuring.
+//
+// The structurer's join reasoning excludes every case-arm target block
+// from being the switch join (joinable() vetoes bodyIdSet members — an
+// arm entry can't simultaneously be inside the switch and after it). But
+// the common gcc shape makes the DEFAULT arm (or any arm) target the
+// convergence block directly: out-of-range values skip all case work and
+// land straight in the continuation. The join then gets consumed inside
+// the switch as that arm's body and every other arm degrades to
+// `goto L_<join>` instead of `break`.
+//
+// This pass breaks the aliasing exactly: any arm entry that has
+// predecessors OTHER than the dispatch (i.e. it doubles as a continuation
+// target) gets a private empty trampoline — the dispatch edge retargets
+// onto the trampoline, the real block stops being an arm entry, and the
+// join machinery can establish it as the post-switch continuation. The
+// trampoline arm emits nothing but its jump, which the arm-end logic
+// prints as `break` once the join establishes. Semantics-preserving by
+// construction (the trampoline adds no statements); single pass, no
+// iteration — the trampolines themselves are never reprocessed because
+// only original dispatch edges are examined.
+void splitJoinArmEntries(Function& fn, const ArchInfo& arch) {
+    (void)arch;
+    if (fn.hasIndirectJump && !indirectTargetsResolved(fn)) return;
+    const int n = static_cast<int>(fn.blocks.size());
+
+    // Predecessor map over the ORIGINAL graph (trampoline insertion below
+    // is applied after analysis, so the scan never sees its own output).
+    std::vector<std::vector<int>> pred(n);
+    for (int u = 0; u < n; ++u)
+        for (int s : fn.blocks[u].succ)
+            if (s >= 0 && s < n) pred[s].push_back(u);
+
+    std::unordered_map<Addr, int> byStart;
+    byStart.reserve(n * 2);
+    for (int i = 0; i < n; ++i) byStart[fn.blocks[i].start] = i;
+
+    // Synthetic addresses skip everything any terminator can name — same
+    // collision discipline as the duplication passes.
+    std::unordered_set<Addr> used;
+    used.reserve(n * 4);
+    for (const auto& b : fn.blocks) {
+        used.insert(b.start);
+        used.insert(b.end);
+        used.insert(b.term.target);
+        used.insert(b.term.fallthrough);
+        used.insert(b.term.switchDefault);
+        for (const auto& c : b.term.switchCases) used.insert(c.second);
+    }
+    Addr synth = 0xefff0000;
+
+    // Postdominators over the original graph: pdom[b] = {b} ∪ ⋂ pdom[s]
+    // over successors, empty-succ blocks self-only. Sets only shrink, so
+    // iteration terminates; emission CFGs are small enough for set copy
+    // costs. Needed to distinguish the join shape from fallthrough case
+    // entries — both have non-dispatch predecessors locally, but only the
+    // join postdominates the dispatch.
+    std::vector<std::set<int>> pdom(n);
+    for (int i = 0; i < n; ++i) {
+        bool sink = true;
+        for (int s : fn.blocks[i].succ)
+            if (s >= 0 && s < n) sink = false;
+        if (sink) {
+            pdom[i].insert(i);
+        } else {
+            for (int x = 0; x < n; ++x) pdom[i].insert(x);
+        }
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int i = 0; i < n; ++i) {
+            std::set<int> acc;
+            bool first = true;
+            for (int s : fn.blocks[i].succ) {
+                if (s < 0 || s >= n) continue;
+                if (first) {
+                    acc = pdom[s];
+                    first = false;
+                } else {
+                    for (auto it = acc.begin(); it != acc.end();) {
+                        if (!pdom[s].count(*it)) it = acc.erase(it);
+                        else ++it;
+                    }
+                }
+            }
+            acc.insert(i);
+            if (acc != pdom[i]) {
+                pdom[i] = std::move(acc);
+                changed = true;
+            }
+        }
+    }
+
+    // Plan first: (dispatch, arm-target-addr) pairs needing a trampoline.
+    // One trampoline per distinct target address serves every aliased case
+    // value plus the default — retargeting is address-keyed.
+    struct Plan {
+        int armId;
+        Addr armStart;
+        Addr synthAddr;
+    };
+    std::unordered_map<int, std::vector<Plan>> plans;
+    for (int d = 0; d < n; ++d) {
+        const Terminator& dt = fn.blocks[d].term;
+        if (dt.kind != TermKind::IndirectJump || !dt.isSwitch ||
+            !dt.switchIndex)
+            continue;
+        std::set<Addr> targets;
+        for (const auto& c : dt.switchCases) targets.insert(c.second);
+        targets.insert(dt.switchDefault);
+        for (Addr a : targets) {
+            const auto it = byStart.find(a);
+            if (it == byStart.end() || it->second == d) continue;
+            const int aid = it->second;
+            // Doubling as a continuation target means at least one
+            // predecessor other than the dispatch itself.
+            bool shared = false;
+            for (int p : pred[aid]) {
+                if (p != d) {
+                    shared = true;
+                    break;
+                }
+            }
+            if (!shared) continue;
+            // Fallthrough case entries share the local signature (a
+            // non-dispatch predecessor inside the switch) but must not
+            // split — they don't converge the switch, and removing them
+            // from the arm-entry set would let sibling arms absorb their
+            // bodies, degrading exact C fallthrough to goto arms. The join
+            // alone postdominates the dispatch: every path through the
+            // switch passes through it.
+            if (!pdom[d].count(aid)) continue;
+            while (used.count(synth)) ++synth;
+            plans[d].push_back({aid, a, synth});
+            used.insert(synth);
+            ++synth;
+        }
+    }
+    if (plans.empty()) return;
+
+    // Apply: append trampolines first (ids stable — originals never move),
+    // then retarget the dispatch edges.
+    const int n0 = n;
+    std::unordered_map<int, std::vector<int>> trampIds;  // d -> copy ids
+    int nextId = n0;
+    for (auto& [d, ps] : plans) {
+        for (const Plan& p : ps) {
+            BasicBlock t;
+            t.id = nextId++;
+            t.start = p.synthAddr;
+            t.end = p.synthAddr;  // zero-length synthetic: no machine bytes
+            t.term.kind = TermKind::Jump;
+            t.term.target = p.armStart;
+            t.succ = {p.armId};
+            trampIds[d].push_back(t.id);
+            fn.blocks.push_back(std::move(t));
+        }
+    }
+    // Retarget each dispatch's edges: every case value / default / carry
+    // edge naming the arm target moves to that target's trampoline.
+    for (auto& [d, ps] : plans) {
+        BasicBlock& db = fn.blocks[d];
+        int tix = 0;
+        for (const Plan& p : ps) {
+            const int tid = trampIds[d][tix++];
+            const Addr tStart = fn.blocks[tid].start;
+            for (auto& c : db.term.switchCases)
+                if (c.second == p.armStart) c.second = tStart;
+            if (db.term.switchDefault == p.armStart)
+                db.term.switchDefault = tStart;
+            if (db.term.fallthrough == p.armStart)
+                db.term.fallthrough = tStart;
+            for (int& s : db.succ)
+                if (s == p.armId) s = tid;
+        }
     }
 }
 
