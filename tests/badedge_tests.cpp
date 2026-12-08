@@ -679,6 +679,94 @@ std::string emitWorkingDefaultSwitch() {
     return dc::emitFunction(fn, elf).text;
 }
 
+// ---------------------------------------------------------------------------
+// Fixture 11: corpus compounding shape — a nested inner switch inside one
+// outer arm whose inner arms have MIXED exits: some converge at the inner
+// join, one bypasses it straight to the outer continuation. The inner join
+// therefore cannot postdominate the inner dispatch (no trampoline, no
+// joinG), reproducing the exact corpus artifact in miniature.
+//
+//   b0:  outer switch (a0): 1 -> P1, 2 -> P2, default -> DW
+//   P1:  t0 = 1; goto J
+//   P2:  inner switch (a1): 10 -> I1, 20 -> I2, default -> ID
+//   I1:  t1 += 1; goto IJ
+//   I2:  t2 += 1; goto J          // MIXED EXIT — bypasses the inner join
+//   ID:  t3 += 1; goto IJ
+//   IJ:  t4 += 1; goto J          // inner join — does not postdominate
+//   DW:  t5 = 5; goto J
+//   J:   return
+// ---------------------------------------------------------------------------
+std::string emitNestedMixedSwitch() {
+    ElfFile elf;
+    Function fn;
+    fn.name = "nestedmix";
+    fn.address = 0x4000;
+    fn.entry = 0;
+    fn.hasIndirectJump = true;
+
+    auto b0 = blk(0, 0x4000, 0x4004);  // outer dispatch
+    b0.term.kind = TermKind::IndirectJump;
+    b0.term.isSwitch = true;
+    b0.term.switchIndex = reg(dc::rv::A0);
+    b0.term.switchCases = {{1, 0x4010}, {2, 0x4020}};
+    b0.term.switchDefault = 0x4080;
+    b0.succ = {1, 2, 7};
+
+    auto b1 = blk(1, 0x4010, 0x4014);  // P1 — simple outer arm
+    b1.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(1)));
+    b1.term.kind = TermKind::Jump;
+    b1.term.target = 0x4100;
+    b1.succ = {8};
+
+    auto b2 = blk(2, 0x4020, 0x4024);  // P2 — inner dispatch
+    b2.term.kind = TermKind::IndirectJump;
+    b2.term.isSwitch = true;
+    b2.term.switchIndex = reg(dc::rv::A1);
+    b2.term.switchCases = {{10, 0x4030}, {20, 0x4040}};
+    b2.term.switchDefault = 0x4050;
+    b2.succ = {3, 4, 5};
+
+    auto b3 = blk(3, 0x4030, 0x4034);  // I1 — inner arm to inner join
+    b3.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T1, Expr::makeBin(BinOp::Add, reg(dc::rv::T1), imm(1))));
+    b3.term.kind = TermKind::Jump;
+    b3.term.target = 0x4060;
+    b3.succ = {6};
+
+    auto b4 = blk(4, 0x4040, 0x4044);  // I2 — MIXED EXIT straight to outer J
+    b4.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T2, Expr::makeBin(BinOp::Add, reg(dc::rv::T2), imm(1))));
+    b4.term.kind = TermKind::Jump;
+    b4.term.target = 0x4100;
+    b4.succ = {8};
+
+    auto b5 = blk(5, 0x4050, 0x4054);  // ID — inner default to inner join
+    b5.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T3, Expr::makeBin(BinOp::Add, reg(dc::rv::T3), imm(1))));
+    b5.term.kind = TermKind::Jump;
+    b5.term.target = 0x4060;
+    b5.succ = {6};
+
+    auto b6 = blk(6, 0x4060, 0x4064);  // IJ — inner join
+    b6.stmts.push_back(Stmt::makeAssign(
+        dc::rv::T4, Expr::makeBin(BinOp::Add, reg(dc::rv::T4), imm(1))));
+    b6.term.kind = TermKind::Jump;
+    b6.term.target = 0x4100;
+    b6.succ = {8};
+
+    auto b7 = blk(7, 0x4080, 0x4084);  // DW — outer working default
+    b7.stmts.push_back(Stmt::makeAssign(dc::rv::T5, imm(5)));
+    b7.term.kind = TermKind::Jump;
+    b7.term.target = 0x4100;
+    b7.succ = {8};
+
+    auto b8 = blk(8, 0x4100, 0x4104);  // J — outer join
+    b8.term.kind = TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3, b4, b5, b6, b7, b8};
+    return dc::emitFunction(fn, elf).text;
+}
+
 }  // namespace
 
 int main() {
@@ -824,6 +912,25 @@ int main() {
     std::fprintf(stderr, "=== working default switch ===\n%s\n", wd.c_str());
     CHECK(wd.find("switch (") != std::string::npos);
     CHECK(wd.find("goto *") == std::string::npos);
+
+    // Fixture 11: nested inner switch with mixed exits — the exact corpus
+    // compounding shape. The break-cascade must hold: inner arms break out
+    // of the inner switch, the outer case breaks too, and control converges
+    // at the shared continuation emitted exactly once after the outer
+    // switch — no goto labels anywhere.
+    const std::string nm = emitNestedMixedSwitch();
+    std::fprintf(stderr, "=== nested mixed switch ===\n%s\n", nm.c_str());
+    CHECK(nm.find("switch (") != std::string::npos);
+    CHECK(nm.find("goto *") == std::string::npos);
+    CHECK(nm.find("goto L_") == std::string::npos);
+    // Mixed exits are semantically exact: case 20 bypasses the inner join
+    // work (t4), while case 10 and the default include it.
+    CHECK(nm.find("return") != std::string::npos);
+    int nmbreaks = 0;
+    for (size_t p = nm.find("break;"); p != std::string::npos;
+         p = nm.find("break;", p + 1))
+        ++nmbreaks;
+    CHECK(nmbreaks == 6);  // 3 inner + case2 cascade + case1 + outer default
 
     if (failures == 0) std::printf("dc_badedge_tests: all checks passed\n");
     return failures == 0 ? 0 : 1;

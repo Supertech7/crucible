@@ -1869,12 +1869,31 @@ private:
                                 d != cur)
                                 ipdoms.insert(d);
                         };
+                        // Join candidacy is wider than joinability: blocks
+                        // in the enclosing stop set may still serve as the
+                        // join even though bodies must not consume them.
+                        // Soundness is the break-cascade — when the join
+                        // is stopped, advance() returns it UNCONSUMED as
+                        // this emission's continuation, so every enclosing
+                        // level re-bridges it independently (break, goto,
+                        // or exact fallthrough): an arm's `break` exits
+                        // one switch level and control lands wherever the
+                        // enclosing emission continues, which is exactly
+                        // the bridging for the same target. Without this,
+                        // nested switches whose arms exit to an outer
+                        // continuation can never establish a join at all.
+                        const auto candidable = [&](int e) -> bool {
+                            if (joinable(e)) return true;
+                            return e >= 0 && e < nB &&
+                                   !bodyIdSet.count(e) && e != cur &&
+                                   !consumed_[e] && stop.count(e);
+                        };
                         const auto candidatesFor =
                             [&](int i, std::set<int>& raw,
                                 std::set<int>& sinks,
                                 std::set<int>& ipdoms) {
                                 for (int e : exitsOf[i]) {
-                                    if (!joinable(e)) continue;
+                                    if (!candidable(e)) continue;
                                     raw.insert(e);
                                     const int s = sinkOf(e);
                                     if (s != -1) sinks.insert(s);
@@ -1890,11 +1909,16 @@ private:
                         // block the switch's `break`s exit to.
                         int joinG = -1;
                         {
+                            // The gate uses candidacy, not strict
+                            // joinability: a nested switch whose every
+                            // arm exits to the enclosing continuation
+                            // (stop-set blocks) still establishes a join —
+                            // the break-cascade carries control outward.
                             bool anyJoinable = false;
                             for (int i = 0; i < nb && !anyJoinable; ++i) {
                                 if (arm[i] || bodies[i].id < 0) continue;
                                 for (int e : exitsOf[i]) {
-                                    if (joinable(e)) {
+                                    if (candidable(e)) {
                                         anyJoinable = true;
                                         break;
                                     }
@@ -1953,7 +1977,7 @@ private:
                             if (arm[i] || bodies[i].id < 0) continue;
                             bool hasJoinable = false;
                             for (int e : exitsOf[i]) {
-                                if (joinable(e)) {
+                                if (candidable(e)) {
                                     hasJoinable = true;
                                     break;
                                 }
@@ -2020,6 +2044,33 @@ private:
                             bstop[i] = std::move(st);
                         }
                         joinBlock = joinG;
+                        static const bool kTraceJoin =
+                            std::getenv("DC_JOIN_TRACE") != nullptr;
+                        if (kTraceJoin) {
+                            std::fprintf(stderr,
+                                         "jointrace[cur=%x] nb=%d joinG=%d "
+                                         "joinBlock(pre-vote)=%d\n",
+                                         static_cast<unsigned>(fn_.blocks[cur].start),
+                                         nb, joinG, joinBlock);
+                            for (int i = 0; i < nb; ++i) {
+                                if (arm[i] || bodies[i].id < 0) {
+                                    std::fprintf(stderr,
+                                                 "  body%d id=%d ARM\n", i,
+                                                 bodies[i].id);
+                                    continue;
+                                }
+                                std::string ex;
+                                for (int e : exitsOf[i]) {
+                                    char b[64];
+                                    std::snprintf(b, sizeof b, " %d(j%d s%d)",
+                                                  e, joinable(e) ? 1 : 0,
+                                                  stop.count(e) ? 1 : 0);
+                                    ex += b;
+                                }
+                                std::fprintf(stderr, "  body%d id=%d exits:%s\n",
+                                           i, bodies[i].id, ex.c_str());
+                            }
+                        }
                         if (joinBlock == -1) {
                             // No global merge: `break` targets the most
                             // common per-body join (any choice is correct
