@@ -1932,6 +1932,6 @@ Scalar pseudo-regs are dynamic-width, possOnes treats the concat as
 matcher then correctly sees nothing). Bare-xmm bases fail too: positions
 128+ are out of range for a 128-bit container.
 
-Follow-up not yet done: matchPackedAddSub128 still uses position-strict
-laneExtractOf — ymm high-half add/sub trees remain verbose. Mechanical
-replication (same soundness argument) is the next cheap volume step.
+Follow-up DONE: matchPackedAddSub128 replicated to laneExtractAt in the
+same arc (committed separately); laneExtractOf is fully subsumed and
+removed. Regression test: vechha (high-half add lanes).

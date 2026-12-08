@@ -20683,6 +20683,43 @@ void testVector128Emission() {
             nullptr, nullptr, nullptr, x64Arch());
         CHECK(hhout.find("dc_pcmpeq8x128(") != std::string::npos);
     }
+    // High-half add lanes: Extract(Bin(Add, laneA, laneB), 0, 8) at
+    // uniform positions lane*8+128 compresses with the operand slice.
+    {
+        Function hafn;
+        hafn.name = "vechha";
+        hafn.address = 0x20e0;
+        hafn.entry = 0;
+        BasicBlock hablock;
+        hablock.id = 0;
+        hablock.start = 0x20e0;
+        hablock.end = 0x20f0;
+        ExprPtr hwide1 = Expr::makeConcat(Expr::makeReg(0x4004),
+                                          Expr::makeReg(0x4000), 128, 128);
+        ExprPtr hwide2 = Expr::makeConcat(Expr::makeReg(0x4005),
+                                          Expr::makeReg(0x4001), 128, 128);
+        std::vector<ExprPtr> halanes;
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr x = Expr::makeExtract(hwide1, i * 8 + 128, 8);
+            ExprPtr y = Expr::makeExtract(hwide2, i * 8 + 128, 8);
+            halanes.push_back(Expr::makeExtract(
+                Expr::makeBin(BinOp::Add, x, y), 0, 8));
+        }
+        ExprPtr hajoined;
+        for (size_t i = halanes.size(); i-- > 0;)
+            hajoined = hajoined ? Expr::makeConcat(hajoined, halanes[i])
+                                : halanes[i];
+        hablock.stmts.push_back(Stmt::makeAssign(0x4002, hajoined));
+        hablock.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4002), 16));
+        hablock.term.kind = TermKind::Return;
+        hafn.blocks.push_back(hablock);
+        const std::string haout = emitFunction(
+            hafn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(haout.find("dc_padd8x128(") != std::string::npos);
+    }
     // Bisection probe for the corpus residual: identical lane tree but
     // the second operand extracts lanes of a wide MEMORY load (the
     // pcmpeq xmm, m128 lifter shape). If this compresses, memory-lane

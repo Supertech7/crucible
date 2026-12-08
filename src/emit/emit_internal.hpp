@@ -1535,14 +1535,21 @@ public:
                             }
                         }
                         BinOp asOp = BinOp::Add;
+                        int asLaneOff = 0;
                         if (matchPackedAddSub128(eqLeaves, va, vb, eqBits,
-                                                 asOp)) {
-                            text = asOp == BinOp::Add ? "dc_padd" : "dc_psub";
-                            text += std::to_string(eqBits) + "x128(" +
-                                    vectorWideText(va) + ", " +
-                                    vectorWideText(vb) + ")";
-                            precedence = 100;
-                            break;
+                                                 asOp, asLaneOff)) {
+                            const std::string ata =
+                                laneVectorText(va, asLaneOff);
+                            const std::string atb =
+                                laneVectorText(vb, asLaneOff);
+                            if (!ata.empty() && !atb.empty()) {
+                                text = asOp == BinOp::Add ? "dc_padd"
+                                                          : "dc_psub";
+                                text += std::to_string(eqBits) + "x128(" +
+                                        ata + ", " + atb + ")";
+                                precedence = 100;
+                                break;
+                            }
                         }
                         {
                             ExprPtr vtab, vctr;
@@ -2904,19 +2911,6 @@ private:
         return flattenConcatLeavesImpl(e, 0, out, totalBits);
     }
 
-    static bool laneExtractOf(const ExprPtr& e, int lane, unsigned width,
-                              ExprPtr& base) {
-        if (!e || e->kind != Expr::Kind::Extract || !e->lhs ||
-            e->loBit != lane * static_cast<int>(width) ||
-            e->bits != width)
-            return false;
-        if (!base) {
-            base = e->lhs;
-            return true;
-        }
-        return sameExpr(base, e->lhs);
-    }
-
     // Offset-tolerant variant: ymm high-half lane trees extract at
     // lane*width + off uniformly (off = 128 for the high half of a 256-bit
     // compare decomposed into 128-bit concat chunks). The first lane fixes
@@ -3133,8 +3127,10 @@ private:
     // width-agnostic, so the helper reproduces the exact bit semantics.
     static bool matchPackedAddSub128(
         const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
-        ExprPtr& va, ExprPtr& vb, unsigned& laneBits, BinOp& opOut) {
+        ExprPtr& va, ExprPtr& vb, unsigned& laneBits, BinOp& opOut,
+        int& laneOffOut) {
         if (leaves.empty()) return false;
+        int offA = 0, offB = 0;
         const unsigned w = leaves.front().second;
         if (!(w == 8 || w == 16 || w == 32 || w == 64) ||
             w * leaves.size() != 128)
@@ -3154,13 +3150,15 @@ private:
                 first = false;
             } else if (core->binOp != op)
                 return false;
-            if (!laneExtractOf(core->lhs, lane, w, va) ||
-                !laneExtractOf(core->rhs, lane, w, vb))
+            if (!laneExtractAt(core->lhs, lane, w, va, offA) ||
+                !laneExtractAt(core->rhs, lane, w, vb, offB))
                 return false;
         }
         opOut = op;
         laneBits = w;
-        return va && vb;
+        if (!(va && vb) || offA != offB) return false;
+        laneOffOut = offA;
+        return true;
     }
 
     // Recognize the EVEX vpcmpb mask-computation or-chain:
