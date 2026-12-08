@@ -2025,3 +2025,28 @@ direct Bin compare, ~2.5k) is compare-driven select lanes — either
 minmax trees (noise) or DAG-substituted compare-in-blend shapes where
 the pcmpeq mask vector got forward-substituted into blend conditions —
 a 4-operand shape needing its own helper family if pursued.
+
+## Width-fragmentation REPRODUCED in the unit harness (vecwf probe)
+
+Decisive experiment: the exact high-half lane tree compresses when the
+wide base concat carries explicit width metadata (vechh) but NOT when
+built with the plain 2-arg makeConcat — the shape passes produce when
+they rebuild concat nodes during simplification. Mechanism chain:
+(1) lifter simdJoin records lane widths in concat metadata;
+(2) passes rebuild Concat nodes without metadata;
+(3) pass-side width reasoning treats xmm-class regs as 64-bit scalars
+    (architectural width), so extraction positions >= 64 cannot be
+    proven in-range and either constant-fold or degrade;
+(4) emission never sees the uniform lane structure — no matcher runs.
+The corpus lanes that DO survive (positions 128-248 print in output)
+sit on u128-typed SSA temps, whose width the type-inference post-pass
+already proves — but mixed with FP-bits/vector pieces of the xmm
+container reconstruction the concat width composition stays incoherent
+and slicing/compression fails. THE fix direction: width proof must
+become a first-class pass-side property of vector-class registers and
+flow through SSA temp definitions (temps are pure SSA values, so this
+is sound — unlike architectural regs); the vecwf probe in tests.cpp is
+the reproduction harness. Expected payoff: the majority of the
+remaining big-line volume (16-lane compare trees in the string family,
+several MB corpus-wide) compresses through the existing matcher family
+with no new matcher work.

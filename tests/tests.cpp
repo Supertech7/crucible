@@ -20827,6 +20827,54 @@ void testVector128Emission() {
             nullptr, nullptr, nullptr, x64Arch());
         CHECK(bbout.find("dc_bblend8x128(") != std::string::npos);
     }
+    // Width-fragmentation reproduction probe (documented in AGENTS.md):
+    // the same high-half lane tree but the wide base concat is built
+    // WITHOUT explicit width metadata — the shape passes produce when
+    // they rebuild concat nodes. VERDICT: VERBOSE — pass-side width
+    // reasoning treats xmm-class regs as 64-bit scalars, so extraction
+    // positions 128+ cannot be proven in-range and the lane structure
+    // degrades before emission. This is THE master blocker for the
+    // lane-compression residual; the probe stays as the reproduction
+    // harness for the width-inference arc. Diagnostic print only.
+    {
+        Function wffn;
+        wffn.name = "vecwf";
+        wffn.address = 0x2160;
+        wffn.entry = 0;
+        BasicBlock wfblock;
+        wfblock.id = 0;
+        wfblock.start = 0x2160;
+        wfblock.end = 0x2170;
+        ExprPtr wwide1 = Expr::makeConcat(Expr::makeReg(0x4004),
+                                          Expr::makeReg(0x4000));
+        ExprPtr wwide2 = Expr::makeConcat(Expr::makeReg(0x4005),
+                                          Expr::makeReg(0x4001));
+        std::vector<ExprPtr> wflanes;
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr x = Expr::makeExtract(wwide1, i * 8 + 128, 8);
+            ExprPtr y = Expr::makeExtract(wwide2, i * 8 + 128, 8);
+            ExprPtr sel = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, x, y), Expr::makeImm(-1),
+                Expr::makeImm(0));
+            wflanes.push_back(Expr::makeExtract(sel, 0, 8));
+        }
+        ExprPtr wfjoined;
+        for (size_t i = wflanes.size(); i-- > 0;)
+            wfjoined = wfjoined ? Expr::makeConcat(wfjoined, wflanes[i])
+                                : wflanes[i];
+        wfblock.stmts.push_back(Stmt::makeAssign(0x4002, wfjoined));
+        wfblock.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4002), 16));
+        wfblock.term.kind = TermKind::Return;
+        wffn.blocks.push_back(wfblock);
+        const std::string wfout = emitFunction(
+            wffn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        fprintf(stderr, "WFPROBE[%s]",
+                wfout.find("dc_pcmpeq8x128(") != std::string::npos
+                    ? "compressed" : "VERBOSE");
+    }
     // Bisection probe for the corpus residual: identical lane tree but
     // the second operand extracts lanes of a wide MEMORY load (the
     // pcmpeq xmm, m128 lifter shape). If this compresses, memory-lane
