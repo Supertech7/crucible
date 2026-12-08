@@ -5654,6 +5654,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     bool anyFp = false;
     bool anyAtomic = false;
     bool anySyscall = false;
+    bool anyX64Syscall = false;
     bool anyClmul = false;
     // Zbc clmul ops print as dc_clmul* helper calls; the helpers are emitted
     // only when some expression actually uses them.
@@ -5675,6 +5676,9 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                 if (st.kind == StmtKind::Store && st.atomic) anyAtomic = true;
                 if (st.kind == StmtKind::Syscall && st.syscallNum <= 1)
                     anySyscall = true;
+                if (st.kind == StmtKind::Syscall &&
+                    st.syscallNum == kScX64Syscall)
+                    anyX64Syscall = true;
                 if (!anyClmul &&
                     (exprUsesClmul(st.value, exprUsesClmul) ||
                      exprUsesClmul(st.addr, exprUsesClmul) ||
@@ -5848,6 +5852,16 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         out += "static inline " + wi + " dc_ebreak(" + wi + " a0," + wi +
                " a1," + wi + " a2," + wi + " a3," + wi + " a4," + wi +
                " a5," + wi + " a6," + wi + " a7){return a0;}\n\n";
+    }
+    // x86-64 Linux SYSCALL marker: the register contract (result rax,
+    // rcx/r11 clobbered) is modeled by the lifter's own assignments, so
+    // the helper is a bare void sink for the kernel side effect.
+    if (anyX64Syscall) {
+        const std::string wi = wordIntType(arch);
+        out += "static inline void dc_x64_syscall(" + wi + " nr," + wi +
+               " a1," + wi + " a2," + wi + " a3," + wi + " a4," + wi +
+               " a5," + wi + " a6){(void)nr;(void)a1;(void)a2;(void)a3;" +
+               "(void)a4;(void)a5;(void)a6;}\n\n";
     }
 
     // CSR state is global machine state: declare every referenced CSR once

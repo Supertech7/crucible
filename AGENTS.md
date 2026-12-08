@@ -979,3 +979,50 @@ lifter operand helpers first (biggest win, well-scoped); then syscall
 lifting decision (futex/read/write semantics vs opaque intrinsic);
 incsspq/rdsspq as no-ops are trivial. Tracer is committed and
 permanent: DC_X64_LIFT_TRACE=1.
+
+## High-byte register support IMPLEMENTED (validation in flight)
+
+FIX (3 edit-tool edits, x64_lift.cpp): (1) readOpPattern — high-byte
+regs read as Extract(regE(parent), 8, 8), gprId already canonicalizes
+to parent; (2) canWriteDst — dropped high-byte rejection; (3) writeDst
+— high-byte writes go through writeGprBits(id, 8, 8, val) (pre-existing
+helper from div/idiv AH support — Concat merge preserving bits [0,8)
+and [16,64)). UNCHANGED (correctly rejecting): shift-CL detection,
+lea/cmov/bsf/bswap dsts (architecturally impossible), pmovmskb-class
+wide dsts. test/and/or/xor/mov flow through the generic ALU/mov paths
+(readOpPattern + writeDst) so the 3 core edits covered everything.
+
+MEASURED: corpus ebreaks 533 -> 315 (-41%). lift-trace: test 242->0,
+and 158->0, mov 44->0, or 26->0. strchr_sse2_no_bsf 19->0 (mystery
+SOLVED — was never structural). _IO_default_xsgetn/init_cpu_features
+off the leaderboard. NEW leaderboard: pthread locks (syscall+xtest),
+printf_fphex 7, libc_setup_tls 5. REMAINING trace: syscall 271,
+movhps 50, xtest 42, kortestd 34, incsspq 30, rdsspq 18. Session arc
+total: 1136 -> 315 (-72%).
+
+## Syscall/CET/movhps/kortest/xtest/vmovaps batch (uncommitted, validating)
+
+BATCH CONTENTS (x64_lift.cpp + emit + ir.hpp):
+1. SYSCALL: kScX64Syscall=10 in ir.hpp; lifter emits marker + honest
+   register modeling — rax=Opaque (kernel result), rcx=imm(pc+len)
+   (architectural return rip), r11=Opaque (rflags snapshot). Print
+   path renders dc_x64_syscall(rax,rdi,rsi,rdx,r10,r8,r9) bare stmt
+   (ids rax=1 rdx=3 rsi=7 rdi=8 r8=9 r9=10 r10=11); helper decl in
+   emit_emit preamble (void sink — register contract already modeled).
+   Emulator unaffected (keys on StmtKind::Syscall, stops either way).
+2. CET: incsspd/q = no-op (shadow stack not application-visible);
+   rdsspd/q = opaque write (kernel-managed value).
+3. movhps/movhpd/movlps/movlpd (+VEX): liftMovHiLo — mem-load merge
+   (preserve other half), mem-store extract, reg-reg aliases movlhps/
+   movhlps semantics; VEX 3-op load keeps src1 half (not dst!).
+4. kortestb/w/d/q: tmp=OR(src1,src2) at width w; ZF=(tmp==0),
+   CF=(tmp==all-ones-at-w), OF/SF/PF reset. kortestd was 34 corpus.
+5. xtest: ZF=makeOpaque() — honest dynamic HTM state (glibc RTM memcpy/
+   memset epilogues use it to skip vzeroupper in transactions).
+6. vmovaps/vmovapd EVEX zmm: added to liftEvexMove/dispatch (aligned =
+   identical value model) — 8 corpus.
+DEFERRED: vmovq/vmovd xmm16-31 extraction (extended-container), fld/
+fstp x87 (16+10), pcmpistri equal-any 0x02/0x12 (12 uses, 256-compare
+matrix), hlt/ud2 (correct as opaque traps). NOTE: ir.hpp edit forces
+near-full rebuild (~8min); zombie riscv-decomp.exe processes can hold
+the exe lock mid-build — taskkill before linking if LNK1104.

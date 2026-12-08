@@ -1175,6 +1175,23 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 case kScUnsupported: text = "unsupported instruction"; break;
                 default: text = "ebreak"; break;
             }
+            if (stmt.syscallNum == kScX64Syscall) {
+                // Linux x86-64 syscall ABI: nr in rax, args in
+                // rdi/rsi/rdx/r10/r8/r9. The result/clobber modeling
+                // lives in the lifter's own assignments, so this is a
+                // bare helper statement — the argument expressions keep
+                // the dataflow demanded and readable. x64 gpr ids:
+                // rax=1 rdx=3 rsi=7 rdi=8 r8=9 r9=10 r10=11.
+                static const uint32_t kArgIds[] = {1, 8, 7, 3, 11, 9, 10};
+                std::string args;
+                for (uint32_t i = 0; i < 7; ++i) {
+                    if (i) args += ", ";
+                    args += "(" + std::string(wordIntType(arch)) +
+                            ")(intptr_t)(" +
+                            nameOfReg(kArgIds[i], names, arch) + ")";
+                }
+                return "dc_x64_syscall(" + args + ");";
+            }
             if (stmt.syscallNum <= 1) {
                 // The IR models the full integer ABI: a0-a7 are read as
                 // arguments and a0 is defined as the result. Emit an

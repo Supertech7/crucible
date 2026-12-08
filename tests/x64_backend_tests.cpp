@@ -744,9 +744,9 @@ int main() {
             DecodedInsn d = dec(be, bytes, 0x11200);
             CHECK(hasUnsupportedMarker(be.liftDecoded(d)));
         }
-        // Trap/syscall family -> marker expected.
+        // Trap family -> marker expected (syscall IS modeled now —
+        // see the kScX64Syscall contract test below).
         for (const auto& bytes : std::vector<std::vector<uint8_t>>{
-                 {0x0F, 0x05},          // syscall
                  {0xCD, 0x03},          // int 3
                  {0xF1},                // int1
                  {0xF4},                // hlt
@@ -754,6 +754,20 @@ int main() {
              }) {
             DecodedInsn d = dec(be, bytes, 0x11300);
             CHECK(hasUnsupportedMarker(be.liftDecoded(d)));
+        }
+        // syscall (0F 05) -> kScX64Syscall marker + honest register
+        // modeling: rax/r11 opaque, rcx = next rip.
+        {
+            DecodedInsn d = dec(be, {0x0F, 0x05}, 0x11300);
+            LiftedInsn l = be.liftDecoded(d);
+            CHECK(!hasUnsupportedMarker(l));
+            bool sawSc = false;
+            for (const auto& s : l.stmts) {
+                if (s.kind == StmtKind::Syscall &&
+                    s.syscallNum == dc::kScX64Syscall)
+                    sawSc = true;
+            }
+            CHECK(sawSc);
         }
     }
 
@@ -1745,9 +1759,10 @@ int main() {
         // unsupported marker anymore.
         DecodedInsn rd = dec(be, {0x0F, 0x31}, 0xD001);
         CHECK(!hasUnsupportedMarker(be.liftDecoded(rd)));
-        // syscall -> unsupported (no syscall-number model yet).
+        // syscall -> kScX64Syscall marker (Linux syscall semantics
+        // modeled: rax/r11 opaque results, rcx return-rip).
         DecodedInsn sc = dec(be, {0x0F, 0x05}, 0xD003);
-        CHECK(hasUnsupportedMarker(be.liftDecoded(sc)));
+        CHECK(!hasUnsupportedMarker(be.liftDecoded(sc)));
         // rcl rax, cl (48 D3 D0) -> CL-count rotate-through-carry IS
         // modeled now (single (w+1)-bit rotate over a CF:v snapshot);
         // it must not produce the unsupported marker.

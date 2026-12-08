@@ -639,6 +639,10 @@ constexpr uint32_t kScSfenceVma = 6;
 constexpr uint32_t kScFenceI = 7;
 constexpr uint32_t kScVector = 8;
 constexpr uint32_t kScUnsupported = 9;
+// x86-64 Linux SYSCALL instruction: rax=nr, args rdi/rsi/rdx/r10/r8/r9,
+// result rax, rcx/r11 clobbered. Unlike the marker values above this one
+// IS rendered as a real helper-call statement (see emit_print.cpp).
+constexpr uint32_t kScX64Syscall = 10;
 
 enum class TermKind {
     Fall,

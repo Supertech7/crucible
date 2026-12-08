@@ -408,11 +408,15 @@ struct Lifter {
         switch (op.type) {
             case ZYDIS_OPERAND_TYPE_REGISTER: {
                 const ZydisRegister r = op.reg.value;
-                if (isHighByteReg(r)) return nullptr;
                 const uint32_t id = gprId(r);
                 if (id != 0) {
                     const int w = operandWidthBits(op);
                     if (w != 8 && w != 16 && w != 32 && w != 64) return nullptr;
+                    // High-byte regs (ah/bh/ch/dh) are bits [8,16) of the
+                    // parent — gprId already canonicalizes to the parent.
+                    if (isHighByteReg(r)) {
+                        return Expr::makeExtract(regE(id), 8, 8);
+                    }
                     return readGprPattern(id, w);
                 }
                 return nullptr;  // XMM/vector/segment/IP — unsupported
@@ -452,8 +456,7 @@ struct Lifter {
     // memory). Used to pre-validate before emitting flag statements.
     bool canWriteDst(const ZydisDecodedOperand& op) const {
         if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
-            return gprId(op.reg.value) != 0 &&
-                   !isHighByteReg(op.reg.value);
+            return gprId(op.reg.value) != 0;
         }
         if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
             return op.mem.type == ZYDIS_MEMOP_TYPE_MEM;
@@ -506,7 +509,14 @@ struct Lifter {
     bool writeDst(const ZydisDecodedOperand& op, ExprPtr val, int w) {
         if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
             const uint32_t id = gprId(op.reg.value);
-            if (id == 0 || isHighByteReg(op.reg.value)) return false;
+            if (id == 0) return false;
+            // High-byte regs (ah/bh/ch/dh) merge into bits [8,16) of the
+            // parent, preserving the low byte and everything above.
+            if (isHighByteReg(op.reg.value)) {
+                if (w != 8) return false;
+                writeGprBits(id, 8, 8, std::move(val));
+                return true;
+            }
             writeGpr(id, std::move(val), w);
             return true;
         }
@@ -3890,6 +3900,78 @@ struct Lifter {
         }
         assignVec(*dOp, simdJoin(std::move(laneVec)));
         return true;
+    }
+
+    // ------------------------------------------------------------------
+    // movhps/movhpd/movlps/movlpd — 64-bit moves into/out of one half of
+    // an xmm, preserving the other half. Load: xmm,m64 merge; store:
+    // m64,xmm extract; reg-reg forms alias the movlhps/movhlps semantics
+    // (zydis keeps the memory mnemonic for them).
+    // ------------------------------------------------------------------
+    bool liftMovHiLo(ZydisMnemonic m) {
+        const bool high = (m == ZYDIS_MNEMONIC_MOVHPS ||
+                           m == ZYDIS_MNEMONIC_MOVHPD ||
+                           m == ZYDIS_MNEMONIC_VMOVHPS ||
+                           m == ZYDIS_MNEMONIC_VMOVHPD);
+        const bool vex = (m == ZYDIS_MNEMONIC_VMOVHPS ||
+                          m == ZYDIS_MNEMONIC_VMOVHPD ||
+                          m == ZYDIS_MNEMONIC_VMOVLPS ||
+                          m == ZYDIS_MNEMONIC_VMOVLPD);
+        // VEX load: [dst, src1(keep), mem] — 3 operands; everything else
+        // is 2-operand.
+        if (vex && vis.size() == 3 && isXmmReg(*vis[0]) &&
+            isXmmReg(*vis[1]) && vis[2]->type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            const uint32_t did = xmmId(vis[0]->reg.value);
+            const uint32_t kid = xmmId(vis[1]->reg.value);
+            ExprPtr mem = readOpPattern(*vis[2], 64);
+            if (!mem) return false;
+            ExprPtr keep = Expr::makeExtract(regE(kid), high ? 0 : 64, 64);
+            ExprPtr res = high ? Expr::makeConcat(std::move(mem),
+                                                  std::move(keep), 64, 64)
+                               : Expr::makeConcat(std::move(keep),
+                                                  std::move(mem), 64, 64);
+            assign(did, std::move(res));
+            return true;
+        }
+        if (vis.size() != 2) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        const ZydisDecodedOperand& s = *vis[1];
+        if (isXmmReg(d) && s.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            // Load-merge: one 64-bit half replaced, the other preserved.
+            const uint32_t did = xmmId(d.reg.value);
+            ExprPtr mem = readOpPattern(s, 64);
+            if (!mem) return false;
+            ExprPtr keep = Expr::makeExtract(regE(did), high ? 0 : 64, 64);
+            ExprPtr res = high ? Expr::makeConcat(std::move(mem),
+                                                  std::move(keep), 64, 64)
+                               : Expr::makeConcat(std::move(keep),
+                                                  std::move(mem), 64, 64);
+            assign(did, std::move(res));
+            return true;
+        }
+        if (d.type == ZYDIS_OPERAND_TYPE_MEMORY && isXmmReg(s)) {
+            // Store the selected half.
+            const uint32_t sid = xmmId(s.reg.value);
+            ExprPtr half = Expr::makeExtract(regE(sid), high ? 64 : 0, 64);
+            return writeMem(d, std::move(half), 64);
+        }
+        if (isXmmReg(d) && isXmmReg(s)) {
+            // Reg-reg alias: movhps xmm,xmm == movlhps semantics
+            // (dst hi <- src lo); movlps xmm,xmm == movhlps (dst lo <-
+            // src hi). Both preserve the other half of dst.
+            const uint32_t did = xmmId(d.reg.value);
+            const uint32_t sid = xmmId(s.reg.value);
+            ExprPtr vd = regE(did);
+            ExprPtr vs = regE(sid);
+            ExprPtr res =
+                high ? Expr::makeConcat(Expr::makeExtract(vs, 0, 64),
+                                        Expr::makeExtract(vd, 0, 64))
+                     : Expr::makeConcat(Expr::makeExtract(vd, 64, 64),
+                                        Expr::makeExtract(vs, 64, 64));
+            assign(did, std::move(res));
+            return true;
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------
@@ -8137,8 +8219,10 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VMOVDQA32: eb = 32; break;
             case ZYDIS_MNEMONIC_VMOVDQU64:
             case ZYDIS_MNEMONIC_VMOVDQA64:
-            case ZYDIS_MNEMONIC_VMOVUPD: eb = 64; break;
+            case ZYDIS_MNEMONIC_VMOVUPD:
+            case ZYDIS_MNEMONIC_VMOVAPD: eb = 64; break;
             case ZYDIS_MNEMONIC_VMOVUPS:
+            case ZYDIS_MNEMONIC_VMOVAPS:
             case ZYDIS_MNEMONIC_VMOVNTDQ: eb = 32; break;
             default: return false;
         }
@@ -8618,6 +8702,38 @@ struct Lifter {
             return false;
         }
         return false;
+    }
+
+    // ------------------------------------------------------------------
+    // kortestb/w/d/q — tmp = src1 OR src2 at width w; ZF = (tmp == 0),
+    // CF = (tmp == all-ones at w), OF/SF/PF reset. This is how branches
+    // read mask registers — no mask is written.
+    // ------------------------------------------------------------------
+    bool liftKortest(ZydisMnemonic m) {
+        int w = 0;
+        switch (m) {
+            case ZYDIS_MNEMONIC_KORTESTB: w = 8; break;
+            case ZYDIS_MNEMONIC_KORTESTW: w = 16; break;
+            case ZYDIS_MNEMONIC_KORTESTD: w = 32; break;
+            case ZYDIS_MNEMONIC_KORTESTQ: w = 64; break;
+            default: return false;
+        }
+        if (vis.size() != 2) return false;
+        const ZydisDecodedOperand& d = *vis[0];
+        const ZydisDecodedOperand& s = *vis[1];
+        if (!isKOp(d) || !isKOp(s)) return false;
+        ExprPtr v1 = Expr::makeExtract(regE(kMaskId(d.reg.value)), 0, w);
+        ExprPtr v2 = Expr::makeExtract(regE(kMaskId(s.reg.value)), 0, w);
+        ExprPtr tmp = Expr::makeBin(BinOp::Or, std::move(v1), std::move(v2));
+        const uint64_t ones = w == 64 ? ~0ull : ((1ull << w) - 1);
+        assignFlag(kFlagZF, isZero(tmp));
+        assignFlag(kFlagCF,
+                   Expr::makeBin(BinOp::Eq, std::move(tmp),
+                                 imm(static_cast<int64_t>(ones))));
+        assignFlag(kFlagOF, imm(0));
+        assignFlag(kFlagSF, imm(0));
+        assignFlag(kFlagPF, imm(0));
+        return true;
     }
 
     // k-logic mnemonic -> (width, kind): 0=and 1=or 2=xor 3=xnor
@@ -9132,6 +9248,12 @@ struct Lifter {
             // lanes for ps, 64-bit for pd).
             case ZYDIS_MNEMONIC_VMOVUPS:
             case ZYDIS_MNEMONIC_VMOVUPD:
+            // Aligned variants: identical value model — alignment is a
+            // performance contract, not a semantic one (when it is
+            // violated the instruction faults, which this model never
+            // represents anyway).
+            case ZYDIS_MNEMONIC_VMOVAPS:
+            case ZYDIS_MNEMONIC_VMOVAPD:
             // Non-temporal is a cache hint — bitwise-identical store
             // for decompilation purposes.
             case ZYDIS_MNEMONIC_VMOVNTDQ:
@@ -9328,6 +9450,36 @@ struct Lifter {
                 // No register-visible effect: empty stmts + Fall.
                 ok = true;
                 break;
+            case ZYDIS_MNEMONIC_XTEST:
+                // RTM transaction-state test: ZF = 1 when NOT executing
+                // transactionally. The decompiler models no HTM state —
+                // ZF is genuinely dynamic here (glibc uses it to skip
+                // vzeroupper inside transactions), so opaque.
+                assignFlag(kFlagZF, Expr::makeOpaque());
+                ok = true;
+                break;
+            case ZYDIS_MNEMONIC_INCSSPD:
+            case ZYDIS_MNEMONIC_INCSSPQ:
+                // CET shadow-stack pointer adjustment: the shadow stack
+                // is not application-visible state in this model — no
+                // register-visible effect.
+                ok = true;
+                break;
+            case ZYDIS_MNEMONIC_RDSSPD:
+            case ZYDIS_MNEMONIC_RDSSPQ: {
+                // Read the shadow-stack pointer into a register: the
+                // value is kernel-managed and unknowable here — opaque.
+                if (vis.size() != 1) break;
+                const ZydisDecodedOperand& d = *vis[0];
+                if (d.type != ZYDIS_OPERAND_TYPE_REGISTER) break;
+                const uint32_t id = gprId(d.reg.value);
+                if (id == 0) break;
+                const int w = widthOf(d);
+                if (w != 32 && w != 64) break;
+                writeGpr(id, Expr::makeOpaque(), w);
+                ok = true;
+                break;
+            }
             case ZYDIS_MNEMONIC_CLC:
                 assignFlag(kFlagCF, imm(0));
                 ok = true;
@@ -9666,6 +9818,16 @@ struct Lifter {
             case ZYDIS_MNEMONIC_MOVHLPS:
             case ZYDIS_MNEMONIC_MOVLHPS:
                 ok = liftMovHL(m);
+                break;
+            case ZYDIS_MNEMONIC_MOVHPS:
+            case ZYDIS_MNEMONIC_MOVHPD:
+            case ZYDIS_MNEMONIC_MOVLPS:
+            case ZYDIS_MNEMONIC_MOVLPD:
+            case ZYDIS_MNEMONIC_VMOVHPS:
+            case ZYDIS_MNEMONIC_VMOVHPD:
+            case ZYDIS_MNEMONIC_VMOVLPS:
+            case ZYDIS_MNEMONIC_VMOVLPD:
+                ok = liftMovHiLo(m);
                 break;
             // ---- extract ----
             case ZYDIS_MNEMONIC_EXTRACTPS:
@@ -10130,10 +10292,25 @@ struct Lifter {
             case ZYDIS_MNEMONIC_INVD:
                 ok = true;
                 break;
-            // Trap/syscall opcodes: no register-level IR semantics —
-            // fall through to the opaque marker like every other
-            // unsupported instruction.
-            case ZYDIS_MNEMONIC_SYSCALL:
+            // Linux SYSCALL: rax=nr, args rdi/rsi/rdx/r10/r8/r9, result
+            // in rax; rcx receives the next rip and r11 the flags
+            // snapshot. The marker statement keeps the opaque kernel
+            // side effect alive in every pass; the register results are
+            // modeled honestly — rax/r11 unknown (opaque), rcx the
+            // architectural return rip.
+            case ZYDIS_MNEMONIC_SYSCALL: {
+                out.stmts.push_back(Stmt::makeSyscall(kScX64Syscall));
+                writeGpr(kRax, Expr::makeOpaque(), 64);
+                writeGpr(kRcx, imm(static_cast<int64_t>(pc + insn.length)),
+                         64);
+                const uint32_t r11 = gprId(ZYDIS_REGISTER_R11);
+                if (r11 != 0) writeGpr(r11, Expr::makeOpaque(), 64);
+                ok = true;
+                break;
+            }
+            // The other trap/system opcodes carry no register-level IR
+            // semantics — fall through to the opaque marker like every
+            // other unsupported instruction.
             case ZYDIS_MNEMONIC_SYSENTER:
             case ZYDIS_MNEMONIC_SYSEXIT:
             case ZYDIS_MNEMONIC_SYSRET:
@@ -10200,6 +10377,12 @@ struct Lifter {
             case ZYDIS_MNEMONIC_KMOVD:
             case ZYDIS_MNEMONIC_KMOVQ:
                 ok = liftKmov(m);
+                break;
+            case ZYDIS_MNEMONIC_KORTESTB:
+            case ZYDIS_MNEMONIC_KORTESTW:
+            case ZYDIS_MNEMONIC_KORTESTD:
+            case ZYDIS_MNEMONIC_KORTESTQ:
+                ok = liftKortest(m);
                 break;
             case ZYDIS_MNEMONIC_KAND:
             case ZYDIS_MNEMONIC_KANDB:
