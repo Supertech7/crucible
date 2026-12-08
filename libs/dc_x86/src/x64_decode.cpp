@@ -72,8 +72,14 @@ bool isHighByteReg(ZydisRegister reg) {
 }
 
 uint32_t xmmId(ZydisRegister reg) {
-    if (reg < ZYDIS_REGISTER_XMM0 || reg > ZYDIS_REGISTER_XMM15) return 0;
-    return 0x4000u + static_cast<uint32_t>(reg - ZYDIS_REGISTER_XMM0);
+    if (reg >= ZYDIS_REGISTER_XMM0 && reg <= ZYDIS_REGISTER_XMM15)
+        return 0x4000u + static_cast<uint32_t>(reg - ZYDIS_REGISTER_XMM0);
+    // xmm16..31 (EVEX-only lanes): internal pseudo range per the layout in
+    // x64_common.hpp — no architectural reg-file slot exists.
+    if (reg >= ZYDIS_REGISTER_XMM16 && reg <= ZYDIS_REGISTER_XMM31)
+        return kXmmExtBase +
+               static_cast<uint32_t>(reg - ZYDIS_REGISTER_XMM16);
+    return 0;
 }
 
 int ymmIndex(ZydisRegister reg) {

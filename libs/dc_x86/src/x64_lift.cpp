@@ -4765,6 +4765,24 @@ struct Lifter {
     // fld m32/m64, fld st(i), fld1/z/pi/l2e/l2t/lg2.
     bool liftX87Fld(ZydisMnemonic m) {
         if (const ZydisDecodedOperand* mem = explicitMem()) {
+            // m80 (80-bit extended precision): the slot model holds 64-bit
+            // double bit patterns, but long-double copies dominate real
+            // usage (printf/strtold marshalling). Model the exact bit
+            // pattern as Concat(load16 at +8, load64 at +0) so fldt/fstpt
+            // pairs round-trip byte-exactly. Arithmetic on m80-sourced
+            // slots is outside the double model — an accepted honest
+            // limitation, strictly better than the former ebreak.
+            if (operandWidthBits(*mem) == 80) {
+                if (mem->mem.type != ZYDIS_MEMOP_TYPE_MEM) return false;
+                ExprPtr al = addrExpr(*mem);
+                if (!al) return false;
+                ExprPtr ah = addrExpr(*mem);
+                ah = Expr::makeBin(BinOp::Add, std::move(ah), imm(8));
+                ExprPtr lo = Expr::makeLoad(std::move(al), 8, false);
+                ExprPtr hi = Expr::makeLoad(std::move(ah), 2, false);
+                x87Push(Expr::makeConcat(std::move(hi), std::move(lo), 16, 64));
+                return true;
+            }
             ExprPtr v = x87MemDouble(*mem);
             if (!v) return false;
             x87Push(std::move(v));
@@ -4816,12 +4834,29 @@ struct Lifter {
             ExprPtr st0 = readSt(0);
             if (!st0) return false;
             ExprPtr v;
+            if (w == 80) {
+                // m80 store: split into power-of-2 pieces — low 8 bytes at
+                // mem, upper 2 bytes at mem+8. Byte-exact for fldt-copied
+                // values (the dominant real use); conversion semantics for
+                // double-sourced slots are outside the model.
+                if (mem->mem.type != ZYDIS_MEMOP_TYPE_MEM) return false;
+                ExprPtr al = addrExpr(*mem);
+                if (!al) return false;
+                ExprPtr ah = addrExpr(*mem);
+                ah = Expr::makeBin(BinOp::Add, std::move(ah), imm(8));
+                out.stmts.push_back(Stmt::makeStore(
+                    std::move(al), Expr::makeExtract(st0, 0, 64), 8));
+                out.stmts.push_back(Stmt::makeStore(
+                    std::move(ah), Expr::makeExtract(st0, 64, 16), 2));
+                if (pop) x87Pop();
+                return true;
+            }
             if (w == 64) {
                 v = std::move(st0);
             } else if (w == 32) {
                 v = Expr::makeUn(UnOp::FCvtSD, std::move(st0));
             } else {
-                return false;  // m80 stays opaque
+                return false;
             }
             if (!writeMem(*mem, std::move(v), w)) {
                 return false;
@@ -4838,6 +4873,56 @@ struct Lifter {
             }
         }
         return false;
+    }
+
+    // fxam: classify st(0) into the FSW condition bits — exact for the
+    // slot model's 64-bit double bit patterns (m80-sourced slots
+    // misclassify; accepted limitation, strictly better than ebreak).
+    // Encoding (Intel SDM vol 1 table 8-5 — unsupported/empty cannot
+    // occur for real values):
+    //   zero:     C3=1 C2=0 C0=0    infinity: C3=0 C2=1 C0=1
+    //   denormal: C3=1 C2=1 C0=0    NaN:      C3=0 C2=0 C0=1
+    //   normal:   C3=0 C2=1 C0=0
+    // C1 = the sign of st(0).
+    bool liftX87Fxam() {
+        ExprPtr v = readSt(0);
+        if (!v) return false;
+        ExprPtr ex = Expr::makeExtract(v, 52, 11);
+        ExprPtr mant = Expr::makeExtract(v, 0, 52);
+        ExprPtr sign = Expr::makeExtract(v, 63, 1);
+        ExprPtr expZero = Expr::makeBin(BinOp::Eq, ex, imm(0));
+        ExprPtr expMax = Expr::makeBin(
+            BinOp::Eq, Expr::makeExtract(v, 52, 11), imm(0x7ff));
+        ExprPtr mantZero = Expr::makeBin(BinOp::Eq, mant, imm(0));
+        ExprPtr isZero = logAnd(expZero, mantZero);
+        ExprPtr isDenorm = logAnd(Expr::makeBin(BinOp::Eq, ex, imm(0)),
+                                  logNot(mantZero));
+        ExprPtr isInf = logAnd(Expr::makeBin(BinOp::Eq,
+                                             Expr::makeExtract(v, 52, 11),
+                                             imm(0x7ff)),
+                               Expr::makeBin(BinOp::Eq,
+                                             Expr::makeExtract(v, 0, 52),
+                                             imm(0)));
+        ExprPtr isNan = logAnd(expMax, logNot(Expr::makeBin(
+            BinOp::Eq, Expr::makeExtract(v, 0, 52), imm(0))));
+        ExprPtr isNormal = logAnd(logNot(Expr::makeBin(
+                                      BinOp::Eq, Expr::makeExtract(v, 52, 11),
+                                      imm(0))),
+                                  logNot(Expr::makeBin(
+                                      BinOp::Eq, Expr::makeExtract(v, 52, 11),
+                                      imm(0x7ff))));
+        ExprPtr c3 = logOr(isZero, isDenorm);
+        ExprPtr c2 = logOr(isDenorm, logOr(isInf, isNormal));
+        ExprPtr c0 = logOr(isInf, isNan);
+        // FSW image: C0->bit0, C1->bit1, C2->bit2, C3->bit6 of the high
+        // byte (shifted << 8 like x87WriteFSW).
+        ExprPtr byte = logOr(
+            c0,
+            logOr(Expr::makeBin(BinOp::Shl, sign, imm(1)),
+                  logOr(Expr::makeBin(BinOp::Shl, c2, imm(2)),
+                        Expr::makeBin(BinOp::Shl, c3, imm(6)))));
+        assign(kX87FSW, Expr::makeBin(BinOp::Shl, std::move(byte), imm(8)));
+        return true;
     }
 
     // fist/fistp/fisttp m16/m32/m64: st(0) -> integer store (+pop).
@@ -5191,6 +5276,8 @@ struct Lifter {
             case ZYDIS_MNEMONIC_FSTP:
             case ZYDIS_MNEMONIC_FSTPNCE:
                 return liftX87Fst(m);
+            case ZYDIS_MNEMONIC_FXAM:
+                return liftX87Fxam();
             case ZYDIS_MNEMONIC_FIST:
             case ZYDIS_MNEMONIC_FISTP:
             case ZYDIS_MNEMONIC_FISTTP:
@@ -6363,7 +6450,14 @@ struct Lifter {
         if (immOp.type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
         const uint64_t ctrl = immOp.imm.value.u & 0xFF;
         if (ctrl & 0x01) return false;          // word elements: opaque
-        if (((ctrl >> 2) & 0x3) != 0x2) return false;  // not equal-each
+        const int agg = (ctrl >> 2) & 0x3;
+        // equal-any (agg 00) stays disabled: the 16x16 match matrix encodes
+        // as a deeply-shared expression DAG whose textual emission expands
+        // exponentially — __strcspn_sse42 in glibc-static binaries crashed
+        // body emission with stack overflow (0xC00000FD, realbench). Needs
+        // multi-statement lowering onto scratch pseudos or DAG-aware
+        // emission — see AGENTS.md.
+        if (agg != 0x2) return false;  // not equal-each
         ExprPtr va = readVec(a);
         ExprPtr vb = readVec(b);
         if (!va || !vb) return false;
@@ -6374,27 +6468,50 @@ struct Lifter {
         ExprPtr runNullB = imm(0);
         const bool negMasked = ((ctrl >> 4) & 0x3) == 0x3;
         const bool negPlain = ((ctrl >> 4) & 0x3) == 0x1;
+        // Validity chains are position-independent — precompute them once
+        // (equal-any's inner 16x16 product would otherwise build them 16
+        // times over).
+        ExprPtr validChA[16], validChB[16];
         for (int i = 0; i < 16; ++i) {
             ExprPtr ba = Expr::makeExtract(va, i * 8, 8);
             ExprPtr bb = Expr::makeExtract(vb, i * 8, 8);
             ExprPtr nulA = Expr::makeBin(BinOp::Eq, std::move(ba), imm(0));
             ExprPtr nulB = Expr::makeBin(BinOp::Eq, std::move(bb), imm(0));
-            // validity of THIS position: no null in 0..i inclusive.
             ExprPtr invalidA = logOr(runNullA, nulA);
             ExprPtr invalidB = logOr(runNullB, nulB);
-            ExprPtr validA = isZero(invalidA);
-            ExprPtr validB = isZero(invalidB);
+            validChA[i] = isZero(invalidA);
+            validChB[i] = isZero(invalidB);
             runNullA = std::move(invalidA);
             runNullB = std::move(invalidB);
-            ExprPtr eq = Expr::makeBin(
-                BinOp::Eq, Expr::makeExtract(va, i * 8, 8),
-                Expr::makeExtract(vb, i * 8, 8));
-            // Forcing: both valid -> eq; both invalid -> 1; else 0.
-            ExprPtr bothV = logAnd(validA, validB);
-            ExprPtr noneV = logAnd(isZero(validA), isZero(validB));
-            ExprPtr bit = Expr::makeSelect(
-                std::move(bothV), std::move(eq),
-                Expr::makeSelect(std::move(noneV), imm(1), imm(0)));
+        }
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr validA = validChA[i];
+            ExprPtr validB = validChB[i];
+            ExprPtr bit;
+            if (agg == 0x0) {
+                // Equal-any (strchr/strpbrk idiom): bit i = OR over j of
+                // (a[i] == b[j]); pairs touching an invalid element force
+                // false, so validA[i] factors out of the row.
+                ExprPtr anyJ = imm(0);
+                for (int j = 0; j < 16; ++j) {
+                    ExprPtr eq = Expr::makeBin(
+                        BinOp::Eq, Expr::makeExtract(va, i * 8, 8),
+                        Expr::makeExtract(vb, j * 8, 8));
+                    anyJ = logOr(std::move(anyJ),
+                                 logAnd(validChB[j], std::move(eq)));
+                }
+                bit = logAnd(validA, std::move(anyJ));
+            } else {
+                ExprPtr eq = Expr::makeBin(
+                    BinOp::Eq, Expr::makeExtract(va, i * 8, 8),
+                    Expr::makeExtract(vb, i * 8, 8));
+                // Forcing: both valid -> eq; both invalid -> 1; else 0.
+                ExprPtr bothV = logAnd(validA, validB);
+                ExprPtr noneV = logAnd(isZero(validA), isZero(validB));
+                bit = Expr::makeSelect(
+                    std::move(bothV), std::move(eq),
+                    Expr::makeSelect(std::move(noneV), imm(1), imm(0)));
+            }
             // Polarity.
             if (negPlain) {
                 bit = isZero(std::move(bit));
@@ -10219,6 +10336,7 @@ struct Lifter {
             case ZYDIS_MNEMONIC_FNSTCW:
             case ZYDIS_MNEMONIC_FFREE:
             case ZYDIS_MNEMONIC_FFREEP:
+            case ZYDIS_MNEMONIC_FXAM:
                 ok = liftX87(m);
                 break;
             // ---- x87 environment save/restore ----

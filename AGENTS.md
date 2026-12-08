@@ -1101,3 +1101,67 @@ reachJ vetoes everything; (c) join doesn't postdominate (early-returning
 arms) making joinG architecturally impossible — answer would be per-arm
 joinOf strengthening. Next experiment: fixture 11 = fixture 10 + inner
 switch inside one arm; then fixture 12 = whole switch inside a while loop.
+
+## x87 m80/fxam + pcmpistri equal-any + xmm16 batch (validation in flight — shell x87valid)
+
+Post-cascade lifter batch, all in ONE build/validate cycle:
+1. x87 fldt/fstpt m80 byte-exact modeling: Concat(load16 at +8, load64 at +0)
+   on load; split stores (8B at mem, 2B at mem+8) on store. Dominant corpus
+   use is long-double copies which round-trip exactly. Arithmetic on
+   m80-sourced slots is outside the double model (honest limitation).
+2. fxam: classifies st(0) bit pattern into exact FSW C0-C3 + C1=sign per
+   Intel SDM table 8-5. GOTCHA: the main dispatch whitelist at ~line 10326
+   must route the mnemonic into liftX87 — adding the case inside liftX87's
+   own switch is NOT sufficient (first build failed exactly this way).
+3. pcmpistri equal-any mode (agg 00): bit i = OR_j(eq(a[i],b[j]) AND
+   validB[j]) AND validA[i]; validity chains precomputed once outside the
+   16x16 product. Covers imm 0x2/0x12 strchr/strpbrk corpus forms.
+4. xmmId extended to xmm16-31 -> kXmmExtBase+N-16 per the documented layout
+   in x64_common.hpp (the xmmChunkId EVEX machinery already used these ids;
+   only the name resolution lagged). xmmId consumers treat it as a pseudo
+   id directly — no lane-index arithmetic — safe.
+x64_backend_tests: fxam/fldt/fstpt moved from unsupported-list to positive
+assertions. dc_x86_tests/dc_tests/dc_x64_interp/dc_badedge green.
+
+## Item 5 triage — residual indirect gotos (analysis only, pre-validation data)
+
+x64 corpus outputs classify as: plain-reg 111 (tail-jumps — PLT/vtable/
+retpoline class, genuinely opaque), table-shaped 177, other 171.
+KEY finding: many table shapes are BYTE-indexed — `(uint8_t)(rax) << 2` —
+a uint8 index into a 256-entry PIC table is inherently bounded and needs
+NO guard: these are recoverable as full switches if tableextent proof
+covers 256 entries. This is a different (easier) shape than the guarded
+runtime-bound tables — the movslq PIC-table unblock already handles the
+guarded class. Next experiment: count how many of the 177 table-shaped
+residuals are byte-indexed vs runtime-indexed; byte-indexed ones are a
+well-scoped recognition win.
+
+## KNOWN ORTHOGONAL FAILURE: arm64_exec_difftest (test 272)
+
+Fails deterministically (seed 12648431, 4 divergences/300 cases) with
+aarch64 VECTOR lane-fill divergences — libdc zero-extends 32-bit lane
+results into vreg low words where unicorn/architecture fills 64 bits
+(e.g. libdc=00000000ffffffff vs unicorn=ffffffffffffffff at v22.lo).
+NOT caused by the x86 batch (x86-only files, emu binary runs no emit
+passes, no shared headers changed). Likely pre-existing arm64 lifter/emu
+vector semantics bug — investigate as its own item: reproduce case_00031
+from the difftest_work dir, identify the instruction, check arm64 vector
+narrowing-result lane-fill rules (ARM writes of 32-bit lanes zero the
+upper lane bits in specific ways per element size).
+
+## pcmpistri equal-any — ROOT CAUSE: exponential text expansion in emission
+
+The 16x16 match matrix (bit i = OR_j eq(a[i],b[j]) AND validB[j], AND validA[i])
+lifts into a deeply-shared expression DAG. Emission prints expression trees
+textually — shared subexpressions duplicate as TEXT, so the print output grows
+exponentially in the DAG's path count. Evidence: all 3 realbench x64-static
+crashes (0xC00000FD stack overflow) in __strcspn_sse42 body-emission; bisect
+confirmed clean with agg00 disabled, crash with it enabled. Note hello_static
+objdump shows zero pcmpistri COUNT because the sse42 variants are ifunc-
+resolved — do not trust objdump absence as evidence of absence in static
+glibc binaries. FIX direction for next session: multi-statement lowering —
+assign validity chains / per-row results to scratch pseudos (extend beyond
+kScratchReg/2) so SSA temps carry the sharing, OR make emission DAG-aware
+(memoize printed subtrees into temps). The dead agg==0x0 branch in
+liftPcmpistri is the reference implementation — semantics verified correct
+per Intel forcing table (invalid pairs force false).

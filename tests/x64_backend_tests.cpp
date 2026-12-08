@@ -723,14 +723,28 @@ int main() {
         CHECK(hasStore(lifted({0x66, 0xDD, 0x30}, 0x11093))); // fnsave m94
         lifted({0x66, 0xD9, 0x28}, 0x11096);              // fldenv m14
         lifted({0x66, 0xDD, 0x20}, 0x11099);              // frstor m94
+        // fxam and the m80 fldt/fstpt forms are now modeled — fxam
+        // classifies into exact FSW condition bits; m80 round-trips as
+        // Concat(load16 at +8, load64 at +0) / split stores.
+        {
+            LiftedInsn l = lifted({0xD9, 0xE5}, 0x111F0);  // fxam
+            CHECK(!hasUnsupportedMarker(l));
+        }
+        {
+            LiftedInsn l = lifted({0xDB, 0x38}, 0x111F2);  // fstp tbyte [rax]
+            CHECK(!hasUnsupportedMarker(l));
+            CHECK(hasStore(l));
+        }
+        {
+            LiftedInsn l = lifted({0xDB, 0x28}, 0x111F4);  // fld tbyte [rax]
+            CHECK(!hasUnsupportedMarker(l));
+        }
         // Still-unsupported x87 forms -> marker expected.
         for (const auto& bytes : std::vector<std::vector<uint8_t>>{
                  {0xDF, 0x30},          // fbstp [rax]
                  {0xDF, 0x20},          // fbld [rax]
-                 {0xD9, 0xE5},          // fxam
                  {0xD9, 0xF4},          // fxtract
                  {0xD9, 0xFB},          // fsincos
-                 {0xDB, 0x38},          // fstp tbyte [rax] (m80 unmodeled)
                  // EVEX/AVX-512 forms outside the lifted subset stay
                  // opaque: non-default embedded rounding, permutes and
                  // the gather/scatter-prefetch hints. Masked stores and
