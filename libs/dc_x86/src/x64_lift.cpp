@@ -6249,6 +6249,119 @@ struct Lifter {
     }
 
     // ------------------------------------------------------------------
+    // pcmpistri/vpcmpistri — implicit-length string compare returning an
+    // index in ECX. Implemented for BYTE elements with the equal-each
+    // aggregation (the glibc strcmp/strncmp/strcasecmp form — imm
+    // [3:2]==10b covers 146 of 152 corpus uses); every other mode stays
+    // opaque rather than risk a wrong answer.
+    //
+    // Semantics (Intel SDM 4.1): each byte is valid only below the
+    // least-significant null byte (the null itself is invalid).
+    // Equal-each compares the diagonal: both-valid positions yield the
+    // real compare, both-invalid force true, one-valid force false.
+    // Polarity imm[5:4]: 00/10 positive (IntRes2 = IntRes1), 01 negative
+    // (complement all), 11 negative-masked (complement only positions
+    // where reg/mem — the SECOND operand — is valid). ECX = index of
+    // the least-significant (imm[6]==0) or most-significant set bit of
+    // IntRes2, or 16 when empty. Flags: CF = IntRes2 nonzero,
+    // ZF = any null in src2, SF = any null in src1, OF = IntRes2[0],
+    // AF/PF reset.
+    // ------------------------------------------------------------------
+    bool liftPcmpistri(ZydisMnemonic m) {
+        if (m != ZYDIS_MNEMONIC_PCMPISTRI &&
+            m != ZYDIS_MNEMONIC_VPCMPISTRI) {
+            return false;
+        }
+        if (vis.size() != 3) return false;
+        const ZydisDecodedOperand& a = *vis[0];
+        const ZydisDecodedOperand& b = *vis[1];
+        const ZydisDecodedOperand& immOp = *vis[2];
+        if (immOp.type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+        const uint64_t ctrl = immOp.imm.value.u & 0xFF;
+        if (ctrl & 0x01) return false;          // word elements: opaque
+        if (((ctrl >> 2) & 0x3) != 0x2) return false;  // not equal-each
+        ExprPtr va = readVec(a);
+        ExprPtr vb = readVec(b);
+        if (!va || !vb) return false;
+        // Per-byte null detection and validity chains: validA[i] means
+        // no null anywhere in positions 0..i of src1.
+        ExprPtr res2 = imm(0);
+        ExprPtr runNullA = imm(0);
+        ExprPtr runNullB = imm(0);
+        const bool negMasked = ((ctrl >> 4) & 0x3) == 0x3;
+        const bool negPlain = ((ctrl >> 4) & 0x3) == 0x1;
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr ba = Expr::makeExtract(va, i * 8, 8);
+            ExprPtr bb = Expr::makeExtract(vb, i * 8, 8);
+            ExprPtr nulA = Expr::makeBin(BinOp::Eq, std::move(ba), imm(0));
+            ExprPtr nulB = Expr::makeBin(BinOp::Eq, std::move(bb), imm(0));
+            // validity of THIS position: no null in 0..i inclusive.
+            ExprPtr invalidA = logOr(runNullA, nulA);
+            ExprPtr invalidB = logOr(runNullB, nulB);
+            ExprPtr validA = isZero(invalidA);
+            ExprPtr validB = isZero(invalidB);
+            runNullA = std::move(invalidA);
+            runNullB = std::move(invalidB);
+            ExprPtr eq = Expr::makeBin(
+                BinOp::Eq, Expr::makeExtract(va, i * 8, 8),
+                Expr::makeExtract(vb, i * 8, 8));
+            // Forcing: both valid -> eq; both invalid -> 1; else 0.
+            ExprPtr bothV = logAnd(validA, validB);
+            ExprPtr noneV = logAnd(isZero(validA), isZero(validB));
+            ExprPtr bit = Expr::makeSelect(
+                std::move(bothV), std::move(eq),
+                Expr::makeSelect(std::move(noneV), imm(1), imm(0)));
+            // Polarity.
+            if (negPlain) {
+                bit = isZero(std::move(bit));
+            } else if (negMasked) {
+                // complement where src2 (reg/mem) valid; else keep.
+                ExprPtr comp = isZero(bit);
+                bit = Expr::makeSelect(std::move(validB), std::move(comp),
+                                       std::move(bit));
+            }
+            res2 = Expr::makeBin(
+                BinOp::Or, std::move(res2),
+                Expr::makeBin(BinOp::Shl,
+                              Expr::makeZeroExt(std::move(bit), 64),
+                              imm(i)));
+        }
+        // any-null flags: the tail of the running chains covers all 16.
+        assignFlag(kFlagSF, std::move(runNullA));
+        assignFlag(kFlagZF, std::move(runNullB));
+        assignFlag(kFlagCF, Expr::makeBin(BinOp::Ne, res2, imm(0)));
+        assignFlag(kFlagOF, Expr::makeExtract(res2, 0, 1));
+        // AF is not modeled anywhere in the lifter; PF resets.
+        assignFlag(kFlagPF, imm(0));
+        // Index scan: least- or most-significant set bit, else 16.
+        const bool msb = (ctrl >> 6) & 1;
+        ExprPtr idx = imm(16);
+        if (msb) {
+            for (int i = 0; i < 16; ++i) {
+                ExprPtr bitI = Expr::makeBin(
+                    BinOp::Ne,
+                    Expr::makeBin(BinOp::And, res2, imm(1ull << i)),
+                    imm(0));
+                idx = Expr::makeSelect(std::move(bitI), imm(i),
+                                       std::move(idx));
+            }
+        } else {
+            for (int i = 15; i >= 0; --i) {
+                ExprPtr bitI = Expr::makeBin(
+                    BinOp::Ne,
+                    Expr::makeBin(BinOp::And, res2, imm(1ull << i)),
+                    imm(0));
+                idx = Expr::makeSelect(std::move(bitI), imm(i),
+                                       std::move(idx));
+            }
+        }
+        const uint32_t ecxId = gprId(ZYDIS_REGISTER_RCX);
+        if (ecxId == 0) return false;
+        writeGpr(ecxId, maskTo(std::move(idx), 32), 32);
+        return true;
+    }
+
+    // ------------------------------------------------------------------
     // ptest/vptest — ZF = ((a & b) == 0), CF = ((~a & b) == 0)
     // ------------------------------------------------------------------
     bool liftPtest(ZydisMnemonic m) {
@@ -9756,6 +9869,10 @@ struct Lifter {
             case ZYDIS_MNEMONIC_PALIGNR:
             case ZYDIS_MNEMONIC_VPALIGNR:
                 ok = liftPalignr(m);
+                break;
+            case ZYDIS_MNEMONIC_PCMPISTRI:
+            case ZYDIS_MNEMONIC_VPCMPISTRI:
+                ok = liftPcmpistri(m);
                 break;
             case ZYDIS_MNEMONIC_PMINUB:
             case ZYDIS_MNEMONIC_VPMINUB:

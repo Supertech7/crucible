@@ -874,3 +874,53 @@ OF=IntRes2[0], AF/PF reset; ECX=index of lsb/msb(imm8[6]) set bit or 16.
 equal-each: diagonal compare, both-invalid forced TRUE, one-valid
 forced FALSE. negative: complement all; negative-masked: complement
 only reg/mem-valid bits.
+
+## pcmpistri lifter IMPLEMENTED (uncommitted, build in shell 58eff4)
+
+Equal-each byte-mode only (imm[3:2]==10b — 146/152 corpus uses); other
+modes honestly opaque. Implementation in x64_lift.cpp after liftPalignr:
+per-byte validity chains (valid[i] = no null at positions 0..i — the
+null itself invalid), diagonal compare with SDM forcing (both-valid =
+real compare, both-invalid force TRUE, one-valid force FALSE), polarity
+(01 negative complement-all, 11 negative-masked complement only where
+src2 valid), ECX index scan (imm[6]: 0=lsb-chain scan downward from 15
+building selects so LOWEST index wins final select — VERIFY: loop from
+15 downto 0 means later selects (low i) wrap earlier — correct for
+lsb-first; msb loop upward — highest wins), flags CF=IntRes2!=0 / ZF=
+null-in-src2 (running chain tail) / SF=null-in-src1 / OF=IntRes2[0] /
+AF/PF=0, ECX written via writeGpr(ecxId, maskTo(idx,32), 32).
+Dispatch: main switch PALIGNR case group. VALIDATION NEEDED: difftest
+coverage does not exist for this instruction — unit test or corpus
+comparison required; strcmp_sse42 output before/after is the real
+check. REMAINING after this: strchr_sse2_no_bsf 19 ebreaks (no unusual
+insns — investigate data16/prefix or pmovmskb shapes), _IO_default_
+xsgetn 12, pthread locks 10x2. Session goal priority after mop-up:
+back to M3 join-establishment analysis (documented).
+
+## pcmpistri VALIDATED + strchr_no_bsf ebreak mystery (open question)
+
+pcmpistri: dc_tests/x86/x64i PASS, ir_difftest_x64 + x64_exec_difftest
+PASS, realbench 93/93 clean. Corpus ebreaks 679 -> 533; strcmp/
+strncmp/strcasecmp_sse42 all fully lift (zero ebreaks, mostly-
+structured output). COMMITTED after this note.
+
+STRCHR_SSE2_NO_BSF MYSTERY (19 ebreaks, UNRESOLVED — investigated):
+objdump inventory shows ONLY ordinary instructions (test/mov/and/lea/
+pcmpeqb/pmovmskb/pshufd/punpcklbw/movd/nop forms/xchg) — probe
+np.c verified movd/pshufd/punpcklbw all lift clean (zero ebreaks in
+main). NOP/ENDBR are unconditional ok=true. So NO single-instruction
+explanation fits. Evidence: ebreaks cluster in RUNS of 3-10
+consecutive (output lines 101-106) and near goto targets (L_433d80
+region = pure test/jne bit-scan chain that definitely lifts). One
+xchg %ax,%ax at 433d7e. HYPOTHESES ranked: (1) CFG recovery fails to
+reach blocks — trailing unrecovered bytes emit as linear ebreak runs
+(the consecutive-runs pattern fits!); (2) partial-register (al/cl/
+dl byte) ops in some shape the lifter rejects — 8-bit test/mov are
+everywhere though; (3) duplicated tail emission amplifying one real
+failure. NEXT STEP: use --dump-disasm on algo_static_x64_O2, diff the
+disassembly against structured-output reachability for the strchr
+extent, or add one-shot tracing that prints the address+mnemonic at
+each makeSyscall(1) — the runs-of-consecutive pattern is the key
+fingerprint. ebreak IR = makeSyscall(1) (0=ecall 1=ebreak pseudo
+numbers in ir.hpp ~line 630). np.c probe + binary in build-rel/ if
+regeneration needed.
