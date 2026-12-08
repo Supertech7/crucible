@@ -740,3 +740,26 @@ commit. AFTER COMMIT — remaining goal items: vector mop-up
 M3 proper (tail duplication/unthreading) and vector mop-up
 (vpmovmskb 186 occurrences / vmovntdq 56) still queued per user
 direction "M3 then vector mop-up".
+
+## Residual-shape evidence (handle_amd site near L_401c5d, uncommitted investigation)
+
+The 79x `rax + 0x488300` residuals: emission shows the dispatch region
+as an if-BODY (guarded) containing the full sequence:
+    rdx = 0x488300;
+    rax = (int64_t)(int32_t)(*(uint32_t*)(rdx + (rsi << 2)));   // movslq
+    tmp1536 = __dc_flag_carry_add(rax, rdx);  // flag writes, no stores
+    ...terminator prints goto *(rax + 0x488300)
+So rdx resolves in the terminator but rax stays bare => benv[rax] is
+MISSING OR TAINTED at substitution time (or recovery commit vetoed and
+the partial substitution came from ordinary simplify-time constant
+propagation, NOT recovery). Hypotheses ranked: (1) recovery DID
+classify but commit vetoed (index freshness? slot targets not block
+leaders? guard-parse fail on the OR-shape `(rsi<7)|(rsi-7==0)` — note
+the probe's guard normalized fine, but THIS one has the rebase
+`rsi = (uint32)(rsi - 189)` between cmp and use — the index-vs-guard
+operand matching may fail across the rebase); (2) benv[rax] tainted by
+load-invalidation rules; (3) movslq/jmp in different basic blocks than
+expected. NEXT: re-add minimal tracing (swA parsed/commit-veto lines)
+for this exact site and read which fires. The probe-derived guard
+normalizer handles pure cmp shapes; rebase chains across the compare
+are the likely parse gap. All prior work committed: 8194908 + docs.
