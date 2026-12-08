@@ -1935,3 +1935,37 @@ matcher then correctly sees nothing). Bare-xmm bases fail too: positions
 Follow-up DONE: matchPackedAddSub128 replicated to laneExtractAt in the
 same arc (committed separately); laneExtractOf is fully subsumed and
 removed. Regression test: vechha (high-half add lanes).
+
+## Residual-select census — the blend/merge classes precisely (instrumented)
+
+Corpus instrumentation of matchPackedMinMax128 failure reasons (single
+decompile of algo_static_x64_O2) — the uncompressed Select-leaf lane trees
+are NOT compare trees at all. Two classes dominate:
+
+1. BYTE-MASK BLENDS (~10k failures): leaf = Select(Extract(vec, lane*8+off,
+   8), x, y) — the condition is a nonzero byte-test of a MASK VECTOR lane
+   (typically a pcmpeq-style -1/0 byte vector). Evidence: cond Extract
+   lo=248/120 bits=8 inner=Concat/Reg — positions lane*8+off uniform.
+   This is the vpblendvb/pshufb-family blend decomposition. Compression
+   target: a byte-blend helper (lane = maskbyte!=0 ? xlane : ylane) with
+   the mask lanes sliced exactly like the operand lanes.
+2. EVEX K-MASK BIT-TESTS (~3.4k): leaf = Select(Extract(kreg, lanebit, 1),
+   x, y) — the documented mask-merge shape simplified to a bare bit
+   extraction (the (mask>>bit)&1 form folds). pos-0 failure bits are
+   31/15/7 = the highest lane of 32/16/8-lane trees, confirming bitpos
+   correlates with lane index. Compression target: a merge helper keyed
+   on the mask register value; ymm trees need bitpos offset tolerance
+   (chunk lane L <-> bit L+16 for high chunks) exactly like the operand
+   extraction offsets.
+
+Both classes need NEW matchers — compare-matcher extensions cannot help
+them. Cross-matcher noise note: mmf[coreshape] k3 (bare-binop leaves)
+and mmf[opkind] x16 (Eq) are addsub/eq trees correctly failing the
+minmax shape — histogram interpretation must exclude them.
+
+Independent-offset generalization (this arc): the operand offsets no
+longer need agree — each side slices [off,off+128) independently and
+lane correspondence is positional in the tree. Corpus-neutral on the
+compare matchers (the residual was never offset-mismatched — hi lanes
+extract within xmm container coordinates), but a prerequisite for the
+merge/blend arms. Regression test: vecmx.

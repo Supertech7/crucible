@@ -1480,20 +1480,20 @@ public:
                     {
                         ExprPtr va, vb;
                         unsigned eqBits = 0;
-                        int eqLaneOff = 0;
                         std::vector<std::pair<ExprPtr, unsigned>> eqLeaves;
                         unsigned eqTotal = 0;
+                        int eqLaneOffA = 0, eqLaneOffB = 0;
                         if (flattenConcatLeaves(expr, eqLeaves, eqTotal) &&
                             eqTotal == 128 &&
                             matchPackedEq128(expr, eqLeaves, va, vb, eqBits,
-                                             eqLaneOff)) {
-                            // ymm high-half trees: the helper reads the
-                            // operand slice [off, off+128) rather than the
-                            // low container; positions proven uniform.
+                                             eqLaneOffA, eqLaneOffB)) {
+                            // The helper reads each operand slice
+                            // [off, off+128) independently; positions
+                            // proven uniform per operand.
                             const std::string eqta =
-                                laneVectorText(va, eqLaneOff);
+                                laneVectorText(va, eqLaneOffA);
                             const std::string eqtb =
-                                laneVectorText(vb, eqLaneOff);
+                                laneVectorText(vb, eqLaneOffB);
                             if (!eqta.empty() && !eqtb.empty()) {
                                 text = "dc_pcmpeq" + std::to_string(eqBits) +
                                        "x128(" + eqta + ", " + eqtb + ")";
@@ -1501,13 +1501,13 @@ public:
                                 break;
                             }
                         }
-                        int gtLaneOff = 0;
+                        int gtLaneOffA = 0, gtLaneOffB = 0;
                         if (matchPackedGt128(eqLeaves, va, vb, eqBits,
-                                             gtLaneOff)) {
+                                             gtLaneOffA, gtLaneOffB)) {
                             const std::string gta =
-                                laneVectorText(va, gtLaneOff);
+                                laneVectorText(va, gtLaneOffA);
                             const std::string gtb =
-                                laneVectorText(vb, gtLaneOff);
+                                laneVectorText(vb, gtLaneOffB);
                             if (!gta.empty() && !gtb.empty()) {
                                 text = "dc_pcmpgt" + std::to_string(eqBits) +
                                        "x128(" + gta + ", " + gtb + ")";
@@ -1516,13 +1516,14 @@ public:
                             }
                         }
                         int mmKind = -1;
-                        int mmLaneOff = 0;
+                        int mmLaneOffA = 0, mmLaneOffB = 0;
                         if (matchPackedMinMax128(eqLeaves, va, vb, eqBits,
-                                                 mmKind, mmLaneOff)) {
+                                                 mmKind, mmLaneOffA,
+                                                 mmLaneOffB)) {
                             const std::string mma =
-                                laneVectorText(va, mmLaneOff);
+                                laneVectorText(va, mmLaneOffA);
                             const std::string mmb =
-                                laneVectorText(vb, mmLaneOff);
+                                laneVectorText(vb, mmLaneOffB);
                             if (!mma.empty() && !mmb.empty()) {
                                 static const char* kMmNames[4] = {
                                     "dc_pminu", "dc_pmins", "dc_pmaxu",
@@ -1535,13 +1536,14 @@ public:
                             }
                         }
                         BinOp asOp = BinOp::Add;
-                        int asLaneOff = 0;
+                        int asLaneOffA = 0, asLaneOffB = 0;
                         if (matchPackedAddSub128(eqLeaves, va, vb, eqBits,
-                                                 asOp, asLaneOff)) {
+                                                 asOp, asLaneOffA,
+                                                 asLaneOffB)) {
                             const std::string ata =
-                                laneVectorText(va, asLaneOff);
+                                laneVectorText(va, asLaneOffA);
                             const std::string atb =
-                                laneVectorText(vb, asLaneOff);
+                                laneVectorText(vb, asLaneOffB);
                             if (!ata.empty() && !atb.empty()) {
                                 text = asOp == BinOp::Add ? "dc_padd"
                                                           : "dc_psub";
@@ -2967,7 +2969,7 @@ private:
         const ExprPtr&,
         const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
         ExprPtr& va, ExprPtr& vb, unsigned& laneBits,
-        int& laneOffOut) {
+        int& laneOffA, int& laneOffB) {
         if (leaves.empty()) return false;
         int offA = 0, offB = 0;
         const unsigned w = leaves.front().second;
@@ -2995,8 +2997,13 @@ private:
                 return false;
         }
         laneBits = w;
-        if (!(va && vb) || offA != offB) return false;
-        laneOffOut = offA;
+        // Operand offsets need NOT agree: each side slices [off,off+128)
+        // independently, and lane correspondence is positional in the
+        // tree. Mixed trees (ymm high-half vs memory-lane operand) are
+        // the dominant corpus shape.
+        if (!(va && vb)) return false;
+        laneOffA = offA;
+        laneOffB = offB;
         return true;
     }
 
@@ -3009,7 +3016,7 @@ private:
     static bool matchPackedGt128(
         const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
         ExprPtr& va, ExprPtr& vb, unsigned& laneBits,
-        int& laneOffOut) {
+        int& laneOffA, int& laneOffB) {
         if (leaves.empty()) return false;
         int offA = 0, offB = 0;
         const unsigned w = leaves.front().second;
@@ -3045,8 +3052,13 @@ private:
                 return false;
         }
         laneBits = w;
-        if (!(va && vb) || offA != offB) return false;
-        laneOffOut = offA;
+        // Operand offsets need NOT agree: each side slices [off,off+128)
+        // independently, and lane correspondence is positional in the
+        // tree. Mixed trees (ymm high-half vs memory-lane operand) are
+        // the dominant corpus shape.
+        if (!(va && vb)) return false;
+        laneOffA = offA;
+        laneOffB = offB;
         return true;
     }
 
@@ -3059,7 +3071,7 @@ private:
     static bool matchPackedMinMax128(
         const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
         ExprPtr& va, ExprPtr& vb, unsigned& laneBits, int& kind,
-        int& laneOffOut) {
+        int& laneOffA, int& laneOffB) {
         if (leaves.empty()) return false;
         int offA = 0, offB = 0;
         const unsigned w = leaves.front().second;
@@ -3114,8 +3126,13 @@ private:
             (void)ax; (void)ay; (void)bx; (void)by;
         }
         laneBits = w;
-        if (!(va && vb) || offA != offB) return false;
-        laneOffOut = offA;
+        // Operand offsets need NOT agree: each side slices [off,off+128)
+        // independently, and lane correspondence is positional in the
+        // tree. Mixed trees (ymm high-half vs memory-lane operand) are
+        // the dominant corpus shape.
+        if (!(va && vb)) return false;
+        laneOffA = offA;
+        laneOffB = offB;
         return true;
     }
 
@@ -3128,7 +3145,7 @@ private:
     static bool matchPackedAddSub128(
         const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
         ExprPtr& va, ExprPtr& vb, unsigned& laneBits, BinOp& opOut,
-        int& laneOffOut) {
+        int& laneOffA, int& laneOffB) {
         if (leaves.empty()) return false;
         int offA = 0, offB = 0;
         const unsigned w = leaves.front().second;
@@ -3156,8 +3173,13 @@ private:
         }
         opOut = op;
         laneBits = w;
-        if (!(va && vb) || offA != offB) return false;
-        laneOffOut = offA;
+        // Operand offsets need NOT agree: each side slices [off,off+128)
+        // independently, and lane correspondence is positional in the
+        // tree. Mixed trees (ymm high-half vs memory-lane operand) are
+        // the dominant corpus shape.
+        if (!(va && vb)) return false;
+        laneOffA = offA;
+        laneOffB = offB;
         return true;
     }
 

@@ -20720,6 +20720,45 @@ void testVector128Emission() {
             nullptr, nullptr, nullptr, x64Arch());
         CHECK(haout.find("dc_padd8x128(") != std::string::npos);
     }
+    // Mixed operand offsets: operand A lanes extract the ymm high half
+    // (positions +128) while operand B lanes read the low half of a
+    // bare xmm (positions +0) — the dominant corpus residual shape.
+    // Offsets need not agree; each side slices independently.
+    {
+        Function mxfn;
+        mxfn.name = "vecmx";
+        mxfn.address = 0x2100;
+        mxfn.entry = 0;
+        BasicBlock mxblock;
+        mxblock.id = 0;
+        mxblock.start = 0x2100;
+        mxblock.end = 0x2110;
+        ExprPtr mwide = Expr::makeConcat(Expr::makeReg(0x4004),
+                                         Expr::makeReg(0x4000), 128, 128);
+        std::vector<ExprPtr> mxlanes;
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr x = Expr::makeExtract(mwide, i * 8 + 128, 8);
+            ExprPtr y = Expr::makeExtract(Expr::makeReg(0x4001), i * 8, 8);
+            ExprPtr sel = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, x, y), Expr::makeImm(-1),
+                Expr::makeImm(0));
+            mxlanes.push_back(Expr::makeExtract(sel, 0, 8));
+        }
+        ExprPtr mxjoined;
+        for (size_t i = mxlanes.size(); i-- > 0;)
+            mxjoined = mxjoined ? Expr::makeConcat(mxjoined, mxlanes[i])
+                                : mxlanes[i];
+        mxblock.stmts.push_back(Stmt::makeAssign(0x4002, mxjoined));
+        mxblock.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4002), 16));
+        mxblock.term.kind = TermKind::Return;
+        mxfn.blocks.push_back(mxblock);
+        const std::string mxout = emitFunction(
+            mxfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(mxout.find("dc_pcmpeq8x128(") != std::string::npos);
+    }
     // Bisection probe for the corpus residual: identical lane tree but
     // the second operand extracts lanes of a wide MEMORY load (the
     // pcmpeq xmm, m128 lifter shape). If this compresses, memory-lane
