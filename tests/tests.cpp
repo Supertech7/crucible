@@ -20751,6 +20751,52 @@ void testVector128Emission() {
         nullptr, nullptr, nullptr, x64Arch());
     CHECK(adout.find("dc_padd8x128(") != std::string::npos);
 
+    // The pshufb lifter shape — per-lane high-bit-zeroed nested 16-way
+    // Eq-select chains over a uniform table/control pair — collapses to
+    // the compact helper. ruleExtractCompose flattens the nested control
+    // extractions before printing, so this exercises the flat form.
+    Function psfn;
+    psfn.name = "vecpshuf";
+    psfn.address = 0x3400;
+    psfn.entry = 0;
+    BasicBlock psblock;
+    psblock.id = 0;
+    psblock.start = 0x3400;
+    psblock.end = 0x3410;
+    std::vector<ExprPtr> pslanes;
+    for (int i = 0; i < 16; ++i) {
+        ExprPtr mb = Expr::makeExtract(Expr::makeReg(0x4001), i * 8, 8);
+        ExprPtr idx = Expr::makeExtract(
+            Expr::makeBin(BinOp::And, mb, Expr::makeImm(0xF)), 0, 8);
+        ExprPtr sel = Expr::makeImm(0);
+        for (int j = 15; j >= 0; --j) {
+            sel = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, idx, Expr::makeImm(j)),
+                Expr::makeExtract(Expr::makeReg(0x4000), j * 8, 8), sel);
+        }
+        pslanes.push_back(Expr::makeSelect(
+            Expr::makeBin(BinOp::Eq, Expr::makeExtract(mb, 7, 1),
+                          Expr::makeImm(0)),
+            sel, Expr::makeImm(0)));
+    }
+    ExprPtr psjoined;
+    uint32_t psAccBits = 0;
+    for (size_t i = pslanes.size(); i-- > 0;) {
+        psjoined = psjoined ? Expr::makeConcat(psjoined, pslanes[i],
+                                               psAccBits, 8)
+                            : pslanes[i];
+        psAccBits += 8;
+    }
+    psblock.stmts.push_back(Stmt::makeAssign(0x4002, psjoined));
+    psblock.stmts.push_back(Stmt::makeStore(
+        Expr::makeReg(8), Expr::makeReg(0x4002), 16));
+    psblock.term.kind = TermKind::Return;
+    psfn.blocks.push_back(psblock);
+    const std::string psout = emitFunction(
+        psfn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, x64Arch());
+    CHECK(psout.find("dc_pshufb8x128(") != std::string::npos);
     // A non-splat 16-byte concatenation has a 120-bit accumulated high lane
     // at the root. Its mask must be formed in unsigned __int128; masking with
     // only 0xffffffffffffffff would silently discard bytes 8..14.

@@ -1730,3 +1730,28 @@ Both need the lane-vector intrinsic re-raising arc (M4 256-bit-width
 completion is a prerequisite for ymm) — NOT print-time matching.
 
 Regression pin: vecgt emission test beside the veceq one in tests.cpp.
+
+## pshufb byte-permute compression (committed as print-time matcher)
+
+`matchPackedPshufb128` (emit_internal.hpp) + `dc_pshufb8x128` helper compress
+the lifter's pshufb decomposition: per-lane nested 16-way Eq-select chains
+(low-nibble table mux) inside an outer high-bit-zeroing wrapper. Helper
+hardware-verified (100k trials vs real pshufb in WSL harness).
+
+CRITICAL PIPELINE-TRANSFORM LESSON: matchers must accept the
+pipeline-normalized shapes, not the lifter construction shape.
+ruleExtractCompose flattens nested Extracts (idx extraction of the control
+byte flattens to a single wider-window Extract of the concatenated control
+vector); possOnes-mask folding strips the `maskTo`/`And` wrappers when the
+extraction window already bounds the value. First matcher iteration failed
+the regression test for exactly this reason; the accepted forms are the
+flat ones.
+
+COVERAGE REALITY (measured, do not re-investigate): the matcher is correct
+and fires on real xmm pshufb code (7 invocations in a 2-function probe
+binary) but the corpus gain is small (~4 invocations, no measurable volume
+change) because the strcasecmp-family pshufb uses are ymm/EVEX-width. The
+residual ">6KB eq-chain lines" class is NOT pshufb: zero bit-test/idx
+signatures (`>> N) & 1` / `>> N) & 15` absent). That class is the EVEX
+vpcmp masked-compare decomposition and is the correct next target, not
+pshufb matcher broadening.

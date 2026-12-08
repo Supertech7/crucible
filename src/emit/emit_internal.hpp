@@ -1508,6 +1508,16 @@ public:
                             precedence = 100;
                             break;
                         }
+                        {
+                            ExprPtr vtab, vctr;
+                            if (matchPshufb128(eqLeaves, vtab, vctr)) {
+                                text = "dc_pshufb8x128(" +
+                                       vectorWideText(vtab) + ", " +
+                                       vectorWideText(vctr) + ")";
+                                precedence = 100;
+                                break;
+                            }
+                        }
                     }
                     ExprPtr splat;
                     unsigned laneBits = 0;
@@ -3053,6 +3063,149 @@ private:
         opOut = op;
         laneBits = w;
         return va && vb;
+    }
+
+    // Recognize the pshufb lifter shape: per byte-lane
+    // Select(Eq(Extract(mb,7,1),0), chain, 0) where chain is the nested
+    // 16-way Select(Eq(idx,j), byte_j, rest) variable byte select, idx =
+    // Extract(And(mb,0xF),0,8), mb = Extract(ctrl,lane*8,8), byte_j =
+    // Extract(table,j*8,8). xmm forms only. Compare constants must run
+    // 0..15 outermost-first and the innermost else is imm(0); the K
+    // immediate may sit on either side of the Eq and may survive as a
+    // width-wrapped Extract(imm,0,w) — both forms tryByteSelectChain
+    // already tolerates for the per-leaf print compression.
+    static bool matchPshufb128(
+        const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
+        ExprPtr& vtable, ExprPtr& vctrl) {
+        if (leaves.size() != 16) return false;
+        const auto immVal = [](const ExprPtr& x, int64_t& v) {
+            if (!x) return false;
+            if (x->kind == Expr::Kind::Imm) { v = x->imm; return true; }
+            if (x->kind == Expr::Kind::Extract && x->loBit == 0 &&
+                x->lhs && x->lhs->kind == Expr::Kind::Imm) {
+                v = x->lhs->imm & ((1ll << x->bits) - 1);
+                return true;
+            }
+            return false;
+        };
+        for (size_t pos = 0; pos < leaves.size(); ++pos) {
+            if (leaves[pos].second != 8) return false;
+            const int lane = 15 - static_cast<int>(pos);
+            ExprPtr core = unmaskLane(leaves[pos].first, 8);
+            if (!core || core->kind != Expr::Kind::Select || !core->lhs ||
+                !core->rhs || !core->selElse)
+                return false;
+            // Outer wrapper: bit-7-of-control test. The equality may have
+            // the zero on either side.
+            if (core->lhs->kind != Expr::Kind::Bin ||
+                core->lhs->binOp != BinOp::Eq)
+                return false;
+            int64_t zv = -1;
+            ExprPtr bitex;
+            if (immVal(core->lhs->rhs, zv) && zv == 0 &&
+                core->lhs->lhs &&
+                core->lhs->lhs->kind == Expr::Kind::Extract) {
+                bitex = core->lhs->lhs;
+            } else if (immVal(core->lhs->lhs, zv) && zv == 0 &&
+                       core->lhs->rhs &&
+                       core->lhs->rhs->kind == Expr::Kind::Extract) {
+                bitex = core->lhs->rhs;
+            } else {
+                return false;
+            }
+            if (bitex->bits != 1 || !bitex->lhs) return false;
+            // ruleExtractCompose flattens the lifter's nested
+            // Extract(Extract(ctrl,lane*8,8),7,1) into the single-window
+            // Extract(ctrl,lane*8+7,1); accept both forms and derive the
+            // control base/byte position from whichever survived.
+            ExprPtr ctrlbase;
+            if (bitex->loBit == 7 &&
+                bitex->lhs->kind == Expr::Kind::Extract &&
+                bitex->lhs->loBit == lane * 8 && bitex->lhs->bits == 8) {
+                ctrlbase = bitex->lhs->lhs;
+            } else if ((bitex->loBit - 7) % 8 == 0 &&
+                       bitex->loBit / 8 == static_cast<uint32_t>(lane)) {
+                ctrlbase = bitex->lhs;
+            } else {
+                return false;
+            }
+            if (!ctrlbase) return false;
+            if (!vctrl) {
+                vctrl = ctrlbase;
+            } else if (!sameExpr(vctrl, ctrlbase))
+                return false;
+            if (core->selElse->kind != Expr::Kind::Imm ||
+                core->selElse->imm != 0)
+                return false;
+            // Peel the 16-way chain; the case constant may sit on either
+            // side of the Eq in plain or Extract-wrapped immediate form.
+            ExprPtr cur = core->rhs;
+            ExprPtr idxSeen;
+            for (int j = 0; j < 16; ++j) {
+                if (!cur || cur->kind != Expr::Kind::Select || !cur->lhs ||
+                    !cur->rhs || !cur->selElse)
+                    return false;
+                ExprPtr cond = cur->lhs;
+                if (!cond || cond->kind != Expr::Kind::Bin ||
+                    cond->binOp != BinOp::Eq)
+                    return false;
+                int64_t kv = -1;
+                ExprPtr idx;
+                if (immVal(cond->rhs, kv) && kv == j) {
+                    idx = cond->lhs;
+                } else if (immVal(cond->lhs, kv) && kv == j) {
+                    idx = cond->rhs;
+                } else {
+                    return false;
+                }
+                if (!idxSeen) {
+                    // possOnes folding drops the lifter's width wrapper:
+                    // Extract(And(mb,0xF),0,8) degenerates to the bare And
+                    // because the masked value already fits 8 bits. Strip
+                    // the wrapper when it survived, then require the And.
+                    ExprPtr core2 = idx;
+                    if (core2 && core2->kind == Expr::Kind::Extract &&
+                        core2->loBit == 0 && core2->bits == 8 && core2->lhs)
+                        core2 = core2->lhs;
+                    if (!core2 || core2->kind != Expr::Kind::Bin ||
+                        core2->binOp != BinOp::And ||
+                        !core2->lhs || !core2->rhs)
+                        return false;
+                    // The And mask may have the immediate on either side.
+                    ExprPtr mside, imside;
+                    if (core2->rhs->kind == Expr::Kind::Imm) {
+                        imside = core2->rhs;
+                        mside = core2->lhs;
+                    } else if (core2->lhs->kind == Expr::Kind::Imm) {
+                        imside = core2->lhs;
+                        mside = core2->rhs;
+                    } else {
+                        return false;
+                    }
+                    // The masked operand must be the control byte of this
+                    // lane extracted from the same control base.
+                    if (imside->imm != 0xF ||
+                        mside->kind != Expr::Kind::Extract ||
+                        mside->loBit != lane * 8 || mside->bits != 8 ||
+                        !sameExpr(mside->lhs, ctrlbase))
+                        return false;
+                    idxSeen = idx;
+                } else if (!sameExpr(idx, idxSeen))
+                    return false;
+                ExprPtr bytej = cur->rhs;
+                if (!bytej || bytej->kind != Expr::Kind::Extract ||
+                    bytej->loBit != j * 8 || bytej->bits != 8 || !bytej->lhs)
+                    return false;
+                if (!vtable) {
+                    vtable = bytej->lhs;
+                } else if (!sameExpr(vtable, bytej->lhs))
+                    return false;
+                cur = cur->selElse;
+            }
+            if (!cur || cur->kind != Expr::Kind::Imm || cur->imm != 0)
+                return false;
+        }
+        return vtable && vctrl;
     }
 
     // If a Concat tree repeatedly concatenates structurally identical
