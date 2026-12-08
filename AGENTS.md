@@ -1583,7 +1583,55 @@ width). Both pieces are required for the big win; either alone leaves the
 ternary-arm trees intact.
 
 
-## pcmpgt lane-compare print-time compression (uncommitted, validation in flight)
+## pcmpgt lane-compare print-time compression (committed 45bfbcd)
+
+## min/max lane-select print-time compression
+
+Third matcher in the pcmpeq/pcmpgt family: `matchPackedMinMax128`
+(src/emit/emit_internal.hpp) recognizes the liftSimdMinMax shape --
+per-lane `Select(cmp, x, y)` where both arms are the SAME raw lane
+extracts the compare reads. kind 0/2 unsigned: raw LtU/GtU compares;
+kind 1/3 signed: compares on SignExt(x,64)/SignExt(y,64) but arms are
+still the RAW extracts (the matcher strips the SignExt for the compare
+operands only). 12 helpers in emit_emit.cpp: dc_pminu/pmins/pmaxu/pmaxs
+{8,16,32}x128 -- NO 64-bit forms (SSE has no 64-bit lane min/max). All 12
+hardware-verified against real instructions in a WSL harness (200k
+trials each). CRITICAL signed-lane emission hazard: signed lane values
+must be cast through the UNSIGNED lane type before shifting into the
+u128 accumulator -- `(uint8_t)x` not `(unsigned __int128)x` directly --
+or negative lanes sign-extend through the promotion and smear ones
+across all upper lanes.
+Corpus effect: xmm forms only -- 93 refs, 23.2 -> 22.8MB. ymm 256-bit
+min/max trees do NOT match (the matcher requires w*lanes == 128);
+extending is blocked on M4 wide-vector emission.
+REGRESSION-TEST CONSTRUCTION NOTE: hand-built concat trees must pass
+EXPLICIT width metadata to Expr::makeConcat(hi, lo, hiBits, laneBits)
+like simdJoin does -- Select nodes carry bits=0 and concatStructuralWidth
+returns 0 for them, so inferred-width concats never reach the matcher
+gate. The real lifter path is unaffected because simdJoin records
+metadata explicitly.
+
+## NEXT VOLUME ARC — EVEX mask-compare chain (fully characterized, not started)
+
+The dominant residual (50KB lines in __strcasecmp_l_evex, ~1.6MB total)
+is a TWO-LEVEL decomposition chain, both levels print-time compressible
+in the pcmpeq-family template:
+
+1. MASK ASSEMBLY (vpcmpb decomposition): a uint64 temp is built as
+   `(uint8)xmmA_lane0 < (uint8)xmmB_lane0 | (lane1 cmp) << 1 | ...` --
+   an OR-tree of shifted per-lane unsigned compares producing the EVEX
+   mask. Matchable as a Bin/Or-tree pattern (NOT a concat tree) ->
+   helper like `dc_vpcmpub8x128_mask(a, b)` returning the mask bits.
+2. MASK-BIT BLEND: per-lane selects keyed on individual mask bits,
+   `((mask >> i) & 1) ? laneA_i : laneB_i`, reassembled through concat
+   trees -> helper like `dc_maskblend8x128(va, vb, mask)`.
+
+Empirical signature from corpus_mm.c line-level analysis: 15 distinct
+`(tmp1670 >> k) & 0x1` bit-tests per giant line, each arm a deep concat
+tree; tmp1670 itself is the byte-compare OR-chain described above.
+Both matchers are emission-only (zero semantics risk). ymm/zmm widths
+remain blocked on M4 wide-vector emission as with min/max.
+
 
 The remaining strcasecmp-family volume is NOT intrinsic-re-raising terrain —
 it is print-time matcher terrain. pcmpeq already compresses at print time

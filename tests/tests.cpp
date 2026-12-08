@@ -20675,7 +20675,44 @@ void testVector128Emission() {
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, x64Arch());
     CHECK(gtout.find("dc_pcmpgt8x128(") != std::string::npos);
-    // A non-splat 16-byte concatenation has a 120-bit accumulated high lane
+
+    // Uniform per-lane unsigned-min selects (the pminub lifter shape:
+    // Select(LtU(laneA, laneB), laneA, laneB) with raw lane extracts as
+    // arms) recover the compact helper.
+    Function mnfn;
+    mnfn.name = "vecmin";
+    mnfn.address = 0x2c00;
+    mnfn.entry = 0;
+    BasicBlock mnblock;
+    mnblock.id = 0;
+    mnblock.start = 0x2c00;
+    mnblock.end = 0x2c10;
+    std::vector<ExprPtr> mnlanes;
+    for (int i = 0; i < 16; ++i) {
+        ExprPtr x = Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8);
+        ExprPtr y = Expr::makeExtract(Expr::makeReg(0x4001), i * 8, 8);
+        ExprPtr sel = Expr::makeSelect(
+            Expr::makeBin(BinOp::LtU, x, y), x, y);
+        mnlanes.push_back(sel);
+    }
+    ExprPtr mnjoined;
+    uint32_t mnAccBits = 0;
+    for (size_t i = mnlanes.size(); i-- > 0;) {
+        mnjoined = mnjoined ? Expr::makeConcat(mnjoined, mnlanes[i],
+                                               mnAccBits, 8)
+                            : mnlanes[i];
+        mnAccBits += 8;
+    }
+    mnblock.stmts.push_back(Stmt::makeAssign(0x4002, mnjoined));
+    mnblock.stmts.push_back(Stmt::makeStore(
+        Expr::makeReg(8), Expr::makeReg(0x4002), 16));
+    mnblock.term.kind = TermKind::Return;
+    mnfn.blocks.push_back(mnblock);
+    const std::string mnout = emitFunction(
+        mnfn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, x64Arch());
+    CHECK(mnout.find("dc_pminu8x128(") != std::string::npos);    // A non-splat 16-byte concatenation has a 120-bit accumulated high lane
     // at the root. Its mask must be formed in unsigned __int128; masking with
     // only 0xffffffffffffffff would silently discard bytes 8..14.
     Function gfn;

@@ -1485,6 +1485,19 @@ public:
                             precedence = 100;
                             break;
                         }
+                        int mmKind = -1;
+                        if (matchPackedMinMax128(eqLeaves, va, vb, eqBits,
+                                                 mmKind)) {
+                            static const char* kMmNames[4] = {
+                                "dc_pminu", "dc_pmins", "dc_pmaxu",
+                                "dc_pmaxs"};
+                            text = std::string(kMmNames[mmKind]) +
+                                   std::to_string(eqBits) + "x128(" +
+                                   vectorWideText(va) + ", " +
+                                   vectorWideText(vb) + ")";
+                            precedence = 100;
+                            break;
+                        }
                     }
                     ExprPtr splat;
                     unsigned laneBits = 0;
@@ -2931,6 +2944,64 @@ private:
             if (!laneExtractOf(xa, lane, w, va) ||
                 !laneExtractOf(xb, lane, w, vb))
                 return false;
+        }
+        laneBits = w;
+        return va && vb;
+    }
+
+    // Recognize a uniform packed min/max lane select: per lane
+    // Select(cmp(x,y), x, y) where x/y are the raw lane extracts. Unsigned
+    // forms compare LtU/GtU directly on the lanes; signed forms compare
+    // sign-extended lanes but keep the raw extracts as the select arms
+    // (the lifter's liftSimdMinMax shape). kind: 0 = min-unsigned,
+    // 1 = min-signed, 2 = max-unsigned, 3 = max-signed.
+    static bool matchPackedMinMax128(
+        const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
+        ExprPtr& va, ExprPtr& vb, unsigned& laneBits, int& kind) {
+        if (leaves.empty()) return false;
+        const unsigned w = leaves.front().second;
+        if (!(w == 8 || w == 16 || w == 32) || w * leaves.size() != 128)
+            return false;
+        const int lanes = static_cast<int>(leaves.size());
+        kind = -1;
+        for (size_t pos = 0; pos < leaves.size(); ++pos) {
+            if (leaves[pos].second != w) return false;
+            const int lane = lanes - 1 - static_cast<int>(pos);
+            ExprPtr core = unmaskLane(leaves[pos].first, w);
+            if (!core || core->kind != Expr::Kind::Select || !core->lhs ||
+                core->lhs->kind != Expr::Kind::Bin || !core->rhs ||
+                !core->selElse)
+                return false;
+            const BinOp op = core->lhs->binOp;
+            int k = -1;
+            bool sext = false;
+            if (op == BinOp::LtU) k = 0;
+            else if (op == BinOp::GtU) k = 2;
+            else if (op == BinOp::Lt) { k = 1; sext = true; }
+            else if (op == BinOp::Gt) { k = 3; sext = true; }
+            else return false;
+            if (kind == -1) kind = k;
+            if (k != kind) return false;
+            ExprPtr cx = core->lhs->lhs;
+            ExprPtr cy = core->lhs->rhs;
+            if (sext) {
+                if (!cx || cx->kind != Expr::Kind::SignExt ||
+                    !cy || cy->kind != Expr::Kind::SignExt)
+                    return false;
+                cx = cx->lhs;
+                cy = cy->lhs;
+            }
+            // The select arms must be the SAME lane extracts the compare
+            // reads: min picks x when x<y else y, max picks x when x>y.
+            if (!laneExtractOf(cx, lane, w, va) ||
+                !laneExtractOf(cy, lane, w, vb))
+                return false;
+            ExprPtr ax = cx, ay = cy;
+            ExprPtr bx = nullptr, by = nullptr;
+            // arms: core->rhs must be the va lane, selElse the vb lane.
+            if (!sameExpr(core->rhs, cx) || !sameExpr(core->selElse, cy))
+                return false;
+            (void)ax; (void)ay; (void)bx; (void)by;
         }
         laneBits = w;
         return va && vb;

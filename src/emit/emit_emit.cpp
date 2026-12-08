@@ -5599,6 +5599,30 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                "unsigned __int128 r=0;for(int i=0;i<2;++i){"
                "int64_t x=(int64_t)(uint64_t)(a>>(i*64));int64_t y=(int64_t)(uint64_t)(b>>(i*64));"
                "r|=((x>y)?(unsigned __int128)0xffffffffffffffffull:(unsigned __int128)0)<<(i*64);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pminu8x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;r|=((x<y)?x:y)<<(i*8);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pmins8x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<16;++i){int8_t x=(int8_t)(uint8_t)(a>>(i*8));int8_t y=(int8_t)(uint8_t)(b>>(i*8));r|=((x<y)?(unsigned __int128)(uint8_t)x:(unsigned __int128)(uint8_t)y)<<(i*8);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pmaxu8x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;r|=((x>y)?x:y)<<(i*8);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pmaxs8x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<16;++i){int8_t x=(int8_t)(uint8_t)(a>>(i*8));int8_t y=(int8_t)(uint8_t)(b>>(i*8));r|=((x>y)?(unsigned __int128)(uint8_t)x:(unsigned __int128)(uint8_t)y)<<(i*8);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pminu16x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=((x<y)?x:y)<<(i*16);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pmins16x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<8;++i){int16_t x=(int16_t)(uint16_t)(a>>(i*16));int16_t y=(int16_t)(uint16_t)(b>>(i*16));r|=((x<y)?(unsigned __int128)(uint16_t)x:(unsigned __int128)(uint16_t)y)<<(i*16);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pmaxu16x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=((x>y)?x:y)<<(i*16);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pmaxs16x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<8;++i){int16_t x=(int16_t)(uint16_t)(a>>(i*16));int16_t y=(int16_t)(uint16_t)(b>>(i*16));r|=((x>y)?(unsigned __int128)(uint16_t)x:(unsigned __int128)(uint16_t)y)<<(i*16);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pminu32x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=((x<y)?x:y)<<(i*32);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pmins32x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<4;++i){int32_t x=(int32_t)(uint32_t)(a>>(i*32));int32_t y=(int32_t)(uint32_t)(b>>(i*32));r|=((x<y)?(unsigned __int128)(uint32_t)x:(unsigned __int128)(uint32_t)y)<<(i*32);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pmaxu32x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=((x>y)?x:y)<<(i*32);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pmaxs32x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<4;++i){int32_t x=(int32_t)(uint32_t)(a>>(i*32));int32_t y=(int32_t)(uint32_t)(b>>(i*32));r|=((x>y)?(unsigned __int128)(uint32_t)x:(unsigned __int128)(uint32_t)y)<<(i*32);}return r;}\n";
     }
     // Width/vector placeholders: exact arbitrary-width semantics cannot be
     // represented in portable scalar C. These definitions keep the emitted
