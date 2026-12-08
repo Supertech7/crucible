@@ -1898,3 +1898,40 @@ residuals simultaneously. xmm_hi companion extraction is print-time only
 ## mixed shape (xmm reg lanes vs wide-load lanes) — if it compresses, the
 ## residual blocker is confirmed as the concat-fragmented vector operands,
 ## which routes back to the SSA-fragmentation master item.
+
+## ymm high-half offset — THE residual blocker, FOUND AND FIXED
+
+The dominant lane-matcher residual blocker was NOT memory lanes, extract
+wrapping, or concat fragmentation — it was ymm HIGH-HALF extraction
+positions. avx2 256-bit operations decompose into 128-bit concat chunks
+whose lanes extract at positions lane*w+128 (the high half of the ymm
+operand). laneExtractOf demanded positions exactly lane*w, rejecting every
+high-half tree. Diagnostic evidence: 7130 eqfail laneA pos0 lo=248 (=120+128)
+— direct and unambiguous.
+
+Fix: laneExtractAt is offset-tolerant — first lane establishes off =
+loBit - lane*w, subsequent lanes and both operands must agree; the helper
+operand prints as the slice [off, off+128) via laneVectorText
+(printWideSlice) instead of the low container. Applied to eq, gt, and
+minmax matchers. Corpus: 20.25 -> 17.78MB; pcmpeq8 invocations 114 ->
+1164 (10x coverage); pcmpgt8 293. Regression test: vechh in tests.cpp.
+Empty-slice failure refuses compression — verbose fallback preserved.
+
+Companion fix — condition unwrapping (unmaskCond): compare-results pass
+through normalization as Extract(cmp, 0, w) truncations, so lane Select
+conditions are not the bare compare Bin node. Compares yield 0/1, so any
+low extraction width is value-preserving; stripping is sound and can
+never false-match (the inner node must still pass the strict Bin+opcode
+check). eq/gt/minmax all read compare operands from the unwrapped cond.
+
+IMPORTANT vechh test-construction lesson: synthetic high-half extraction
+positions [128,256) only survive the pipeline when the base width is
+PROVABLE — Concat halves must be vector-class (xmm) regs or wide loads.
+Scalar pseudo-regs are dynamic-width, possOnes treats the concat as
+64-bit, and positions >= 64 constant-fold to zero before emission (the
+matcher then correctly sees nothing). Bare-xmm bases fail too: positions
+128+ are out of range for a 128-bit container.
+
+Follow-up not yet done: matchPackedAddSub128 still uses position-strict
+laneExtractOf — ymm high-half add/sub trees remain verbose. Mechanical
+replication (same soundness argument) is the next cheap volume step.

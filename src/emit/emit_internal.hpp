@@ -1480,36 +1480,59 @@ public:
                     {
                         ExprPtr va, vb;
                         unsigned eqBits = 0;
+                        int eqLaneOff = 0;
                         std::vector<std::pair<ExprPtr, unsigned>> eqLeaves;
                         unsigned eqTotal = 0;
                         if (flattenConcatLeaves(expr, eqLeaves, eqTotal) &&
                             eqTotal == 128 &&
-                            matchPackedEq128(expr, eqLeaves, va, vb, eqBits)) {
-                            text = "dc_pcmpeq" + std::to_string(eqBits) +
-                                   "x128(" + vectorWideText(va) + ", " +
-                                   vectorWideText(vb) + ")";
-                            precedence = 100;
-                            break;
+                            matchPackedEq128(expr, eqLeaves, va, vb, eqBits,
+                                             eqLaneOff)) {
+                            // ymm high-half trees: the helper reads the
+                            // operand slice [off, off+128) rather than the
+                            // low container; positions proven uniform.
+                            const std::string eqta =
+                                laneVectorText(va, eqLaneOff);
+                            const std::string eqtb =
+                                laneVectorText(vb, eqLaneOff);
+                            if (!eqta.empty() && !eqtb.empty()) {
+                                text = "dc_pcmpeq" + std::to_string(eqBits) +
+                                       "x128(" + eqta + ", " + eqtb + ")";
+                                precedence = 100;
+                                break;
+                            }
                         }
-                        if (matchPackedGt128(eqLeaves, va, vb, eqBits)) {
-                            text = "dc_pcmpgt" + std::to_string(eqBits) +
-                                   "x128(" + vectorWideText(va) + ", " +
-                                   vectorWideText(vb) + ")";
-                            precedence = 100;
-                            break;
+                        int gtLaneOff = 0;
+                        if (matchPackedGt128(eqLeaves, va, vb, eqBits,
+                                             gtLaneOff)) {
+                            const std::string gta =
+                                laneVectorText(va, gtLaneOff);
+                            const std::string gtb =
+                                laneVectorText(vb, gtLaneOff);
+                            if (!gta.empty() && !gtb.empty()) {
+                                text = "dc_pcmpgt" + std::to_string(eqBits) +
+                                       "x128(" + gta + ", " + gtb + ")";
+                                precedence = 100;
+                                break;
+                            }
                         }
                         int mmKind = -1;
+                        int mmLaneOff = 0;
                         if (matchPackedMinMax128(eqLeaves, va, vb, eqBits,
-                                                 mmKind)) {
-                            static const char* kMmNames[4] = {
-                                "dc_pminu", "dc_pmins", "dc_pmaxu",
-                                "dc_pmaxs"};
-                            text = std::string(kMmNames[mmKind]) +
-                                   std::to_string(eqBits) + "x128(" +
-                                   vectorWideText(va) + ", " +
-                                   vectorWideText(vb) + ")";
-                            precedence = 100;
-                            break;
+                                                 mmKind, mmLaneOff)) {
+                            const std::string mma =
+                                laneVectorText(va, mmLaneOff);
+                            const std::string mmb =
+                                laneVectorText(vb, mmLaneOff);
+                            if (!mma.empty() && !mmb.empty()) {
+                                static const char* kMmNames[4] = {
+                                    "dc_pminu", "dc_pmins", "dc_pmaxu",
+                                    "dc_pmaxs"};
+                                text = std::string(kMmNames[mmKind]) +
+                                       std::to_string(eqBits) + "x128(" +
+                                       mma + ", " + mmb + ")";
+                                precedence = 100;
+                                break;
+                            }
                         }
                         BinOp asOp = BinOp::Add;
                         if (matchPackedAddSub128(eqLeaves, va, vb, eqBits,
@@ -2894,6 +2917,37 @@ private:
         return sameExpr(base, e->lhs);
     }
 
+    // Offset-tolerant variant: ymm high-half lane trees extract at
+    // lane*width + off uniformly (off = 128 for the high half of a 256-bit
+    // compare decomposed into 128-bit concat chunks). The first lane fixes
+    // off; subsequent lanes must agree, and the base must unify. The
+    // compressed helper then reads the operand slice [off, off+128).
+    static bool laneExtractAt(const ExprPtr& e, int lane, unsigned width,
+                              ExprPtr& base, int& off) {
+        if (!e || e->kind != Expr::Kind::Extract || !e->lhs ||
+            e->bits != width)
+            return false;
+        const int thisOff = e->loBit - lane * static_cast<int>(width);
+        if (thisOff < 0 || (thisOff % static_cast<int>(width)) != 0)
+            return false;
+        if (!base) {
+            base = e->lhs;
+            off = thisOff;
+            return true;
+        }
+        return off == thisOff && sameExpr(base, e->lhs);
+    }
+
+    // Select conditions of compare lanes survive normalization as
+    // Extract(cmp, 0, 1) truncations — the compare yields 0/1 so the
+    // truncation is value-preserving; strip it for shape matching.
+    static ExprPtr unmaskCond(const ExprPtr& c) {
+        // Compare results are 0/1: any low extraction width preserves them.
+        if (c && c->kind == Expr::Kind::Extract && c->loBit == 0)
+            return c->lhs;
+        return c;
+    }
+
     static ExprPtr unmaskLane(const ExprPtr& e, unsigned width) {
         if (e && e->kind == Expr::Kind::Extract && e->loBit == 0 &&
             e->bits == width)
@@ -2906,11 +2960,22 @@ private:
     // intentionally uses simple IR nodes; recovering the vector operation at
     // emission avoids exponential textual duplication while the helper keeps
     // the bit semantics exact.
+    // Lane-operand text for compressed packed helpers: offset-zero trees
+    // read the low container; ymm high-half trees slice [off, off+128).
+    // Empty when the slice cannot print — callers must not compress then.
+    std::string laneVectorText(const ExprPtr& base, int off) const {
+        if (off == 0) return vectorWideText(base);
+        const std::string ws = printWideSlice(base, off, 128);
+        return ws.empty() ? ws : "(unsigned __int128)(" + ws + ")";
+    }
+
     static bool matchPackedEq128(
         const ExprPtr&,
         const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
-        ExprPtr& va, ExprPtr& vb, unsigned& laneBits) {
+        ExprPtr& va, ExprPtr& vb, unsigned& laneBits,
+        int& laneOffOut) {
         if (leaves.empty()) return false;
+        int offA = 0, offB = 0;
         const unsigned w = leaves.front().second;
         if (!(w == 8 || w == 16 || w == 32 || w == 64) ||
             w * leaves.size() != 128)
@@ -2920,21 +2985,25 @@ private:
             if (leaves[pos].second != w) return false;
             const int lane = lanes - 1 - static_cast<int>(pos);
             ExprPtr core = unmaskLane(leaves[pos].first, w);
-            if (!core || core->kind != Expr::Kind::Select || !core->lhs ||
-                core->lhs->kind != Expr::Kind::Bin ||
-                core->lhs->binOp != BinOp::Eq)
+            ExprPtr cond = core ? unmaskCond(core->lhs) : nullptr;
+            if (!core || core->kind != Expr::Kind::Select || !cond ||
+                cond->kind != Expr::Kind::Bin ||
+                cond->binOp != BinOp::Eq)
                 return false;
             if (!core->rhs || core->rhs->kind != Expr::Kind::Imm ||
                 core->rhs->imm != -1 || !core->selElse ||
                 core->selElse->kind != Expr::Kind::Imm ||
                 core->selElse->imm != 0)
                 return false;
-            if (!laneExtractOf(core->lhs->lhs, lane, w, va) ||
-                !laneExtractOf(core->lhs->rhs, lane, w, vb))
+            if (!laneExtractAt(cond->lhs, lane, w, va, offA))
+                return false;
+            if (!laneExtractAt(cond->rhs, lane, w, vb, offB))
                 return false;
         }
         laneBits = w;
-        return va && vb;
+        if (!(va && vb) || offA != offB) return false;
+        laneOffOut = offA;
+        return true;
     }
 
     // Recognize a uniform packed signed-greater compare lifted as
@@ -2945,8 +3014,10 @@ private:
     // collapses. 64-bit lanes compare without the extension wrapper.
     static bool matchPackedGt128(
         const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
-        ExprPtr& va, ExprPtr& vb, unsigned& laneBits) {
+        ExprPtr& va, ExprPtr& vb, unsigned& laneBits,
+        int& laneOffOut) {
         if (leaves.empty()) return false;
+        int offA = 0, offB = 0;
         const unsigned w = leaves.front().second;
         if (!(w == 8 || w == 16 || w == 32 || w == 64) ||
             w * leaves.size() != 128)
@@ -2956,17 +3027,18 @@ private:
             if (leaves[pos].second != w) return false;
             const int lane = lanes - 1 - static_cast<int>(pos);
             ExprPtr core = unmaskLane(leaves[pos].first, w);
-            if (!core || core->kind != Expr::Kind::Select || !core->lhs ||
-                core->lhs->kind != Expr::Kind::Bin ||
-                core->lhs->binOp != BinOp::Gt)
+            ExprPtr cond = core ? unmaskCond(core->lhs) : nullptr;
+            if (!core || core->kind != Expr::Kind::Select || !cond ||
+                cond->kind != Expr::Kind::Bin ||
+                cond->binOp != BinOp::Gt)
                 return false;
             if (!core->rhs || core->rhs->kind != Expr::Kind::Imm ||
                 core->rhs->imm != -1 || !core->selElse ||
                 core->selElse->kind != Expr::Kind::Imm ||
                 core->selElse->imm != 0)
                 return false;
-            ExprPtr xa = core->lhs->lhs;
-            ExprPtr xb = core->lhs->rhs;
+            ExprPtr xa = cond->lhs;
+            ExprPtr xb = cond->rhs;
             if (w < 64) {
                 if (!xa || xa->kind != Expr::Kind::SignExt ||
                     !xb || xb->kind != Expr::Kind::SignExt)
@@ -2974,12 +3046,14 @@ private:
                 xa = xa->lhs;
                 xb = xb->lhs;
             }
-            if (!laneExtractOf(xa, lane, w, va) ||
-                !laneExtractOf(xb, lane, w, vb))
+            if (!laneExtractAt(xa, lane, w, va, offA) ||
+                !laneExtractAt(xb, lane, w, vb, offB))
                 return false;
         }
         laneBits = w;
-        return va && vb;
+        if (!(va && vb) || offA != offB) return false;
+        laneOffOut = offA;
+        return true;
     }
 
     // Recognize a uniform packed min/max lane select: per lane
@@ -2990,8 +3064,10 @@ private:
     // 1 = min-signed, 2 = max-unsigned, 3 = max-signed.
     static bool matchPackedMinMax128(
         const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
-        ExprPtr& va, ExprPtr& vb, unsigned& laneBits, int& kind) {
+        ExprPtr& va, ExprPtr& vb, unsigned& laneBits, int& kind,
+        int& laneOffOut) {
         if (leaves.empty()) return false;
+        int offA = 0, offB = 0;
         const unsigned w = leaves.front().second;
         if (!(w == 8 || w == 16 || w == 32) || w * leaves.size() != 128)
             return false;
@@ -3001,11 +3077,12 @@ private:
             if (leaves[pos].second != w) return false;
             const int lane = lanes - 1 - static_cast<int>(pos);
             ExprPtr core = unmaskLane(leaves[pos].first, w);
-            if (!core || core->kind != Expr::Kind::Select || !core->lhs ||
-                core->lhs->kind != Expr::Kind::Bin || !core->rhs ||
+            ExprPtr cond = core ? unmaskCond(core->lhs) : nullptr;
+            if (!core || core->kind != Expr::Kind::Select || !cond ||
+                cond->kind != Expr::Kind::Bin || !core->rhs ||
                 !core->selElse)
                 return false;
-            const BinOp op = core->lhs->binOp;
+            const BinOp op = cond->binOp;
             int k = -1;
             bool sext = false;
             if (op == BinOp::LtU) k = 0;
@@ -3015,8 +3092,8 @@ private:
             else return false;
             if (kind == -1) kind = k;
             if (k != kind) return false;
-            ExprPtr cx = core->lhs->lhs;
-            ExprPtr cy = core->lhs->rhs;
+            ExprPtr cx = cond->lhs;
+            ExprPtr cy = cond->rhs;
             if (sext) {
                 if (!cx || cx->kind != Expr::Kind::SignExt ||
                     !cy || cy->kind != Expr::Kind::SignExt)
@@ -3032,8 +3109,8 @@ private:
             }
             // The select arms must be the SAME lane extracts the compare
             // reads: min picks x when x<y else y, max picks x when x>y.
-            if (!laneExtractOf(cx, lane, w, va) ||
-                !laneExtractOf(cy, lane, w, vb))
+            if (!laneExtractAt(cx, lane, w, va, offA) ||
+                !laneExtractAt(cy, lane, w, vb, offB))
                 return false;
             ExprPtr ax = cx, ay = cy;
             ExprPtr bx = nullptr, by = nullptr;
@@ -3043,7 +3120,9 @@ private:
             (void)ax; (void)ay; (void)bx; (void)by;
         }
         laneBits = w;
-        return va && vb;
+        if (!(va && vb) || offA != offB) return false;
+        laneOffOut = offA;
+        return true;
     }
 
     // Recognize a uniform packed lane-wise add/sub: per lane

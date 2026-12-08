@@ -20641,6 +20641,87 @@ void testVector128Emission() {
         nullptr, nullptr, nullptr, x64Arch());
     CHECK(eqout.find("dc_pcmpeq8x128(") != std::string::npos);
 
+    // ymm high-half lane trees extract at uniform positions lane*w+128:
+    // the compressed helper must read the high operand slice. Regression
+    // for the offset-tolerant lane extraction.
+    {
+        Function hhfn;
+        hhfn.name = "vechh";
+        hhfn.address = 0x20c0;
+        hhfn.entry = 0;
+        BasicBlock hhblock;
+        hhblock.id = 0;
+        hhblock.start = 0x20c0;
+        hhblock.end = 0x20d0;
+        // Wide bases: extraction positions in [128,256) must be
+        // in-range or the pipeline constant-folds the lanes to zero.
+        ExprPtr wide1 = Expr::makeConcat(Expr::makeReg(0x4004),
+                                         Expr::makeReg(0x4000), 128, 128);
+        ExprPtr wide2 = Expr::makeConcat(Expr::makeReg(0x4005),
+                                         Expr::makeReg(0x4001), 128, 128);
+        std::vector<ExprPtr> hhlanes;
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr x = Expr::makeExtract(wide1, i * 8 + 128, 8);
+            ExprPtr y = Expr::makeExtract(wide2, i * 8 + 128, 8);
+            ExprPtr sel = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, x, y), Expr::makeImm(-1),
+                Expr::makeImm(0));
+            hhlanes.push_back(Expr::makeExtract(sel, 0, 8));
+        }
+        ExprPtr hhjoined;
+        for (size_t i = hhlanes.size(); i-- > 0;)
+            hhjoined = hhjoined ? Expr::makeConcat(hhjoined, hhlanes[i])
+                                : hhlanes[i];
+        hhblock.stmts.push_back(Stmt::makeAssign(0x4002, hhjoined));
+        hhblock.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4002), 16));
+        hhblock.term.kind = TermKind::Return;
+        hhfn.blocks.push_back(hhblock);
+        const std::string hhout = emitFunction(
+            hhfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(hhout.find("dc_pcmpeq8x128(") != std::string::npos);
+    }
+    // Bisection probe for the corpus residual: identical lane tree but
+    // the second operand extracts lanes of a wide MEMORY load (the
+    // pcmpeq xmm, m128 lifter shape). If this compresses, memory-lane
+    // operands are not the residual blocker.
+    {
+        Function mlfn;
+        mlfn.name = "vecml";
+        mlfn.address = 0x2080;
+        mlfn.entry = 0;
+        BasicBlock mlblock;
+        mlblock.id = 0;
+        mlblock.start = 0x2080;
+        mlblock.end = 0x2090;
+        ExprPtr memload = Expr::makeLoad(Expr::makeReg(8), 16, false);
+        std::vector<ExprPtr> mlanes;
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr x = Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8);
+            ExprPtr y = Expr::makeExtract(memload, i * 8, 8);
+            ExprPtr sel = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, x, y), Expr::makeImm(-1),
+                Expr::makeImm(0));
+            mlanes.push_back(Expr::makeExtract(
+                Expr::makeExtract(sel, 0, 8), 0, 8));
+        }
+        ExprPtr mjoined;
+        for (size_t i = mlanes.size(); i-- > 0;)
+            mjoined = mjoined ? Expr::makeConcat(mjoined, mlanes[i])
+                              : mlanes[i];
+        mlblock.stmts.push_back(Stmt::makeAssign(0x4002, mjoined));
+        mlblock.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4002), 16));
+        mlblock.term.kind = TermKind::Return;
+        mlfn.blocks.push_back(mlblock);
+        const std::string mlout = emitFunction(
+            mlfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(mlout.find("dc_pcmpeq8x128(") != std::string::npos);
+    }
     // Uniform per-lane signed-greater selects (the pcmpgt lifter shape:
     // sign-extended lane extracts feeding Gt) recover the compact helper.
     Function gtfn;
