@@ -720,3 +720,23 @@ handle_amd still printed `goto *((void*)(rax + 0x488300))` — partial
 substitution residue worth investigating). VALIDATION PENDING then
 commit. AFTER COMMIT — remaining goal items: vector mop-up
 (vpmovmskb forms/vmovntdq), then per-shape switch triage round 2.
+
+## Post-8194908 triage: remaining 157 indirect gotos classified by shape
+
+8194908 committed (movslq unblock chain: v2-recursion + double-count fix
++ signEntries). Corpus: 6 switches, 157 gotos. TRIAGE of the 157:
+- 79x `goto *((void*)(intptr_t)(rax + 0x488300))` — PARTIAL-resolution
+  residue: the anchor imm substituted but the movslq load stayed a bare
+  register in the FINAL emitted IR. SINGLE DOMINANT SHAPE — likely one
+  mechanism: either stores/calls in the dispatch block invalidate the
+  load-containing env composition mid-block (exprEnvFromStmts
+  invalidates loads across stores), or these sites' blocks split the
+  movslq/add across block boundaries. NEXT-SESSION TARGET: pick one
+  site, dump block stmts, identify why rax never composes. Fixing this
+  one shape could roughly halve remaining indirect gotos.
+- 78x bare-register gotos — cross-block resolution territory (ir_path
+  engine) or genuine non-table indirects (init/fini callbacks in
+  register_tm_clones etc are NOT switches — leave those).
+M3 proper (tail duplication/unthreading) and vector mop-up
+(vpmovmskb 186 occurrences / vmovntdq 56) still queued per user
+direction "M3 then vector mop-up".
