@@ -602,6 +602,77 @@ dc::Function makeSwitchFnMask() {
     return fn;
 }
 
+// Width-bounded byte-extraction index with the movzbl in-block rebase
+// idiom: the dispatch block first rewrites a0 = zext32(extract(a0,0,3)),
+// so every a0-referencing index form is leaf-clobbered in-block and naive
+// freshness rejects. Recovery must recognise Extract/Zext(Extract) as
+// bounded in [0, 2^w) without any And mask, and must accept the rebase
+// because it is idempotent on the extracted value (composing the index
+// through the block env canonicalizes back to the same expression).
+dc::Function makeSwitchFnWidth() {
+    using namespace dc;
+    Function fn;
+    fn.name = "swwidth";
+    fn.address = 0x2000;
+    fn.size = 0x60;
+    fn.hasIndirectJump = true;
+
+    BasicBlock d;
+    d.id = 0; d.start = 0x2000; d.end = 0x2010;
+    const ExprPtr rebase = Expr::makeZeroExt(
+        Expr::makeExtract(Expr::makeReg(rv::A0), 0, 3), 32);
+    d.stmts.push_back(Stmt::makeAssign(rv::A0, rebase));
+    ExprPtr addr = Expr::makeBin(
+        BinOp::Add,
+        Expr::makeBin(BinOp::Shl, Expr::makeReg(rv::A0), Expr::makeImm(2)),
+        Expr::makeImm(0x3000));
+    d.stmts.push_back(Stmt::makeAssign(rv::T3, Expr::makeLoad(addr, 4, true)));
+    d.term.kind = TermKind::IndirectJump;
+    d.term.targetExpr = Expr::makeReg(rv::T3);
+
+    fn.blocks.push_back(d);
+    for (int i = 0; i < 8; ++i) {
+        BasicBlock b;
+        b.id = 1 + i; b.start = 0x2010 + i * 8; b.end = 0x2018 + i * 8;
+        b.term.kind = TermKind::Return;
+        fn.blocks.push_back(b);
+    }
+    fn.entry = 0;
+    return fn;
+}
+
+void testSwitchWidthRecovery() {
+    const std::vector<uint32_t> words = {
+        0x2010, 0x2018, 0x2020, 0x2028, 0x2030, 0x2038, 0x2040, 0x2048};
+    auto elf = makeTableElf(0x3000, words);
+    auto fn = makeSwitchFnWidth();
+    dc::recoverSwitches(fn, elf);
+    const auto& t = fn.blocks[0].term;
+    CHECK(t.isSwitch);
+    // Slot 0's target is the modal default; cases 1..7 remain.
+    CHECK(t.switchCases.size() == 7);
+    if (t.switchCases.size() == 7) {
+        CHECK(t.switchCases[0].first == 1 && t.switchCases[0].second == 0x2018);
+        CHECK(t.switchCases[6].first == 7 && t.switchCases[6].second == 0x2048);
+    }
+    CHECK(t.switchDefault == 0x2010);
+}
+
+void testSwitchWidthNonIdempotentAborts() {
+    // Same shape but the in-block rebase narrows the extraction (3 bits ->
+    // 2 bits): composing the index through the block env does NOT
+    // canonicalize back, so the freshness exception must not fire.
+    const std::vector<uint32_t> words = {
+        0x2010, 0x2018, 0x2020, 0x2028, 0x2030, 0x2038, 0x2040, 0x2048};
+    auto elf = makeTableElf(0x3000, words);
+    auto fn = makeSwitchFnWidth();
+    fn.blocks[0].stmts[0] = dc::Stmt::makeAssign(dc::rv::A0,
+        dc::Expr::makeZeroExt(
+            dc::Expr::makeExtract(dc::Expr::makeReg(dc::rv::A0), 0, 2), 32));
+    dc::recoverSwitches(fn, elf);
+    CHECK(!fn.blocks[0].term.isSwitch);
+}
+
 void testSwitchMaskRecovery() {
     const std::vector<uint32_t> words = {
         0x2010, 0x2018, 0x2020, 0x2028, 0x2030, 0x2038, 0x2040, 0x2048};
@@ -811,6 +882,8 @@ int runSwitchTests() {
     testSwitchGuardChainRecovery();
     testSwitchGuardChainAborts();
     testSwitchMaskRecovery();
+    testSwitchWidthRecovery();
+    testSwitchWidthNonIdempotentAborts();
     testCompareChainExprKey();
     testCompareChainWrappers();
     testCompareChainLooserRejects();

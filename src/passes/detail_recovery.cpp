@@ -98,7 +98,7 @@ bool fpOffsetOf(const ExprPtr& addr, uint32_t fpReg, int64_t fpOff,
 // Extract (case count, whether cond-true means in-range) from a bounds check
 // on `idx`. Handles unsigned comparisons and Eq/Ne-against-0 / LogNot wrappers.
 // (defined below, next to exactExprWidth)
-static ExprPtr canonIdxCmpOp(const ExprPtr& e);
+ExprPtr canonIdxCmpOp(const ExprPtr& e);
 
 bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, bool& trueInRange, const ArchInfo& arch) {
     if (!cond) return false;
@@ -167,7 +167,7 @@ uint32_t exactExprWidth(const ExprPtr& e, int depth = 0) {
 //   ZeroExt(x)                where x is provably exact-width
 // Both sides converge on the minimal shared form when they denote the
 // same runtime value. Matching-only: the result is never emitted.
-static ExprPtr canonIdxCmpOp(const ExprPtr& e) {
+ExprPtr canonIdxCmpOp(const ExprPtr& e) {
     ExprPtr out = e;
     for (int d = 0; d < 8 && out; ++d) {
         if (out->kind == Expr::Kind::Extract && out->loBit == 0 &&

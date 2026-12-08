@@ -226,6 +226,7 @@ ExprPtr normalizeUnsignedGuardCmp(const ExprPtr& cond);
 // only for range-proof expression identity; it is not a structural
 // SIMD/Concat lane-layout width decision.
 ExprPtr stripRedundantZeroExt(const ExprPtr& e);
+ExprPtr canonIdxCmpOp(const ExprPtr& e);
 
 void splitSwitchIndex(const ExprPtr& idx, ExprPtr& value, int64_t& delta, const ArchInfo& arch = rv32Arch());
 

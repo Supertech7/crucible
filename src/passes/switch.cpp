@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <cstdio>
+#include <cstdlib>
 
 namespace dc {
 using namespace detail;
@@ -348,7 +349,19 @@ bool splitBlockAtLeader(Function& fn, const ProgramView& elf,
                 break;
             }
         }
-        if (cut == hstmts.size()) return false;
+        if (cut == hstmts.size()) {
+            // No stmt-producing instruction starts at addr: the split point
+            // can only be the host's terminator instruction itself (gcc
+            // targets a shared `ret` directly for empty cases). The CFG-side
+            // transformation for these is understood (duplicate the
+            // terminator into the head rather than sharing a fallthrough
+            // tail), but emission-time case-arm resolution still resolves
+            // the arm body through the head's statements — a miscompile
+            // (observed: the empty-case arm prints the skipped lea). Until
+            // the emission-side resolution is fixed, these tables are left
+            // unrecovered rather than wrong.
+            return false;
+        }
     }
 
     // Disasm provenance is one line per decoded instruction; re-decode
@@ -630,7 +643,28 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                     rawIndex &&
                     switchIndexFresh(rawIndex, block.stmts, 0, nullptr, 0, arch);
                 if (!rawFresh) {
-                    return false;
+                    // Idempotent-rebase exception: the movzbl byte-index
+                    // idiom rewrites the index register inside the dispatch
+                    // block itself, so NO rdi-referencing form can pass the
+                    // naive leaf-clobber freshness check. But the rebase is
+                    // a no-op on the extracted value — zext8(zext8(x)) is
+                    // zext8(x) — so the index denotes the same value whether
+                    // read before or after the block's assignments, and the
+                    // printed expression is correct under ANY emission
+                    // simplification of the rebase. Proof: compose the raw
+                    // index through the block's end-of-block env (expressing
+                    // the terminator value in pre-block terms); if the
+                    // composed form canonicalizes back to the raw form, the
+                    // extraction is invariant under the rebase.
+                    const auto benv = exprEnvFromStmts(block.stmts, arch);
+                    ExprPtr composed = substRegEnvTainted(rawIndex, benv, arch);
+                    const bool idempotent =
+                        composed &&
+                        sameExpr(canonIdxCmpOp(composed),
+                                 canonIdxCmpOp(rawIndex));
+                    if (!idempotent) {
+                        return false;
+                    }
                 }
                 switchIndex = rawIndex;
                 indexDelta = rawDelta;
@@ -977,7 +1011,24 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             }
         }
 
-        // ---- Attempt C: mask-bounded index ----
+        // Width-bounded forms are the same proof in a different syntax:
+        // ZeroExt(Extract(x, 0, w)) and bare Extract(x, 0, w) both land in
+        // [0, 2^w - 1] for any x — the movzbl/byte-index table idiom never
+        // materializes an And.
+        auto widthBoundOf = [](const ExprPtr& e) -> int64_t {
+            if (!e) return -1;
+            const ExprPtr* x = nullptr;
+            if (e->kind == Expr::Kind::ZeroExt && e->lhs &&
+                e->lhs->kind == Expr::Kind::Extract)
+                x = &e->lhs;
+            else if (e->kind == Expr::Kind::Extract)
+                x = &e;
+            if (!x || !*x || (*x)->loBit != 0) return -1;
+            const int w = static_cast<int>((*x)->bits);
+            if (w < 1 || w > 10) return -1;
+            return (1ll << w) - 1;
+        };
+        // ---- Attempt C: mask/width-bounded index ----
         // `idx = x & m` provably lands in [0, m] for any x, so a word table
         // with m+1 slots needs no range proof at all — only a default arm.
         // A guarding CondJump's far edge supplies it when present (the
@@ -991,7 +1042,42 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 if (it == defs.end() || sameExpr(it->second.second, idxE)) break;
                 idxE = it->second.second;
             }
-            if (idxE && idxE->kind == Expr::Kind::Bin && idxE->binOp == BinOp::And) {
+            int64_t widthBound = -1;
+            if (!idxE || idxE->kind != Expr::Kind::Bin ||
+                idxE->binOp != BinOp::And)
+                widthBound = widthBoundOf(idxE);
+            if (widthBound >= 0) {
+                const int64_t m = widthBound;
+                {
+                    Addr guardDef = 0;
+                    for (const auto& p : fn.blocks) {
+                        if (p.term.kind != TermKind::CondJump) continue;
+                        Addr other = 0;
+                        if (p.term.target == block.start &&
+                            p.term.fallthrough != block.start)
+                            other = p.term.fallthrough;
+                        else if (p.term.fallthrough == block.start &&
+                                 p.term.target != block.start)
+                            other = p.term.target;
+                        if (other && blockAt.count(other)) {
+                            guardDef = other;
+                            break;
+                        }
+                    }
+                    const bool autoDef = guardDef == 0;
+                    const std::vector<std::pair<const std::vector<Stmt>*, size_t>> fw = {
+                        {&block.stmts,
+                         static_cast<size_t>(targetDefIdx >= 0 ? targetDefIdx : 0)}};
+                    // rawFallbackOk: the width proof is value-agnostic — ANY
+                    // w-bit extraction lands in [0, 2^w-1] by construction,
+                    // so the bound holds for whatever value the raw index
+                    // denotes at the terminator (the movzbl idiom rebases
+                    // the index register inside the dispatch block).
+                    if (commitSwitch({{0, m}}, guardDef, {}, {&block.stmts}, fw, autoDef,
+                                     true))
+                        recoveredAny = true;
+                }
+            } else if (idxE && idxE->kind == Expr::Kind::Bin && idxE->binOp == BinOp::And) {
                 const ExprPtr* immSide = nullptr;
                 const bool rhsImm = idxE->rhs && idxE->rhs->kind == Expr::Kind::Imm;
                 const bool lhsImm = idxE->lhs && idxE->lhs->kind == Expr::Kind::Imm;

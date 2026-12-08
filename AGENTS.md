@@ -1136,18 +1136,10 @@ guarded class. Next experiment: count how many of the 177 table-shaped
 residuals are byte-indexed vs runtime-indexed; byte-indexed ones are a
 well-scoped recognition win.
 
-## KNOWN ORTHOGONAL FAILURE: arm64_exec_difftest (test 272)
+## arm64_exec_difftest failure — RESOLVED in f3b1e99
 
-Fails deterministically (seed 12648431, 4 divergences/300 cases) with
-aarch64 VECTOR lane-fill divergences — libdc zero-extends 32-bit lane
-results into vreg low words where unicorn/architecture fills 64 bits
-(e.g. libdc=00000000ffffffff vs unicorn=ffffffffffffffff at v22.lo).
-NOT caused by the x86 batch (x86-only files, emu binary runs no emit
-passes, no shared headers changed). Likely pre-existing arm64 lifter/emu
-vector semantics bug — investigate as its own item: reproduce case_00031
-from the difftest_work dir, identify the instruction, check arm64 vector
-narrowing-result lane-fill rules (ARM writes of 32-bit lanes zero the
-upper lane bits in specific ways per element size).
+Was: deterministic 4-divergence failures, aarch64 vector lane masks.
+Fixed — see "arm64 vector compare lane masks — FIXED" below.
 
 ## pcmpistri equal-any — ROOT CAUSE: exponential text expansion in emission
 
@@ -1199,68 +1191,73 @@ deltas against baseline before attributing text volume to a change.
 Semantics hand-verified against Intel forcing-rule edge cases (empty
 src1/src2, null positions); no difftest coverage exists for pcmpistri.
 
-## Byte-indexed jump tables — INVESTIGATION STATE (next session execute)
+## Byte-indexed jump tables — IMPLEMENTED (width-bound recognition + idempotent rebase)
 
-Goal: recover `(uint8_t)idx` jump tables (dominant unguarded x86-64 corpus
-shape, ~177 table-shaped indirect gotos in algo_static_x64_O2). Session
-findings, ALL REVERTED (unproven/incomplete) — this is the precise state:
+The `(uint8_t)idx` unguarded jump-table class now recovers end-to-end.
+Probe-verified: a 256-case no-libc byte switch (movzbl + notrack jmp,
+no guard) emits `switch ((uint8_t)(rdi))` with 255/255 case arithmetics
+bit-exact vs source constants (slot 0 becomes the autoDefault arm).
+Three mechanisms were required, each subtle:
 
-1. Probe binaries (REBUILD per AGENTS.md x64 probe instructions):
-   - bytesw_probe: 41-case guarded byte table — `cmp $0x28,%dil; ja cold;
-     movzbl %dil,%edi; notrack jmp *0x486010(,%rdi,8)`. Recreate: small
-     switch over uint8_t with default, values 0..40.
-   - bytesw256_probe: 256-case UNGUARDED table — full-coverage uint8_t
-     switch, gcc elides the bounds check entirely: `lea (%rsi,%rsi,2),%edx;
-     movzbl %dil,%edi; mov %edx,%eax; notrack jmp *0x487010(,%rdi,8)`.
-     Generator script pattern: 256 cases `x = x*3 + (i*7+13)%1000`.
-2. FACT: even the GUARDED byte table does not recover — the guard-proof
-   machinery itself fails on byte forms BEFORE any width reasoning.
-   Root cause partially fixed (KEPT in tree, validated): sameGuardOperands
-   in detail_recovery.cpp used strict sameExpr — the CF atom reads
-   zext-to-64 of the byte extraction while the ZF subtraction atom reads
-   the bare Extract; operands never unified, so normalizeUnsignedGuardCmp
-   failed for EVERY byte-cmp guard. Fix canonicalizes both operands through
-   canonIdxCmpOp (value-preserving exact-width stripping, mirrors
-   parseSwitchBound's own use). Probes STILL fail even with this — there is
-   at least one more downstream gap, UNINVESTIGATED.
-3. Width-bound recognition (REVERTED, do not recommit blindly): Attempt C
-   extension recognizing Extract/ZeroExt index forms as provably bounded
-   [0, 2^w-1]. The proof FIRED correctly (traced: m=255, idx-kind Extract
-   bits=8 lo=0) but commitSwitch rejected even with rawFallbackOk=true.
-   The movzbl idiom DOES rebase the index register in the dispatch block
-   (freshness veto — rawFallbackOk=true is sound for width proofs since
-   they are value-agnostic), but commit fails LATER inside commitSwitch —
-   candidates: resolveSwitchIndex null, slot validation, or rewiring.
-   NEXT DEBUG STEP: instrument inside commitSwitch (the failure is after
-   the freshness gate — bisect its early-returns). Env-gated tracer
-   scaffold (swTrace/DC_SWTRACE) was reverted with the rest — re-add.
-4. MISCOMPILE HAZARD documented: width proofs on GUARDED tables
-   over-approximate (a 41-entry table guarded to [0,40] would try to
-   commit 256 slots reading adjacent rodata as entries). In practice slot
-   validation rejects garbage entries — but if rodata accidentally
-   validates, wrong cases appear. The correct recovery for guarded tables
-   is the guard proof (item 2's downstream gap), NOT width widening;
-   width proofs are only correct for genuinely unguarded full-coverage
-   tables.
+1. Width-bounded index proof (Attempt C extension in switch.cpp):
+   Extract(x, 0, w) and ZeroExt(Extract(x, 0, w)) indexes are bounded in
+   [0, 2^w - 1] for ANY x — the movzbl byte-index idiom never
+   materializes an And mask. widthBoundOf caps w at 10 bits (1024-slot
+   validation bound). Soundness is self-limiting: commitSwitch validates
+   every slot in the proven range, so over-approximation on smaller
+   guarded tables is rejected by slot validation (verified: the 41-entry
+   guarded probe correctly does NOT recover — it needs the guard proof,
+   not width widening).
+2. Idempotent-rebase freshness exception: the movzbl idiom REBASES the
+   index register inside the dispatch block (`edi = zext8(dil)`), so no
+   index form referencing the original register can pass naive
+   leaf-clobber freshness. The exception composes the raw index through
+   the block's end-of-block env and accepts only when the composed form
+   canonicalizes back to the raw form via canonIdxCmpOp (exported from
+   detail_recovery.cpp through passes_internal.hpp) — proving the
+   extraction invariant under the rebase. A narrowing rebase (3-bit
+   index through 2-bit rebase) correctly fails the check.
+3. rawFallbackOk=true for width proofs: the proof is value-agnostic —
+   any w-bit extraction is in range by construction — so the raw
+   pre-resolution index may be used when resolution clobbered the
+   leaves (this is what exposes requirement 2).
 
-## arm64 vector compare lane masks (cmgt/cmge/cmhi/cmhs/cmeq/cmtst) — difftest bug ROOT-CAUSE STATE
+UNRESOLVED residual — terminator-targeted table entries: gcc jumps
+directly to a shared `ret` for cases whose body is empty after shared
+pre-computation (probe case with constant 0). The CFG-side split is
+understood (duplicate the terminator into the head — implemented,
+probe-tested), but EMISSION-time case-arm resolution still prints the
+head's computation for the tail-entering arm — a genuine miscompile,
+root cause in the structurer/emitter's handling of split-target arms
+(likely pre-existing for mid-block splits too, never exercised before).
+splitBlockAtLeader therefore vetoes terminator splits: tables with even
+one empty-case ret-target entry remain unrecovered rather than wrong.
+NEXT DEBUG STEP for full coverage: trace how emit assigns arm bodies to
+case targets — why the tail block's ret resolves eax to the head's lea
+result despite the head ending in its own ret copy.
 
-arm64_exec_difftest fails deterministically: 4 divergences/300 cases, ALL
-cmgt-family destination vregs (confirmed by capstone-decoding the case
-bins: `cmgt v22.2d, v20.2d, v27.2d` and `cmgt v2.8b, v26.8b, v2.8b`).
-libdc lane masks come out zero or narrow-truncated where unicorn has
-full-width all-ones lanes. KEY collector note: the harness randomizes
-cases per run — never compare absolute values across runs, only the
-divergence class. vOnes (arm64_lift.cpp ~178) built ZeroExt(Imm(-1), eb)
-— malformed narrowing for eb<64. A masked fix (zext(imm((1<<eb)-1), eb),
-immE(-1) for eb>=64) was implemented and REVERTED: it did NOT fix the
-divergences. Either the evaluator itself mishandles narrow/zext lane
-constants (check x64/arm interp ZeroExt semantics for Imm operands whose
-natural width exceeds the target), or the lane SELECT/join assembly
-truncates arm widths. NEXT DEBUG STEP: unit-test the interpreter directly
-— evaluate vCmpLane-shaped IR (Select(Gt(Extract lanes), vOnes(64),
-vZero(64))) through Arm64Emu and inspect lane values; also check vJoin
-Concat width metadata for mixed-width lane lists.
+Regression tests: testSwitchWidthRecovery (positive: 3-bit extraction
+plus movzbl rebase recovers 7 cases + default) and
+testSwitchWidthNonIdempotentAborts (negative: narrowing rebase must not
+recover) in tests/switch_tests.cpp.
+
+Guarded byte tables are a SEPARATE remaining gap: the guard now
+normalizes correctly (sameGuardOperands canonicalization, committed in
+4af6178) but the guard-proof recovery still fails downstream for byte
+shapes — uninvestigated, distinct mechanism from width proofs.
+
+## arm64 vector compare lane masks — FIXED in f3b1e99
+
+The deterministic arm64_exec_difftest failures (4/300, all cmgt-family
+destinations) are fixed. Root cause chain, two independent defects:
+(1) vOnes(eb) built ZeroExt(Imm(-1), eb) — value-wrong for 64-bit lanes
+since the zext-fold strips the lane-width metadata node entirely; and
+(2) the lane joins in vecThreeSameLane passed no explicit widths, so
+widthless Concat assembly fell back to 32-bit natural width in the
+evaluator (traced: results truncated to exactly 32 bits while arithmetic
+vector ops passed in the same harness). Fix: exact-value lane constants
+plus explicit lane widths at the join sites. arm64_exec_difftest green;
+direct cmgt repro (v22.2d = all-ones lanes) passes in isolation.
 
 ## Vector lane-extraction verbosity (item 4 — NOT STARTED, emission-side)
 
