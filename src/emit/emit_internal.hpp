@@ -1535,6 +1535,64 @@ public:
                                 break;
                             }
                         }
+                        {
+                            ExprPtr kv, mvb;
+                            int bitOff = 0, kmOffA = 0, kmOffB = 0;
+                            bool zeroing = false;
+                            if (matchKmerge128(eqLeaves, va, vb, kv, eqBits,
+                                               bitOff, kmOffA, kmOffB,
+                                               zeroing)) {
+                                const std::string ka =
+                                    laneVectorText(va, kmOffA);
+                                std::string kt =
+                                    "(uint64_t)(" + print(kv, 0) + ")";
+                                if (bitOff)
+                                    kt = "(" + kt + " >> " +
+                                         std::to_string(bitOff) + ")";
+                                if (!ka.empty()) {
+                                    if (zeroing) {
+                                        text = "dc_kzero" +
+                                               std::to_string(eqBits) +
+                                               "x128(" + ka + ", " + kt +
+                                               ")";
+                                    } else {
+                                        const std::string kb =
+                                            laneVectorText(vb, kmOffB);
+                                        if (kb.empty()) goto kmerge_done;
+                                        text = "dc_kmerge" +
+                                               std::to_string(eqBits) +
+                                               "x128(" + ka + ", " + kb +
+                                               ", " + kt + ")";
+                                    }
+                                    precedence = 100;
+                                    break;
+                                }
+                            }
+                        kmerge_done:;
+                        }
+                        {
+                            int bbOffA = 0, bbOffB = 0, bbOffM = 0;
+                            ExprPtr mvb;
+                            if (matchByteBlend128(eqLeaves, va, vb, mvb,
+                                                  eqBits, bbOffA, bbOffB,
+                                                  bbOffM)) {
+                                const std::string ba =
+                                    laneVectorText(va, bbOffA);
+                                const std::string bb =
+                                    laneVectorText(vb, bbOffB);
+                                const std::string bm =
+                                    laneVectorText(mvb, bbOffM);
+                                if (!ba.empty() && !bb.empty() &&
+                                    !bm.empty()) {
+                                    text = "dc_bblend" +
+                                           std::to_string(eqBits) +
+                                           "x128(" + ba + ", " + bb +
+                                           ", " + bm + ")";
+                                    precedence = 100;
+                                    break;
+                                }
+                            }
+                        }
                         BinOp asOp = BinOp::Add;
                         int asLaneOffA = 0, asLaneOffB = 0;
                         if (matchPackedAddSub128(eqLeaves, va, vb, eqBits,
@@ -3133,6 +3191,117 @@ private:
         if (!(va && vb)) return false;
         laneOffA = offA;
         laneOffB = offB;
+        return true;
+    }
+
+
+    // Recognize the EVEX writemask merge lane shape: per lane
+    // Select(Extract(kv, lane+bitoff, 1), newlane, keep) where keep is the
+    // old-vector lane (merge) or zero ({z}). kv unifies across lanes; bit
+    // positions and arm extraction offsets are uniform per side. Compressed
+    // as dc_kmerge{w}x128 / dc_kzero{w}x128 with the mask pre-shifted by
+    // bitoff -- sound for any uniform positions since the helper reproduces
+    // exactly the per-lane semantics.
+    static bool matchKmerge128(
+        const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
+        ExprPtr& va, ExprPtr& vb, ExprPtr& kv, unsigned& laneBits,
+        int& bitOffOut, int& laneOffA, int& laneOffB, bool& zeroingOut) {
+        if (leaves.empty()) return false;
+        const unsigned w = leaves.front().second;
+        if (!(w == 8 || w == 16 || w == 32 || w == 64) ||
+            w * leaves.size() != 128)
+            return false;
+        const int lanes = static_cast<int>(leaves.size());
+        int bitOff = -1;
+        int offA = 0, offB = 0;
+        bool zeroing = false, modeSet = false;
+        ExprPtr kb;
+        for (size_t pos = 0; pos < leaves.size(); ++pos) {
+            if (leaves[pos].second != w) return false;
+            const int lane = lanes - 1 - static_cast<int>(pos);
+            ExprPtr core = unmaskLane(leaves[pos].first, w);
+            if (!core || core->kind != Expr::Kind::Select || !core->lhs ||
+                !core->rhs || !core->selElse)
+                return false;
+            ExprPtr cond = core->lhs;
+            if (!cond || cond->kind != Expr::Kind::Extract ||
+                cond->bits != 1 || !cond->lhs)
+                return false;
+            const int thisBitOff = cond->loBit - lane;
+            if (thisBitOff < 0) return false;
+            if (bitOff == -1) {
+                bitOff = thisBitOff;
+                kb = cond->lhs;
+            } else {
+                if (bitOff != thisBitOff || !sameExpr(kb, cond->lhs))
+                    return false;
+            }
+            if (!laneExtractAt(core->rhs, lane, w, va, offA))
+                return false;
+            // keep arm: zero ({z}) or the old-vector lane extract (merge)
+            ExprPtr keep = core->selElse;
+            const bool isZero =
+                (keep->kind == Expr::Kind::Imm && keep->imm == 0) ||
+                (keep->kind == Expr::Kind::Extract &&
+                 keep->lhs && keep->lhs->kind == Expr::Kind::Imm &&
+                 keep->lhs->imm == 0);
+            if (!modeSet) {
+                zeroing = isZero;
+                modeSet = true;
+            } else if (zeroing != isZero)
+                return false;
+            if (!isZero &&
+                !laneExtractAt(keep, lane, w, vb, offB))
+                return false;
+        }
+        if (!(va && kb) || bitOff < 0) return false;
+        if (!zeroing && !vb) return false;
+        laneBits = w;
+        kv = kb;
+        bitOffOut = bitOff;
+        laneOffA = offA;
+        laneOffB = offB;
+        zeroingOut = zeroing;
+        return true;
+    }
+
+    // Recognize the byte-mask blend lane shape: per lane
+    // Select(Extract(mv, lane*w+offM, w), xlane, ylane) -- a nonzero lane
+    // test of the mask vector selects x else y (the vpblendvb/pshufb-family
+    // blend decomposition). Compressed as dc_bblend{w}x128 with the mask
+    // slice [offM, offM+128); the helper tests exactly the same lane bits.
+    static bool matchByteBlend128(
+        const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
+        ExprPtr& va, ExprPtr& vb, ExprPtr& mv, unsigned& laneBits,
+        int& laneOffA, int& laneOffB, int& maskOffOut) {
+        if (leaves.empty()) return false;
+        const unsigned w = leaves.front().second;
+        if (!(w == 8 || w == 16 || w == 32 || w == 64) ||
+            w * leaves.size() != 128)
+            return false;
+        const int lanes = static_cast<int>(leaves.size());
+        int offA = 0, offB = 0, offM = 0;
+        ExprPtr mb;
+        for (size_t pos = 0; pos < leaves.size(); ++pos) {
+            if (leaves[pos].second != w) return false;
+            const int lane = lanes - 1 - static_cast<int>(pos);
+            ExprPtr core = unmaskLane(leaves[pos].first, w);
+            if (!core || core->kind != Expr::Kind::Select || !core->lhs ||
+                !core->rhs || !core->selElse)
+                return false;
+            if (!laneExtractAt(core->lhs, lane, w, mb, offM))
+                return false;
+            if (!laneExtractAt(core->rhs, lane, w, va, offA))
+                return false;
+            if (!laneExtractAt(core->selElse, lane, w, vb, offB))
+                return false;
+        }
+        if (!(va && vb && mb)) return false;
+        laneBits = w;
+        mv = mb;
+        laneOffA = offA;
+        laneOffB = offB;
+        maskOffOut = offM;
         return true;
     }
 

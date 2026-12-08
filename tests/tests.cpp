@@ -20759,6 +20759,74 @@ void testVector128Emission() {
             nullptr, nullptr, nullptr, x64Arch());
         CHECK(mxout.find("dc_pcmpeq8x128(") != std::string::npos);
     }
+    // EVEX writemask merge: per lane Select(Extract(kv, i, 1), newlane,
+    // oldlane) compresses to the kmerge helper; zeroing form to kzero.
+    {
+        Function kmfn;
+        kmfn.name = "veckm";
+        kmfn.address = 0x2120;
+        kmfn.entry = 0;
+        BasicBlock kmblock;
+        kmblock.id = 0;
+        kmblock.start = 0x2120;
+        kmblock.end = 0x2130;
+        ExprPtr kval = Expr::makeReg(0x7000);  // k-mask pseudo id shape
+        std::vector<ExprPtr> kmlanes;
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr m = Expr::makeExtract(kval, i, 1);
+            ExprPtr nw = Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8);
+            ExprPtr keep = Expr::makeExtract(Expr::makeReg(0x4001), i * 8, 8);
+            ExprPtr sel = Expr::makeSelect(m, nw, keep);
+            kmlanes.push_back(Expr::makeExtract(sel, 0, 8));
+        }
+        ExprPtr kmjoined;
+        for (size_t i = kmlanes.size(); i-- > 0;)
+            kmjoined = kmjoined ? Expr::makeConcat(kmjoined, kmlanes[i])
+                                : kmlanes[i];
+        kmblock.stmts.push_back(Stmt::makeAssign(0x4002, kmjoined));
+        kmblock.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4002), 16));
+        kmblock.term.kind = TermKind::Return;
+        kmfn.blocks.push_back(kmblock);
+        const std::string kmout = emitFunction(
+            kmfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(kmout.find("dc_kmerge8x128(") != std::string::npos);
+    }
+    // Byte-mask blend: per lane Select(Extract(mv, i*8, 8), x, y).
+    {
+        Function bbfn;
+        bbfn.name = "vecbb";
+        bbfn.address = 0x2140;
+        bbfn.entry = 0;
+        BasicBlock bbblock;
+        bbblock.id = 0;
+        bbblock.start = 0x2140;
+        bbblock.end = 0x2150;
+        std::vector<ExprPtr> bblanes;
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr mm = Expr::makeExtract(Expr::makeReg(0x4003), i * 8, 8);
+            ExprPtr x = Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8);
+            ExprPtr y = Expr::makeExtract(Expr::makeReg(0x4001), i * 8, 8);
+            ExprPtr sel = Expr::makeSelect(mm, x, y);
+            bblanes.push_back(Expr::makeExtract(sel, 0, 8));
+        }
+        ExprPtr bbjoined;
+        for (size_t i = bblanes.size(); i-- > 0;)
+            bbjoined = bbjoined ? Expr::makeConcat(bbjoined, bblanes[i])
+                                : bblanes[i];
+        bbblock.stmts.push_back(Stmt::makeAssign(0x4002, bbjoined));
+        bbblock.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4002), 16));
+        bbblock.term.kind = TermKind::Return;
+        bbfn.blocks.push_back(bbblock);
+        const std::string bbout = emitFunction(
+            bbfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(bbout.find("dc_bblend8x128(") != std::string::npos);
+    }
     // Bisection probe for the corpus residual: identical lane tree but
     // the second operand extracts lanes of a wide MEMORY load (the
     // pcmpeq xmm, m128 lifter shape). If this compresses, memory-lane

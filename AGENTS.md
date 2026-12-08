@@ -1969,3 +1969,31 @@ lane correspondence is positional in the tree. Corpus-neutral on the
 compare matchers (the residual was never offset-mismatched — hi lanes
 extract within xmm container coordinates), but a prerequisite for the
 merge/blend arms. Regression test: vecmx.
+
+## EVEX k-merge + byte-blend compression arc (validation in flight)
+
+Two new print-time matcher families implemented for the residual-select
+classes identified by the census:
+
+1. matchKmerge128 — the EVEX writemask shape Select(Extract(kv,
+   lane+bitoff, 1), newlane, keep|0). kv unifies across lanes; bit
+   positions uniform lane+bitoff (hi chunks of ymm/zmm trees shift the
+   mask print by bitoff); keep arm either imm/extract-zero (maskz ->
+   dc_kzero{w}x128) or uniform lane extracts (merge -> dc_kmerge{w}x128).
+   Lifters: evexApplyMask in x64_lift.cpp is the exact shape source.
+2. matchByteBlend128 — the byte-mask blend shape Select(Extract(mv,
+   lane*w+offM, w), xlane, ylane); compressed as dc_bblend{w}x128 with
+   the mask slice printed like the operands.
+
+Soundness: both reproduce the exact per-lane tree semantics for any
+uniform positions — no provenance assumptions. Cross-matcher leaf
+poisoning analysis: uniform failing trees always reject at lane pos 0
+before any laneExtractAt base assignment (shape checks precede lane
+checks), so the shared va/vb in-out parameters cannot cross-contaminate
+matchers; mixed trees are uncompressible anyway.
+
+Helpers: dc_kmerge/dc_kzero/dc_bblend x 4 widths each = 12 helpers,
+verified against independent reference implementations with the exact
+emitted C text (100k random trials x 12 combinations, WSL gcc).
+
+Regression tests: veckm (merge form), vecbb (byte blend) in tests.cpp.
