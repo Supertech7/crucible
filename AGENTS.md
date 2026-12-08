@@ -1632,6 +1632,32 @@ tree; tmp1670 itself is the byte-compare OR-chain described above.
 Both matchers are emission-only (zero semantics risk). ymm/zmm widths
 remain blocked on M4 wide-vector emission as with min/max.
 
+## Corpus volume census (post-52bf714, algo_static_x64_O2 = 22.8MB)
+
+Code-line volume distribution: 2-5KB lines are 61% (9.5MB), 5KB+ lines
+21% (3.2MB), sub-800B lines only 13%. The uncompressed compare-heavy
+residual concentrates in the avx2 string family (__strchr_avx2_rtm alone
+~1.9MB of it). THREE distinct remaining shape classes, in difficulty
+order:
+
+1. pcmpeq/pcmpgt/minmax lane trees in ymm 256-bit form — same shapes the
+   128-bit matchers already catch, blocked purely on width (matcher gate
+   requires w*lanes == 128). NOTE: verified the 128-bit matcher coverage
+   is NOT broken — uncompressed == lines that look like pcmpeq trees are
+   actually class-2/3 shapes below; maskTo() already emits the Extract
+   form unmaskLane strips.
+2. EVEX mask assembly + mask-bit blend (see prior section) — ~1.6MB in
+   __strcasecmp_l_evex, no width blocker (xmm forms exist).
+3. pshufb-style DYNAMIC byte permutes — the hardest class. Lane leaf
+   shape: Select(top-bit-of-control-byte == 0, byte-extract of a wide
+   table vector at a DATA-DEPENDENT index computed from the control
+   byte's low nibble, 0). Each lane's extraction index is a dynamic
+   shift expression; the wide-table reconstruction ((xmm0_hi) << 64 |
+   dc_d64u(xmm0)) repeats inline per lane. Matcher needs to recognize
+   the dynamic-extract shape family, not fixed lane positions —
+   multi-hour arc, biggest single payoff (~4-5MB corpus-wide across
+   strchr/stpcpy/strrchr/strcpy avx2 variants).
+
 
 The remaining strcasecmp-family volume is NOT intrinsic-re-raising terrain —
 it is print-time matcher terrain. pcmpeq already compresses at print time
