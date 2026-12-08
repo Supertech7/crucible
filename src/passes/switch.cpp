@@ -7,7 +7,6 @@
 #include <optional>
 #include <span>
 #include <cstdio>
-#include <cstdlib>
 
 namespace dc {
 using namespace detail;
@@ -567,7 +566,8 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                                 const std::vector<std::pair<BasicBlock*, Addr>>& collapse,
                                 const std::vector<const std::vector<Stmt>*>& resolveOrder,
                                 const std::vector<std::pair<const std::vector<Stmt>*, size_t>>& freshWin,
-                                bool autoDefault) -> bool {
+                                bool autoDefault,
+                                bool rawFallbackOk = false) -> bool {
             // Flatten the proven set into the index values whose table
             // slots must be read. Gaps between ranges are deliberately
             // absent: they are unproven and must fall to `default`.
@@ -593,10 +593,48 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             if (!switchIndex) {
                 return false;
             }
-            for (const auto& w : freshWin)
-                if (!switchIndexFresh(switchIndex, *w.first, w.second, nullptr, 0, arch)) {
+            auto freshOk = [&](const ExprPtr& e) {
+                for (const auto& w : freshWin)
+                    if (!switchIndexFresh(e, *w.first, w.second, nullptr, 0, arch))
+                        return false;
+                return true;
+            };
+            if (!freshOk(switchIndex)) {
+                // Cross-block resolution can produce an index expression
+                // whose leaves are clobbered by the very assign that
+                // defines it — a rebasing `rsi = rsi - k` is
+                // self-referential, so the resolved Sub(rsi,k) form is
+                // genuinely stale at the terminator. The RAW dispatch-local
+                // index is correct there by construction (it is what the
+                // table address itself uses); it only needs its leaves to
+                // survive inside the dispatch block.
+                //
+                // SOUNDNESS GATE: this fallback is only permitted when the
+                // calling attempt proved its bounds against the value the
+                // raw index denotes at the terminator — concretely the
+                // Attempt-A path that parsed the guard against td.idx
+                // composed through the guard's own env: that composition IS
+                // the raw index register's end-of-guard value, the
+                // syntactic parse match against the guard operand proves it
+                // equals the constrained cmp-time value, and the
+                // dispatch-block freshness check below carries it unchanged
+                // to the terminator. Every other attempt proves bounds on
+                // resolved/split forms whose link to the raw register does
+                // not exist — the stale-index soundness fixture is exactly
+                // that counterexample — so they keep the hard veto.
+                if (!rawFallbackOk) return false;
+                ExprPtr rawIndex;
+                int64_t rawDelta = 0;
+                splitSwitchIndex(td.idx, rawIndex, rawDelta, arch);
+                const bool rawFresh =
+                    rawIndex &&
+                    switchIndexFresh(rawIndex, block.stmts, 0, nullptr, 0, arch);
+                if (!rawFresh) {
                     return false;
                 }
+                switchIndex = rawIndex;
+                indexDelta = rawDelta;
+            }
 
             // Read every proven slot first so an automatic default can be
             // the modal target (the compiler's default-fill entry).
@@ -673,7 +711,9 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 }
                 if (bestN == 0) return false;
             }
-            if (!blockAt.count(defAddr)) return false;
+            if (!blockAt.count(defAddr)) {
+                return false;
+            }
 
             std::vector<std::pair<int64_t, Addr>> cases;
             for (size_t i = 0; i < slots.size(); ++i) {
@@ -755,8 +795,29 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 }
                 if (ExprPtr norm = normalizeUnsignedGuardCmp(guardCond))
                     guardCond = std::move(norm);
-                const bool parsed =
-                    parseSwitchBound(guardCond, td.idx, count, trueInRange, arch);
+                // The guard's comparison operands are env-COMPOSED values
+                // (the substitution above), but td.idx is the raw index
+                // shape from the dispatch block — when the index is
+                // rebased inside the guard block (`sub $0xbd,%esi` before
+                // `cmp $0x7` — the dominant gcc form), the raw register
+                // and the composed operand are syntactically different
+                // even though they denote the same value. Parse against
+                // the index composed through the SAME guard env first so
+                // both sides construct identically; fall back to the raw
+                // form for guards whose operands never compose.
+                bool parsed = false;
+                bool parsedComposed = false;
+                {
+                    const auto genv2 = exprEnvFromStmts(guard->stmts, arch);
+                    if (ExprPtr composed = substRegEnvTainted(td.idx, genv2, arch)) {
+                        parsed = parseSwitchBound(guardCond, composed, count,
+                                                  trueInRange, arch);
+                        parsedComposed = parsed;
+                    }
+                }
+                if (!parsed)
+                    parsed = parseSwitchBound(guardCond, td.idx, count,
+                                              trueInRange, arch);
                 if (parsed && count >= 2 && count <= 1024) {
                     // The edge into this block is the in-range (table) path;
                     // the other edge of the guard is the default.
@@ -779,7 +840,8 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                             fw = {{&block.stmts, static_cast<size_t>(targetDefIdx)}};
                         }
                         if (commitSwitch({{0, count - 1}}, defaultAddr,
-                                         {{guard, block.start}}, order, fw, false))
+                                         {{guard, block.start}}, order, fw, false,
+                                         parsedComposed))
                             continue;
                     }
                      else if (edgeOk && defaultAddr != 0) {
@@ -798,7 +860,8 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                         } else if (targetDefIdx >= 0) {
                             fw = {{&block.stmts, static_cast<size_t>(targetDefIdx)}};
                         }
-                        if (commitSwitch({{0, count - 1}}, 0, {}, order, fw, true))
+                        if (commitSwitch({{0, count - 1}}, 0, {}, order, fw, true,
+                                         parsedComposed))
                             continue;
                     }
                 }

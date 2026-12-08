@@ -97,6 +97,9 @@ bool fpOffsetOf(const ExprPtr& addr, uint32_t fpReg, int64_t fpOff,
 
 // Extract (case count, whether cond-true means in-range) from a bounds check
 // on `idx`. Handles unsigned comparisons and Eq/Ne-against-0 / LogNot wrappers.
+// (defined below, next to exactExprWidth)
+static ExprPtr canonIdxCmpOp(const ExprPtr& e);
+
 bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, bool& trueInRange, const ArchInfo& arch) {
     if (!cond) return false;
     if (cond->kind == Expr::Kind::Un && cond->unOp == UnOp::LogNot) {
@@ -112,7 +115,7 @@ bool parseSwitchBound(const ExprPtr& cond, const ExprPtr& idx, int64_t& count, b
         return true;
     }
     if (cond->kind == Expr::Kind::Bin && cond->rhs && cond->rhs->kind == Expr::Kind::Imm &&
-        sameExpr(cond->lhs, idx)) {
+        sameExpr(canonIdxCmpOp(cond->lhs), canonIdxCmpOp(idx))) {
         const int64_t n = cond->rhs->imm;
         switch (cond->binOp) {
             case BinOp::LtU: count = n; trueInRange = true; return true;
@@ -154,6 +157,38 @@ uint32_t exactExprWidth(const ExprPtr& e, int depth = 0) {
 }
 
 }  // namespace
+
+// Canonicalize index-comparison operands for syntactic matching: x86-64
+// 32-bit idioms wrap the same value differently on the guard side
+// (`cmp $7,%esi` reads Extract32(rsi)) and the table side (movslq indexing
+// reads the zero-extended 64-bit rsi). Strip outer wrappers that are
+// numeric identities for the unsigned-bound comparisons matched here:
+//   Extract[0,w)(ZeroExt(x))  where x is provably <= w bits
+//   ZeroExt(x)                where x is provably exact-width
+// Both sides converge on the minimal shared form when they denote the
+// same runtime value. Matching-only: the result is never emitted.
+static ExprPtr canonIdxCmpOp(const ExprPtr& e) {
+    ExprPtr out = e;
+    for (int d = 0; d < 8 && out; ++d) {
+        if (out->kind == Expr::Kind::Extract && out->loBit == 0 &&
+            out->lhs && out->lhs->kind == Expr::Kind::ZeroExt) {
+            const uint32_t xw = exactExprWidth(out->lhs->lhs);
+            if (xw && xw <= out->bits) {
+                out = out->lhs->lhs;
+                continue;
+            }
+        }
+        if (out->kind == Expr::Kind::ZeroExt) {
+            const uint32_t xw = exactExprWidth(out->lhs);
+            if (xw && xw <= out->bits) {
+                out = out->lhs;
+                continue;
+            }
+        }
+        break;
+    }
+    return out;
+}
 
 ExprPtr stripRedundantZeroExt(const ExprPtr& e) {
     ExprPtr out = e;

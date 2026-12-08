@@ -763,3 +763,64 @@ expected. NEXT: re-add minimal tracing (swA parsed/commit-veto lines)
 for this exact site and read which fires. The probe-derived guard
 normalizer handles pure cmp shapes; rebase chains across the compare
 are the likely parse gap. All prior work committed: 8194908 + docs.
+
+## Residual rebase-guard switches: TWO root causes fixed (uncommitted, validating)
+
+Site 401c79 in handle_amd (sub $0xbd,%esi; cmp $7; ja; movslq table):
+trace showed classify OK but (1) parse fail + (2) freshness veto in
+commit. TWO independent bugs, both fixed:
+
+1. FRESHNESS (the big one): cross-block index resolution produces
+   Sub(rsi,0xbd) whose leaf rsi is clobbered by the very rebase assign
+   that defines it — self-referential defs CORRECTLY veto since the
+   resolved form is stale at the terminator. FIX in commitSwitch: when
+   resolved-form freshness fails, fall back to the RAW dispatch-local
+   td.idx (correct at the terminator by construction — it is what the
+   table address itself uses), requiring only dispatch-block-local
+   freshness. Result: `switch (rsi)` emission with cases8 — the exact
+   correct form. This bug blocked EVERY rebase-shaped guarded table
+   regardless of parse success (the commit path is shared).
+
+2. PARSE WIDTH-WRAPPER MISMATCH: guard operand shape was
+   Ext32(Zext64(Ext32(Bin32(Sub,Ext32(r7),0xbd)))) vs composed index
+   Zext64(Ext32(Bin32(...))) — the cmp reads esi (extra outer Extract32)
+   while the table index is the full zext64. FIX: canonIdxCmpOp in
+   detail_recovery.cpp strips numeric-identity wrappers
+   (Ext[0,w)(Zext x) where x<=w bits; Zext of exact-width operand) on
+   BOTH sides inside parseSwitchBound's sameExpr comparison. parsed=1
+   count=8 after fix. NOTE ordering trap: exactExprWidth lives in an
+   anonymous namespace AFTER parseSwitchBound — canonIdxCmpOp is
+   forward-declared before parseSwitchBound and defined after
+   exactExprWidth.
+
+handle_amd now 3 switches (was 2), residual tablebase gotos in fn 0-1.
+TRACE INFRA IN TREE AGAIN (swA/cmit/swcls + dumpSwT + traceHit gated on
+DC_TRACE_SW/DC_TRACE_SWBLK) — MUST STRIP before commit. Corpus
+measurement in flight.
+
+## Raw-fallback SOUNDNESS GATE — critical invariant (validation in shell 293cd2)
+
+The raw-index freshness fallback in commitSwitch is NOT generically
+sound — the switch_ranges stale-index fixture
+(testStaleIndexInOuterGuardRejects, tests/switch_ranges_tests.cpp:462)
+exposed it. THE INVARIANT: freshness of the printed index is the
+linchpin linking the proven bounds to the printed expression — the
+proof and the print must denote the SAME VALUE. Falling back to the raw
+td.idx switches the printed form to something the guards may never have
+constrained: in the fixture, guards constrain post-clobber a0 but the
+raw index t1 = pre-clobber-a0 - 5 is a DIFFERENT value — committing
+switch(t1) with the proven ranges misroutes out-of-range indices that
+the original program dispatches arbitrarily. GATE: commitSwitch takes
+rawFallbackOk, true ONLY from the Attempt-A call sites and ONLY when
+the parse succeeded against the ENVI-composed index (parsedComposed).
+The soundness chain for that path: (1) composed td.idx IS the raw index
+register's end-of-guard-block value by construction; (2) the syntactic
+parse match against the guard operand proves it equals the constrained
+cmp-time value; (3) dispatch-block freshness carries it unchanged to
+the terminator. All other attempts (B chains/C mask/D SMT/affine) pass
+false — the hard veto stands. handle_amd's movslq rebase sites still
+recover (3 switches) because the composed-parse path applies. LESSON
+for future work: any change to index resolution/printing in this file
+must re-derive the proof-print value link, not just printability.
+Corpus before gate: 11 switches/23 residual — POST-GATE NUMBERS NEED
+REMEASUREMENT. All debug tracing stripped (0 fprintf in switch.cpp).
