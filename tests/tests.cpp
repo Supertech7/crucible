@@ -21285,6 +21285,88 @@ void testPshufbMaskBisect() {
     }
 }
 
+void testDagMemoization() {
+    using namespace dc;
+
+    // A large pure subtree shared across multiple uses in one statement
+    // must hoist into a braced local temp instead of printing inline at
+    // every occurrence -- deeply-shared vector shapes printed the same
+    // dc_load128 node hundreds of times inside single statements.
+    {
+        Function fn;
+        fn.name = "dagm";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        const ExprPtr ld = Expr::makeLoad(Expr::makeReg(8), 8, false);
+        // shared = ((L << 13) | (L >> 7)) & 0xffff -- big enough to
+        // exceed the inline-twice floor, used four times.
+        const ExprPtr shared = Expr::makeBin(
+            BinOp::And,
+            Expr::makeBin(BinOp::Or,
+                          Expr::makeBin(BinOp::Shl, ld, Expr::makeImm(13)),
+                          Expr::makeBin(BinOp::Shr, ld, Expr::makeImm(7))),
+            Expr::makeImm(0xffff));
+        ExprPtr acc = shared;
+        for (int k = 0; k < 3; ++k)
+            acc = Expr::makeBin(BinOp::Add, acc, shared);
+        // Second assignment to the same register: first-assignments fold
+        // into the declaration path, which bypasses stmtText (and thus the
+        // memoization) entirely -- corpus giant-lines are non-folded
+        // assignments, the path this test exercises.
+        block.stmts.push_back(Stmt::makeAssign(1, Expr::makeImm(0)));
+        block.stmts.push_back(Stmt::makeAssign(1, acc));
+        block.term.kind = TermKind::Return;
+        block.term.retVal = Expr::makeReg(1);
+        fn.blocks.push_back(block);
+        ElfFile elf;
+        const std::string out = emitFunction(
+            fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, x64Arch());
+        if (out.find("dcm0") == std::string::npos)
+            std::fprintf(stderr, "--- dagm emitted ---\n%s\n------------\n",
+                         out.c_str());
+        CHECK(out.find("dcm0") != std::string::npos);
+        // The shared tree prints once inside the temp declaration; the
+        // use sites reference the temp name.
+        CHECK(out.find("uint64_t dcm0 = ") != std::string::npos);
+    }
+
+    // FP bit-reinterpretation prints through the short dc_d64u helper,
+    // not the 65-char inline union pun.
+    {
+        Function fn;
+        fn.name = "fpun";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        // xmm0 (reg 0x4000-class fp register on x64: use the arch fp
+        // reg) byte extraction forces bit-space reinterpretation.
+        const ArchInfo& a = x64Arch();
+        uint32_t xmm = 0;
+        for (uint32_t r = 0; r < 0x8000 && !xmm; ++r)
+            if (a.regs.isFp(r)) xmm = r;
+        const ExprPtr byteAccess =
+            Expr::makeExtract(Expr::makeReg(xmm), 8, 8);
+        block.stmts.push_back(Stmt::makeAssign(1, byteAccess));
+        block.term.kind = TermKind::Return;
+        block.term.retVal = Expr::makeReg(1);
+        fn.blocks.push_back(block);
+        ElfFile elf;
+        const std::string out = emitFunction(
+            fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, x64Arch());
+        CHECK(out.find("union { double d; uint64_t u; }") ==
+              std::string::npos);
+    }
+}
+
 void testSignExtHonestPrint() {
     using namespace dc;
     // SignExt with a standard-width source prints the honest signed
@@ -21661,6 +21743,7 @@ int main() {
     testEmitAuditFixes();
     testFpAbi();
     testVector128Emission();
+    testDagMemoization();
     testPshufbMaskBisect();
     testByteSelectChainCompaction();
     testWideSliceEmission();

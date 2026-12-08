@@ -826,7 +826,209 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                        (stmt.value->binOp == BinOp::Add ? " += " : " -= ") +
                        rhsText + ";";
             }
-            std::string rhs = printer.print(stmt.value, 0);
+            std::vector<std::string> dagDecls;
+            // DAG memoization: pure shared subtrees of the RHS print
+            // inline at every use, so deeply-shared vector shapes
+            // (pcmpistri matrices, byte-permute reassembly) duplicate
+            // large trees textually -- one glibc strspn statement
+            // printed the same dc_load128 node 256 times in a single
+            // 36KB line. Hoist shared pure subtrees into braced locals:
+            // substituting a pure node with a single-assignment temp is
+            // semantics-exact within one atomic expression tree, and for
+            // the same interned Load node it is the more faithful read
+            // (one IR load event, one C load).
+            if (stmt.value) {
+                std::unordered_map<const Expr*, int> useCount;
+                std::unordered_map<const Expr*, uint64_t> subSize;
+                std::unordered_map<const Expr*, ExprPtr> nodeRef;
+                std::unordered_set<const Expr*> visited;
+                // Nodes under a Select ARM are conditionally evaluated:
+                // hoisting one out would evaluate it unconditionally,
+                // which is wrong for partial operations (a load or
+                // division the guard excluded). Track and exclude them;
+                // Select conditions themselves are unconditional.
+                std::unordered_set<const Expr*> condNodes;
+                const std::function<void(const ExprPtr&, bool)> walk =
+                    [&](const ExprPtr& e, bool underArm) {
+                        if (!e) return;
+                        ++useCount[e.get()];
+                        nodeRef[e.get()] = e;
+                        if (underArm) condNodes.insert(e.get());
+                        if (!visited.insert(e.get()).second) return;
+                        const bool arm =
+                            underArm || e->kind == Expr::Kind::Select;
+                        if (e->kind == Expr::Kind::Select) {
+                            walk(e->lhs, underArm);
+                            walk(e->rhs, true);
+                            walk(e->selElse, true);
+                        } else {
+                            walk(e->lhs, arm);
+                            walk(e->rhs, arm);
+                            walk(e->selElse, arm);
+                        }
+                        for (const auto& a : e->args) walk(a, arm);
+                    };
+                walk(stmt.value, false);
+                const std::function<uint64_t(const Expr*)> sizeOf =
+                    [&](const Expr* p) -> uint64_t {
+                        const auto it = subSize.find(p);
+                        if (it != subSize.end()) return it->second;
+                        uint64_t s = 1;
+                        const ExprPtr& e = nodeRef[p];
+                        if (e) {
+                            if (e->lhs) s += sizeOf(e->lhs.get());
+                            if (e->rhs) s += sizeOf(e->rhs.get());
+                            if (e->selElse) s += sizeOf(e->selElse.get());
+                        }
+                        subSize[p] = s;
+                        return s;
+                    };
+                const auto hoistable = [&](const Expr* p) {
+                    if (!p || p->fpSize) return false;
+                    switch (p->kind) {
+                        case Expr::Kind::Bin:
+                            // Integer binops only -- FP ops produce typed
+                            // FP values that a uint64 temp mistypes.
+                            return static_cast<int>(p->binOp) <
+                                   static_cast<int>(BinOp::FAddS);
+                        case Expr::Kind::Extract:
+                        case Expr::Kind::ZeroExt:
+                        case Expr::Kind::SignExt:
+                            // The extraction/extension result is a
+                            // zero/sign-resolved bit vector of at most
+                            // bits width; <=64 fits the uint64 container.
+                            return p->bits > 0 && p->bits <= 64;
+                        case Expr::Kind::Load:
+                            return !p->signExt && p->width >= 1 &&
+                                   p->width <= 16;
+                        case Expr::Kind::Select: {
+                            // Integer-shaped selects: both arms must be
+                            // structurally integer evidence (arithmetic,
+                            // comparisons, extractions, constants or
+                            // nested selects). Register/pointer-armed
+                            // selects are excluded -- substituting a
+                            // uint64 temp for a pointer-typed value
+                            // would mistype the use sites.
+                            const auto intish = [](const ExprPtr& a) {
+                                if (!a || a->fpSize) return false;
+                                switch (a->kind) {
+                                    case Expr::Kind::Bin:
+                                        // FP arithmetic arms would make
+                                        // the select result FP-typed;
+                                        // integer binops only.
+                                        return static_cast<int>(a->binOp) <
+                                               static_cast<int>(BinOp::FAddS);
+                                    case Expr::Kind::Extract:
+                                    case Expr::Kind::ZeroExt:
+                                    case Expr::Kind::SignExt:
+                                    case Expr::Kind::Select:
+                                    case Expr::Kind::Imm:
+                                        return true;
+                                    default:
+                                        return false;
+                                }
+                            };
+                            if (!(intish(p->lhs) && intish(p->rhs) &&
+                                  intish(p->selElse)))
+                                return false;
+                            // Nested-FP hole: a nested select can carry
+                            // FP arms past the shallow structural check;
+                            // exclude anything the printer classifies as
+                            // FP-valued outright.
+                            return !printer.exprIsFpValued(nodeRef[p]);
+                        }
+                        default:
+                            return false;
+                    }
+                };
+                // Total pure operations (compares, arithmetic,
+                // extracts) evaluate unconditionally with identical
+                // results -- select-arm nesting does not affect them.
+                // Only partial operations (loads may fault, div/rem
+                // may trap) are unsafe to hoist out of a select arm.
+                std::unordered_map<const Expr*, bool> partialMemo;
+                const std::function<bool(const ExprPtr&)> containsPartial =
+                    [&](const ExprPtr& e) -> bool {
+                        if (!e) return false;
+                        const auto it = partialMemo.find(e.get());
+                        if (it != partialMemo.end()) return it->second;
+                        bool p = e->kind == Expr::Kind::Load;
+                        if (!p && e->kind == Expr::Kind::Bin)
+                            p = e->binOp == BinOp::Div ||
+                                e->binOp == BinOp::DivU ||
+                                e->binOp == BinOp::Rem ||
+                                e->binOp == BinOp::RemU;
+                        if (!p) p = containsPartial(e->lhs) ||
+                                    containsPartial(e->rhs) ||
+                                    containsPartial(e->selElse);
+                        partialMemo[e.get()] = p;
+                        return p;
+                    };
+                dagDecls.clear();
+                int dagTemps = 0;
+                for (;;) {
+                    const Expr* best = nullptr;
+                    uint64_t bestSize = 0;
+                    for (const auto& [p, c] : useCount) {
+                        if (c < 2 || !hoistable(p)) continue;
+                        if (condNodes.count(p) &&
+                            containsPartial(nodeRef[p]))
+                            continue;
+                        if (printer.dagSubst_.count(p)) continue;
+                        const uint64_t sz = sizeOf(p);
+                        // Bottom-up: the SMALLEST shared subtree first.
+                        // Hoisting a composite before the inner node it
+                        // shares with other composites duplicates the inner
+                        // text across the temps (the load printed once per
+                        // byte-extraction temp); hoisting inner-first makes
+                        // every composite print small against the temp.
+                        if (sz >= 3 && (!best || sz < bestSize)) {
+                            best = p;
+                            bestSize = sz;
+                        }
+                    }
+                    if (!best || dagTemps >= 24) break;
+                    const std::string nm = "dcm" + std::to_string(dagTemps++);
+                    const std::string ctext =
+                        printer.print(nodeRef[best], 0);
+                    if (ctext.size() < 24) {
+                        // Small shared text reads better inlined twice;
+                        // ban the node so the loop cannot pick it again.
+                        printer.dagSubst_[best] = std::string();
+                        useCount[best] = 0;
+                        continue;
+                    }
+                    const bool wide =
+                        best->kind == Expr::Kind::Load && best->width > 8;
+                    dagDecls.push_back(std::string(wide ? "unsigned __int128 "
+                                                     : "uint64_t ") +
+                                    nm + " = " + ctext + ";");
+                    printer.dagSubst_[best] = nm;
+                    // Re-count with hoisted nodes as leaves: occurrences
+                    // captured inside a temp no longer multiply.
+                    useCount.clear();
+                    visited.clear();
+                    const std::function<void(const ExprPtr&)> rewalk =
+                        [&](const ExprPtr& e) {
+                            if (!e) return;
+                            ++useCount[e.get()];
+                            if (printer.dagSubst_.count(e.get())) return;
+                            if (!visited.insert(e.get()).second) return;
+                            rewalk(e->lhs);
+                            rewalk(e->rhs);
+                            rewalk(e->selElse);
+                            for (const auto& a : e->args) rewalk(a);
+                        };
+                    rewalk(stmt.value);
+                }
+            }
+
+            std::string rhs;
+            // Memoized or not, the rhs print flows through the full
+            // post-processing chain below (pointer/string/frame fixups);
+            // when memoization fired the printer's dagSubst_ collapses the
+            // hoisted nodes to their temp names.
+            rhs = printer.print(stmt.value, 0);
             rhs = ptrObjAssignRhs(stmt.value, rhs, types, stmt.dst, arch);
             // String-producing constants can also reach an assignment through
             // a propagated/non-Imm expression. The machine value is an address
@@ -863,6 +1065,12 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                                         stmt.dst, arch);
             rhs = fpBitcastAssignRhs(stmt.value, rhs, printer,
                                      typeName(types, stmt.dst, arch));
+            if (!dagDecls.empty()) {
+                std::string out = "{ ";
+                for (const auto& d : dagDecls) out += d + " ";
+                out += nameOfReg(stmt.dst, names, arch) + " = " + rhs + "; }";
+                return out;
+            }
             return nameOfReg(stmt.dst, names, arch) + " = " + rhs + ";";
         }
         case StmtKind::Store: {

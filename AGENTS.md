@@ -1348,3 +1348,76 @@ form.
    lowering (proven in pcmpistri fix) or print-time memoization.
 3. Guarded byte-table recovery: guard normalizes (since 4af6178) but the
    guard-proof path fails downstream for byte shapes -- uninvestigated.
+
+## Guarded byte-table recovery -- VERIFIED CLOSED (probe) + corpus residual classification
+
+The documented downstream gap is closed: guarded byte tables recover
+end-to-end. Probe recipe: 41-case switch on (uint8_t)x over nostdlib
+freestanding x64, `cmp $0x28,%dil; ja` guard + movzbl + notrack jmp --
+recovers as structured switch with all 41/41 case constants bit-exact and
+default arm correct. Decompiler invocation for probes:
+`build-rel/riscv-decomp.exe <elf> --image --all --output out.c` with
+libz3.dll copied to cwd (re-headless is a batch driver needing a manifest;
+use riscv-decomp.exe directly).
+
+Corpus residual indirect-goto classification (x64 O2 outputs, 456 total):
+  pic-dword-offset-table 153  (int32_t)(*(u32*)(r9+(r8<<2))) + base  -- movslq
+    PIC shape; machinery exists but does not fire on these
+  bare-reg 111  (rax) -- needs per-site classification; mix of genuine
+    indirect tailcalls and SSA-fragmented table jumps
+  load-indexed-abs-table 75  *(u64*)((rax<<3)+sym) -- absolute tables not
+    recovered (mostly in big static binaries, e.g. step4_jumps in algo_static)
+  reg-plus-base 69  rax + 0x48cd20 -- SSA-fragmented PIC shape (load folded
+    into the register)
+  other 48  rax + r10 etc
+These residuals are switch-recovery completeness items overlapping the
+item-2 arc, NOT correctness bugs (output stays conservative gotos).
+
+## DAG-sharing volume fix -- memoization + dc_d64u (validation in flight)
+
+Dominant output-volume problem root-caused and fixed. The pathology: IR
+expression nodes are interned (hash-consed), so deeply-shared DAGs print
+inline at EVERY use. glibc sse42 string functions were catastrophic: ONE
+statement in __strcasecmp_l_sse42 printed 523KB of text with the same
+comparison nodes thousands of times (8000 dc_d64u occurrences in one line).
+
+Two-part fix, both in emission:
+1. Within-statement DAG memoization (src/emit/emit_print.cpp, stmtText
+   Assign path): count node edges with a memoized walk, hoist shared pure
+   subtrees into braced statement-local temps (dcm0..dcmN) bottom-up
+   (SMALLEST first -- biggest-first captures shared inner nodes inside
+   composite temps and duplicates them across temps). Substitution is a
+   print-entry hook (dagSubst_ member on ExprPrinter, emit_internal.hpp)
+   keyed by interned node pointer -- sound because interning guarantees
+   pointer identity. Semantics: substituting a pure shared subtree with a
+   single-assignment temp is exact within an atomic statement. CRITICAL
+   exclusion: nodes under Select arms are conditionally evaluated --
+   hoisting is only sound for TOTAL operations (compares/arithmetic/
+   extracts); nodes whose subtree contains Load/Div/Rem (partial: fault/
+   trap) are excluded when conditional (containsPartial memoized check).
+   Candidate kinds: integer Bin, Extract/ZeroExt/SignExt bits<=64, Load
+   width<=16 non-signext non-fp, Select with structurally-integer arms AND
+   !exprIsFpValued (nested-FP hole: shallow structural checks pass FP-armed
+   nested selects). Temp types: uint64_t except width-16 loads (u128).
+   Floor: printed candidate text < 24 chars stays inline (readability).
+   Cap 24 temps/statement.
+2. dc_d64u helper (emit_emit.cpp next to dc_u64d): memcpy-pun inverse
+   double->u64. fpBitsText now prints dc_d64u(x) instead of the 65-char
+   inline union construction -- vector code bit-accesses FP registers
+   hundreds of times per function; 5x compression of all pun text. No test
+   contracts referenced the union form.
+
+KEY LIMITATIONS (follow-ups):
+- The declaration-fold path (first-assignments folded into declarations,
+  emit_emit.cpp ~4190) bypasses stmtText ENTIRELY -- folded first-assignments
+  get no memoization. Regression test testDagMemoization uses a second
+  assignment deliberately. Extending memoization there is a follow-up.
+- Store statements not covered (Assign only).
+- dag3 experiment note: biggest-first ordering once measured smaller total
+  volume (40MB vs 47-49MB bottom-up) on algo_static_x64_O2 -- but bottom-up
+  produces correct chaining temps and compresses the exponential lines
+  (523KB -> 99KB). Ordering interaction not fully understood; volume is
+  noise-sensitive to temp overhead either way.
+- Volume progression on algo_static_x64_O2: 150MB baseline -> ~47-49MB
+  with memoization + helper. Remaining giant lines (~99KB) are pcmpistri
+  matrix structure -- irreducible without deeper shape recognition.

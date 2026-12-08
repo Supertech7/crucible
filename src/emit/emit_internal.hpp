@@ -742,9 +742,24 @@ public:
     // valuePos=false suppresses the `s0 - k` -> `&slot` substitution for
     // sub-expression positions (array indices, scale terms) where an
     // address-of would be scaled or subscripted into invalid C.
+    // Substitution map for DAG memoization: shared pure subtrees are
+    // hoisted into statement-local temps by stmtText; occurrences print
+    // as the temp name. Populated before printing, read-only during it.
+    std::unordered_map<const Expr*, std::string> dagSubst_;
+
+    // Public probe for DAG-memoization candidate filtering (the classifier
+    // itself lives in the private section).
+    bool exprIsFpValued(const ExprPtr& e) const { return exprFpValued(e); }
     std::string print(const ExprPtr& expr, int parentPrecedence = 0,
                       bool valuePos = true) const {
         if (!expr) return "0";
+        // DAG-memoized shared subtrees print as their hoisted temp
+        // name; the temp is an atomic identifier at any precedence.
+        if (!dagSubst_.empty()) {
+            const auto sit = dagSubst_.find(expr.get());
+            if (sit != dagSubst_.end() && !sit->second.empty())
+                return sit->second;
+        }
         // `s0 - k` in value position is a slot/member address (`&s`,
         // `&p.x`) — only at top level, where no enclosing arithmetic
         // could misinterpret the pointer as a byte offset.
@@ -3142,8 +3157,12 @@ private:
     // FP-valued — a numeric cast would convert the double VALUE, not
     // reinterpret its bits.
     std::string fpBitsText(const std::string& arg) const {
-        return "((union { double d; uint64_t u; }){ (double)(" + arg +
-               ") }).u";
+        // dc_d64u is the memcpy-pun inverse of dc_u64d, emitted next to it
+        // whenever FP code exists. The short helper form replaces the
+        // inline union construction (65 chars per use): vector-heavy code
+        // bit-accesses FP registers hundreds of times per function and
+        // the inline pun dominated output volume.
+        return "dc_d64u(" + arg + ")";
     }
 
     // Operand text for bit-slice ops: FP-valued operands contribute

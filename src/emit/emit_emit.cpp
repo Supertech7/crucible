@@ -5794,6 +5794,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         out += "static inline uint32_t dc_f2u32(float f){uint32_t u;dc_memcpy(&u,&f,4);return u;}\n";
         out += "static inline float dc_u32f(uint32_t u){float f;dc_memcpy(&f,&u,4);return f;}\n";
         out += "static inline double dc_u64d(uint64_t u){double d;dc_memcpy(&d,&u,8);return d;}\n";
+        out += "static inline uint64_t dc_d64u(double d){uint64_t u;dc_memcpy(&u,&d,8);return u;}\n";
         out += "static inline int dc_fclass_s(float f){uint32_t u=dc_f2u32(f);"
                "uint32_t e=(u>>23)&0xff,fr=u&0x7fffff;int s=u>>31;"
                "if(e==0xff){if(fr)return (fr&0x400000)?512:256;return s?1:128;}"
