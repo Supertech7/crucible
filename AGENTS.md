@@ -2026,27 +2026,52 @@ minmax trees (noise) or DAG-substituted compare-in-blend shapes where
 the pcmpeq mask vector got forward-substituted into blend conditions —
 a 4-operand shape needing its own helper family if pursued.
 
-## Width-fragmentation REPRODUCED in the unit harness (vecwf probe)
+## Width-fragmentation investigation — vecwf probe findings (REVISED)
 
-Decisive experiment: the exact high-half lane tree compresses when the
-wide base concat carries explicit width metadata (vechh) but NOT when
-built with the plain 2-arg makeConcat — the shape passes produce when
-they rebuild concat nodes during simplification. Mechanism chain:
-(1) lifter simdJoin records lane widths in concat metadata;
-(2) passes rebuild Concat nodes without metadata;
-(3) pass-side width reasoning treats xmm-class regs as 64-bit scalars
-    (architectural width), so extraction positions >= 64 cannot be
-    proven in-range and either constant-fold or degrade;
-(4) emission never sees the uniform lane structure — no matcher runs.
-The corpus lanes that DO survive (positions 128-248 print in output)
-sit on u128-typed SSA temps, whose width the type-inference post-pass
-already proves — but mixed with FP-bits/vector pieces of the xmm
-container reconstruction the concat width composition stays incoherent
-and slicing/compression fails. THE fix direction: width proof must
-become a first-class pass-side property of vector-class registers and
-flow through SSA temp definitions (temps are pure SSA values, so this
-is sound — unlike architectural regs); the vecwf probe in tests.cpp is
-the reproduction harness. Expected payoff: the majority of the
-remaining big-line volume (16-lane compare trees in the string family,
-several MB corpus-wide) compresses through the existing matcher family
-with no new matcher work.
+vecwf probe verdict: VERBOSE — but the mechanism is NOT passes stripping
+metadata. Audit result: all pass concat-rebuild paths are already
+metadata-preserving (remakeConcat in ir.hpp used by resolveRegExprsImpl,
+replaceRegReads; detail_eval.cpp:344 passes concatHiBits explicitly).
+The probe's metadata-less construction therefore does NOT reproduce a
+pass-produced shape — it demonstrates the degradation mechanism but not
+the corpus provenance.
+
+What the probe output DOES pin down (vecwf_emit.txt, committed-state
+reproducible): a metadata-less Concat(xmmA, xmmB) degrades to the
+legacy hardcoded Reg width of 32 bits per operand — print shows
+operands as `(dc_d64u(xmm4) & 0xffffffff) << 32 | ...` — a 64-bit total,
+making extraction positions 128-248 semantically incoherent garbage.
+concatStructuralWidth (ir.cpp:1678) deliberately returns 0 for Reg
+operands ("legacy/heuristic, hard-coded 32"); with no metadata the
+legacy fallback hi->bits=32 wins. THIS legacy-32 default is the core
+width-fragmentation primitive: whenever ANY concat operand width proof
+fails, 32-bit assumptions poison the total.
+
+Corpus-provenance — lifter audit result (x64_lift.cpp:2639/2663):
+readVec/readVec256 build the ymm reconstruction as
+Concat(ymmHi_pseudo, xmm_reg, 128, 128) — explicit coherent metadata.
+The `dc_d64u(ft1)` piece in corpus prints is NOT an IR-level FP-bits
+concat operand — it is how a bare xmm Reg prints in scalar context.
+And `__dc_concat` printing does NOT mean unproven widths:
+concatUsesPlaceholder (emit_internal.hpp:3666) degrades ALL concats
+wider than 64 bits to the placeholder macro regardless of metadata.
+
+REVISED BLOCKER HYPOTHESIS (highest-confidence chain): the extraction
+print routes proven-wide sources through printWideSlice, which recurses
+into the concat hi operand — an SSA temp (input-lane modeling
+substitutes ymmHi reads with temp definitions). If the temp is not
+u128-typed at emission (types_ lookup fails or yields 64), the recursion
+dies at `loBit + bits > w` for high lanes and the whole slice falls back
+to the degraded unnavigated form. Type-inference caveat: these temps are
+multiply-reassigned across loop iterations (see corpus_ir.txt line 51:
+tmp1569 reassigned inside the loop) — the u128 post-pass types "temps
+assigned only provably-128-bit values", and reassignment through
+non-load values (Extract of a masked and-result) may defeat the proof.
+NEXT CONCRETE STEP: check whether the type-inference post-pass handles
+temps whose assignments are Extract(...,128)-shaped or u128-cast values
+(the corpus assignments carry explicit (unsigned __int128) casts — if
+those are ZeroExt/Cast IR nodes the width is provable; if they are only
+type-annotations the proof depends on the underlying value). Then either
+extend the proof or make printWideSlice treat temps with any-provable-
+128-bit-assignment as sliceable. The vecwf probe remains a degradation
+demonstration but is not the corpus reproducer.
