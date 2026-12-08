@@ -1421,3 +1421,53 @@ KEY LIMITATIONS (follow-ups):
 - Volume progression on algo_static_x64_O2: 150MB baseline -> ~47-49MB
   with memoization + helper. Remaining giant lines (~99KB) are pcmpistri
   matrix structure -- irreducible without deeper shape recognition.
+
+## DAG memoization soundness audit (post-a7b0f1b) — division-intrinsic hole fixed
+
+Full audit of the memoization soundness invariants. Findings:
+1. REAL HOLE (fixed, uncommitted with regression test): containsPartial
+   flagged binop Div/Rem and Load, but NOT division intrinsics
+   (kIntrinsicDivU128Q/R 3-6, DivNQ/DivNR 19-20) — and never walked the
+   n-ary args vector at all. A hoistable candidate (integer Bin) with a
+   division intrinsic buried inside, shared inside a select arm, would
+   hoist to an unconditional temp = zero-divisor trap the guard excluded.
+   Fix: ALL intrinsics conservatively partial (future-proof against new
+   partial intrinsics; compression cost negligible since intrinsics almost
+   never sit in conditional shared candidates) + args walked.
+   Regression: dagdiv case in testDagMemoization — without the fix the
+   shared Add(divq,7) candidate hoists; correct output has zero dcm temps.
+2. Verified sound — condNodes visited-marking subtlety: children of a
+   node first reached non-conditionally stay unmarked even if the node is
+   later found inside an arm — BENIGN because a genuinely non-conditional
+   use evaluates the whole tree unconditionally anyway.
+3. Verified sound — dagSubst_ lifecycle: stmtText constructs a fresh
+   ExprPrinter per statement, so substitutions cannot leak across
+   statements (interned nodes ARE shared across statements, so a leak
+   would print dangling dcm references — confirmed impossible by
+   construction and by gcc syntax census showing zero dcm errors).
+4. Verified sound — braced assembly `{ decls; x = rhs; }` is a compound
+   statement valid in every statement position; temp ordering bottom-up
+   means definitions only reference earlier temps; floor-banned nodes
+   substitute empty and fall through to normal printing.
+5. Verified benign — contextual printing (precedence/pointer/fp-pun/
+   frame-slot): temps are bit-exact width-correct containers, FP-valued
+   nodes are excluded from candidacy, substitution references are bare
+   names immune to precedence context.
+
+## Volume/readability state after a7b0f1b — the matrix wall
+
+Corpus algo_static_x64_O2: 49.5MB. 68% of ALL remaining volume is 10
+string-comparison functions (strncmp_sse42 10.5MB, strcmp_sse42 10.5MB,
+strcasecmp family ~13MB). 50% of volume is in lines >10KB; top lines are
+228KB EVEN AFTER memoization. Root cause: pcmpistri/pcmpistm lift into a
+16x16 byte-comparison MATRIX — 256 genuinely DISTINCT comparisons
+(different shift positions, not shared structure). Memoization cannot
+compress distinct computations; the matrix is irreducible at the
+arithmetic representation level. THE correct fix is shape re-raising:
+recognize the lifter's pcmpistri decomposition template post-lift and
+rewrite to a compact intrinsic/helper form. Constraint: difftests
+evaluate lifter IR directly, so either the evaluator must implement the
+intrinsic's semantics or re-raising must happen in a post-emu pass.
+Multi-session arc. Secondary residual arcs: block-level (cross-statement)
+memoization for straight-line matrix blocks; declaration-fold path
+coverage (first assignments bypass stmtText entirely).

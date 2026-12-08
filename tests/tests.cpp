@@ -21335,6 +21335,57 @@ void testDagMemoization() {
         CHECK(out.find("uint64_t dcm0 = ") != std::string::npos);
     }
 
+    // Soundness: a partial operation (division) shared inside a select
+    // ARM must NOT hoist into an unconditional temp -- hoisting would
+    // evaluate a division the guard excluded (zero-divisor trap). The
+    // select itself is made non-hoistable with a register else-arm, so
+    // correct output has no dcm temps at all.
+    {
+        Function fn;
+        fn.name = "dagdiv";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        const ExprPtr num =
+            Expr::makeLoad(Expr::makeReg(8), 8, false);
+        const ExprPtr den = Expr::makeLoad(
+            Expr::makeBin(BinOp::Add, Expr::makeReg(8), Expr::makeImm(8)),
+            8, false);
+        // kIntrinsicDivNQ (19): division intrinsics are the regression
+        // shape -- plain binop division was always flagged, but an
+        // intrinsic division nested inside a hoistable candidate was
+        // invisible to the original partial-op scan (no args walk, no
+        // intrinsic check). quot is not itself hoistable (intrinsic
+        // kind), but the Add wrapping it IS -- the hoisting decision
+        // must see the division through the candidate's descendants.
+        const ExprPtr quot = Expr::makeIntrinsic(
+            19, {num, den, Expr::makeImm(8), Expr::makeImm(0)});
+        // shared is the hoistable candidate (integer binop, count 2)
+        // with the division intrinsic buried inside it; wrapping it in
+        // a second use makes shared itself the shared node.
+        const ExprPtr shared = Expr::makeBin(BinOp::Add, quot,
+                                             Expr::makeImm(7));
+        const ExprPtr arm = Expr::makeBin(BinOp::Mul, shared, shared);
+        const ExprPtr sel = Expr::makeSelect(Expr::makeReg(2), arm,
+                                             Expr::makeReg(1));
+        block.stmts.push_back(Stmt::makeAssign(1, Expr::makeImm(0)));
+        block.stmts.push_back(Stmt::makeAssign(1, sel));
+        block.term.kind = TermKind::Return;
+        block.term.retVal = Expr::makeReg(1);
+        fn.blocks.push_back(block);
+        ElfFile elf;
+        const std::string out = emitFunction(
+            fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, x64Arch());
+        if (out.find("dcm") != std::string::npos)
+            std::fprintf(stderr, "--- dagdiv emitted ---\n%s\n------\n",
+                         out.c_str());
+        CHECK(out.find("dcm") == std::string::npos);
+    }
+
     // FP bit-reinterpretation prints through the short dc_d64u helper,
     // not the 65-char inline union pun.
     {

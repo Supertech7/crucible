@@ -958,9 +958,27 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                                 e->binOp == BinOp::DivU ||
                                 e->binOp == BinOp::Rem ||
                                 e->binOp == BinOp::RemU;
+                        // Intrinsics are conservatively partial: division
+                        // intrinsics (kIntrinsicDivU128Q/R, DivS128Q/R,
+                        // DivNQ/DivNR) trap on a zero divisor exactly like
+                        // the binops, and treating every intrinsic as
+                        // partial future-proofs against new partial
+                        // intrinsics -- the compression cost is negligible
+                        // because intrinsics almost never sit inside
+                        // conditional shared candidate subtrees.
+                        if (!p && e->kind == Expr::Kind::Intrinsic) p = true;
                         if (!p) p = containsPartial(e->lhs) ||
                                     containsPartial(e->rhs) ||
                                     containsPartial(e->selElse);
+                        // Intrinsic arguments are n-ary (the args vector,
+                        // not lhs/rhs) -- without walking them a division
+                        // nested inside intrinsic arguments is invisible.
+                        if (!p)
+                            for (const auto& a : e->args)
+                                if (containsPartial(a)) {
+                                    p = true;
+                                    break;
+                                }
                         partialMemo[e.get()] = p;
                         return p;
                     };
