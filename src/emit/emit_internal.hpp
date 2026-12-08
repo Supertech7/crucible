@@ -3033,6 +3033,63 @@ private:
         return ws.empty() ? ws : "(unsigned __int128)(" + ws + ")";
     }
 
+    // Diagnostic: depth-limited structural s-expression of an expression
+    // DAG. Hash-consing means repeated subexpressions print once via the
+    // seen-map. Temporary instrumentation for the residual-lane blocker.
+    static void sexprDumpRec(const ExprPtr& e, std::string& out, int depth,
+                             std::unordered_map<const Expr*, int>& seen,
+                             int& budget) {
+        if (!e || budget <= 0) return;
+        if (--budget <= 0) { out += "..."; return; }
+        if (depth > 14) { out += "_"; return; }
+        const Expr* p = e.get();
+        if (seen.count(p)) { out += "#ref"; return; }
+        seen[p] = 1;
+        char buf[160];
+        const char* kn = "Koth";
+        switch (e->kind) {
+            case Expr::Kind::Reg: kn = "Reg"; break;
+            case Expr::Kind::Imm: kn = "Imm"; break;
+            case Expr::Kind::Bin: kn = "Bin"; break;
+            case Expr::Kind::Un: kn = "Un"; break;
+            case Expr::Kind::Extract: kn = "Xtr"; break;
+            case Expr::Kind::Concat: kn = "Cat"; break;
+            case Expr::Kind::Select: kn = "Sel"; break;
+            case Expr::Kind::Load: kn = "Ld"; break;
+            case Expr::Kind::ZeroExt: kn = "Zxt"; break;
+            case Expr::Kind::SignExt: kn = "Sxt"; break;
+            case Expr::Kind::Ssa: kn = "Ssa"; break;
+            default: break;
+        }
+        snprintf(buf, sizeof(buf), "(%s w%u lo%u cb%u hi%u/lo%u",
+                 kn, (unsigned)e->width, (unsigned)e->loBit,
+                 (unsigned)e->bits, (unsigned)e->concatHiBits,
+                 (unsigned)e->concatLoBits);
+        out += buf;
+        if (e->kind == Expr::Kind::Reg) {
+            snprintf(buf, sizeof(buf), " r%x", e->reg);
+            out += buf;
+        }
+        if (e->kind == Expr::Kind::Bin) {
+            snprintf(buf, sizeof(buf), " op%d", (int)e->binOp);
+            out += buf;
+        }
+        if (e->kind == Expr::Kind::Un) {
+            snprintf(buf, sizeof(buf), " uop%d", (int)e->unOp);
+            out += buf;
+        }
+        if (e->lhs) { out += " "; sexprDumpRec(e->lhs, out, depth + 1, seen, budget); }
+        if (e->rhs) { out += " "; sexprDumpRec(e->rhs, out, depth + 1, seen, budget); }
+        if (e->selElse) { out += " "; sexprDumpRec(e->selElse, out, depth + 1, seen, budget); }
+        out += ")";
+    }
+    static std::string sexprDump(const ExprPtr& e, int budget = 400) {
+        std::string out;
+        std::unordered_map<const Expr*, int> seen;
+        sexprDumpRec(e, out, 0, seen, budget);
+        return out;
+    }
+
     static bool matchPackedEq128(
         const ExprPtr&,
         const std::vector<std::pair<ExprPtr, unsigned>>& leaves,

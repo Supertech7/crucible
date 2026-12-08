@@ -2075,3 +2075,33 @@ type-annotations the proof depends on the underlying value). Then either
 extend the proof or make printWideSlice treat temps with any-provable-
 128-bit-assignment as sliceable. The vecwf probe remains a degradation
 demonstration but is not the corpus reproducer.
+
+## Residual blocker DECISIVELY LOCALIZED via emission-time sexpr dump
+
+Method: env-gated structural s-expression printer (sexprDump in
+emit_internal.hpp, retained — inert without DC_SEXPR_DUMP) plus a
+temporary diagnostic wired AFTER all lane matchers in the concat print
+path, dumping any 16-leaf select tree no matcher compressed.
+Verdict on algo_static_x64_O2 (which has 564 verbose cmp-result big
+lines): ZERO failures captured — the residual trees NEVER REACH the
+matcher wiring. Two possible mechanisms, in order of likelihood:
+1. The width gate fails: whi+wlo != 128 at the tree root, so the entire
+   matcher block is skipped — the result-tree width attribution problem
+   (passes preserve metadata for REBUILT concats but trees ASSEMBLED
+   from mixed sources may carry none).
+2. The trees are not Concat IR at all: passes may canonicalize concat
+   chains into arithmetic Shl/Or nodes, which print identically
+   (<< 8 | ...) but route through the Bin print path where no lane
+   matcher exists.
+Side discovery from the first capture round: unsigned min/max trees
+(LtU compare, extraction arms as shared refs) DO compress fine — the
+211 dc_pminu8x128 invocations cover them; xmm/ymm reconstruction
+concats reach emission with metadata intact (cb256 hi128/lo128 in the
+dump) — the lifter-to-emission metadata chain is healthy for those.
+NEXT CONCRETE STEP: re-wire the diagnostic to fire at Concat print
+entry (before the width gate) AND in the Bin-or print path for large
+shift/or chains — one capture round distinguishes mechanisms 1 vs 2
+definitively. If mechanism 2 (arithmetic rewriting), the fix is either
+a print-path lane matcher for Bin shift/or trees or preserving concat
+form through the canonicalizing pass — the former is print-local and
+lower-risk.
