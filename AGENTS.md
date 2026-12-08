@@ -852,3 +852,25 @@ also falls into it in emission order). Once joinBlock = L_401c3f, the
 arms print break, the dupArm tails become goto-free, and both artifacts
 collapse in one move. Also note kMaxConeBlocks=96 never binds — vetoes
 fire first, consistent with prior analysis.
+
+## Vector mop-up verdict + EVEX-move lift (committed after validation)
+
+MOP-UP TRIAGE RESULTS: vpmovmskb/vmovntdq(VEX)/palignr/prefetch/fences
+ALL ALREADY LIFT — the occurrence counts in ebreak REGIONS were
+incidental, not causative. Real causes found by per-function objdump
+inventory: (1) EVEX zmm width moves — vmovups zmm (173x corpus) and
+vmovntdq zmm (32x) missing from liftEvexMove/dispatch — FIXED: added
+VMOVUPS/VMOVUPD/VMOVNTDQ to liftEvex switch + eb widths (UPS/NTDQ=32,
+UPD=64 — eb only matters for {k}-mask granularity, copies bitwise).
+MEASURED: corpus ebreaks 912 -> 679; memcpy/memset_avx512_no_vzeroupper
+ebreaks 136+57 -> 0. REMAINING leaderboard: strcmp/strncmp/strcasecmp_
+sse42 48x3 = pcmpistri (146 total — imm 0x1a equal-each negative 99x,
+imm 0x3a negative-masked 47x, imm 0x02/0x12 equal-any 6x), strchr_sse2_
+no_bsf 19 (NO unusual insns — data16 nops? investigate), _IO_default_
+xsgetn 12, pthread locks 10x2. PCMPISTRI SEMANTICS (felixcloutier):
+valid element = index below least-significant null (null itself
+invalid); CF=IntRes2!=0, ZF=null in src2, SF=null in src1,
+OF=IntRes2[0], AF/PF reset; ECX=index of lsb/msb(imm8[6]) set bit or 16.
+equal-each: diagonal compare, both-invalid forced TRUE, one-valid
+forced FALSE. negative: complement all; negative-masked: complement
+only reg/mem-valid bits.

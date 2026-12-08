@@ -8021,7 +8021,10 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VMOVDQU32:
             case ZYDIS_MNEMONIC_VMOVDQA32: eb = 32; break;
             case ZYDIS_MNEMONIC_VMOVDQU64:
-            case ZYDIS_MNEMONIC_VMOVDQA64: eb = 64; break;
+            case ZYDIS_MNEMONIC_VMOVDQA64:
+            case ZYDIS_MNEMONIC_VMOVUPD: eb = 64; break;
+            case ZYDIS_MNEMONIC_VMOVUPS:
+            case ZYDIS_MNEMONIC_VMOVNTDQ: eb = 32; break;
             default: return false;
         }
         if (vis.size() != 2) return false;
@@ -9008,6 +9011,15 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VMOVDQU64:
             case ZYDIS_MNEMONIC_VMOVDQA32:
             case ZYDIS_MNEMONIC_VMOVDQA64:
+            // vmovups/vmovupd zmm forms are the memcpy_avx512 hot-loop
+            // moves: bitwise copies like the dqu family (the element
+            // width only matters for {k} mask granularity — 32-bit
+            // lanes for ps, 64-bit for pd).
+            case ZYDIS_MNEMONIC_VMOVUPS:
+            case ZYDIS_MNEMONIC_VMOVUPD:
+            // Non-temporal is a cache hint — bitwise-identical store
+            // for decompilation purposes.
+            case ZYDIS_MNEMONIC_VMOVNTDQ:
                 return liftEvexMove(maskId, maskZero, hasBcast);
             case ZYDIS_MNEMONIC_VBROADCASTSS:
             case ZYDIS_MNEMONIC_VBROADCASTSD:
