@@ -5583,6 +5583,22 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                "unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;"
                "unsigned __int128 y=(b>>(i*64))&(unsigned __int128)0xffffffffffffffffull;"
                "r|=((x==y)?(unsigned __int128)0xffffffffffffffffull:(unsigned __int128)0)<<(i*64);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pcmpgt8x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<16;++i){"
+               "int8_t x=(int8_t)(uint8_t)(a>>(i*8));int8_t y=(int8_t)(uint8_t)(b>>(i*8));"
+               "r|=((x>y)?(unsigned __int128)0xff:(unsigned __int128)0)<<(i*8);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pcmpgt16x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<8;++i){"
+               "int16_t x=(int16_t)(uint16_t)(a>>(i*16));int16_t y=(int16_t)(uint16_t)(b>>(i*16));"
+               "r|=((x>y)?(unsigned __int128)0xffff:(unsigned __int128)0)<<(i*16);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pcmpgt32x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<4;++i){"
+               "int32_t x=(int32_t)(uint32_t)(a>>(i*32));int32_t y=(int32_t)(uint32_t)(b>>(i*32));"
+               "r|=((x>y)?(unsigned __int128)0xffffffffull:(unsigned __int128)0)<<(i*32);}return r;}\n";
+        out += "static inline unsigned __int128 dc_pcmpgt64x128(unsigned __int128 a,unsigned __int128 b){"
+               "unsigned __int128 r=0;for(int i=0;i<2;++i){"
+               "int64_t x=(int64_t)(uint64_t)(a>>(i*64));int64_t y=(int64_t)(uint64_t)(b>>(i*64));"
+               "r|=((x>y)?(unsigned __int128)0xffffffffffffffffull:(unsigned __int128)0)<<(i*64);}return r;}\n";
     }
     // Width/vector placeholders: exact arbitrary-width semantics cannot be
     // represented in portable scalar C. These definitions keep the emitted

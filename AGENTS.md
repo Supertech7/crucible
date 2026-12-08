@@ -3,7 +3,7 @@
 ## Build & validate (Windows, MSVC)
 - Build: `cmd.exe //c "call F:\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat >nul && cmake --build build-rel --config Release -j 8"`
 - Unit tests: run exes directly (`dc_tests dc_x86_tests dc_arm_tests dc_ir_path_emu_tests dc_ir_path_switch_tests dc_switch_ranges_tests dc_x64_interp_tests dc_arm_interp_tests`), exit 0 = pass. CLI suites via ctest: `callgraph_queries dot_callgraph reproj_cli dc_disasm_tests image_checks emulate_image_checks`.
-- Realbench: `ctest -R real_binary_benchmark` in build-rel (~6-10 min). Report at `build-rel/realbench/report.md`. Correctness gate: 93/93 binaries, 0 failures, 93/93 syntax-clean. **Wall time is noise-dominated (323k-560k ms across clean runs)** — never attribute perf changes to it without interleaved idle-system A/B measurement via python subprocess timing.
+- Realbench: `ctest -R real_binary_benchmark` in build-rel (~6-10 min). **NEVER run parallel builds/benchmarks during realbench**: phase 3 (WSL syntax+execution, verify_corpus.sh) has a hard 1800s timeout — under parallel-machine load it silently produces ZERO syntax/truth rows (report header loses the syntax-clean line, executions recorded 0) while ctest still exits 0. The machine must be idle for the whole run. Report at `build-rel/realbench/report.md`. Correctness gate: 93/93 binaries, 0 failures, 93/93 syntax-clean. **Wall time is noise-dominated (323k-560k ms across clean runs)** — never attribute perf changes to it without interleaved idle-system A/B measurement via python subprocess timing.
 - Decompiling needs `libz3.dll` copied next to the working dir or in PATH: `cp build-rel/libz3.dll .` then remove after.
 - Difftests (x64/arm64/rv64, ~44k cases) only cover lifter/evaluator semantics — they do NOT invoke analysis passes (resolveIndirectCallTargets, emulator, structurer). Skip unless lifter/eval changes.
 - x64 probe compile in WSL: `x86_64-linux-gnu-gcc -O2 -static -fno-pie`. WARNING: gcc aggressively optimizes away test constructs — small switches become cmp-chains or branchless arithmetic, const fp-table indirect calls become inlined switches. Always verify the probe binary actually contains the pattern (objdump) before trusting decompiler comparisons.
@@ -1581,3 +1581,36 @@ printWideSlice navigation exists but fails when concat operand widths are
 unproven (the SSA-fragmentation documented gap — temps/regs have dynamic
 width). Both pieces are required for the big win; either alone leaves the
 ternary-arm trees intact.
+
+
+## pcmpgt lane-compare print-time compression (uncommitted, validation in flight)
+
+The remaining strcasecmp-family volume is NOT intrinsic-re-raising terrain —
+it is print-time matcher terrain. pcmpeq already compresses at print time
+(matchPackedEq128 in emit_internal.hpp — recognizes the lifter's per-lane
+Select(Eq(lane,lane),-1,0) concat trees, prints dc_pcmpeq8x128 helpers).
+pcmpgt had no equivalent: its per-lane signed-gt select trees printed raw
+(~250 chars x 16 lanes). IMPLEMENTED (emission-only — IR untouched, zero
+semantics risk): matchPackedGt128 mirrors the eq matcher for the lifter's
+kind-3 shape Select(Gt(SignExt(laneA,64), SignExt(laneB,64)), -1, 0) —
+64-bit lanes match bare (no extension wrapper). dc_pcmpgt{8,16,32,64}x128
+preamble helpers beside the pcmpeq ones. Matcher deviates-fail-safe: any
+shape variation falls back to current verbose printing.
+
+HARDWARE-VERIFIED: all four helpers validated against the real
+instructions (_mm_cmpgt_epi8/16/32/64 intrinsics at -msse4.2, WSL
+~/gtverify.c) — 200k random trials per width including sign-boundary
+edges, all exact. KEY SEMANTICS: BinOp::Gt is SIGNED in the IR (GtU is
+the unsigned variant) — helper lane comparisons use intN_t types.
+uint8_t etc require stdint.h — the emitted preamble already includes it.
+
+Results on x64 corpus: matcher fires 228x, strcasecmp_l_sse2 1478KB ->
+1063KB (-28%), corpus total 24.02 -> 23.16 MB. REMAINING VOLUME IS NOT
+COMPARES: evex (1.6MB) untouched — EVEX vpcmpb produces MASK registers
+not lane vectors, a different decomposition shape (per-lane ternaries
+keyed on mask bits, the 50KB-line concat reassembly scaffolding).
+avx2 ymm forms produce 256-bit trees the 128-bit matcher cannot cover.
+Both need the lane-vector intrinsic re-raising arc (M4 256-bit-width
+completion is a prerequisite for ymm) — NOT print-time matching.
+
+Regression pin: vecgt emission test beside the veceq one in tests.cpp.

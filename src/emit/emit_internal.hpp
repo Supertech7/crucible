@@ -1478,6 +1478,13 @@ public:
                             precedence = 100;
                             break;
                         }
+                        if (matchPackedGt128(eqLeaves, va, vb, eqBits)) {
+                            text = "dc_pcmpgt" + std::to_string(eqBits) +
+                                   "x128(" + vectorWideText(va) + ", " +
+                                   vectorWideText(vb) + ")";
+                            precedence = 100;
+                            break;
+                        }
                     }
                     ExprPtr splat;
                     unsigned laneBits = 0;
@@ -2878,6 +2885,51 @@ private:
                 return false;
             if (!laneExtractOf(core->lhs->lhs, lane, w, va) ||
                 !laneExtractOf(core->lhs->rhs, lane, w, vb))
+                return false;
+        }
+        laneBits = w;
+        return va && vb;
+    }
+
+    // Recognize a uniform packed signed-greater compare lifted as
+    // per-lane Select(Gt(SignExt(Extract(a,i*w,w),64),
+    // SignExt(Extract(b,i*w,w),64)), -1, 0) — the lifter's kind-3 shape
+    // (pcmpgtb/w/d/q). Same emission rationale as matchPackedEq128:
+    // the helper keeps bit semantics exact while the textual tree
+    // collapses. 64-bit lanes compare without the extension wrapper.
+    static bool matchPackedGt128(
+        const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
+        ExprPtr& va, ExprPtr& vb, unsigned& laneBits) {
+        if (leaves.empty()) return false;
+        const unsigned w = leaves.front().second;
+        if (!(w == 8 || w == 16 || w == 32 || w == 64) ||
+            w * leaves.size() != 128)
+            return false;
+        const int lanes = static_cast<int>(leaves.size());
+        for (size_t pos = 0; pos < leaves.size(); ++pos) {
+            if (leaves[pos].second != w) return false;
+            const int lane = lanes - 1 - static_cast<int>(pos);
+            ExprPtr core = unmaskLane(leaves[pos].first, w);
+            if (!core || core->kind != Expr::Kind::Select || !core->lhs ||
+                core->lhs->kind != Expr::Kind::Bin ||
+                core->lhs->binOp != BinOp::Gt)
+                return false;
+            if (!core->rhs || core->rhs->kind != Expr::Kind::Imm ||
+                core->rhs->imm != -1 || !core->selElse ||
+                core->selElse->kind != Expr::Kind::Imm ||
+                core->selElse->imm != 0)
+                return false;
+            ExprPtr xa = core->lhs->lhs;
+            ExprPtr xb = core->lhs->rhs;
+            if (w < 64) {
+                if (!xa || xa->kind != Expr::Kind::SignExt ||
+                    !xb || xb->kind != Expr::Kind::SignExt)
+                    return false;
+                xa = xa->lhs;
+                xb = xb->lhs;
+            }
+            if (!laneExtractOf(xa, lane, w, va) ||
+                !laneExtractOf(xb, lane, w, vb))
                 return false;
         }
         laneBits = w;

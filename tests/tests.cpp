@@ -20641,6 +20641,40 @@ void testVector128Emission() {
         nullptr, nullptr, nullptr, x64Arch());
     CHECK(eqout.find("dc_pcmpeq8x128(") != std::string::npos);
 
+    // Uniform per-lane signed-greater selects (the pcmpgt lifter shape:
+    // sign-extended lane extracts feeding Gt) recover the compact helper.
+    Function gtfn;
+    gtfn.name = "vecgt";
+    gtfn.address = 0x2800;
+    gtfn.entry = 0;
+    BasicBlock gtblock;
+    gtblock.id = 0;
+    gtblock.start = 0x2800;
+    gtblock.end = 0x2810;
+    std::vector<ExprPtr> gtlanes;
+    for (int i = 0; i < 16; ++i) {
+        ExprPtr x = Expr::makeSignExt(
+            Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8), 64);
+        ExprPtr y = Expr::makeSignExt(
+            Expr::makeExtract(Expr::makeReg(0x4001), i * 8, 8), 64);
+        ExprPtr sel = Expr::makeSelect(
+            Expr::makeBin(BinOp::Gt, x, y), Expr::makeImm(-1), Expr::makeImm(0));
+        gtlanes.push_back(Expr::makeExtract(sel, 0, 8));
+    }
+    ExprPtr gtjoined;
+    for (size_t i = gtlanes.size(); i-- > 0;)
+        gtjoined = gtjoined ? Expr::makeConcat(gtjoined, gtlanes[i])
+                            : gtlanes[i];
+    gtblock.stmts.push_back(Stmt::makeAssign(0x4002, gtjoined));
+    gtblock.stmts.push_back(Stmt::makeStore(
+        Expr::makeReg(8), Expr::makeReg(0x4002), 16));
+    gtblock.term.kind = TermKind::Return;
+    gtfn.blocks.push_back(gtblock);
+    const std::string gtout = emitFunction(
+        gtfn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, x64Arch());
+    CHECK(gtout.find("dc_pcmpgt8x128(") != std::string::npos);
     // A non-splat 16-byte concatenation has a 120-bit accumulated high lane
     // at the root. Its mask must be formed in unsigned __int128; masking with
     // only 0xffffffffffffffff would silently discard bytes 8..14.
