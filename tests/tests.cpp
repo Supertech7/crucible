@@ -20712,7 +20712,46 @@ void testVector128Emission() {
         mnfn, emptyElf, true,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, x64Arch());
-    CHECK(mnout.find("dc_pminu8x128(") != std::string::npos);    // A non-splat 16-byte concatenation has a 120-bit accumulated high lane
+    CHECK(mnout.find("dc_pminu8x128(") != std::string::npos);
+
+    // Uniform per-lane adds (the paddb lifter shape:
+    // Extract(Bin(Add, laneA, laneB), 0, 8) reassembled through
+    // metadata-stamped concats) recover the compact helper.
+    Function adfn;
+    adfn.name = "vecadd";
+    adfn.address = 0x3000;
+    adfn.entry = 0;
+    BasicBlock adblock;
+    adblock.id = 0;
+    adblock.start = 0x3000;
+    adblock.end = 0x3010;
+    std::vector<ExprPtr> adlanes;
+    for (int i = 0; i < 16; ++i) {
+        ExprPtr x = Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8);
+        ExprPtr y = Expr::makeExtract(Expr::makeReg(0x4001), i * 8, 8);
+        adlanes.push_back(Expr::makeExtract(
+            Expr::makeBin(BinOp::Add, x, y), 0, 8));
+    }
+    ExprPtr adjointed;
+    uint32_t adAccBits = 0;
+    for (size_t i = adlanes.size(); i-- > 0;) {
+        adjointed = adjointed ? Expr::makeConcat(adjointed, adlanes[i],
+                                                 adAccBits, 8)
+                              : adlanes[i];
+        adAccBits += 8;
+    }
+    adblock.stmts.push_back(Stmt::makeAssign(0x4002, adjointed));
+    adblock.stmts.push_back(Stmt::makeStore(
+        Expr::makeReg(8), Expr::makeReg(0x4002), 16));
+    adblock.term.kind = TermKind::Return;
+    adfn.blocks.push_back(adblock);
+    const std::string adout = emitFunction(
+        adfn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, x64Arch());
+    CHECK(adout.find("dc_padd8x128(") != std::string::npos);
+
+    // A non-splat 16-byte concatenation has a 120-bit accumulated high lane
     // at the root. Its mask must be formed in unsigned __int128; masking with
     // only 0xffffffffffffffff would silently discard bytes 8..14.
     Function gfn;

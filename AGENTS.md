@@ -1611,6 +1611,48 @@ returns 0 for them, so inferred-width concats never reach the matcher
 gate. The real lifter path is unaffected because simdJoin records
 metadata explicitly.
 
+## packed add/sub lane print-time compression
+
+Fourth matcher in the family: `matchPackedAddSub128` recognizes the
+padd*/psub* lifter shape -- per-lane `Extract(Bin(Add|Sub, laneA, laneB),
+0, w)` where both operands are the raw lane extracts. Lane-wise wrapping
+arithmetic is sign-agnostic so no extension stripping is needed (unlike
+min/max). 8 helpers dc_padd/psub{8,16,32,64}x128 in emit_emit.cpp, all
+hardware-verified against real instructions (100k trials x 8). For
+w == 64 maskTo emits no Extract wrapper at all -- unmaskLane already
+tolerates that since it only strips the wrapper when present.
+Corpus effect: 22.8 -> 20.4MB, ~850 invocations, AND the 50KB evex
+blend monsters collapsed entirely (biggest code line now <15KB) because
+the blend arms were themselves packed-add trees -- compressing the
+inner shape cascades through nested compositions. LESSON: when a giant
+line resists matching, look at what its ARMS are made of; compressing
+the innermost shape first is often the correct order of operations.
+
+## minmax matcher COVERAGE GAP — investigation state (next high-value target)
+
+After the addsub arc, 316 uncompressed lt-select lines remain = 1.7MB,
+of which 292 have NO memory operand (pure xmm-register shapes that look
+like they should match matchPackedMinMax128 but do not). Print-level
+evidence from corpus lines: compare operands and select arms show DOUBLE
+uint8 casts, e.g. `(uint64_t)((uint8_t)((uint8_t)(((uint64_t)(xmm6_hi)
+>> 56))))` — consistent with NESTED extraction `Extract(Extract(xmm6,
+64, 64), 56, 8)` rather than the flat `Extract(xmm6, 120, 8)` that
+laneExtractOf requires (loBit 56 != 120 => lane mismatch => no match).
+Alternative hypothesis: ZeroExt wrappers on compare operands. The
+compressed-case evidence proves bases CAN unify (xmm-wide register
+reconstruction works — dc_padd8x128 invocations reconstruct from
+xmm/xmm_hi correctly), so the deviation is in the extraction STRUCTURE
+of the compare/select operands, not the base identity. NOT yet root
+caused — needs real IR inspection: either a debug IR dump for a failing
+function or a harness reproducing the nested-extract shape. If nested
+extraction is confirmed, the fix is EITHER normalizing nested lane
+extracts in a pass OR teaching laneExtractOf to compose nested extracts
+(Extract(Extract(base,64,64),56,8) == Extract(base,120,8) — sound
+composition, pure width arithmetic). The composition fix is small and
+sound; verify against the real shapes before committing. Same gap very
+likely applies to the pcmpeq/pcmpgt/padd matchers — fixing laneExtractOf
+lifts all four families at once.
+
 ## NEXT VOLUME ARC — EVEX mask-compare chain (fully characterized, not started)
 
 The dominant residual (50KB lines in __strcasecmp_l_evex, ~1.6MB total)

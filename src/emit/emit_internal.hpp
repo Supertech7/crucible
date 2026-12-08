@@ -1498,6 +1498,16 @@ public:
                             precedence = 100;
                             break;
                         }
+                        BinOp asOp = BinOp::Add;
+                        if (matchPackedAddSub128(eqLeaves, va, vb, eqBits,
+                                                 asOp)) {
+                            text = asOp == BinOp::Add ? "dc_padd" : "dc_psub";
+                            text += std::to_string(eqBits) + "x128(" +
+                                    vectorWideText(va) + ", " +
+                                    vectorWideText(vb) + ")";
+                            precedence = 100;
+                            break;
+                        }
                     }
                     ExprPtr splat;
                     unsigned laneBits = 0;
@@ -3003,6 +3013,44 @@ private:
                 return false;
             (void)ax; (void)ay; (void)bx; (void)by;
         }
+        laneBits = w;
+        return va && vb;
+    }
+
+    // Recognize a uniform packed lane-wise add/sub: per lane
+    // Extract(Bin(Add|Sub, Extract(a,i*w,w), Extract(b,i*w,w)), 0, w) —
+    // the lifter's padd*/psub* shape (maskTo wraps the binop for w < 64;
+    // 64-bit lanes carry no wrapper, which unmaskLane already tolerates).
+    // Lane-wise add/sub needs no sign extension: wrapping arithmetic is
+    // width-agnostic, so the helper reproduces the exact bit semantics.
+    static bool matchPackedAddSub128(
+        const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
+        ExprPtr& va, ExprPtr& vb, unsigned& laneBits, BinOp& opOut) {
+        if (leaves.empty()) return false;
+        const unsigned w = leaves.front().second;
+        if (!(w == 8 || w == 16 || w == 32 || w == 64) ||
+            w * leaves.size() != 128)
+            return false;
+        const int lanes = static_cast<int>(leaves.size());
+        BinOp op = BinOp::Add;
+        bool first = true;
+        for (size_t pos = 0; pos < leaves.size(); ++pos) {
+            if (leaves[pos].second != w) return false;
+            const int lane = lanes - 1 - static_cast<int>(pos);
+            ExprPtr core = unmaskLane(leaves[pos].first, w);
+            if (!core || core->kind != Expr::Kind::Bin ||
+                (core->binOp != BinOp::Add && core->binOp != BinOp::Sub))
+                return false;
+            if (first) {
+                op = core->binOp;
+                first = false;
+            } else if (core->binOp != op)
+                return false;
+            if (!laneExtractOf(core->lhs, lane, w, va) ||
+                !laneExtractOf(core->rhs, lane, w, vb))
+                return false;
+        }
+        opOut = op;
         laneBits = w;
         return va && vb;
     }
