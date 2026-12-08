@@ -1269,3 +1269,42 @@ shifts/masks (`(v >> (idx*8)) & 0xff`) instead of mux trees. This is the
 largest single readability win available in the corpus. Independent of
 the lifter; validate via output-size deltas on algo_static_x64_O2
 strcspn-family functions vs baseline.
+
+## Byte-select chain compaction (item 4) — IMPLEMENTED (validation in flight)
+
+pshufb-style variable byte extraction lifts as 16-deep right-nested
+Select mux chains (no dynamic Extract exists in the IR — see liftPshufb).
+ExprPrinter::tryByteSelectChain (emit_internal.hpp) now recognizes the
+shape at print time and emits a semantics-exact compact form:
+- chain must be right-nested Select(Eq(X,K), Extract-byte-arm, rest)
+  with the same X throughout and case values covering exactly [0,N)
+- X must be provably bounded (And power-of-2 mask or extraction width —
+  ANY extraction width bounds regardless of bit position, the initial
+  loBit==0 requirement was the first false-negative)
+- arms are per-byte Extracts whose sources may differ (SSA fragmentation
+  splits vectors into lo/hi pseudos): each source must own a contiguous
+  ascending run; the compact value reassembles runs as an explicit
+  unsigned-__int128 concatenation shifted by idx*8
+- EXACT coverage (bound == N-1): bare shift. WIDER bound (byte-wide idx
+  feeding a 16-case chain): `(idx < N) ? shift : finalElse` — exact
+  because in-range values match precisely their case and everything else
+  falls through to the same final else. Probe-verified: pb_probe (raw
+  pshufb asm) emits the guarded shift with correct lo/hi u128 reassembly.
+
+## SUSPECTED PASSES MISCOMPILE — pshufb index mask dropped (investigate next)
+
+The lifter correct encodes pshufb index as maskTo(And(mb, 0xF), 8) —
+hardware uses ONLY low 4 bits + bit7 zeroing. But emission-time IR shows
+the chain comparing BARE byte extractions Extract(vm, pos, 8) with no
+And anywhere (traced: idxk=Extract bits=8 lo=80..120, inner kind=Reg).
+For mask bytes in [16,127] (bit7 clear, bits6-4 nonzero) hardware
+selects byte (v & 0xF) but the emitted chain yields the final-else 0.
+Difftests cannot catch this: they exercise lifter+evaluator only, and
+the mask survives there — the drop must happen in an emit-pipeline pass
+(candidates: possible-ones narrowing in arith.cpp, And-of-extraction
+rewrites, comparison-operand canonicalization). No correct rewrite rule
+drops (x & 0xF) from == comparisons against K < 16 — values K+16
+distinguish them. NEXT DEBUG STEP: bisect the emit pipeline stages on
+the pb_probe shape (probe source pb_probe_src.c regeneration recipe:
+inline-asm pshufb, -O2 -static -fno-pie -nostdlib in WSL) watching when
+And(Extract(vm,pos,8),0xF) loses the mask.

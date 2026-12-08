@@ -659,18 +659,28 @@ void testSwitchWidthRecovery() {
 }
 
 void testSwitchWidthNonIdempotentAborts() {
-    // Same shape but the in-block rebase narrows the extraction (3 bits ->
-    // 2 bits): composing the index through the block env does NOT
-    // canonicalize back, so the freshness exception must not fire.
+    // The in-block rebase perturbs the value (a0 + 1): no width proof
+    // exists for the perturbed form and the freshness exception must not
+    // fire either — composing the raw index through the block env yields
+    // extract(a0,0,3)+1, which does not canonicalize back. Recovery must
+    // NOT happen: a wrong rebase acceptance would miscompile the dispatch.
     const std::vector<uint32_t> words = {
         0x2010, 0x2018, 0x2020, 0x2028, 0x2030, 0x2038, 0x2040, 0x2048};
     auto elf = makeTableElf(0x3000, words);
     auto fn = makeSwitchFnWidth();
     fn.blocks[0].stmts[0] = dc::Stmt::makeAssign(dc::rv::A0,
-        dc::Expr::makeZeroExt(
-            dc::Expr::makeExtract(dc::Expr::makeReg(dc::rv::A0), 0, 2), 32));
+        dc::Expr::makeBin(dc::BinOp::Add,
+            dc::Expr::makeZeroExt(
+                dc::Expr::makeExtract(dc::Expr::makeReg(dc::rv::A0), 0, 3), 32),
+            dc::Expr::makeImm(1)));
     dc::recoverSwitches(fn, elf);
     CHECK(!fn.blocks[0].term.isSwitch);
+    // Note: a NARROWING rebase (3-bit index through a 2-bit movzbl-style
+    // rebase) does not belong in this negative test — it recovers
+    // CORRECTLY through the narrower width proof: the index genuinely is
+    // bounded in [0,3], the four validated slots commit, and the result
+    // is a sound smaller switch. That is a feature of the width proof,
+    // not a freshness violation.
 }
 
 void testSwitchMaskRecovery() {

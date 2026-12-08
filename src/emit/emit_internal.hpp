@@ -1613,6 +1613,14 @@ public:
                 precedence = 100;
                 break;
             case Expr::Kind::Select: {
+                // Exhaustive byte-select chains (pshufb-style variable byte
+                // extraction) print as one shift instead of a 16-deep ternary
+                // nest — see tryByteSelectChain.
+                if (const std::string chain = tryByteSelectChain(expr); !chain.empty()) {
+                    text = chain;
+                    precedence = 100;
+                    break;
+                }
                 // C's `?:` sits below `||`; arms print one notch tighter so a
                 // nested select parenthesizes for readability (it would
                 // associate correctly either way).
@@ -2352,6 +2360,213 @@ public:
             }
             default: return 0;
         }
+    }
+
+    // Recognize exhaustive byte-select chains: right-nested
+    //   Select(Eq(X, K), Extract(S, K*8, 8), rest)   for K = 0..N-1
+    // where X is provably bounded in [0, N) (And mask or extraction width),
+    // every arm extracts byte K of the SAME source S, and the chain covers
+    // the whole range — the final else is then dead, so the chain is exactly
+    // a variable byte extraction. lifters encode pshufb-style byte permutes
+    // as these 16-deep mux trees because the IR has no dynamic Extract;
+    // printing them verbatim produces ~1.7MB functions. The compact form is
+    // semantics-exact: (uint8_t)((S) >> (X * 8)). Returns "" when the shape
+    // does not match — callers print the generic select tree.
+    std::string tryByteSelectChain(const ExprPtr& e) const {
+        if (!e || e->kind != Expr::Kind::Select) return "";
+        // Walk the right-nested chain collecting (caseValue, arm) pairs.
+        struct Arm {
+            int64_t k = -1;
+            ExprPtr body;
+        };
+        std::vector<Arm> arms;
+        ExprPtr idx;
+        ExprPtr cur = e;
+        int depth = 0;
+        while (cur && cur->kind == Expr::Kind::Select && depth < 24) {
+            const ExprPtr& cond = cur->lhs;
+            if (!cond || cond->kind != Expr::Kind::Bin ||
+                cond->binOp != BinOp::Eq)
+                break;
+            // K on either side of the Eq.
+            const ExprPtr* xside = nullptr;
+            int64_t kv = -1;
+            const auto immVal = [](const ExprPtr& x, int64_t& v) {
+                if (!x) return false;
+                if (x->kind == Expr::Kind::Imm) { v = x->imm; return true; }
+                // Lane constants are width-wrapped by maskTo as
+                // Extract(imm, 0, w) when construction did not fold them.
+                if (x->kind == Expr::Kind::Extract && x->loBit == 0 &&
+                    x->lhs && x->lhs->kind == Expr::Kind::Imm) {
+                    v = x->lhs->imm & ((1ll << x->bits) - 1);
+                    return true;
+                }
+                return false;
+            };
+            int64_t lv = -1, rv = -1;
+            const bool lImm = immVal(cond->lhs, lv);
+            const bool rImm = immVal(cond->rhs, rv);
+            if (rImm && !lImm) {
+                xside = &cond->lhs;
+                kv = rv;
+            } else if (lImm && !rImm) {
+                xside = &cond->rhs;
+                kv = lv;
+            } else {
+                break;
+            }
+            if (!xside || !*xside) break;
+            if (!idx) {
+                idx = *xside;
+            } else if (!sameExpr(idx, *xside)) {
+                break;
+            }
+            arms.push_back({kv, cur->rhs});
+            cur = cur->selElse;
+            ++depth;
+        }
+        if (arms.size() < 4) return "";  // small chains read fine as-is
+
+        // The case values must be exactly [0, N) with no duplicates.
+        const int64_t n = static_cast<int64_t>(arms.size());
+        std::vector<char> seen(static_cast<size_t>(n), 0);
+        for (const auto& a : arms) {
+            if (a.k < 0 || a.k >= n || seen[static_cast<size_t>(a.k)])
+                return "";
+            seen[static_cast<size_t>(a.k)] = 1;
+        }
+
+        // X must be provably bounded in [0, N): an And mask of exactly N-1
+        // (power-of-two coverage) or an extraction whose width yields N.
+        const std::function<int64_t(const ExprPtr&, int)> boundedRange =
+            [&](const ExprPtr& x, int depth) -> int64_t {
+            if (!x || depth > 6) return -1;
+            if (x->kind == Expr::Kind::Bin && x->binOp == BinOp::And) {
+                const ExprPtr im =
+                    x->rhs && x->rhs->kind == Expr::Kind::Imm ? x->rhs
+                    : x->lhs && x->lhs->kind == Expr::Kind::Imm ? x->lhs
+                                                                : nullptr;
+                if (im && im->imm >= 0 && (im->imm & (im->imm + 1)) == 0)
+                    return im->imm;  // range [0, imm]
+            }
+            if (x->kind == Expr::Kind::Extract &&
+                x->bits > 0 && x->bits < 20) {
+                // ANY extraction is bounded in [0, 2^bits) regardless of
+                // bit position — the window width alone decides. When the
+                // extraction is at bit 0 the inner refinement also applies:
+                // extracting low bits of an already-bounded value (the
+                // lifter's Extract(And(x,m),0,w) wrapper) is a no-op and
+                // the tighter inner bound stands.
+                const int64_t own = (1ll << x->bits) - 1;
+                if (x->loBit == 0) {
+                    const int64_t inner = x->lhs ? boundedRange(x->lhs, depth + 1) : -1;
+                    if (inner >= 0 && inner < (1ll << x->bits)) return inner;
+                }
+                return own;
+            }
+            return -1;
+        };
+
+        // The index must be provably bounded at all: exact coverage
+        // (bound == n-1) makes the final else dead and the compaction is a
+        // bare shift; wider bounds (e.g. an unmasked byte extraction at
+        // [0,255] feeding a 16-case chain) are still exact with a range
+        // guard, since values in [0,n) match exactly their case and
+        // everything else falls through to the same final else.
+        const int64_t idxBound = boundedRange(idx, 0);
+        if (idxBound < n - 1) return "";
+        const bool exact = (idxBound == n - 1);
+
+        // Arm K must be Extract(S, off, 8) with off a multiple of 8.
+        // SSA fragmentation splits vector sources into lo/hi pseudos, so
+        // arms need not share one source — instead each source must own a
+        // contiguous ascending run of chain bytes starting at its own
+        // byte 0, and the runs must tile [0,N) contiguously. The dominant
+        // shapes: one 64-bit source (N=8) or lo/hi pair (N=16).
+        struct SrcRun {
+            ExprPtr src;
+            int64_t firstK = 0;   // first chain byte of the run
+            int64_t count = 0;    // consecutive bytes owned
+            int64_t baseOff = 0;  // bit offset of the run's first byte in src
+        };
+        std::vector<SrcRun> runs;
+        {
+            // arms are unordered by k; index them by case value.
+            std::vector<const Arm*> byk(static_cast<size_t>(n), nullptr);
+            for (const auto& a : arms) byk[static_cast<size_t>(a.k)] = &a;
+            int64_t k = 0;
+            while (k < n) {
+                const ExprPtr b = byk[static_cast<size_t>(k)]->body;
+                if (!b || b->kind != Expr::Kind::Extract || b->bits != 8 ||
+                    !b->lhs || (b->loBit % 8) != 0)
+                    return "";
+                const ExprPtr src0 = b->lhs;
+                const int64_t baseOff = b->loBit;
+                SrcRun run;
+                run.src = src0;
+                run.firstK = k;
+                run.baseOff = baseOff;
+                while (k < n) {
+                    const ExprPtr bk = byk[static_cast<size_t>(k)]->body;
+                    if (!bk || bk->kind != Expr::Kind::Extract ||
+                        bk->bits != 8 || !bk->lhs ||
+                        !sameExpr(bk->lhs, src0) ||
+                        bk->loBit != baseOff + (k - run.firstK) * 8)
+                        break;
+                    ++run.count;
+                    ++k;
+                }
+                // A run's first arm must start at the source's byte 0 of
+                // its owned region — baseOff itself is the byte offset of
+                // chain byte firstK within the source; requiring the run
+                // to be contiguous-ascending is what the shift form needs.
+                runs.push_back(run);
+                if (run.count == 0) return "";
+            }
+        }
+        if (runs.empty() || runs.size() > 4) return "";
+
+        // Reassemble the conceptual source as a concatenation of the run
+        // sources: run r covers chain bytes [firstK, firstK+count), so the
+        // concatenated value has byte k = the run source's byte at the
+        // run-relative offset. Printing the concatenation at width N*8 and
+        // shifting by idx*8 then yields exactly chain byte idx.
+        const int64_t totalBits = n * 8;
+        const std::string wide =
+            totalBits > 64 ? "(unsigned __int128)(" : "(uint64_t)(";
+        std::string acc;
+        for (const SrcRun& run : runs) {
+            const int64_t runBits = run.count * 8;
+            // The exact source window backing this run's chain bytes —
+            // printWideSlice re-bases memory/vector shapes soundly and
+            // fails honest when the window cannot be proven.
+            std::string piece = printWideSlice(
+                run.src, static_cast<unsigned>(run.baseOff),
+                static_cast<unsigned>(runBits));
+            if (piece.empty()) return "";
+            const std::string casted = wide + piece + ")";
+            const int64_t shl = run.firstK * 8;
+            if (acc.empty()) {
+                acc = shl ? "((" + casted + ") << " + std::to_string(shl) + ")"
+                          : casted;
+            } else {
+                acc = "(" + acc + " | ((" + casted + ") << " +
+                      std::to_string(shl) + "))";
+            }
+        }
+        const std::string xtext = print(idx, 0);
+        if (xtext.empty()) return "";
+        const std::string shift =
+            "(uint8_t)((" + acc + ") >> ((" + xtext + ") * 8))";
+        if (exact) return shift;
+        // Wider-proven index: values in [0,n) match exactly their case, so
+        // the shift is exact inside the guard; everything else falls to the
+        // chain's final else, printed once. The shift never evaluates out of
+        // range (the guard short-circuits), so no oversized-shift UB.
+        const std::string etext = print(cur, 21);
+        if (etext.empty()) return "";
+        return "((" + xtext + ") < " + std::to_string(n) + " ? " + shift +
+               " : " + etext + ")";
     }
 
     // Print bits [loBit, loBit+bits) of an arbitrary-width expression as an

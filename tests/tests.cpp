@@ -20681,6 +20681,88 @@ void testVector128Emission() {
     CHECK(gout.find("0xffffffffffffffffull)) &") == std::string::npos);
 }
 
+void testByteSelectChainCompaction() {
+    using namespace dc;
+
+    // pshufb-style variable byte extraction: right-nested
+    // Select(Eq(idx,K), Extract(src,K*8,8), rest) chains must print as one
+    // shift of the reassembled source, not a ternary mux tree. idx masked
+    // to [0,7] with an 8-case chain over a 64-bit source is exact
+    // coverage, so no range guard is needed.
+    {
+        Function fn;
+        fn.name = "bsel";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        const ExprPtr vec = Expr::makeReg(9);   // rsi: index vector byte source
+        const ExprPtr ssrc = Expr::makeReg(8);  // rdi: byte source
+        const ExprPtr idx = Expr::makeBin(
+            BinOp::And, Expr::makeExtract(vec, 8, 8), Expr::makeImm(7));
+        ExprPtr chain = Expr::makeImm(0);
+        for (int j = 7; j >= 0; --j) {
+            chain = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, idx, Expr::makeImm(j)),
+                Expr::makeExtract(ssrc, j * 8, 8), chain);
+        }
+        block.stmts.push_back(Stmt::makeAssign(1, chain));  // rax
+        block.term.kind = TermKind::Return;
+        block.term.retVal = Expr::makeReg(1);
+        fn.blocks.push_back(block);
+        ElfFile elf;
+        const std::string out = emitFunction(
+            fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, x64Arch());
+        // Compact form: one shift of the source by idx*8 -- the chain must
+        // not print as nested `== 0 ?` mux levels.
+        if (out.find("== 0 ?") != std::string::npos)
+            std::fprintf(stderr, "--- bsel emitted ---\n%s\n------------\n",
+                         out.c_str());
+        CHECK(out.find("== 0 ?") == std::string::npos);
+        CHECK(out.find("* 8") != std::string::npos);
+    }
+
+    // Wider-than-coverage index: a byte-wide (unmasked) index feeding the
+    // same 8-case chain must keep a range guard -- dropping it would
+    // miscompile out-of-range values, which fall to the final else.
+    {
+        Function fn;
+        fn.name = "bselg";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        const ExprPtr vec = Expr::makeReg(9);
+        const ExprPtr ssrc = Expr::makeReg(8);
+        const ExprPtr idx = Expr::makeExtract(vec, 8, 8);  // byte-wide [0,255]
+        ExprPtr chain = Expr::makeImm(0);
+        for (int j = 7; j >= 0; --j) {
+            chain = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, idx, Expr::makeImm(j)),
+                Expr::makeExtract(ssrc, j * 8, 8), chain);
+        }
+        block.stmts.push_back(Stmt::makeAssign(1, chain));
+        block.term.kind = TermKind::Return;
+        block.term.retVal = Expr::makeReg(1);
+        fn.blocks.push_back(block);
+        ElfFile elf;
+        const std::string out = emitFunction(
+            fn, elf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, x64Arch());
+        // Guarded form required: `< 8 ?` must survive; the mux tree must not.
+        if (out.find("== 0 ?") != std::string::npos)
+            std::fprintf(stderr, "--- bselg emitted ---\n%s\n------------\n",
+                         out.c_str());
+        CHECK(out.find("== 0 ?") == std::string::npos);
+        CHECK(out.find("< 8 ?") != std::string::npos);
+    }
+}
+
 void testWideSliceEmission() {
     using namespace dc;
 
@@ -21469,6 +21551,7 @@ int main() {
     testEmitAuditFixes();
     testFpAbi();
     testVector128Emission();
+    testByteSelectChainCompaction();
     testWideSliceEmission();
     testMaskedLoadSliceProbe();
     testLaneInputProbe();
