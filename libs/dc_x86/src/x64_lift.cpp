@@ -5576,6 +5576,18 @@ struct Lifter {
                 return liftFxsave(addr);
             case ZYDIS_MNEMONIC_FXRSTOR:
             case ZYDIS_MNEMONIC_FXRSTOR64:
+            // xrstor/xrstor64/xrstors: the first 512 bytes of the xsave
+            // area are the fxsave legacy layout exactly, so the fxrstor
+            // reload applies. Approximation: RFBM (edx:eax) and the
+            // xstate-header bitmap are ignored — every legacy component
+            // is restored whether or not the bitmap requests it, and
+            // extended components (ymm/zmm/MPX/PKRU state) are never
+            // restored. Honest for the dominant glibc ld.so use;
+            // strictly better than the former ebreak.
+            case ZYDIS_MNEMONIC_XRSTOR:
+            case ZYDIS_MNEMONIC_XRSTOR64:
+            case ZYDIS_MNEMONIC_XRSTORS:
+            case ZYDIS_MNEMONIC_XRSTORS64:
                 return liftFxrstor(addr);
             default:
                 return false;
@@ -9708,9 +9720,22 @@ struct Lifter {
                 break;
             case ZYDIS_MNEMONIC_INCSSPD:
             case ZYDIS_MNEMONIC_INCSSPQ:
-                // CET shadow-stack pointer adjustment: the shadow stack
-                // is not application-visible state in this model — no
-                // register-visible effect.
+            case ZYDIS_MNEMONIC_RSTORSSP:
+                // CET shadow-stack pointer adjustment / token restore:
+                // the shadow stack is not application-visible state in
+                // this model — no register-visible effect.
+                ok = true;
+                break;
+            case ZYDIS_MNEMONIC_STMXCSR: {
+                // Store MXCSR: the control word is unmodeled (same
+                // convention as fxsave) — the architectural reset image
+                // 0x1F80 is the honest constant.
+                const ZydisDecodedOperand* mem = explicitMem();
+                if (mem && writeMem(*mem, imm(0x1F80), 32)) ok = true;
+                break;
+            }
+            case ZYDIS_MNEMONIC_LDMXCSR:
+                // Load MXCSR: control state is unmodeled — no effect.
                 ok = true;
                 break;
             case ZYDIS_MNEMONIC_RDSSPD:
@@ -10483,6 +10508,10 @@ struct Lifter {
             case ZYDIS_MNEMONIC_FXSAVE64:
             case ZYDIS_MNEMONIC_FXRSTOR:
             case ZYDIS_MNEMONIC_FXRSTOR64:
+            case ZYDIS_MNEMONIC_XRSTOR:
+            case ZYDIS_MNEMONIC_XRSTOR64:
+            case ZYDIS_MNEMONIC_XRSTORS:
+            case ZYDIS_MNEMONIC_XRSTORS64:
                 ok = liftX87EnvFx(m);
                 break;
             // x87 forms with no register-visible effect under the

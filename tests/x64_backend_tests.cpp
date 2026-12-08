@@ -718,6 +718,28 @@ int main() {
             LiftedInsn l = lifted({0x0F, 0xAE, 0x08}, 0x1108C); // fxrstor
             CHECK(!hasUnsupportedMarker(l));
         }
+        {
+            // xrstor [rax] (0F AE /5): legacy-region reload reuses the
+            // fxrstor machinery.
+            LiftedInsn l = lifted({0x0F, 0xAE, 0x28}, 0x1108E);
+            CHECK(!hasUnsupportedMarker(l));
+        }
+        {
+            // stmxcsr [rax] (0F AE /3): stores the MXCSR reset image.
+            LiftedInsn l = lifted({0x0F, 0xAE, 0x18}, 0x11095);
+            CHECK(!hasUnsupportedMarker(l));
+            CHECK(hasStore(l));
+        }
+        {
+            // ldmxcsr [rax] (0F AE /2): no-op under unmodeled control.
+            LiftedInsn l = lifted({0x0F, 0xAE, 0x10}, 0x11097);
+            CHECK(!hasUnsupportedMarker(l));
+        }
+        {
+            // rstorssp [rax] (F3 0F 01 /5): CET no-op.
+            LiftedInsn l = lifted({0xF3, 0x0F, 0x01, 0x28}, 0x11099);
+            CHECK(!hasUnsupportedMarker(l));
+        }
         // 66h-prefixed 16-bit env layouts.
         CHECK(hasStore(lifted({0x66, 0xD9, 0x30}, 0x11090))); // fnstenv m14
         CHECK(hasStore(lifted({0x66, 0xDD, 0x30}, 0x11093))); // fnsave m94

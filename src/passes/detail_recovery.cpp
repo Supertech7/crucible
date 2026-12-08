@@ -401,14 +401,25 @@ struct GuardPair {
 bool sameGuardOperands(const ExprPtr& a, const ExprPtr& b, GuardPair& gp,
                        bool commutative) {
     if (!a || !b) return false;
+    // Canonicalize numeric-identity wrappers before comparing: narrow-width
+    // cmp idioms wrap the same value differently across the flag atoms the
+    // lifter derives from one comparison — the CF atom reads zext-to-64 of
+    // the byte extraction (`cmp $0x28,%dil` unsigned-borrow widening) while
+    // the ZF subtraction atom reads the bare Extract. Without convergence
+    // the atoms never agree on one operand pair and the whole guard fails
+    // to normalize (observed: every byte-indexed switch guard on x86-64).
+    // exact-width stripping is value-preserving, so the outcome algebra is
+    // unaffected.
+    const ExprPtr ca = canonIdxCmpOp(a);
+    const ExprPtr cb = canonIdxCmpOp(b);
     if (!gp.set) {
-        gp.x = a;
-        gp.y = b;
+        gp.x = ca;
+        gp.y = cb;
         gp.set = true;
         return true;
     }
-    if (sameExpr(a, gp.x) && sameExpr(b, gp.y)) return true;
-    if (commutative && sameExpr(a, gp.y) && sameExpr(b, gp.x)) return true;
+    if (sameExpr(ca, gp.x) && sameExpr(cb, gp.y)) return true;
+    if (commutative && sameExpr(ca, gp.y) && sameExpr(cb, gp.x)) return true;
     return false;
 }
 
