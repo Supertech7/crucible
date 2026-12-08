@@ -1776,3 +1776,33 @@ iterate the min/max matchers for these lines. The correct arc order:
 unblocks both the lane matchers AND the __dc_concat degradation at once;
 (2) EVEX mask-merge re-raising for the outer wrapper. Both are deep
 multi-session items.
+
+## Pure-reg minmax non-compression - ROOT CAUSE (session 4 closeout)
+
+The 292 pure-register uncompressed minmax lines (1.5MB) are NOT a matcher
+coverage gap: every lane is wrapped in the EVEX zero-mask merge select
+`Select(maskbit, Select(lt, laneA, laneB), 0)` and the lane operands are
+DAG-memoized temps in the output. The outer mask wrapper is what defeats
+the matcher family - it expects bare lane-select chains. Same root cause
+as the dominant "other" class (2333 lines / 8.2MB: EVEX vpcmp byte-blend
+merges keyed on `(masktmp >> bit) & 1`, xmm16+ EVEX registers present).
+
+THE EVEX MASK-MERGE COMPRESSION ARC - precise spec for next session:
+- Print-time compression is the right frame (like the whole matcher family)
+  - NO evaluator intrinsics needed: the IR semantics are already correct,
+    this is purely cosmetic volume compression.
+- Wrapper shape: per-lane Select(maskbit-test, lanevalue, imm0) with a
+  uniform mask register; lanebit position evidence: lane15 tested bit 31
+  in one sample - the bit POSITION MAPPING needs IR-level analysis per
+  shape class (byte masks vs word masks, possible lane*2+1 or lane+16
+  mappings). corpus_ir.txt has the shapes.
+- Sub-shapes inside the wrapper: (a) min/max lane selects (vpminub etc),
+  (b) vpcmp equality byte-blends, (c) others uncharacterized.
+- Design sketch: extend the lane-matcher family with an optional uniform
+  mask-wrapper layer; print zmasked helper variants
+  (dc_pminubx128_zmask(vecA, vecB, mask)) with the mask reconstruction.
+- Prize: ~9.9MB of the 20.4MB corpus is in >1.5KB lines dominated by these
+  masked shapes - the largest remaining target by far.
+- CAUTION: DAG memoization interacts - the matcher walks raw IR so memod
+  operands are visible structurally, but verify helper-call operand
+  printing doesn't double-print hoisted temps.
