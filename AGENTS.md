@@ -1477,3 +1477,42 @@ irrelevant to volume and should not be pursued. Similarly byte-test
 idiom compression (dc_byte-style helpers) was considered and rejected as
 cosmetic compression of matrix noise — the matrix re-raising arc is the
 only honest fix.
+
+## pcmpistri matrix re-raising + equal-any TRANSPOSITION BUG (validation in flight)
+
+kIntrinsicPcmpistri = 21 implemented end-to-end:
+- x64_interp.cpp evalIntrinsic case 21: full byte-mode matrix semantics
+  over the 128-bit Bits words. Packed return: bits [15:0] IntRes2 after
+  polarity, bit 16/17 any-null in src1/src2 (SF/ZF evidence), bits
+  [22:18] the index scan (0..16). One evaluation yields every output.
+- x64_lift.cpp liftPcmpistri: emits the intrinsic into scratch pseudo
+  kLiftTmpBase+33, derives SF/ZF/CF/OF/rcx with small extracts. The old
+  decomposition (256-comparison matrix + validity chains) is REMOVED.
+- emit_emit.cpp: __dc_intrinsic_21 emitted as a static inline C function
+  (loops — not macro-able), demand-driven by usedIntrinsics.
+- emit_internal.hpp Intrinsic print: intrinsic-21 args 0/1 route through
+  vectorWideText — naive print() scalarizes wide shapes to 64 bits and
+  would silently zero the high lanes of memory-operand vectors.
+
+CRITICAL CORRECTNESS FINDING (hardware-verified): equal-any result bits
+index positions of the SECOND operand (src2), not the first. Probe on
+real hardware: needle in src1, haystack in src2 — rcx is the haystack
+position of the match. The pre-intrinsic lifter decomposition had the
+matrix TRANSPOSED (bits indexed src1 positions) — a latent miscompile in
+every strpbrk/strspn/strcspn-family output, invisible to realbench (which
+gates crashes/syntax, not semantics) and outside the ir-difftest fragment
+(128-bit vectors exceed the single-word evaluator domain). Probe harness:
+hand-encoded pcmpistri (66 0f 3a 63 c1 ib) in WSL gcc inline asm with
+operand-order-reversal and msb/lsb scan cross-checks — bits index src2
+beyond doubt; validity forcing verified (invalid zero-zero pairs never
+match). The old lifter was never hardware-validated for equal-any;
+transposition bug fix rides with the re-raising commit. x64_interp_tests
+testPcmpistri now carries the hardware-verified expectations including
+the reversed-orientation and msb-forcing pins.
+
+Volume result on algo_static_x64_O2: 49.5MB -> 24MB (strncmp_sse42
+10.5MB -> 239KB = 44x; strcmp/strncmp drop out of the top-10 entirely).
+153 intrinsic sites corpus-wide. Remaining large functions are the
+sse2/avx2/evex strcasecmp variants (~1.3-1.6MB each) — DIFFERENT
+decomposition class (vpcmpeqb+vpmovmskb lanes + lowercase arithmetic),
+not pcmpistri-matrix.

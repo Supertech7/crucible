@@ -6450,108 +6450,6 @@ struct Lifter {
     // ZF = any null in src2, SF = any null in src1, OF = IntRes2[0],
     // AF/PF reset.
     // ------------------------------------------------------------------
-    // pcmpistri equal-any (agg 00) — multi-statement lowering. The 16x16
-    // match matrix encoded as a single expression DAG crashes emission:
-    // shared subtrees print with exponential textual duplication
-    // (__strcspn_sse42 stack overflow, realbench hard failures). Here
-    // every piece is threaded through SSA-versioned scratch pseudos
-    // (kLiftTmpBase) so each emitted statement is small and emission
-    // prints temp names instead of re-expanding sharing.
-    // Scratch layout: +0..15 validB[j], +16..31 validA[i], +32 res2 acc.
-    bool liftPcmpistriEqualAny(const ExprPtr& va, const ExprPtr& vb,
-                               uint64_t ctrl) {
-        const bool negMasked = ((ctrl >> 4) & 0x3) == 0x3;
-        const bool negPlain = ((ctrl >> 4) & 0x3) == 0x1;
-        // validX[0] = notnull(0); validX[j] = validX[j-1] AND notnull(j)
-        // — i.e. no null anywhere in positions 0..j.
-        for (int j = 0; j < 16; ++j) {
-            ExprPtr bb = Expr::makeExtract(vb, j * 8, 8);
-            ExprPtr nn = isZero(Expr::makeBin(BinOp::Eq, std::move(bb),
-                                              imm(0)));
-            ExprPtr v = j == 0
-                ? std::move(nn)
-                : logAnd(regE(kLiftTmpBase + static_cast<uint32_t>(j - 1)),
-                         std::move(nn));
-            assign(kLiftTmpBase + static_cast<uint32_t>(j), std::move(v));
-        }
-        for (int i = 0; i < 16; ++i) {
-            ExprPtr ba = Expr::makeExtract(va, i * 8, 8);
-            ExprPtr nn = isZero(Expr::makeBin(BinOp::Eq, std::move(ba),
-                                              imm(0)));
-            ExprPtr v = i == 0
-                ? std::move(nn)
-                : logAnd(regE(kLiftTmpBase + 16 +
-                              static_cast<uint32_t>(i - 1)),
-                         std::move(nn));
-            assign(kLiftTmpBase + 16 + static_cast<uint32_t>(i),
-                   std::move(v));
-        }
-        assign(kLiftTmpBase + 32, imm(0));
-        for (int i = 0; i < 16; ++i) {
-            // bit i = validA[i] AND OR_j(validB[j] AND a[i]==b[j]) —
-            // pairs touching an invalid element force false per the
-            // Intel equal-any forcing rule.
-            ExprPtr anyJ = imm(0);
-            for (int j = 0; j < 16; ++j) {
-                ExprPtr eq = Expr::makeBin(
-                    BinOp::Eq, Expr::makeExtract(va, i * 8, 8),
-                    Expr::makeExtract(vb, j * 8, 8));
-                anyJ = logOr(std::move(anyJ),
-                             logAnd(regE(kLiftTmpBase +
-                                         static_cast<uint32_t>(j)),
-                                    std::move(eq)));
-            }
-            ExprPtr bit = logAnd(regE(kLiftTmpBase + 16 +
-                                      static_cast<uint32_t>(i)),
-                                 std::move(anyJ));
-            if (negPlain) {
-                bit = isZero(std::move(bit));
-            } else if (negMasked) {
-                ExprPtr comp = isZero(bit);
-                bit = Expr::makeSelect(
-                    regE(kLiftTmpBase + static_cast<uint32_t>(i)),
-                    std::move(comp), std::move(bit));
-            }
-            ExprPtr sh = Expr::makeBin(
-                BinOp::Shl, Expr::makeZeroExt(std::move(bit), 64), imm(i));
-            assign(kLiftTmpBase + 32,
-                   Expr::makeBin(BinOp::Or, regE(kLiftTmpBase + 32),
-                                 std::move(sh)));
-        }
-        ExprPtr res2 = regE(kLiftTmpBase + 32);
-        // SF/ZF: any null in src1/src2 = NOT valid-all-16.
-        assignFlag(kFlagSF, isZero(regE(kLiftTmpBase + 16 + 15)));
-        assignFlag(kFlagZF, isZero(regE(kLiftTmpBase + 15)));
-        assignFlag(kFlagCF, Expr::makeBin(BinOp::Ne, res2, imm(0)));
-        assignFlag(kFlagOF, Expr::makeExtract(res2, 0, 1));
-        assignFlag(kFlagPF, imm(0));
-        const bool msb = (ctrl >> 6) & 1;
-        ExprPtr idx = imm(16);
-        if (msb) {
-            for (int i = 0; i < 16; ++i) {
-                ExprPtr bitI = Expr::makeBin(
-                    BinOp::Ne,
-                    Expr::makeBin(BinOp::And, res2, imm(1ull << i)),
-                    imm(0));
-                idx = Expr::makeSelect(std::move(bitI), imm(i),
-                                       std::move(idx));
-            }
-        } else {
-            for (int i = 15; i >= 0; --i) {
-                ExprPtr bitI = Expr::makeBin(
-                    BinOp::Ne,
-                    Expr::makeBin(BinOp::And, res2, imm(1ull << i)),
-                    imm(0));
-                idx = Expr::makeSelect(std::move(bitI), imm(i),
-                                       std::move(idx));
-            }
-        }
-        const uint32_t ecxId = gprId(ZYDIS_REGISTER_RCX);
-        if (ecxId == 0) return false;
-        writeGpr(ecxId, maskTo(std::move(idx), 32), 32);
-        return true;
-    }
-
     bool liftPcmpistri(ZydisMnemonic m) {
         if (m != ZYDIS_MNEMONIC_PCMPISTRI &&
             m != ZYDIS_MNEMONIC_VPCMPISTRI) {
@@ -6569,105 +6467,34 @@ struct Lifter {
         ExprPtr va = readVec(a);
         ExprPtr vb = readVec(b);
         if (!va || !vb) return false;
-        if (agg == 0x0) return liftPcmpistriEqualAny(va, vb, ctrl);
-        // Per-byte null detection and validity chains: validA[i] means
-        // no null anywhere in positions 0..i of src1.
-        ExprPtr res2 = imm(0);
-        ExprPtr runNullA = imm(0);
-        ExprPtr runNullB = imm(0);
-        const bool negMasked = ((ctrl >> 4) & 0x3) == 0x3;
-        const bool negPlain = ((ctrl >> 4) & 0x3) == 0x1;
-        // Validity chains are position-independent — precompute them once
-        // (equal-any's inner 16x16 product would otherwise build them 16
-        // times over).
-        ExprPtr validChA[16], validChB[16];
-        for (int i = 0; i < 16; ++i) {
-            ExprPtr ba = Expr::makeExtract(va, i * 8, 8);
-            ExprPtr bb = Expr::makeExtract(vb, i * 8, 8);
-            ExprPtr nulA = Expr::makeBin(BinOp::Eq, std::move(ba), imm(0));
-            ExprPtr nulB = Expr::makeBin(BinOp::Eq, std::move(bb), imm(0));
-            ExprPtr invalidA = logOr(runNullA, nulA);
-            ExprPtr invalidB = logOr(runNullB, nulB);
-            validChA[i] = isZero(invalidA);
-            validChB[i] = isZero(invalidB);
-            runNullA = std::move(invalidA);
-            runNullB = std::move(invalidB);
-        }
-        for (int i = 0; i < 16; ++i) {
-            ExprPtr validA = validChA[i];
-            ExprPtr validB = validChB[i];
-            ExprPtr bit;
-            if (agg == 0x0) {
-                // Equal-any (strchr/strpbrk idiom): bit i = OR over j of
-                // (a[i] == b[j]); pairs touching an invalid element force
-                // false, so validA[i] factors out of the row.
-                ExprPtr anyJ = imm(0);
-                for (int j = 0; j < 16; ++j) {
-                    ExprPtr eq = Expr::makeBin(
-                        BinOp::Eq, Expr::makeExtract(va, i * 8, 8),
-                        Expr::makeExtract(vb, j * 8, 8));
-                    anyJ = logOr(std::move(anyJ),
-                                 logAnd(validChB[j], std::move(eq)));
-                }
-                bit = logAnd(validA, std::move(anyJ));
-            } else {
-                ExprPtr eq = Expr::makeBin(
-                    BinOp::Eq, Expr::makeExtract(va, i * 8, 8),
-                    Expr::makeExtract(vb, i * 8, 8));
-                // Forcing: both valid -> eq; both invalid -> 1; else 0.
-                ExprPtr bothV = logAnd(validA, validB);
-                ExprPtr noneV = logAnd(isZero(validA), isZero(validB));
-                bit = Expr::makeSelect(
-                    std::move(bothV), std::move(eq),
-                    Expr::makeSelect(std::move(noneV), imm(1), imm(0)));
-            }
-            // Polarity.
-            if (negPlain) {
-                bit = isZero(std::move(bit));
-            } else if (negMasked) {
-                // complement where src2 (reg/mem) valid; else keep.
-                ExprPtr comp = isZero(bit);
-                bit = Expr::makeSelect(std::move(validB), std::move(comp),
-                                       std::move(bit));
-            }
-            res2 = Expr::makeBin(
-                BinOp::Or, std::move(res2),
-                Expr::makeBin(BinOp::Shl,
-                              Expr::makeZeroExt(std::move(bit), 64),
-                              imm(i)));
-        }
-        // any-null flags: the tail of the running chains covers all 16.
-        assignFlag(kFlagSF, std::move(runNullA));
-        assignFlag(kFlagZF, std::move(runNullB));
-        assignFlag(kFlagCF, Expr::makeBin(BinOp::Ne, res2, imm(0)));
-        assignFlag(kFlagOF, Expr::makeExtract(res2, 0, 1));
-        // AF is not modeled anywhere in the lifter; PF resets.
+        // Matrix re-raising: the 16x16 comparison matrix collapses into
+        // one intrinsic evaluation (kIntrinsicPcmpistri = 21, evaluated
+        // in x64_interp.cpp) returning every architectural output packed
+        // in one u64 — bits [15:0] IntRes2 after polarity, bit 16/17 the
+        // any-null SF/ZF evidence, bits [22:18] the index scan. The
+        // pre-intrinsic decomposition printed ~1-4KB of byte-test chains
+        // per instruction instance (the dominant corpus volume class:
+        // 235k `== 0` byte tests in a single glibc strncmp function).
+        // Scratch-threaded so emission prints one call per instruction.
+        (void)agg;
+        ExprPtr packed = Expr::makeIntrinsic(
+            21, {std::move(va), std::move(vb), imm(ctrl)});
+        assign(kLiftTmpBase + 33, std::move(packed));
+        const ExprPtr pk = regE(kLiftTmpBase + 33);
+        assignFlag(kFlagSF, Expr::makeExtract(pk, 16, 1));
+        assignFlag(kFlagZF, Expr::makeExtract(pk, 17, 1));
+        assignFlag(kFlagCF,
+                   Expr::makeBin(BinOp::Ne, Expr::makeExtract(pk, 0, 16),
+                                 imm(0)));
+        assignFlag(kFlagOF, Expr::makeExtract(pk, 0, 1));
         assignFlag(kFlagPF, imm(0));
-        // Index scan: least- or most-significant set bit, else 16.
-        const bool msb = (ctrl >> 6) & 1;
-        ExprPtr idx = imm(16);
-        if (msb) {
-            for (int i = 0; i < 16; ++i) {
-                ExprPtr bitI = Expr::makeBin(
-                    BinOp::Ne,
-                    Expr::makeBin(BinOp::And, res2, imm(1ull << i)),
-                    imm(0));
-                idx = Expr::makeSelect(std::move(bitI), imm(i),
-                                       std::move(idx));
-            }
-        } else {
-            for (int i = 15; i >= 0; --i) {
-                ExprPtr bitI = Expr::makeBin(
-                    BinOp::Ne,
-                    Expr::makeBin(BinOp::And, res2, imm(1ull << i)),
-                    imm(0));
-                idx = Expr::makeSelect(std::move(bitI), imm(i),
-                                       std::move(idx));
-            }
-        }
         const uint32_t ecxId = gprId(ZYDIS_REGISTER_RCX);
         if (ecxId == 0) return false;
-        writeGpr(ecxId, maskTo(std::move(idx), 32), 32);
+        writeGpr(ecxId,
+                 maskTo(Expr::makeZeroExt(Expr::makeExtract(pk, 18, 5),
+                                          64),
+                        32),
+                 32);
         return true;
     }
 

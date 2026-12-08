@@ -421,6 +421,15 @@ constexpr uint32_t kIntrinsicX87Fn = 17;      // (subop, st0, st1) -> f64
 constexpr uint32_t kIntrinsicF64ToI64RN = 18; // f64 bits -> i64 (RN)
 constexpr uint32_t kIntrinsicDivNQ = 19;      // (dvd,dvs,w,signed)->quot
 constexpr uint32_t kIntrinsicDivNR = 20;      // (dvd,dvs,w,signed)->rem
+// pcmpistri/vpcmpistri byte-mode string compare (equal-any and
+// equal-each aggregations only — the lifter keeps every other mode
+// opaque). Args: (va, vb, ctrl) — 128-bit vector operands, imm8 control.
+// Returns a packed u64: bits [15:0] = IntRes2 after polarity, bit 16 =
+// any-null in src1 (SF), bit 17 = any-null in src2 (ZF), bits [22:18] =
+// the index scan result in ecx (0..16). Packing everything in one
+// evaluation keeps emission tiny — every architectural output derives
+// with a few extracts instead of a second matrix evaluation.
+constexpr uint32_t kIntrinsicPcmpistri = 21;
 
 // 128/64 unsigned division: dividend hi:lo, divisor d. ok=false on
 // quotient overflow (result does not fit in 64 bits) or d == 0 — the
@@ -1676,6 +1685,76 @@ bool X64Emu::evalIntrinsic(const ExprPtr& e, Bits& out, int depth) {
                 return false;
             }
             out = bitsOf(isQ ? q : r, 64);
+            return true;
+        }
+        case kIntrinsicPcmpistri: {
+            Bits va, vb, cv;
+            if (!evalArg(0, va) || !evalArg(1, vb) || !evalArg(2, cv))
+                return false;
+            const uint64_t ctrl = cv.w[0] & 0xFF;
+            uint8_t ab[16], bb[16];
+            for (int i = 0; i < 8; ++i) {
+                ab[i] = static_cast<uint8_t>(va.w[0] >> (i * 8));
+                bb[i] = static_cast<uint8_t>(vb.w[0] >> (i * 8));
+                ab[i + 8] = static_cast<uint8_t>(va.w[1] >> (i * 8));
+                bb[i + 8] = static_cast<uint8_t>(vb.w[1] >> (i * 8));
+            }
+            // validX[i] = no null anywhere in positions 0..i (the null
+            // itself is invalid) — mirrors the lifter validity chains.
+            bool validA[16], validB[16];
+            for (int i = 0; i < 16; ++i) {
+                validA[i] = ab[i] != 0 && (i == 0 || validA[i - 1]);
+                validB[i] = bb[i] != 0 && (i == 0 || validB[i - 1]);
+            }
+            const int agg = (ctrl >> 2) & 0x3;
+            const bool negMasked = ((ctrl >> 4) & 0x3) == 0x3;
+            const bool negPlain = ((ctrl >> 4) & 0x3) == 0x1;
+            uint32_t res2 = 0;
+            for (int i = 0; i < 16; ++i) {
+                bool bit;
+                if (agg == 0x0) {
+                    // Equal-any: result bits index positions of the
+                    // SECOND operand — bit i means src2[i] matches at
+                    // least one valid byte of src1 (hardware-verified
+                    // against the real instruction: needle in src1,
+                    // haystack in src2 yields the haystack position).
+                    // Pairs touching an invalid element force false.
+                    // NOTE: the pre-intrinsic lifter decomposition had
+                    // this matrix transposed — a latent miscompile the
+                    // re-raising investigation exposed.
+                    bool anyJ = false;
+                    for (int j = 0; j < 16; ++j)
+                        anyJ = anyJ || (validA[j] && bb[i] == ab[j]);
+                    bit = validB[i] && anyJ;
+                } else {
+                    // Equal-each diagonal forcing: both valid -> real
+                    // compare; both invalid -> 1; one valid -> 0.
+                    const bool bothV = validA[i] && validB[i];
+                    const bool noneV = !validA[i] && !validB[i];
+                    bit = bothV ? (ab[i] == bb[i]) : noneV;
+                }
+                if (negPlain) {
+                    bit = !bit;
+                } else if (negMasked) {
+                    if (validB[i]) bit = !bit;
+                }
+                if (bit) res2 |= 1u << i;
+            }
+            // Index scan: least (ctrl[6]==0) or most significant set
+            // bit, or 16 when res2 is empty.
+            uint32_t idx = 16;
+            if ((ctrl >> 6) & 1) {
+                for (int i = 0; i < 16; ++i)
+                    if (res2 & (1u << i)) idx = static_cast<uint32_t>(i);
+            } else {
+                for (int i = 15; i >= 0; --i)
+                    if (res2 & (1u << i)) idx = static_cast<uint32_t>(i);
+            }
+            uint64_t packed = res2;
+            if (!validA[15]) packed |= 1ull << 16;  // any null in src1
+            if (!validB[15]) packed |= 1ull << 17;  // any null in src2
+            packed |= static_cast<uint64_t>(idx) << 18;
+            out = bitsOf(packed, 64);
             return true;
         }
         case kIntrinsicCvttF32I32: case kIntrinsicCvttF64I32:

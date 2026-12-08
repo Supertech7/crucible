@@ -5623,6 +5623,25 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         out += "#define __dc_intrinsic_19(v,d,w,s) ((s)?(uint64_t)((int64_t)(v)/(int64_t)(d)):(uint64_t)((uint64_t)(v)/(uint64_t)(d)))\n";
     if (usedIntrinsics.count(20))
         out += "#define __dc_intrinsic_20(v,d,w,s) ((s)?(uint64_t)((int64_t)(v)%(int64_t)(d)):(uint64_t)((uint64_t)(v)%(uint64_t)(d)))\n";
+    // pcmpistri/vpcmpistri byte-mode string compare — the re-raised matrix
+    // form. Returns packed bits: [15:0] IntRes2 after polarity, 16/17 the
+    // any-null evidence for src1/src2, [22:18] the index-scan result.
+    // A real function (not a macro) since the matrix needs loops; the
+    // semantics mirror X64Emu evalIntrinsic case 21 exactly.
+    if (usedIntrinsics.count(21))
+        out += "static inline uint64_t __dc_intrinsic_21(unsigned __int128 a,unsigned __int128 b,uint64_t c){"
+               "uint8_t ab[16],bb[16];int va_[16],vb_[16],i,j;unsigned res2=0,idx=16;"
+               "for(i=0;i<16;i++){ab[i]=(uint8_t)(a>>(i*8));bb[i]=(uint8_t)(b>>(i*8));}"
+               "for(i=0;i<16;i++){va_[i]=ab[i]!=0&&(i==0||va_[i-1]);vb_[i]=bb[i]!=0&&(i==0||vb_[i-1]);}"
+               "{int agg=(c>>2)&3,negM=((c>>4)&3)==3,negP=((c>>4)&3)==1;"
+               "for(i=0;i<16;i++){int bit;"
+               "if(agg==0){int anyJ=0;for(j=0;j<16;j++)anyJ=anyJ||(va_[j]&&bb[i]==ab[j]);bit=vb_[i]&&anyJ;}"
+               "else{int both=va_[i]&&vb_[i],none=!va_[i]&&!vb_[i];bit=both?(ab[i]==bb[i]):none;}"
+               "if(negP)bit=!bit;else if(negM){if(vb_[i])bit=!bit;}"
+               "if(bit)res2|=1u<<i;}"
+               "if((c>>6)&1){for(i=0;i<16;i++){if(res2&(1u<<i))idx=(unsigned)i;}}"
+               "else{for(i=15;i>=0;i--){if(res2&(1u<<i))idx=(unsigned)i;}}}"
+               "return (uint64_t)res2|((uint64_t)(!va_[15])<<16)|((uint64_t)(!vb_[15])<<17)|((uint64_t)idx<<18);}\n";
     // x64 conversion intrinsics whose input IR value is already represented
     // as a C floating value. These are exact for finite in-range inputs;
     // x86's invalid-input indefinite value remains pseudocode-only.

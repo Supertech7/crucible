@@ -1615,7 +1615,15 @@ public:
                                 std::to_string(expr->auxOp) + "(";
                 for (size_t i = 0; i < expr->args.size(); ++i) {
                     if (i != 0) t += ", ";
-                    t += print(expr->args[i], 0);
+                    // pcmpistri vector operands are 128-bit values: plain
+                    // print() scalarizes wide memory/concat shapes to 64
+                    // bits and would silently zero the high lanes — route
+                    // through the wide-container coercion instead.
+                    if (expr->auxOp == 21 && i < 2) {
+                        t += vectorWideText(expr->args[i]);
+                    } else {
+                        t += print(expr->args[i], 0);
+                    }
                 }
                 text = t + ")";
                 precedence = 100;

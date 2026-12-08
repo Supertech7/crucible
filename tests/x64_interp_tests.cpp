@@ -946,6 +946,117 @@ void testTraceRewind() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// Test: pcmpistri intrinsic (kIntrinsicPcmpistri = 21) — known-answer
+// vectors through the real decode -> lift -> interpret path. pcmpistri
+// xmm0, xmm1, imm = 66 0F 3A 63 C1 ib. Operand data staged through
+// kData/kData+16 with movdqu loads.
+// ---------------------------------------------------------------------------
+void testPcmpistri() {
+    // mov rax,kData / movdqu xmm0,[rax] / mov rax,kData+16 / movdqu
+    // xmm1,[rax] / pcmpistri xmm0,xmm1,IB / ret
+    const auto build = [](uint8_t ib) {
+        return std::vector<uint8_t>{
+            0x48, 0xB8, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xF3, 0x0F, 0x6F, 0x00,
+            0x48, 0xB8, 0x10, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xF3, 0x0F, 0x6F, 0x08,
+            0x66, 0x0F, 0x3A, 0x63, 0xC1, ib,
+            0xC3,
+        };
+    };
+    const auto runCase = [&](uint8_t ib, uint64_t aLo, uint64_t aHi,
+                             uint64_t bLo, uint64_t bHi) {
+        X64Emu emu = makeMachine(build(ib), kCode);
+        CHECK(emu.write(kData, 8, aLo));
+        CHECK(emu.write(kData + 8, 8, aHi));
+        CHECK(emu.write(kData + 16, 8, bLo));
+        CHECK(emu.write(kData + 24, 8, bHi));
+        const auto res = emu.run(kCode);
+        if (!res.ok) {
+            std::fprintf(stderr, "pcmpistri run failed: err=%s\n",
+                         emu.lastError().c_str());
+            ++failures;
+        }
+        return emu;
+    };
+    // "0123456789abcdef" in little-endian qwords.
+    const uint64_t sLo = 0x3736353433323130ull, sHi = 0x6665646362613938ull;
+
+    // equal-each (ctrl 0x08), identical non-null vectors: res2 all ones.
+    {
+        X64Emu emu = runCase(0x08, sLo, sHi, sLo, sHi);
+        CHECK(emu.reg(2) == 0);          // lsb index scan -> bit 0
+        CHECK(emu.reg(0x600) == 1);      // CF: res2 nonzero
+        CHECK(emu.reg(0x603) == 1);      // OF: res2 bit 0
+        CHECK(emu.reg(0x602) == 0);      // SF: no null in src1
+        CHECK(emu.reg(0x601) == 0);      // ZF: no null in src2
+    }
+    // msb scan (ctrl 0x48): highest set bit of 0xFFFF -> 15.
+    {
+        X64Emu emu = runCase(0x48, sLo, sHi, sLo, sHi);
+        CHECK(emu.reg(2) == 15);
+    }
+    // negative polarity (ctrl 0x18): complement of all-ones -> empty,
+    // index 16, CF clear.
+    {
+        X64Emu emu = runCase(0x18, sLo, sHi, sLo, sHi);
+        CHECK(emu.reg(2) == 16);
+        CHECK(emu.reg(0x600) == 0);
+    }
+    // Null-truncated equal-each: src1 "abc efghijklmnop" (null at 3),
+    // src2 "abcX fghijklmnp" (null at 4). Diagonal forcing: positions
+    // 0-2 match, position 3 one-valid -> 0, positions 4+ both-invalid
+    // -> 1. res2 = 0xFFF7; SF=ZF=1.
+    {
+        const uint64_t aLo = 0x6867666500636261ull, aHi = 0x706f6e6d6c6b6a69ull;
+        const uint64_t bLo = 0x6867660058636261ull, bHi = 0x706f6e6d6c6b6a69ull;
+        X64Emu emu = runCase(0x08, aLo, aHi, bLo, bHi);
+        CHECK(emu.reg(2) == 0);
+        CHECK(emu.reg(0x600) == 1);
+        CHECK(emu.reg(0x602) == 1);      // SF: null in src1
+        CHECK(emu.reg(0x601) == 1);      // ZF: null in src2
+        // OF = res2 bit 0 = 1 (position 0 matched).
+        CHECK(emu.reg(0x603) == 1);
+    }
+    // equal-any strchr shape (ctrl 0x00): src1 "q ...", src2
+    // "abcq ..." — only bit 0 can set, and 'q' appears at b[3].
+    {
+        // Hardware-verified: result bits index SECOND-operand
+        // positions — 'q' sits at position 3 of src2, so rcx = 3 and
+        // res2 bit 0 is clear (src2[0] = 'a' matches nothing).
+        X64Emu emu = runCase(0x00, 0x71, 0, 0x71636261, 0);
+        CHECK(emu.reg(2) == 3);
+        CHECK(emu.reg(0x600) == 1);
+        CHECK(emu.reg(0x603) == 0);
+        CHECK(emu.reg(0x602) == 1);
+        CHECK(emu.reg(0x601) == 1);
+    }
+    // equal-any miss: needle byte absent from the haystack -> res2
+    // empty, index 16, CF clear.
+    {
+        X64Emu emu = runCase(0x00, 0x7A, 0, 0x71636261, 0);  // 'z'
+        CHECK(emu.reg(2) == 16);
+        CHECK(emu.reg(0x600) == 0);
+    }
+    // msb scan of the hit case pins the invalid-pair forcing: positions
+    // 4-15 of src2 are invalid zeros and positions 1-15 of src1 are
+    // invalid zeros — if zero==zero invalid pairs falsely matched, the
+    // msb would be 15 instead of 3.
+    {
+        X64Emu emu = runCase(0x40, 0x71, 0, 0x71636261, 0);
+        CHECK(emu.reg(2) == 3);
+    }
+    // Reversed operands pin the orientation beyond doubt: haystack in
+    // src1, needle in src2 — the result indexes the needle positions,
+    // so only bit 0 sets (src2[0] = 'q' appears in the haystack).
+    {
+        X64Emu emu = runCase(0x00, 0x71636261, 0, 0x71, 0);
+        CHECK(emu.reg(2) == 0);
+        CHECK(emu.reg(0x603) == 1);   // OF = res2 bit 0 = 1
+    }
+}
+
 int main() {
     testAluBranchCall();
     testArgsAndStack();
@@ -955,6 +1066,7 @@ int main() {
     testDivDE();
     testStopConditions();
     testFixedBugs();
+    testPcmpistri();
     testTraceRewind();
     if (failures == 0) {
         std::printf("x64_interp_tests: all checks passed\n");
