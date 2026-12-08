@@ -1806,3 +1806,32 @@ THE EVEX MASK-MERGE COMPRESSION ARC - precise spec for next session:
 - CAUTION: DAG memoization interacts - the matcher walks raw IR so memod
   operands are visible structurally, but verify helper-call operand
   printing doesn't double-print hoisted temps.
+
+## vpcmp mask-computation shape - EXACT decoded structure (session 4 closeout)
+
+The dominant EVEX residual is the vpcmpb-family masked compare. IR shape
+(corpus_ir.txt line 67892, mask computation assigning tmp1665):
+
+  OR-chain of 16 lane terms, lane i:
+    (uint8_t)((kmask >> i) & 1) ? (uint8_t)(laneByteA(i) == laneByteB(i)) : 0) << i
+  - kmask (tmp1666) = input writemask k2 - bits gate whether lane compare
+    contributes (vpcmpb k1{k2} zeroing behavior)
+  - laneByteA: clean shift-extracts of the vector reg for bytes 0-3, then
+    DEGRADES to __dc_concat fragmentation for byte 4+ - the operand width
+    inference only proves 32 bits of tmp1672. WIDTH FRAGMENTATION IS THE
+    FIRST BLOCKER: fixing operand width proof through SSA temps is a
+    prerequisite for clean compression.
+  - laneByteB: per-lane dc_load128 at uniform memBase + i, masked & 0xff -
+    reconstructible as a single dc_load128(memBase) operand.
+  - result bits OR-assembled into the output mask pseudo (tmp1665).
+
+Compression design for next session (print-time, no intrinsics):
+  dc_vpcmpb8x128_mask(vecA, memvec, kmask) helper returning the lane-compare
+  mask as a uint64. Matcher recognizes: top-level Or chain of exactly 16
+  terms, each term = Shift(Select(Extract(kmask,i,1), Eq(byteA(i),byteB(i)),
+  imm0), i) with uniform kmask/vecA/memBase. Print-time only - IR already
+  correct. 1160 candidate or-chain lines in the IR dump.
+PREREQUISITE INVESTIGATION: why operand width proof stops at 32 bits for
+the vector operand temps - bytes 0-3 extract cleanly, byte 4+ degrades.
+Likely the temp declaration types or inferRegTypes coverage. Solve this
+first - it also unblocks the min/max lane operand fragmentation.
