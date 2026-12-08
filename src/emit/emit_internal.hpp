@@ -2976,8 +2976,15 @@ private:
     // compare decomposed into 128-bit concat chunks). The first lane fixes
     // off; subsequent lanes must agree, and the base must unify. The
     // compressed helper then reads the operand slice [off, off+128).
-    static bool laneExtractAt(const ExprPtr& e, int lane, unsigned width,
+    static bool laneExtractAt(const ExprPtr& ein, int lane, unsigned width,
                               ExprPtr& base, int& off) {
+        // Lane values survive normalization wrapped in redundant loBit-0
+        // truncation layers; strip recursively (value-preserving for the
+        // lane width) down to the position-bearing extraction.
+        ExprPtr e = ein;
+        while (e && e->kind == Expr::Kind::Extract && e->loBit == 0 &&
+               e->lhs && e->lhs->kind == Expr::Kind::Extract)
+            e = e->lhs;
         if (!e || e->kind != Expr::Kind::Extract || !e->lhs ||
             e->bits != width)
             return false;
@@ -2997,9 +3004,12 @@ private:
     // truncation is value-preserving; strip it for shape matching.
     static ExprPtr unmaskCond(const ExprPtr& c) {
         // Compare results are 0/1: any low extraction width preserves them.
-        if (c && c->kind == Expr::Kind::Extract && c->loBit == 0)
-            return c->lhs;
-        return c;
+        // Normalization wraps conditions in redundant truncation layers;
+        // strip recursively (each strip is sound for 0/1 values).
+        ExprPtr r = c;
+        while (r && r->kind == Expr::Kind::Extract && r->loBit == 0)
+            r = r->lhs;
+        return r;
     }
 
     static ExprPtr unmaskLane(const ExprPtr& e, unsigned width) {

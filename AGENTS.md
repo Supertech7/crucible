@@ -1997,3 +1997,31 @@ verified against independent reference implementations with the exact
 emitted C text (100k random trials x 12 combinations, WSL gcc).
 
 Regression tests: veckm (merge form), vecbb (byte blend) in tests.cpp.
+
+## Width-fragmentation — the residual root cause confirmed at IR level
+
+IR-dump evidence (corpus_ir.txt, __strcasecmp_l_avx2): the uncompressed
+16-lane compare trees extract lanes from concat-fragmented bases whose
+width composition is incoherent, e.g. lanes extracting positions 128-248
+of __dc_concat(tmp1569, dc_d64u(ft0)) where tmp1569 is a u128-typed temp
+and dc_d64u(ft0) is a 64-bit FP-bits piece. The ymm operand
+reconstruction is Concat pieces whose widths cannot be proven coherent
+(128+64), so flattenConcatLeaves width attribution fails or the concat
+prints through the degraded placeholder — the lane matchers never see
+uniform bases+positions even though the lane logic itself is correct.
+This is the SSA-fragmentation/width-inference master blocker with the
+mechanism now pinned: width proof must flow through SSA temp
+definitions (u128-typed) AND reconcile mixed FP-bits/vector pieces of
+the xmm container reconstruction.
+
+Also confirmed corpus-neutral (sound, retained): recursive unmaskCond
+stripping and recursive redundant-truncation stripping in laneExtractAt
+— the residual was never multiply-wrapped lanes; the wrapping hypothesis
+is refuted by measurement (17.0436 vs 17.0431 MB — noise).
+
+bbdbg census note: bblend failures are dominated by cross-matcher noise
+(Bin-leaf trees of other matcher families); the signal class (cond =
+direct Bin compare, ~2.5k) is compare-driven select lanes — either
+minmax trees (noise) or DAG-substituted compare-in-blend shapes where
+the pcmpeq mask vector got forward-substituted into blend conditions —
+a 4-operand shape needing its own helper family if pursued.
