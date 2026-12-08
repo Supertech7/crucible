@@ -1883,3 +1883,7 @@ printing the reconstructed dc_load128 operand in the helper call) is the
 highest-value single extension: it unlocks eq + minmax + gt + vpcmp
 residuals simultaneously. xmm_hi companion extraction is print-time only
 (IR positions ARE uniform) - NOT a blocker, confirmed.
+
+## vpcmpb compression VALIDATED (post-5c61763): realbench 93/93, 0 failures,
+## syntax baseline unchanged, 93 truth executions. Matcher fires 51x corpus-wide
+## including correct partial compression of ymm-tree low-16 subchains.
