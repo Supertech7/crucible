@@ -6438,6 +6438,108 @@ struct Lifter {
     // ZF = any null in src2, SF = any null in src1, OF = IntRes2[0],
     // AF/PF reset.
     // ------------------------------------------------------------------
+    // pcmpistri equal-any (agg 00) — multi-statement lowering. The 16x16
+    // match matrix encoded as a single expression DAG crashes emission:
+    // shared subtrees print with exponential textual duplication
+    // (__strcspn_sse42 stack overflow, realbench hard failures). Here
+    // every piece is threaded through SSA-versioned scratch pseudos
+    // (kLiftTmpBase) so each emitted statement is small and emission
+    // prints temp names instead of re-expanding sharing.
+    // Scratch layout: +0..15 validB[j], +16..31 validA[i], +32 res2 acc.
+    bool liftPcmpistriEqualAny(const ExprPtr& va, const ExprPtr& vb,
+                               uint64_t ctrl) {
+        const bool negMasked = ((ctrl >> 4) & 0x3) == 0x3;
+        const bool negPlain = ((ctrl >> 4) & 0x3) == 0x1;
+        // validX[0] = notnull(0); validX[j] = validX[j-1] AND notnull(j)
+        // — i.e. no null anywhere in positions 0..j.
+        for (int j = 0; j < 16; ++j) {
+            ExprPtr bb = Expr::makeExtract(vb, j * 8, 8);
+            ExprPtr nn = isZero(Expr::makeBin(BinOp::Eq, std::move(bb),
+                                              imm(0)));
+            ExprPtr v = j == 0
+                ? std::move(nn)
+                : logAnd(regE(kLiftTmpBase + static_cast<uint32_t>(j - 1)),
+                         std::move(nn));
+            assign(kLiftTmpBase + static_cast<uint32_t>(j), std::move(v));
+        }
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr ba = Expr::makeExtract(va, i * 8, 8);
+            ExprPtr nn = isZero(Expr::makeBin(BinOp::Eq, std::move(ba),
+                                              imm(0)));
+            ExprPtr v = i == 0
+                ? std::move(nn)
+                : logAnd(regE(kLiftTmpBase + 16 +
+                              static_cast<uint32_t>(i - 1)),
+                         std::move(nn));
+            assign(kLiftTmpBase + 16 + static_cast<uint32_t>(i),
+                   std::move(v));
+        }
+        assign(kLiftTmpBase + 32, imm(0));
+        for (int i = 0; i < 16; ++i) {
+            // bit i = validA[i] AND OR_j(validB[j] AND a[i]==b[j]) —
+            // pairs touching an invalid element force false per the
+            // Intel equal-any forcing rule.
+            ExprPtr anyJ = imm(0);
+            for (int j = 0; j < 16; ++j) {
+                ExprPtr eq = Expr::makeBin(
+                    BinOp::Eq, Expr::makeExtract(va, i * 8, 8),
+                    Expr::makeExtract(vb, j * 8, 8));
+                anyJ = logOr(std::move(anyJ),
+                             logAnd(regE(kLiftTmpBase +
+                                         static_cast<uint32_t>(j)),
+                                    std::move(eq)));
+            }
+            ExprPtr bit = logAnd(regE(kLiftTmpBase + 16 +
+                                      static_cast<uint32_t>(i)),
+                                 std::move(anyJ));
+            if (negPlain) {
+                bit = isZero(std::move(bit));
+            } else if (negMasked) {
+                ExprPtr comp = isZero(bit);
+                bit = Expr::makeSelect(
+                    regE(kLiftTmpBase + static_cast<uint32_t>(i)),
+                    std::move(comp), std::move(bit));
+            }
+            ExprPtr sh = Expr::makeBin(
+                BinOp::Shl, Expr::makeZeroExt(std::move(bit), 64), imm(i));
+            assign(kLiftTmpBase + 32,
+                   Expr::makeBin(BinOp::Or, regE(kLiftTmpBase + 32),
+                                 std::move(sh)));
+        }
+        ExprPtr res2 = regE(kLiftTmpBase + 32);
+        // SF/ZF: any null in src1/src2 = NOT valid-all-16.
+        assignFlag(kFlagSF, isZero(regE(kLiftTmpBase + 16 + 15)));
+        assignFlag(kFlagZF, isZero(regE(kLiftTmpBase + 15)));
+        assignFlag(kFlagCF, Expr::makeBin(BinOp::Ne, res2, imm(0)));
+        assignFlag(kFlagOF, Expr::makeExtract(res2, 0, 1));
+        assignFlag(kFlagPF, imm(0));
+        const bool msb = (ctrl >> 6) & 1;
+        ExprPtr idx = imm(16);
+        if (msb) {
+            for (int i = 0; i < 16; ++i) {
+                ExprPtr bitI = Expr::makeBin(
+                    BinOp::Ne,
+                    Expr::makeBin(BinOp::And, res2, imm(1ull << i)),
+                    imm(0));
+                idx = Expr::makeSelect(std::move(bitI), imm(i),
+                                       std::move(idx));
+            }
+        } else {
+            for (int i = 15; i >= 0; --i) {
+                ExprPtr bitI = Expr::makeBin(
+                    BinOp::Ne,
+                    Expr::makeBin(BinOp::And, res2, imm(1ull << i)),
+                    imm(0));
+                idx = Expr::makeSelect(std::move(bitI), imm(i),
+                                       std::move(idx));
+            }
+        }
+        const uint32_t ecxId = gprId(ZYDIS_REGISTER_RCX);
+        if (ecxId == 0) return false;
+        writeGpr(ecxId, maskTo(std::move(idx), 32), 32);
+        return true;
+    }
+
     bool liftPcmpistri(ZydisMnemonic m) {
         if (m != ZYDIS_MNEMONIC_PCMPISTRI &&
             m != ZYDIS_MNEMONIC_VPCMPISTRI) {
@@ -6451,16 +6553,11 @@ struct Lifter {
         const uint64_t ctrl = immOp.imm.value.u & 0xFF;
         if (ctrl & 0x01) return false;          // word elements: opaque
         const int agg = (ctrl >> 2) & 0x3;
-        // equal-any (agg 00) stays disabled: the 16x16 match matrix encodes
-        // as a deeply-shared expression DAG whose textual emission expands
-        // exponentially — __strcspn_sse42 in glibc-static binaries crashed
-        // body emission with stack overflow (0xC00000FD, realbench). Needs
-        // multi-statement lowering onto scratch pseudos or DAG-aware
-        // emission — see AGENTS.md.
-        if (agg != 0x2) return false;  // not equal-each
+        if (agg != 0x2 && agg != 0x0) return false;  // not equal-each/any
         ExprPtr va = readVec(a);
         ExprPtr vb = readVec(b);
         if (!va || !vb) return false;
+        if (agg == 0x0) return liftPcmpistriEqualAny(va, vb, ctrl);
         // Per-byte null detection and validity chains: validA[i] means
         // no null anywhere in positions 0..i of src1.
         ExprPtr res2 = imm(0);

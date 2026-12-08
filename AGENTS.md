@@ -1178,3 +1178,23 @@ algo_static_x64_O2 — residuals are correct traps (hlt x12/ud2 x6),
 equal-any pcmpistri x12 (documented emission-blowup gap), stmxcsr x4,
 xrstor x4. TRUE remaining lifter gaps are tiny: x87 workhorse cluster is
 fully closed.
+
+## pcmpistri equal-any SOLVED — multi-statement lowering (validation in flight — shell eqvalid)
+
+The exponential-emission fix: carved kLiftTmpBase=0x6a0 (48 scratch
+pseudos in x64_common.hpp, clear of all vector lanes — the interpreter
+treats unknown pseudos as 64-bit containers, verified in x64_interp.cpp
+regWidth). liftPcmpistriEqualAny threads validity chains (validB at
++0..15, validA at +16..31) and the res2 accumulator (+32) through
+SSA-versioned scratch assigns — every emitted statement is small, and
+emission prints temp names instead of re-expanding shared subtrees.
+VERIFIED: hello_static decompiles clean (was 0xC00000FD crash), output
+size 150.47MB->150.78MB baseline-vs-fixed (the giant baseline text is
+the PRE-EXISTING vector lane-extraction verbosity — byte-select ternary
+cascades — NOT pcmpistri). strcspn fn text 1.76MB->1.92MB, linear and
+proportionate. Corpus ebreaks 24->18 in algo_static_x64_O2 — residuals
+are correct traps (hlt x12, ud2 x6) + stmxcsr/xrstor/rstorssp
+stragglers. IMPORTANT measurement lesson: always compare output-size
+deltas against baseline before attributing text volume to a change.
+Semantics hand-verified against Intel forcing-rule edge cases (empty
+src1/src2, null positions); no difftest coverage exists for pcmpistri.

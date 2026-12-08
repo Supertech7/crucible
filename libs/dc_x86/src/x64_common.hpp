@@ -158,6 +158,18 @@ constexpr uint32_t kScratchReg = 0x60f;
 // already-committed new CF).
 constexpr uint32_t kScratchReg2 = 0x610;
 
+// Lifter-internal multi-statement temporaries (0x6a0..0x6cf, 48 slots).
+// Clear of every vector lane range (xmm ext tops out at 0x697) and all
+// other documented pseudos. These exist for quadratic-size lowerings —
+// e.g. pcmpistri equal-any — where a single-expression DAG would print
+// with exponential textual duplication in emission: threading validity
+// chains and row results through SSA-versioned scratch pseudos keeps
+// every individual statement small, and emission prints the temp names
+// instead of re-expanding shared subtrees. They have no architectural
+// meaning and never live across instructions.
+constexpr uint32_t kLiftTmpBase = 0x6a0;
+constexpr uint32_t kLiftTmpCount = 48;
+
 // x87 FPU model (lifter round 4). The x87 register stack is an 8-deep
 // rotating file: kX87Top holds the physical slot index (0..7) of logical
 // st(0), and kX87PhysBase+0..7 hold the eight physical slots, each a
