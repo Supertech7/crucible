@@ -1887,3 +1887,14 @@ residuals simultaneously. xmm_hi companion extraction is print-time only
 ## vpcmpb compression VALIDATED (post-5c61763): realbench 93/93, 0 failures,
 ## syntax baseline unchanged, 93 truth executions. Matcher fires 51x corpus-wide
 ## including correct partial compression of ymm-tree low-16 subchains.
+
+## Memory-lane load-splitting RULED OUT: no pass rewrites wide memory lanes
+## into per-lane narrow loads (emit_prep Load refs are constant-folding only).
+## Memory lane IR stays Extract(LoadW(uniformbase), lane*8, 8) — structurally
+## unifiable by the existing matchers. Therefore the pcmpeq-residual blocker
+## is NOT the memory side: it is the vector-register side (concat-fragmented
+## bases like Concat(tmp, dc_d64u(ft)) surviving to emission in some trees)
+## or leaf-width metadata loss. Next session: unit-harness test of the exact
+## mixed shape (xmm reg lanes vs wide-load lanes) — if it compresses, the
+## residual blocker is confirmed as the concat-fragmented vector operands,
+## which routes back to the SSA-fragmentation master item.
