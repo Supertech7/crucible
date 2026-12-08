@@ -1755,3 +1755,24 @@ residual ">6KB eq-chain lines" class is NOT pshufb: zero bit-test/idx
 signatures (`>> N) & 1` / `>> N) & 15` absent). That class is the EVEX
 vpcmp masked-compare decomposition and is the correct next target, not
 pshufb matcher broadening.
+
+## Residual byte-select line class - ROOT CAUSE diagnosis (post-pshufb)
+
+The dominant remaining volume (2595 lines >2KB, 9.8MB - half the corpus) is
+byte-select lane trees, and the biggest lines are 16-lane unsigned-less-than
+min/max shapes that matchPackedMinMax128 CANNOT cover. IR-level evidence
+(corpus_ir.txt line 62985 et al): the lane operands extract bits of
+Concat(tmpA, tmpB) - SSA-fragmented vector operands whose concat widths are
+unproven (temps are dynamically-sized by design), so the concat printing
+degrades through the lossy __dc_concat macro and no lane matcher can unify
+the operands. Additionally the lanes are wrapped in EVEX mask-bit merge
+selects (masktmp >> lanenum) & 1 ? ...
+
+CONCLUSION: this residual class is blocked on the documented
+SSA-fragmentation problem (print-time forward substitution of single-use
+temps to prove concat operand widths), NOT on matcher broadening. Do not
+iterate the min/max matchers for these lines. The correct arc order:
+(1) print-time forward substitution / width inference through SSA temps -
+unblocks both the lane matchers AND the __dc_concat degradation at once;
+(2) EVEX mask-merge re-raising for the outer wrapper. Both are deep
+multi-session items.
