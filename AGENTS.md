@@ -924,3 +924,58 @@ each makeSyscall(1) — the runs-of-consecutive pattern is the key
 fingerprint. ebreak IR = makeSyscall(1) (0=ecall 1=ebreak pseudo
 numbers in ir.hpp ~line 630). np.c probe + binary in build-rel/ if
 regeneration needed.
+
+## ebreak tracer added (uncommitted, build in shell c15b49) + CORRUPTION INCIDENT
+
+INCIDENT LESSON: programmatic python rewrite of x64_lift.cpp TRUNCATED
+the file to 1 line (read-modify-write newline corruption — the second
+surgery script's readlines/writelines round-trip). Recovery was trivial
+BECAUSE everything was committed — git checkout restored pcmpistri
+intact. NEW RULE: never shell-rewrite x64_lift.cpp wholesale; use the
+edit tool for surgical changes; verify wc -l after ANY programmatic
+edit before building.
+
+TRACER (re-applied via edit tool): DC_X64_LIFT_TRACE=1 env makes
+liftInstruction fprintf stderr `x64lift[hexpc] decode-fail|lift-fail
+MNEMONIC` for every instruction emitting kUnsupportedSyscall. Answers
+the strchr_no_bsf mystery (all individual instructions probe-lift yet
+19 output ebreaks — structural or form-specific cause) and all future
+ebreak attribution instantly. NEXT: decompile algo_static_x64_O2 with
+the env set, histogram the trace, cross-ref pcs against the victim
+functions (strchr 433c10-434003, _IO_default_xsgetn, pthread locks).
+The tracer is env-gated and silent by default — committable as a
+permanent facility.
+
+## EBREAK ROOT CAUSES FOUND (tracer evidence, definitive)
+
+DC_X64_LIFT_TRACE corpus run on algo_static_x64_O2 (1046 lift-failures —
+note one insn traces once per lift attempt incl. inlined clones, so
+counts exceed output ebreaks; ranking is what matters):
+
+  271 syscall    — Linux syscall sites in pthread/IO code — need a
+                   dc_syscall-style lifting decision
+  242 test + 158 and + share of mov 44/or 26 — HIGH-BYTE REGISTER FORMS
+                   (test $0x8,%ah / and $0xfe,%dh etc). CONFIRMED by
+                   objdump at traced pcs (420f2b, 4254c4, 42c8a0,
+                   42c8a5, 461442). glibc bit-scan idiom: test/and on
+                   ah/dh checks bits [8,16) of pmovmskb masks without
+                   shifting — this is the strchr_sse2_no_bsf mystery
+                   SOLVED (not structural at all). LIFTER GAP: operand
+                   read/write helpers lack the ah/bh/ch/dh = bits [8,16)
+                   mapping. Read = Extract(rax,8,8); write = merge.
+                   Contained fix in the operand machinery — highest-
+                   value remaining lifter item (~400 corpus failures).
+   50 movhps + 14 movlpd + 12 movhpd — high/low packed moves, unlifted
+   42 xtest      — RTM transactional (lock elision in pthread code)
+   34 kortestd   — EVEX mask test-family unlifted (kortestw/q too?)
+   30 incsspq + 18 rdsspq — CET shadow-stack (near-no-op semantics,
+                   could lift as no-op like endbr64)
+   16 fld        — x87 load forms
+   12 pcmpistri  — residual: either non-equal-each modes (6 equal-any
+                   uses) or memory-operand form rejection — check which
+
+NEXT-SESSION PLAN: implement high-byte register read/write in the x64
+lifter operand helpers first (biggest win, well-scoped); then syscall
+lifting decision (futex/read/write semantics vs opaque intrinsic);
+incsspq/rdsspq as no-ops are trivial. Tracer is committed and
+permanent: DC_X64_LIFT_TRACE=1.

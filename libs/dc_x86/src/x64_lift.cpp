@@ -187,6 +187,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <unordered_map>
 #include <vector>
@@ -10285,11 +10287,32 @@ LiftedInsn liftInstruction(Addr pc, std::span<const uint8_t> bytes) {
     ZydisDecodedInstruction insn;
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
     LiftedInsn out;
-    if (!decodeFull(bytes, pc, insn, ops)) {
+    const bool decodeFailed = !decodeFull(bytes, pc, insn, ops);
+    if (decodeFailed) {
         out.stmts.push_back(Stmt::makeSyscall(kUnsupportedSyscall));
     } else {
         Lifter lifter(insn, ops, pc);
         out = lifter.run();
+    }
+    // Debug tracing (DC_X64_LIFT_TRACE=1): report every instruction that
+    // yielded an unsupported-marker stmt, with the decode/lift cause —
+    // converts corpus-ebreak attribution from archaeology to grep.
+    if (getenv("DC_X64_LIFT_TRACE") != nullptr) {
+        bool unsupported = false;
+        for (const auto& s : out.stmts) {
+            if (s.kind == StmtKind::Syscall &&
+                s.syscallNum == kUnsupportedSyscall) {
+                unsupported = true;
+                break;
+            }
+        }
+        if (unsupported) {
+            fprintf(stderr, "x64lift[%llx] %s %s\n",
+                    static_cast<unsigned long long>(pc),
+                    decodeFailed ? "decode-fail" : "lift-fail",
+                    decodeFailed ? "?"
+                                 : ZydisMnemonicGetString(insn.mnemonic));
+        }
     }
     // Every statement/terminator of one instruction shares its insnAddr
     // (ir.hpp contract) — the RV lifters stamp per-instruction already;
