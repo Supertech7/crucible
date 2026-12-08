@@ -1308,3 +1308,43 @@ distinguish them. NEXT DEBUG STEP: bisect the emit pipeline stages on
 the pb_probe shape (probe source pb_probe_src.c regeneration recipe:
 inline-asm pshufb, -O2 -static -fno-pie -nostdlib in WSL) watching when
 And(Extract(vm,pos,8),0xF) loses the mask.
+
+## pshufb mask-drop miscompile -- ROOT CAUSE AND FIX (validation in flight)
+
+The mask-drop was NOT a chain-rewrite bug: bisect (testPshufbMaskBisect in
+tests/tests.cpp, modeled on testXmmNarrowBisect) proved the And(byte,0xF)
+index mask survives every pipeline stage except `foldRedundantMasks`, where
+it vanished. Root cause: `possOnes` Extract case in src/passes/arith.cpp --
+the domain model tracks bits [0,64) only, and extraction windows touching
+the boundary returned zero (loBit >= dbits) or truncated partials. Vector
+pseudo-registers are 128-bit containers, so those bits genuinely exist:
+possOnes(Extract(xmm,120,8)) = 0 made the mask look redundant. Fix:
+extraction windows crossing the domain boundary now over-approximate to
+`domain` -- but ONLY for leaf-container sources (Reg/Ssa/Opaque); computed
+sources are domain-width values whose out-of-domain bits are definitionally
+zero, so scalar bitfield idioms like (x >> 60) & 0xFF keep exact precision.
+possOnes has exactly two consumers (ruleMaskRange, ruleSliceRange), both
+using it for safe-to-fold proofs, so the conservative direction is sound
+everywhere. Regression: testPshufbMaskBisect asserts masked==16 after the
+full emit-prep pipeline (scan MUST include term.retVal -- passes forward-
+substitute the single-use chain into the return). KNOWN LATENT LIMITATION:
+the same domain-invisibility affects wide loads and concat-sourced extracts
+(the fix covers leaf registers only), and ZeroExt-wrapped vector containers
+fall through to the exact path. If vector extraction miscompiles resurface,
+extend the boundary conservatism to those shapes. Item-4 compaction now sees
+the masked idx (provably bounded [0,15]), so chains print in exact unguarded
+form.
+
+## Session follow-up queue (post-pshufb-fix)
+
+1. Emission-side case-arm resolution: terminator-targeted switch entries
+   (gcc empty-case shared-ret) stay vetoed in splitBlockAtLeader; the CFG-
+   side duplicate-terminator split is understood and was probe-tested, but
+   emission resolves tail-entering arms through head-block statements.
+   Trace how the structurer picks arm statement ranges.
+2. DAG-sharing repetition: dominant remaining output-volume problem --
+   shared subexpressions print as duplicated text (u128 reassembly per
+   byte in strcspn-family). Directions: scratch-pseudo multi-statement
+   lowering (proven in pcmpistri fix) or print-time memoization.
+3. Guarded byte-table recovery: guard normalizes (since 4af6178) but the
+   guard-proof path fails downstream for byte shapes -- uninvestigated.

@@ -583,9 +583,34 @@ uint64_t possOnesImpl(const ExprPtr& e, int dbits, uint64_t domain,
             break;
         case Expr::Kind::Extract: {
             const uint64_t l = sub(e->lhs);
-            r = e->loBit >= dbits
-                    ? 0
-                    : ((l >> e->loBit) & possWidthMask(e->bits)) & domain;
+            // Boundary correctness: the domain model only tracks bits
+            // [0, dbits), but vector pseudo-registers are 128-bit
+            // containers and wide loads/concats wider still -- bits at or
+            // past dbits genuinely exist and are simply invisible here.
+            // Reporting zero for a window touching the boundary claimed
+            // those bits were clear, which is exactly backwards for
+            // vector extractions: possOnes(Extract(xmm,120,8)) = 0 made
+            // the pshufb And(byte,0xF) index mask look redundant to
+            // foldRedundantMasks, dropping it and miscompiling mask
+            // bytes in [16,127]. A window entirely inside the domain is
+            // exact; anything crossing it must over-approximate.
+            if (e->loBit + static_cast<int64_t>(e->bits) > dbits &&
+                e->lhs && (e->lhs->kind == Expr::Kind::Reg ||
+                           e->lhs->kind == Expr::Kind::Ssa ||
+                           e->lhs->kind == Expr::Kind::Opaque)) {
+                // Leaf containers may be wider than the domain (vector
+                // pseudos are 128-bit), so the out-of-domain window bits
+                // are genuinely unknowable here. Computed sources, by
+                // contrast, ARE domain-width values: their out-of-domain
+                // bits are definitionally zero and the exact shift logic
+                // below remains correct for them (e.g. scalar bitfield
+                // idioms like (x >> 60) & 0xFF keep their precision).
+                r = domain;
+            } else {
+                r = e->loBit >= dbits
+                        ? 0
+                        : ((l >> e->loBit) & possWidthMask(e->bits)) & domain;
+            }
             break;
         }
         case Expr::Kind::Concat: {

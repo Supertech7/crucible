@@ -21175,6 +21175,116 @@ void testXmmNarrowBisect() {
     }
 }
 
+void testPshufbMaskBisect() {
+    using namespace dc;
+    // DIAGNOSTIC: liftPshufb encodes the byte-permute index as
+    // maskTo(And(mb, 0xF), 8) -- hardware uses only the low nibble -- but
+    // emission-time IR compares bare byte extractions with no mask. Bisect
+    // which pipeline stage drops the And. The mask is semantically
+    // required: for mask bytes in [16,127] hardware selects byte (v&0xF)
+    // but an unmasked chain yields the final-else zero.
+    const auto build = [] {
+        Function fn;
+        fn.name = "pbisect";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1010;
+        const ExprPtr vm = Expr::makeReg(0x4001);   // xmm1 container pseudo
+        const ExprPtr vs = Expr::makeReg(0x4000);   // xmm0 container pseudo
+        const ExprPtr mb = Expr::makeExtract(vm, 120, 8);  // byte 15
+        const ExprPtr idx = Expr::makeExtract(
+            Expr::makeBin(BinOp::And, mb, Expr::makeImm(0xF)), 0, 8);
+        ExprPtr chain = Expr::makeImm(0);
+        for (int j = 15; j >= 0; --j) {
+            chain = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, idx, Expr::makeImm(j)),
+                Expr::makeExtract(vs, j * 8, 8), chain);
+        }
+        block.stmts.push_back(Stmt::makeAssign(1, chain));
+        block.term.kind = TermKind::Return;
+        block.term.retVal = Expr::makeReg(1);
+        fn.blocks.push_back(block);
+        return fn;
+    };
+    // Report whether the chain comparisons still carry the And mask:
+    // count Eq operands that are And(x,0xF)-ish vs bare Extracts.
+    const auto report = [](const Function& fn, const char* stage) {
+        int masked = 0, bare = 0, other = 0;
+        const std::function<void(const ExprPtr&)> scan = [&](const ExprPtr& e) {
+            if (!e) return;
+            if (e->kind == Expr::Kind::Bin && e->binOp == BinOp::Eq) {
+                const ExprPtr sides[2] = {e->lhs, e->rhs};
+                for (const auto& s : sides) {
+                    if (!s || s->kind == Expr::Kind::Imm) continue;
+                    if (s->kind == Expr::Kind::Bin && s->binOp == BinOp::And)
+                        ++masked;
+                    else if (s->kind == Expr::Kind::Extract) {
+                        // And-inside-extract still counts as masked.
+                        if (s->lhs && s->lhs->kind == Expr::Kind::Bin &&
+                            s->lhs->binOp == BinOp::And)
+                            ++masked;
+                        else
+                            ++bare;
+                    } else
+                        ++other;
+                }
+            }
+            scan(e->lhs); scan(e->rhs); scan(e->selElse);
+        };
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) scan(s.value);
+            scan(b.term.retVal);
+        }
+        std::fprintf(stderr, "pbisect[%s]: masked=%d bare=%d other=%d\n",
+                     stage, masked, bare, other);
+    };
+    {
+        Function fn = build();
+        report(fn, "raw");
+        ElfFile elf;
+        prepareCalls(fn, elf, x64Arch());
+        report(fn, "prepareCalls");
+        simplifyFunction(fn, x64Arch());
+        report(fn, "simplify");
+        foldTailCallArgs(fn, x64Arch());
+        report(fn, "tailcall");
+        splitLoopSteps(fn, x64Arch());
+        report(fn, "loopsteps");
+        recoverArithIdioms(fn, x64Arch());
+        report(fn, "arithidioms");
+        foldRedundantMasks(fn, x64Arch());
+        report(fn, "redundantmasks");
+        // Regression: the pshufb index mask is semantically required and
+        // must survive the entire emit-prep pipeline. possOnes used to
+        // report zero for extractions at bits >= 64 (the 64-bit domain
+        // boundary), making the mask look redundant to foldRedundantMasks
+        // -- vector pseudo-registers are 128-bit containers, so those
+        // extraction windows genuinely carry data.
+        int maskedFinal = 0;
+        const std::function<void(const ExprPtr&)> scanM = [&](const ExprPtr& e) {
+            if (!e) return;
+            if (e->kind == Expr::Kind::Bin && e->binOp == BinOp::And &&
+                ((e->rhs && e->rhs->kind == Expr::Kind::Imm &&
+                  e->rhs->imm == 0xF) ||
+                 (e->lhs && e->lhs->kind == Expr::Kind::Imm &&
+                  e->lhs->imm == 0xF)))
+                ++maskedFinal;
+            scanM(e->lhs); scanM(e->rhs); scanM(e->selElse);
+        };
+        for (const auto& b2 : fn.blocks) {
+            for (const auto& s2 : b2.stmts) scanM(s2.value);
+            scanM(b2.term.retVal);
+        }
+        CHECK(maskedFinal == 16);
+        if (maskedFinal != 16)
+            std::fprintf(stderr, "pshufb mask-drop regression: masked=%d\n",
+                         maskedFinal);
+    }
+}
+
 void testSignExtHonestPrint() {
     using namespace dc;
     // SignExt with a standard-width source prints the honest signed
@@ -21551,6 +21661,7 @@ int main() {
     testEmitAuditFixes();
     testFpAbi();
     testVector128Emission();
+    testPshufbMaskBisect();
     testByteSelectChainCompaction();
     testWideSliceEmission();
     testMaskedLoadSliceProbe();
