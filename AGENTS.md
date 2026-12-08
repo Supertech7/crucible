@@ -824,3 +824,31 @@ for future work: any change to index resolution/printing in this file
 must re-derive the proof-print value link, not just printability.
 Corpus before gate: 11 switches/23 residual — POST-GATE NUMBERS NEED
 REMEASUREMENT. All debug tracing stripped (0 fprintf in switch.cpp).
+
+## M3 structurer architecture findings (analysis complete, implementation pending)
+
+KEY DISCOVERY: tiny shared-body tail duplication ALREADY EXISTS —
+`dupArm` in src/emit/emit_emit.cpp ~2079: non-adjacent goto arms whose
+target body is small/private get duplicated under their own label,
+transactionally (unmark region, re-emit, rollback on any failure).
+Gates: 384 bytes/8 lines, tail must be goto/break/case-free,
+continuation must resolve to joinBlock/nextBody/-1. Run absorption
+handles CONSECUTIVE same-target cases (`case 2: case 3:` grouping).
+
+WHY handle_amd case arms still print `goto L_401dd9` / end in
+`goto L_401c3f`: the post-switch continuation L_401c3f NEVER becomes
+the join — no arm emits `break` at all. The goto-to-join suppression
+never engages because joinBlock != the actual shared continuation (or
+join analysis fails outright — the continuation is shared with
+non-switch paths like the stage-1 cmp-189 fallthrough, so it is not a
+clean post-switch merge). THE REAL M3 BLOCKER is join establishment
+for continuations shared between switch arms and pre-switch paths —
+not tail duplication per se. INVESTIGATE NEXT: why joinG/candidatesFor
+reject the shared continuation; possibly the join must be the nearest
+common post-dominator even when shared with pre-switch edges (the
+dominance math should already handle that — a join is a join whether
+the predecessors are switch arms or not, PROVIDED the pre-switch path
+also falls into it in emission order). Once joinBlock = L_401c3f, the
+arms print break, the dupArm tails become goto-free, and both artifacts
+collapse in one move. Also note kMaxConeBlocks=96 never binds — vetoes
+fire first, consistent with prior analysis.
