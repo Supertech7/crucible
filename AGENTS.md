@@ -1,6 +1,45 @@
 # riscv-decomp — agent knowledge
 
-## Movemask/permute/dead-temp/compress arc state (uncommitted, validation in flight)
+## concat-asm RESOLVED: lane-0 extract fold + packed-shift/mul matchers
+
+The multi-session concat-asm anomaly (identical trees compressing in
+harness but not corpus) is SOLVED. Root cause: lane-0 operand extraction
+Extract(x, 0, w) FOLDS AWAY ENTIRELY when the source carries width
+metadata exactly equal to w. x64 xmm regs are demand-narrowed to 32 bits
+by passes (visible as Reg cb32 in sexpr dumps), so dword lane-0 operand
+extracts fold to the bare register — laneExtractAt required an Extract
+node and rejected the whole tree. Width-correlated perfectly: byte lanes
+never hit the fold (reg width 32 != 8), w32 lanes always did — explains
+padd8 firing 800x while padd32 never fired. Ymm forms compress because
+the 256-bit window slicing keeps extraction structure.
+
+Fix: laneExtractAt accepts the bare node as the lane-0 base (sound: the
+compressed helper slices [0,128) of the base and extracts lanes
+internally; nonzero-lane extracts never fold since loBit != 0). ONE fix
+in the shared helper lifts every lane-matcher family. Results on
+algo_static_x64_O2: pcmpeq32 1->246, padd32 1->6, corpus -58KB net.
+
+DIAGNOSTIC METHOD (the breakthrough): end-to-end repro binaries, not
+harness IR construction. Build a tiny static binary in WSL exercising
+the exact instruction shape (x86_64-linux-gnu-gcc -O2 -static -mavx2),
+decompile in seconds, iterate. padprobe.c in build-rel has
+paddd_xmm/paddd_ymm reference shapes. Harness reproductions systematically
+miss pipeline-introduced mutations (the fold!) because they construct
+idealized IR.
+
+ALSO IMPLEMENTED this arc: packed-shift matcher (dc_psll/rl/ra 16/32/64,
+9 helpers WSL-verified 180k trials, count must be Imm < lane width so
+x86 clamping never engages) and packed-multiply matcher (dc_pmull16/32,
+helpers verified 160k trials, sign/zero-ext operand wrappers transparent
+for the lane-truncated low product). BOTH HAVE LOW FIRE RATES on the big
+corpus binary (13+2 invocations) despite hundreds of verbose lines that
+look like exact matches — the residual blocker for these two families
+is unknown but structural-analysis-resistant; use the end-to-end repro
+method: build wsl probe binaries with vpsrad/vpmulld xmm shapes, capture
+the exact IR deviation, extend the matchers. ~430 verbose vtmp lines /
+214KB remain in this class on algo_static_x64_O2.
+
+## # Movemask/permute/dead-temp/compress arc state (uncommitted, validation in flight)
 
 Post-window-fix compression arc, all in the working tree atop dffc1ac:
 1. **Dead DAG-temp filtering** (emit_print.cpp): hoisted dcmN temp

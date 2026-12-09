@@ -1691,6 +1691,49 @@ public:
                             }
                         }
                         {
+                            ExprPtr vsh;
+                            unsigned shW = 0;
+                            uint64_t shImm = 0;
+                            BinOp shOp = BinOp::Shr;
+                            int shOff = 0;
+                            if (matchPackedShift128(eqLeaves, vsh, shW,
+                                                    shOp, shImm, shOff)) {
+                                const std::string st =
+                                    laneVectorText(vsh, shOff);
+                                if (!st.empty()) {
+                                    text = "dc_ps";
+                                    text += shOp == BinOp::Shl
+                                                ? "ll"
+                                                : (shOp == BinOp::Sar ? "ra"
+                                                                      : "rl");
+                                    text += std::to_string(shW) + "x128(" +
+                                            st + ", " +
+                                            std::to_string(shImm) + ")";
+                                    precedence = 100;
+                                    break;
+                                }
+                            }
+                        }
+                        {
+                            ExprPtr vma, vmb;
+                            unsigned mw = 0;
+                            int moffA = 0, moffB = 0;
+                            if (matchPackedMul128(eqLeaves, vma, vmb, mw,
+                                                  moffA, moffB)) {
+                                const std::string ma =
+                                    laneVectorText(vma, moffA);
+                                const std::string mb =
+                                    laneVectorText(vmb, moffB);
+                                if (!ma.empty() && !mb.empty()) {
+                                    text = "dc_pmull" +
+                                           std::to_string(mw) + "x128(" +
+                                           ma + ", " + mb + ")";
+                                    precedence = 100;
+                                    break;
+                                }
+                            }
+                        }
+                        {
                             ExprPtr vtab, vctr;
                             if (matchPshufb128(eqLeaves, vtab, vctr)) {
                                 text = "dc_pshufb8x128(" +
@@ -3167,6 +3210,23 @@ private:
         while (e && e->kind == Expr::Kind::Extract && e->loBit == 0 &&
                e->lhs && e->lhs->kind == Expr::Kind::Extract)
             e = e->lhs;
+        if (e && e->kind != Expr::Kind::Extract) {
+            // Lane-0 extraction Extract(x, 0, w) folds away entirely when
+            // the source carries width metadata exactly equal to w (x64
+            // xmm regs are demand-narrowed to 32 bits by passes, so dword
+            // lane-0 operand extracts fold to the bare register). The
+            // lane value is then the base's own low bits — accepting the
+            // bare node as the lane-0 base is sound: the compressed
+            // helper slices [0,128) of the base and extracts lanes
+            // internally. Nonzero-lane extracts never fold (loBit != 0).
+            if (lane != 0) return false;
+            if (!base) {
+                base = e;
+                off = 0;
+                return true;
+            }
+            return off == 0 && sameExpr(base, e);
+        }
         if (!e || e->kind != Expr::Kind::Extract || !e->lhs ||
             e->bits != width)
             return false;
@@ -3624,6 +3684,96 @@ private:
     // 64-bit lanes carry no wrapper, which unmaskLane already tolerates).
     // Lane-wise add/sub needs no sign extension: wrapping arithmetic is
     // width-agnostic, so the helper reproduces the exact bit semantics.
+    // Lane-wise packed shift by a uniform immediate: lanes are
+    // Shl/Shr/Sar(Extract(v, lane*w+off, w), imm) joined in the standard
+    // concat chain. x86 packed shifts exist for w in {16,32,64}; the imm
+    // must be < w so per-lane C shifts reproduce the IR semantics exactly
+    // (x86 count-clamping never engages for such counts).
+    static bool matchPackedShift128(
+        const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
+        ExprPtr& va, unsigned& laneBits, BinOp& opOut, uint64_t& immOut,
+        int& laneOff) {
+        if (leaves.empty()) return false;
+        int off = 0;
+        const unsigned w = leaves.front().second;
+        if (!(w == 16 || w == 32 || w == 64) ||
+            w * leaves.size() != 128)
+            return false;
+        const int lanes = static_cast<int>(leaves.size());
+        BinOp op = BinOp::Shr;
+        uint64_t imm = 0;
+        bool first = true;
+        for (size_t pos = 0; pos < leaves.size(); ++pos) {
+            if (leaves[pos].second != w) return false;
+            const int lane = lanes - 1 - static_cast<int>(pos);
+            ExprPtr core = unmaskLane(leaves[pos].first, w);
+            if (!core || core->kind != Expr::Kind::Bin ||
+                (core->binOp != BinOp::Shl && core->binOp != BinOp::Shr &&
+                 core->binOp != BinOp::Sar))
+                return false;
+            if (first) {
+                op = core->binOp;
+                first = false;
+            } else if (core->binOp != op)
+                return false;
+            if (!laneExtractAt(core->lhs, lane, w, va, off)) return false;
+            if (!core->rhs || core->rhs->kind != Expr::Kind::Imm)
+                return false;
+            if (lane == lanes - 1)
+                imm = core->rhs->imm;
+            else if (core->rhs->imm != imm)
+                return false;
+        }
+        if (!(va) || imm >= w) return false;
+        opOut = op;
+        immOut = imm;
+        laneBits = w;
+        laneOff = off;
+        return true;
+    }
+
+    // Lane-wise packed low-half multiply (pmullw/pmulld shape): lanes are
+    // Mul(ext(Extract(va,lane*w+offA,w)), ext(Extract(vb,lane*w+offB,w)))
+    // where ext is an optional SignExt/ZeroExt wrapper — transparent for
+    // the lane-truncated low product: (sext a * sext b) mod 2^w ==
+    // (a * b) mod 2^w regardless of extension choice. w in {16,32}.
+    static bool matchPackedMul128(
+        const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
+        ExprPtr& va, ExprPtr& vb, unsigned& laneBits, int& laneOffA,
+        int& laneOffB) {
+        if (leaves.empty()) return false;
+        int offA = 0, offB = 0;
+        const unsigned w = leaves.front().second;
+        if (!(w == 16 || w == 32) || w * leaves.size() != 128)
+            return false;
+        const int lanes = static_cast<int>(leaves.size());
+        for (size_t pos = 0; pos < leaves.size(); ++pos) {
+            if (leaves[pos].second != w) return false;
+            const int lane = lanes - 1 - static_cast<int>(pos);
+            ExprPtr core = unmaskLane(leaves[pos].first, w);
+            if (!core || core->kind != Expr::Kind::Bin ||
+                core->binOp != BinOp::Mul)
+                return false;
+            ExprPtr la = core->lhs, lb = core->rhs;
+            if (la && (la->kind == Expr::Kind::SignExt ||
+                       la->kind == Expr::Kind::ZeroExt) &&
+                la->lhs)
+                la = la->lhs;
+            if (lb && (lb->kind == Expr::Kind::SignExt ||
+                       lb->kind == Expr::Kind::ZeroExt) &&
+                lb->lhs)
+                lb = lb->lhs;
+            if (!laneExtractAt(la, lane, w, va, offA) ||
+                !laneExtractAt(lb, lane, w, vb, offB))
+                return false;
+        }
+        if (!(va && vb)) return false;
+        laneBits = w;
+        laneOffA = offA;
+        laneOffB = offB;
+        return true;
+    }
+
     static bool matchPackedAddSub128(
         const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
         ExprPtr& va, ExprPtr& vb, unsigned& laneBits, BinOp& opOut,
