@@ -20874,6 +20874,122 @@ void testVector128Emission() {
         fprintf(stderr, "WFPROBE[%s]",
                 wfout.find("dc_pcmpeq8x128(") != std::string::npos
                     ? "compressed" : "VERBOSE");
+        if (FILE* wf = fopen("build-rel/vecwf_emit.txt", "w")) {
+            fputs(wfout.c_str(), wf);
+            fclose(wf);
+        }
+    // Splat-constant compare compression: lanes comparing xmm byte
+    // extractions against a per-lane immediate (the compare-against-
+    // constant-vector shape — string terminator scans, where the
+    // constant vector's lane extractions folded at construction).
+    {
+        Function scfn;
+        scfn.name = "vecsc";
+        scfn.address = 0x2180;
+        scfn.entry = 0;
+        BasicBlock scblock;
+        scblock.id = 0;
+        scblock.start = 0x2180;
+        scblock.end = 0x2190;
+        std::vector<ExprPtr> sclanes;
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr x = Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8);
+            ExprPtr sel = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, x, Expr::makeImm(0)),
+                Expr::makeImm(-1), Expr::makeImm(0));
+            sclanes.push_back(Expr::makeExtract(sel, 0, 8));
+        }
+        ExprPtr scjoined;
+        for (size_t i = sclanes.size(); i-- > 0;)
+            scjoined = scjoined ? Expr::makeConcat(scjoined, sclanes[i])
+                                : sclanes[i];
+        scblock.stmts.push_back(Stmt::makeAssign(0x4002, scjoined));
+        scblock.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4002), 16));
+        scblock.term.kind = TermKind::Return;
+        scfn.blocks.push_back(scblock);
+        const std::string scout = emitFunction(
+            scfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(scout.find("dc_pcmpeq8x128(") != std::string::npos);
+        CHECK(scout.find("<< 64) | 0x") != std::string::npos);
+    }
+    // Same splat shape but the immediate is the LEFT compare operand
+    // (commutative canonicalization order in corpus trees).
+    {
+        Function slfn;
+        slfn.name = "vecscl";
+        slfn.address = 0x21a0;
+        slfn.entry = 0;
+        BasicBlock slblock;
+        slblock.id = 0;
+        slblock.start = 0x21a0;
+        slblock.end = 0x21b0;
+        std::vector<ExprPtr> sllanes;
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr x = Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8);
+            ExprPtr sel = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, Expr::makeImm(0), x),
+                Expr::makeImm(-1), Expr::makeImm(0));
+            sllanes.push_back(Expr::makeExtract(sel, 0, 8));
+        }
+        ExprPtr sljoined;
+        for (size_t i = sllanes.size(); i-- > 0;)
+            sljoined = sljoined ? Expr::makeConcat(sljoined, sllanes[i])
+                                : sllanes[i];
+        slblock.stmts.push_back(Stmt::makeAssign(0x4002, sljoined));
+        slblock.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4002), 16));
+        slblock.term.kind = TermKind::Return;
+        slfn.blocks.push_back(slblock);
+        const std::string slout = emitFunction(
+            slfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(slout.find("dc_pcmpeq8x128(") != std::string::npos);
+    }
+    // Exact corpus-shape reproduction: reg-vs-reg byte compares with the
+    // operand nesting depth the corpus carries (doubly-wrapped lane
+    // extractions on the compare operands).
+    {
+        Function rpfn;
+        rpfn.name = "vecrp";
+        rpfn.address = 0x21c0;
+        rpfn.entry = 0;
+        BasicBlock rpblock;
+        rpblock.id = 0;
+        rpblock.start = 0x21c0;
+        rpblock.end = 0x21d0;
+        std::vector<ExprPtr> rplanes;
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr xa = Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8);
+            ExprPtr xb = Expr::makeExtract(Expr::makeReg(0x4002), i * 8, 8);
+            // corpus carries extra truncation layers on lane operands
+            xa = Expr::makeExtract(xa, 0, 8);
+            xb = Expr::makeExtract(xb, 0, 8);
+            ExprPtr sel = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq, xa, xb), Expr::makeImm(-1),
+                Expr::makeImm(0));
+            ExprPtr leaf = Expr::makeExtract(sel, 0, 8);
+            leaf = Expr::makeExtract(leaf, 0, 8);
+            rplanes.push_back(leaf);
+        }
+        ExprPtr rpjoined;
+        for (size_t i = rplanes.size(); i-- > 0;)
+            rpjoined = rpjoined ? Expr::makeConcat(rpjoined, rplanes[i])
+                                : rplanes[i];
+        rpblock.stmts.push_back(Stmt::makeAssign(0x4003, rpjoined));
+        rpblock.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4003), 16));
+        rpblock.term.kind = TermKind::Return;
+        rpfn.blocks.push_back(rpblock);
+        const std::string rpout = emitFunction(
+            rpfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(rpout.find("dc_pcmpeq8x128(") != std::string::npos);
+    }
     }
     // Bisection probe for the corpus residual: identical lane tree but
     // the second operand extracts lanes of a wide MEMORY load (the

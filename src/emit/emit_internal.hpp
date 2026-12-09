@@ -1483,17 +1483,28 @@ public:
                         std::vector<std::pair<ExprPtr, unsigned>> eqLeaves;
                         unsigned eqTotal = 0;
                         int eqLaneOffA = 0, eqLaneOffB = 0;
+                        int eqImmA = -1, eqImmB = -1;
                         if (flattenConcatLeaves(expr, eqLeaves, eqTotal) &&
                             eqTotal == 128 &&
                             matchPackedEq128(expr, eqLeaves, va, vb, eqBits,
-                                             eqLaneOffA, eqLaneOffB)) {
+                                             eqLaneOffA, eqLaneOffB,
+                                             eqImmA, eqImmB)) {
                             // The helper reads each operand slice
                             // [off, off+128) independently; positions
-                            // proven uniform per operand.
+                            // proven uniform per operand. A splat-constant
+                            // side prints as the replicated lane constant.
                             const std::string eqta =
-                                laneVectorText(va, eqLaneOffA);
+                                eqImmA >= 0
+                                    ? splatLaneConstantText(
+                                          static_cast<uint64_t>(eqImmA),
+                                          eqBits)
+                                    : laneVectorText(va, eqLaneOffA);
                             const std::string eqtb =
-                                laneVectorText(vb, eqLaneOffB);
+                                eqImmB >= 0
+                                    ? splatLaneConstantText(
+                                          static_cast<uint64_t>(eqImmB),
+                                          eqBits)
+                                    : laneVectorText(vb, eqLaneOffB);
                             if (!eqta.empty() && !eqtb.empty()) {
                                 text = "dc_pcmpeq" + std::to_string(eqBits) +
                                        "x128(" + eqta + ", " + eqtb + ")";
@@ -2836,6 +2847,13 @@ std::string printWideSlice(const ExprPtr& e, unsigned loBit,
                     return printWideSlice(e->rhs, loBit, bits, depth + 1);
                 if (loBit >= wlo)
                     return printWideSlice(e->lhs, loBit - wlo, bits, depth + 1);
+                // Lane-aligned 128-bit windows covering a contiguous leaf
+                // run compress through the lane matchers even when no
+                // subtree boundary aligns with the window.
+                if (const std::string unit =
+                        printConcatWindowUnit(e, loBit, bits, depth);
+                    !unit.empty())
+                    return unit;
                 // Spanning the seam: assemble low and high parts in the
                 // 128-bit container. Both parts are strictly smaller than
                 // the slice, so recursion terminates.
@@ -2971,6 +2989,75 @@ private:
         return flattenConcatLeavesImpl(e, 0, out, totalBits);
     }
 
+    // Collect the concat leaves lying fully inside bit window
+    // [loBit, endBit) of the tree rooted at e, in flatten order (hi lanes
+    // first). `base` is the absolute bit position of e's bit 0 within the
+    // root coordinate; `width` is e's attributed width. Leaves outside the
+    // window are skipped; a leaf straddling the window boundary fails the
+    // collection (the window is not lane-aligned).
+    bool collectConcatWindowLeaves(
+        const ExprPtr& e, unsigned base, unsigned width,
+        unsigned loBit, unsigned endBit,
+        std::vector<std::pair<ExprPtr, unsigned>>& out) const {
+        if (!e || width == 0) return false;
+        if (e->kind == Expr::Kind::Concat) {
+            const unsigned whi = concatHiPrintWidth(e);
+            const unsigned wlo = concatLoPrintWidth(e);
+            if (!whi || !wlo) return false;
+            return collectConcatWindowLeaves(e->lhs, base + wlo, whi,
+                                             loBit, endBit, out) &&
+                   collectConcatWindowLeaves(e->rhs, base, wlo,
+                                             loBit, endBit, out);
+        }
+        if (base + width <= loBit || base >= endBit) return true;
+        if (base < loBit || base + width > endBit) return false;
+        out.emplace_back(e, width);
+        return true;
+    }
+
+    // A 128-bit window of a wider concat tree often covers exactly a
+    // contiguous run of lane leaves even though the lane-wise chain (8-bit
+    // accumulation steps) never aligns a subtree boundary with the window
+    // — the seam-splitting path then decomposes leaf-by-leaf and the
+    // lane-matcher wiring in print() never sees a 128-bit concat unit
+    // (the dominant uncompressed-corpus residual). Rebuild the covered
+    // leaves into a synthetic 128-bit concat unit and print it through the
+    // normal path: the wiring either compresses the lane pattern or falls
+    // back to the same exact shift/or text the seam logic would produce.
+    std::string printConcatWindowUnit(const ExprPtr& e, unsigned loBit,
+                                      unsigned bits, int depth) const {
+        if (bits != 128 || depth > 32) return "";
+        const unsigned w = exprWidth(e);
+        if (w <= 128) return "";
+        std::vector<std::pair<ExprPtr, unsigned>> winLeaves;
+        if (!collectConcatWindowLeaves(e, 0, w, loBit, loBit + bits,
+                                       winLeaves) ||
+            winLeaves.size() < 2)
+            return "";
+        unsigned total = 0;
+        const unsigned lw = winLeaves.front().second;
+        for (const auto& p : winLeaves) {
+            if (p.second != lw) return "";
+            total += p.second;
+        }
+        if (total != 128) return "";
+        ExprPtr acc;
+        unsigned accW = 0;
+        for (const auto& p : winLeaves) {
+            if (!acc) {
+                acc = p.first;
+                accW = p.second;
+            } else {
+                acc = Expr::makeConcat(acc, p.first, accW, p.second);
+                accW += p.second;
+            }
+        }
+        if (!acc) return "";
+        const std::string t = print(acc, 0);
+        if (t.empty()) return "";
+        return "((unsigned __int128)(" + t + "))";
+    }
+
     // Offset-tolerant variant: ymm high-half lane trees extract at
     // lane*width + off uniformly (off = 128 for the high half of a 256-bit
     // compare decomposed into 128-bit concat chunks). The first lane fixes
@@ -3012,7 +3099,18 @@ private:
         return r;
     }
 
-    static ExprPtr unmaskLane(const ExprPtr& e, unsigned width) {
+    static ExprPtr unmaskLane(const ExprPtr& ein, unsigned width) {
+        // Lane values survive normalization wrapped in multiple redundant
+        // loBit-0 width-w truncation layers (corpus leaves nest 3-4 deep);
+        // strip recursively — each strip is value-preserving in the low w
+        // bits, so the exposed core is the lane producer either way.
+        // Width-changing layers stop the strip (the strict single-strip
+        // behavior for them is preserved).
+        ExprPtr e = ein;
+        while (e && e->kind == Expr::Kind::Extract && e->loBit == 0 &&
+               e->bits == width && e->lhs &&
+               e->lhs->kind == Expr::Kind::Extract)
+            e = e->lhs;
         if (e && e->kind == Expr::Kind::Extract && e->loBit == 0 &&
             e->bits == width)
             return e->lhs;
@@ -3090,17 +3188,44 @@ private:
         return out;
     }
 
+    // Byte-splat constant operand text for lane helpers: replicates the
+    // lane-width value across the full 128-bit container as a pair of
+    // concrete 64-bit constants — exact for any lane value, compile-time
+    // folded. The compare-against-constant shape (string terminator scans)
+    // arises when the constant vector's per-lane extractions fold at
+    // construction.
+    static std::string splatLaneConstantText(uint64_t val, unsigned w) {
+        if (w == 0 || w > 64) return "";
+        const uint64_t elemMask = w == 64 ? ~0ull : ((1ull << w) - 1);
+        uint64_t rep = 0;
+        for (unsigned pos = 0; pos + w <= 64; pos += w)
+            rep |= (val & elemMask) << pos;
+        char buf[80];
+        snprintf(buf, sizeof(buf),
+                 "(((unsigned __int128)0x%llxull << 64) | 0x%llxull)",
+                 (unsigned long long)rep, (unsigned long long)rep);
+        return buf;
+    }
+
     static bool matchPackedEq128(
         const ExprPtr&,
         const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
         ExprPtr& va, ExprPtr& vb, unsigned& laneBits,
-        int& laneOffA, int& laneOffB) {
+        int& laneOffA, int& laneOffB, int& laneImmA, int& laneImmB) {
         if (leaves.empty()) return false;
         int offA = 0, offB = 0;
+        // Operand mode tri-state: -2 unset, -1 lane-extraction mode,
+        // otherwise the uniform splat-constant value. The compare-
+        // against-constant shape (string terminator scans) arises when
+        // the constant vector's per-lane extractions fold to immediates
+        // at construction, so a per-lane Imm is a splat operand whose
+        // uniformity must be verified across all lanes.
+        int immA = -2, immB = -2;
         const unsigned w = leaves.front().second;
         if (!(w == 8 || w == 16 || w == 32 || w == 64) ||
             w * leaves.size() != 128)
             return false;
+        const uint64_t laneMask = w == 64 ? ~0ull : ((1ull << w) - 1);
         const int lanes = static_cast<int>(leaves.size());
         for (size_t pos = 0; pos < leaves.size(); ++pos) {
             if (leaves[pos].second != w) return false;
@@ -3116,17 +3241,43 @@ private:
                 core->selElse->kind != Expr::Kind::Imm ||
                 core->selElse->imm != 0)
                 return false;
-            if (!laneExtractAt(cond->lhs, lane, w, va, offA))
-                return false;
-            if (!laneExtractAt(cond->rhs, lane, w, vb, offB))
-                return false;
+            for (int side = 0; side < 2; ++side) {
+                const ExprPtr& opnd = side ? cond->rhs : cond->lhs;
+                ExprPtr& base = side ? vb : va;
+                int& off = side ? offB : offA;
+                int& imm = side ? immB : immA;
+                if (opnd && opnd->kind == Expr::Kind::Imm) {
+                    // Soundness: the byte-comparison helper reproduces the
+                    // lane semantics only when the constant is exactly
+                    // representable in the lane width — a wider constant
+                    // makes the original wide comparison constantly false
+                    // (never a per-lane byte compare), so reject it.
+                    if ((static_cast<uint64_t>(opnd->imm) & laneMask) !=
+                        static_cast<uint64_t>(opnd->imm))
+                        return false;
+                    const int64_t v = opnd->imm & laneMask;
+                    if (imm == -2) imm = static_cast<int>(v);
+                    else if (imm == -1 || imm != static_cast<int>(v))
+                        return false;
+                    continue;
+                }
+                if (imm != -2 && imm != -1) return false;
+                imm = -1;
+                if (!laneExtractAt(opnd, lane, w, base, off))
+                    return false;
+            }
         }
         laneBits = w;
         // Operand offsets need NOT agree: each side slices [off,off+128)
         // independently, and lane correspondence is positional in the
         // tree. Mixed trees (ymm high-half vs memory-lane operand) are
-        // the dominant corpus shape.
-        if (!(va && vb)) return false;
+        // the dominant corpus shape. A splat-constant side carries no
+        // base; at least one side must be a real lane extraction.
+        laneImmA = immA >= 0 ? immA : -1;
+        laneImmB = immB >= 0 ? immB : -1;
+        if (immA == -1 && !va) return false;
+        if (immB == -1 && !vb) return false;
+        if (!(va || vb)) return false;
         laneOffA = offA;
         laneOffB = offB;
         return true;

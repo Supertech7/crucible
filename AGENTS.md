@@ -2105,3 +2105,45 @@ definitively. If mechanism 2 (arithmetic rewriting), the fix is either
 a print-path lane matcher for Bin shift/or trees or preserving concat
 form through the canonicalizing pass — the former is print-local and
 lower-risk.
+
+## Lane-matcher residual — ROOT CAUSE SOLVED (supersedes prior localization notes)
+
+The verbose cmp-result lines never reached the lane-matcher wiring because
+of a SLICE-WINDOW ALIGNMENT mechanism, not IR shape deviations:
+
+1. Vector-register assignments print through vectorWideText (emit_print.cpp
+   ~772: the `{ unsigned __int128 vtmp = ...` split-lane path). Values wider
+   than 128 bits route through printWideSlice(e, 0, 128), NOT print().
+2. printWideSlice navigates concat trees structurally. Lane-wise concat
+   chains accumulate in lane-width steps (8 bits), so the root Concat has
+   wlo=8 — a 128-bit window neither fits inside one operand nor aligns
+   with any subtree boundary. The seam-splitting recursion decomposes
+   leaf-by-leaf; no aligned 128-bit concat unit ever materializes.
+3. The lane-matcher wiring lives in print()'s Concat case, gated on
+   whi+wlo==128 — it only runs when print() sees a whole 128-bit concat
+   unit. The slice path never produces one, so the matchers never ran for
+   slice-printed trees no matter how perfect their lane structure.
+
+FIX (printConcatWindowUnit in emit_internal.hpp): when a printWideSlice
+window is exactly 128 bits and the tree is wider, collect the concat
+leaves fully inside the window (collectConcatWindowLeaves — absolute bit
+geometry via concat width metadata), verify uniform lane widths summing
+to 128, rebuild them into a synthetic 128-bit concat chain, and print()
+it — the wiring compresses or falls back to the same exact shift/or text.
+Sound because the rebuilt unit IS exactly the window's bits; fallback is
+the identical scalarized text.
+
+Companion arcs in the same commit series: splat-constant eq operands
+(per-lane compare immediates verify as uniform splat constants, emitted
+as replicated byte constants — string-terminator scan shape) and
+recursive unmaskLane stripping (corpus leaves nest redundant loBit-0
+truncations 3-4 deep).
+
+Diagnostic lessons (cost of print-level inference): node-level sexpr
+captures, census probes, and harness reproductions all misleadingly
+pointed at lane-structure deviations because the harness tests print
+whole trees through print() — the slice-window path only exists in real
+vector-assignment emission. The decisive evidence was textual: verbose
+lines begin `{ unsigned __int128 vtmp = ` — the split-lane assignment
+path — which a grep of emit_print.cpp matched in minutes. Check WHERE
+verbose output is generated before analyzing WHAT it contains.
