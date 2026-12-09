@@ -1680,8 +1680,13 @@ LiftedInsn liftInsn(const Insn& in) {
             out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
             break;
         case Op::Hint:
-            if (in.imm == 0) break;   // nop: no statement
-            out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
+            // The entire HINT space is semantically opaque for decompiled
+            // pseudocode: nops and the ARMv8.3/8.5 security markers
+            // (paciasp/autiasp sign-and-check the link register, bti
+            // constrains indirect-branch targets) affect runtime hardening
+            // only, never algorithmic dataflow — the standard decompiler
+            // treatment is silence. 2500+ per-binary ebreaks in glibc
+            // builds were these markers.
             break;
         case Op::Msr:
             out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));

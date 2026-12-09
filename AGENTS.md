@@ -1,5 +1,23 @@
 # riscv-decomp — agent knowledge
 
+## aarch64 ebreak mystery SOLVED — PAC/BTI security markers, not NEON
+
+The 3162 aarch64 ebreaks were NOT a NEON lifting gap: objdump census
+showed autiasp x1150 + paciasp x865 + bti x486 — ARMv8.3/8.5 pointer-
+authentication and branch-target HINT-space instructions. They decode
+as Op::Hint but only imm==0 (nop) was skipped; the rest became opaque
+Syscall ebreaks. Fix: the entire HINT space is now silent in
+arm64_lift.cpp — sound because PAC/BTI affect runtime hardening only,
+never algorithmic dataflow (standard decompiler treatment). Result:
+ebreaks 3162 -> 640 (-80%) on algo_static_aarch64_O2. dc_arm_tests/
+dc_arm_interp_tests/dc_tests pass; FULL REALBENCH VALIDATION PENDING
+(next session — run ctest -R real_binary_benchmark and commit-verify).
+REMAINING: 640 ebreaks uncensused — candidates: mrs/msr system-register
+access (292 mrs in binary) and genuine AdvSIMD table gaps; census with
+aarch64-linux-gnu-objdump in WSL (it EXISTS there — x64 objdump cannot
+read aarch64), cross-referencing ebreak-function addresses.
+
+
 ## Post-compression frontier — NEXT-GOAL execution plan (census-complete)
 
 The volume campaign ENDED at e481965: 10.33MB canonical output, 93/93
