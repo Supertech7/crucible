@@ -1,6 +1,37 @@
 # riscv-decomp — agent knowledge
 
-## concat-asm RESOLVED: lane-0 extract fold + packed-shift/mul matchers
+## Item-1 arc state: shift/mul matchers + pmuludq correctness bug FIXED (validation in flight)
+
+Committed-in-progress arc atop 220d2e4:
+1. **pmuludq/pmuldq EVEN-DWORD correctness bug fixed**: the lifter
+   multiplied the ODD dwords (indices 2j+1) of each qword; hardware uses
+   the LOW (even) dwords (2j) — verified against probe execution
+   (_mm_mul_epu32 output matches even-dword math exactly). Latent because
+   difftest coverage only checked lifting success. Also implemented
+   PMULDQ/VPMULDQ lifting (SSE4.1 signed variant) which was entirely
+   missing (ebreak), and PMULLD/VPMULLD legacy-VEX lifting (also ebreak —
+   only EVEX forms were covered).
+2. Shift matcher extension: psrad lanes are Sar(SignExt(lane), imm) —
+   the lifter sign-extends lanes into the wide domain for arithmetic
+   shifts. Op-aware extension stripping: Sar strips only SignExt, Shr
+   only ZeroExt, Shl either (sound per-lane for imm < width).
+3. Widening-multiply compression (dc_pmuldq32x128/dc_pmuludq32x128,
+   helpers WSL-verified 100k trials): lanes are qword-width with dword
+   operand extraction — laneExtractAtStride generalized with a stride
+   parameter. Signess detection subtlety: zext wrappers FOLD AWAY on
+   proven-32-bit operands while sext wrappers cannot fold, so absence of
+   all wrappers proves the unsigned-positive domain (unsigned helper
+   exact); mixed trees detect from surviving wrappers.
+4. RESIDUAL RECLASSIFIED: the ~430 verbose vtmp lines are NOT
+   shift/mul — they are broadcast/zero-extend-widening/interleave shapes
+   (vpmovzxdq/vpbroadcast/vpunpck class: `(x & 0xffffffff)` replicated
+   across qword lanes with mask trimming). That is a fresh matcher
+   family — see item-2 notes.
+
+Probe methodology refined: wmulprobe.c/shmulprobe.c in build-rel cover
+the mul/shift families end-to-end; probe output compiles syntax-clean.
+
+## # concat-asm RESOLVED: lane-0 extract fold + packed-shift/mul matchers
 
 The multi-session concat-asm anomaly (identical trees compressing in
 harness but not corpus) is SOLVED. Root cause: lane-0 operand extraction

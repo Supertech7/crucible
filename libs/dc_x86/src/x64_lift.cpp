@@ -7062,9 +7062,13 @@ struct Lifter {
                 kind = 2; break;
             case ZYDIS_MNEMONIC_PMULUDQ: case ZYDIS_MNEMONIC_VPMULUDQ:
                 kind = 3; break;
+            case ZYDIS_MNEMONIC_PMULDQ: case ZYDIS_MNEMONIC_VPMULDQ:
+                kind = 6; break;
             case ZYDIS_MNEMONIC_PMULHRSW:
             case ZYDIS_MNEMONIC_VPMULHRSW:
                 kind = 4; break;
+            case ZYDIS_MNEMONIC_PMULLD: case ZYDIS_MNEMONIC_VPMULLD:
+                kind = 5; break;
             default:
                 return false;
         }
@@ -7076,17 +7080,38 @@ struct Lifter {
         ExprPtr vb = readVec(*b);
         if (!va || !vb) return false;
         std::vector<ExprPtr> laneVec;
-        if (kind == 3) {
-            // pmuludq: per qword lane j, multiply the ODD dwords
-            // (indices 2j+1) of a and b -> full 64-bit product.
+        if (kind == 3 || kind == 6) {
+            // pmuludq/pmuldq: per qword lane j, multiply the LOW (even)
+            // dwords (indices 2j) of a and b -> full 64-bit product.
+            // Verified against hardware execution: _mm_mul_epu32/_epi32
+            // use the even-indexed dwords (an earlier revision of this
+            // lifter used odd indices — wrong, latent because difftest
+            // coverage only checked lifting success).
             const int qlanes = vbits / 64;
             laneVec.reserve(static_cast<size_t>(qlanes));
             for (int j = 0; j < qlanes; ++j) {
-                ExprPtr x = Expr::makeZeroExt(simdLane(va, 2 * j + 1, 32),
-                                              64);
-                ExprPtr y = Expr::makeZeroExt(simdLane(vb, 2 * j + 1, 32),
-                                              64);
+                ExprPtr x = simdLane(va, 2 * j, 32);
+                ExprPtr y = simdLane(vb, 2 * j, 32);
+                if (kind == 3) {
+                    x = Expr::makeZeroExt(std::move(x), 64);
+                    y = Expr::makeZeroExt(std::move(y), 64);
+                } else {
+                    x = Expr::makeSignExt(std::move(x), 64);
+                    y = Expr::makeSignExt(std::move(y), 64);
+                }
                 laneVec.push_back(Expr::makeBin(BinOp::Mul, x, y));
+            }
+        } else if (kind == 5) {
+            // pmulld (SSE4.1): low 32 bits of each dword-lane product —
+            // extension choice irrelevant for the wrapped low dword.
+            const int lanes = vbits / 32;
+            laneVec.reserve(static_cast<size_t>(lanes));
+            for (int i = 0; i < lanes; ++i) {
+                ExprPtr x = simdLane(va, i, 32);
+                ExprPtr y = simdLane(vb, i, 32);
+                laneVec.push_back(maskTo(
+                    Expr::makeBin(BinOp::Mul, Expr::makeZeroExt(x, 64),
+                                  Expr::makeZeroExt(y, 64)), 32));
             }
         } else {
             const int lanes = vbits / 16;
@@ -9840,6 +9865,10 @@ struct Lifter {
             case ZYDIS_MNEMONIC_VPMULUDQ:
             case ZYDIS_MNEMONIC_PMULHRSW:
             case ZYDIS_MNEMONIC_VPMULHRSW:
+            case ZYDIS_MNEMONIC_PMULLD:
+            case ZYDIS_MNEMONIC_VPMULLD:
+            case ZYDIS_MNEMONIC_PMULDQ:
+            case ZYDIS_MNEMONIC_VPMULDQ:
                 ok = liftMmxMul(m);
                 break;
             // ---- MMX dword shuffle ----

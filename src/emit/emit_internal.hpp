@@ -1715,6 +1715,26 @@ public:
                             }
                         }
                         {
+                            ExprPtr wma, wmb;
+                            bool wsigned = false;
+                            int woffA = 0, woffB = 0;
+                            if (matchWideningMul128(eqLeaves, wma, wmb,
+                                                    wsigned, woffA,
+                                                    woffB)) {
+                                const std::string wa =
+                                    laneVectorText(wma, woffA);
+                                const std::string wb =
+                                    laneVectorText(wmb, woffB);
+                                if (!wa.empty() && !wb.empty()) {
+                                    text = wsigned ? "dc_pmuldq32x128("
+                                                   : "dc_pmuludq32x128(";
+                                    text += wa + ", " + wb + ")";
+                                    precedence = 100;
+                                    break;
+                                }
+                            }
+                        }
+                        {
                             ExprPtr vma, vmb;
                             unsigned mw = 0;
                             int moffA = 0, moffB = 0;
@@ -3201,8 +3221,9 @@ private:
     // compare decomposed into 128-bit concat chunks). The first lane fixes
     // off; subsequent lanes must agree, and the base must unify. The
     // compressed helper then reads the operand slice [off, off+128).
-    static bool laneExtractAt(const ExprPtr& ein, int lane, unsigned width,
-                              ExprPtr& base, int& off) {
+    static bool laneExtractAtStride(const ExprPtr& ein, int lane,
+                                    unsigned width, unsigned stride,
+                                    ExprPtr& base, int& off) {
         // Lane values survive normalization wrapped in redundant loBit-0
         // truncation layers; strip recursively (value-preserving for the
         // lane width) down to the position-bearing extraction.
@@ -3230,8 +3251,8 @@ private:
         if (!e || e->kind != Expr::Kind::Extract || !e->lhs ||
             e->bits != width)
             return false;
-        const int thisOff = e->loBit - lane * static_cast<int>(width);
-        if (thisOff < 0 || (thisOff % static_cast<int>(width)) != 0)
+        const int thisOff = e->loBit - lane * static_cast<int>(stride);
+        if (thisOff < 0 || (thisOff % static_cast<int>(stride)) != 0)
             return false;
         if (!base) {
             base = e->lhs;
@@ -3239,6 +3260,11 @@ private:
             return true;
         }
         return off == thisOff && sameExpr(base, e->lhs);
+    }
+
+    static bool laneExtractAt(const ExprPtr& ein, int lane, unsigned width,
+                              ExprPtr& base, int& off) {
+        return laneExtractAtStride(ein, lane, width, width, base, off);
     }
 
     // Select conditions of compare lanes survive normalization as
@@ -3716,7 +3742,27 @@ private:
                 first = false;
             } else if (core->binOp != op)
                 return false;
-            if (!laneExtractAt(core->lhs, lane, w, va, off)) return false;
+            // Arithmetic shifts sign-extend the lane into a wider
+            // container before shifting (psrad lifter shape); logical
+            // shifts zero-extend. Stripping is sound per op: for Sar the
+            // low w bits of sext(x)>>n are exactly the w-bit arithmetic
+            // shift (n < w enforced below); for Shr/Shl, zext lanes
+            // truncate identically. Shl is extension-agnostic entirely.
+            ExprPtr sl = core->lhs;
+            for (;;) {
+                if (!sl || (sl->kind != Expr::Kind::SignExt &&
+                            sl->kind != Expr::Kind::ZeroExt) ||
+                    !sl->lhs)
+                    break;
+                if (core->binOp == BinOp::Sar &&
+                    sl->kind != Expr::Kind::SignExt)
+                    break;
+                if (core->binOp == BinOp::Shr &&
+                    sl->kind != Expr::Kind::ZeroExt)
+                    break;
+                sl = sl->lhs;
+            }
+            if (!laneExtractAt(sl, lane, w, va, off)) return false;
             if (!core->rhs || core->rhs->kind != Expr::Kind::Imm)
                 return false;
             if (lane == lanes - 1)
@@ -3729,6 +3775,67 @@ private:
         immOut = imm;
         laneBits = w;
         laneOff = off;
+        return true;
+    }
+
+    // Widening dword multiply (pmuldq/pmuludq shape): exactly two qword
+    // lanes, lane j = Mul(ext(Extract(va, 64j+offA, 32)),
+    //                     ext(Extract(vb, 64j+offB, 32))) where ext is
+    // SignExt (pmuldq) or ZeroExt (pmuludq), consistent across operands
+    // and lanes. The extraction width (32) is half the lane width (64).
+    static bool matchWideningMul128(
+        const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
+        ExprPtr& va, ExprPtr& vb, bool& signedOut, int& laneOffA,
+        int& laneOffB) {
+        if (leaves.size() != 2 || leaves[0].second != 64 ||
+            leaves[1].second != 64)
+            return false;
+        int offA = 0, offB = 0;
+        int signess = -1; // 0 = zext, 1 = sext
+        for (size_t pos = 0; pos < 2; ++pos) {
+            const int lane = 1 - static_cast<int>(pos);
+            ExprPtr core = leaves[pos].first;
+            if (!core || core->kind != Expr::Kind::Bin ||
+                core->binOp != BinOp::Mul)
+                return false;
+            ExprPtr ops[2] = {core->lhs, core->rhs};
+            for (int side = 0; side < 2; ++side) {
+                ExprPtr e = ops[side];
+                if (!e) return false;
+                ExprPtr inner = e;
+                if (e->kind == Expr::Kind::SignExt ||
+                    e->kind == Expr::Kind::ZeroExt) {
+                    if (!e->lhs) return false;
+                    const int s = (e->kind == Expr::Kind::SignExt) ? 1 : 0;
+                    if (signess < 0) signess = s;
+                    else if (signess != s) return false;
+                    inner = e->lhs;
+                }
+                // Width-narrowing folds extension+extraction entirely on
+                // lane-0 operands of proven-32-bit sources (the xmm reg
+                // container): the bare node reaches laneExtractAtStride,
+                // whose lane-0 acceptance covers it. Soundness: the fold
+                // only fires when bits [32,64) are proven zero, so the
+                // lane-truncated product the helper computes is exact,
+                // and such operands are sign-agnostic (small positive)
+                // regardless of the detected family signess.
+                ExprPtr& base = side ? vb : va;
+                int& off = side ? offB : offA;
+                if (!laneExtractAtStride(inner, lane, 32, 64, base, off))
+                    return false;
+            }
+        }
+        if (!(va && vb)) return false;
+        // signess -1 means NO operand retained an extension wrapper.
+        // ZeroExt wrappers fold away on proven-32-bit operands (the
+        // extension is identity for zero-extended values); SignExt
+        // wrappers cannot fold that way (bit-31 replication is not
+        // identity), so their absence proves the unsigned-positive
+        // domain — the unsigned helper is exact. Mixed trees (some sext
+        // wrappers surviving) still detect signed normally.
+        signedOut = (signess == 1);
+        laneOffA = offA;
+        laneOffB = offB;
         return true;
     }
 
@@ -3755,13 +3862,13 @@ private:
                 core->binOp != BinOp::Mul)
                 return false;
             ExprPtr la = core->lhs, lb = core->rhs;
-            if (la && (la->kind == Expr::Kind::SignExt ||
-                       la->kind == Expr::Kind::ZeroExt) &&
-                la->lhs)
+            while (la && (la->kind == Expr::Kind::SignExt ||
+                          la->kind == Expr::Kind::ZeroExt) &&
+                   la->lhs)
                 la = la->lhs;
-            if (lb && (lb->kind == Expr::Kind::SignExt ||
-                       lb->kind == Expr::Kind::ZeroExt) &&
-                lb->lhs)
+            while (lb && (lb->kind == Expr::Kind::SignExt ||
+                          lb->kind == Expr::Kind::ZeroExt) &&
+                   lb->lhs)
                 lb = lb->lhs;
             if (!laneExtractAt(la, lane, w, va, offA) ||
                 !laneExtractAt(lb, lane, w, vb, offB))
