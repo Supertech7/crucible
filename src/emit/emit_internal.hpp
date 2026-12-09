@@ -1078,6 +1078,68 @@ public:
                     }
                     // vpcmp-style compare-mask gathers: bit i is the
                     // byte-lane compare result (string/memchr scans).
+                    {
+                        ExprPtr gaLo, gaHi, gbLo, gbHi, gkm;
+                        int gLanes = 0, gOp = -1, gImmB = -1;
+                        int gHmA = 0, gHmB = 0;
+                        if (matchCmpGatherG(expr, gLanes, gaLo, gaHi, gbLo,
+                                            gbHi, gOp, gkm, gImmB, gHmA,
+                                            gHmB)) {
+                            const bool wide = (gLanes == 32);
+                            const std::string kmT =
+                                gkm ? print(gkm, 100)
+                                    : (wide ? "0xffffffffull" : "0xffffull");
+                            std::string text2;
+                            if (wide) {
+                                const std::string aloT =
+                                    gHmA == 1 ? laneVectorText(gaLo, 0)
+                                              : vectorWideText(gaLo);
+                                const std::string ahiT =
+                                    gHmA == 1 ? laneVectorText(gaLo, 128)
+                                              : vectorWideText(gaHi);
+                                std::string bloT, bhiT;
+                                if (gImmB >= 0) {
+                                    bloT = splatLaneConstantText(
+                                        static_cast<uint64_t>(gImmB), 8);
+                                    bhiT = bloT;
+                                } else {
+                                    bloT = gHmB == 1
+                                               ? laneVectorText(gbLo, 0)
+                                               : vectorWideText(gbLo);
+                                    bhiT = gHmB == 1
+                                               ? laneVectorText(gbLo, 128)
+                                               : vectorWideText(gbHi);
+                                }
+                                if (!aloT.empty() && !ahiT.empty() &&
+                                    !bloT.empty() && !bhiT.empty()) {
+                                    text2 = "dc_cmpmaskg8x256(" + aloT +
+                                            ", " + ahiT + ", " + bloT +
+                                            ", " + bhiT + ", " +
+                                            std::to_string(gOp) + ", " +
+                                            kmT + ")";
+                                }
+                            } else {
+                                const std::string aT = vectorWideText(gaLo);
+                                std::string bT;
+                                if (gImmB >= 0)
+                                    bT = splatLaneConstantText(
+                                        static_cast<uint64_t>(gImmB), 8);
+                                else
+                                    bT = vectorWideText(gbLo);
+                                if (!aT.empty() && !bT.empty()) {
+                                    text2 = "dc_cmpmaskg8x128(" + aT +
+                                            ", " + bT + ", " +
+                                            std::to_string(gOp) + ", " +
+                                            kmT + ")";
+                                }
+                            }
+                            if (!text2.empty()) {
+                                text = text2;
+                                precedence = 100;
+                                break;
+                            }
+                        }
+                    }
                     ExprPtr caLo, caHi, cbLo, cbHi;
                     int cmOp = -1, cmImmB = -1, cmHmA = 0, cmHmB = 0;
                     if (matchCmpMask8x256(expr, caLo, caHi, cbLo, cbHi,
@@ -4322,6 +4384,193 @@ private:
     // (companion pseudo), consistently within each vector operand.
     // Returns the per-half bases; a splat-constant b side is reported
     // in immBOut (-1 when both sides are vector lanes).
+    // Generalized compare-mask gather: Or-chain of lane terms building a
+    // 16- or 32-bit mask, bit i = (masked ? kmask_i : 1) ? cmp_i : 0.
+    // Lane cmp is Bin pred(ext(Extract(va,i*8,8)), ext(Extract(vb,i*8,8)))
+    // with uniform predicate (Eq/Ne/Lt/Le/Gt/Ge + unsigned variants) or a
+    // splat-immediate b side. Masked lanes wrap the cmp in
+    // Select(Extract(km,i,1), cmpOrSel, imm0). Coordinate modes mirror
+    // matchCmpMask8x256: lanes 0-15 extract from the lo half, 16-31 either
+    // absolute positions of the unified wide base (hiMode 1) or
+    // half-local positions of the companion pseudo (hiMode 2).
+    static bool matchCmpGatherG(const ExprPtr& e, int& lanesOut,
+                                ExprPtr& aLo, ExprPtr& aHi, ExprPtr& bLo,
+                                ExprPtr& bHi, int& predOut, ExprPtr& kmOut,
+                                int& immBOut, int& hiModeAOut,
+                                int& hiModeBOut) {
+        if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Or)
+            return false;
+        std::vector<ExprPtr> terms;
+        std::vector<ExprPtr> stack;
+        stack.push_back(e);
+        while (!stack.empty()) {
+            ExprPtr cur = stack.back();
+            stack.pop_back();
+            if (!cur) return false;
+            if (cur->kind == Expr::Kind::Bin && cur->binOp == BinOp::Or) {
+                stack.push_back(cur->lhs);
+                stack.push_back(cur->rhs);
+                continue;
+            }
+            if (cur->kind == Expr::Kind::Imm && cur->imm == 0) continue;
+            terms.push_back(cur);
+        }
+        const int lanes = static_cast<int>(terms.size());
+        if (lanes != 16 && lanes != 32) return false;
+        BinOp pred = BinOp::Eq;
+        bool predSet = false;
+        int masked = -1;  // -1 unset, 0 unmasked, 1 masked
+        int immB = -2;
+        int aExt = -1, bExt = -1;
+        int hiModeA = 0, hiModeB = 0;
+        std::vector<bool> seen(static_cast<size_t>(lanes), false);
+        for (const ExprPtr& term : terms) {
+            ExprPtr core = term;
+            int lane = -1;
+            if (core->kind == Expr::Kind::Bin &&
+                core->binOp == BinOp::Shl && core->rhs &&
+                core->rhs->kind == Expr::Kind::Imm) {
+                lane = static_cast<int>(core->rhs->imm);
+                core = core->lhs;
+            } else {
+                lane = 0;
+            }
+            if (lane < 0 || lane >= lanes || seen[lane]) return false;
+            seen[lane] = true;
+            while (core && core->kind == Expr::Kind::ZeroExt && core->lhs)
+                core = core->lhs;
+            // Mask conditioning: Select(Extract(km,lane,1), cmpArm, imm0)
+            if (core && core->kind == Expr::Kind::Select && core->lhs &&
+                core->rhs && core->selElse &&
+                core->selElse->kind == Expr::Kind::Imm &&
+                core->selElse->imm == 0 &&
+                core->lhs->kind == Expr::Kind::Extract &&
+                core->lhs->lhs && core->lhs->loBit == lane &&
+                core->lhs->bits == 1) {
+                if (masked == 0) return false;
+                masked = 1;
+                if (!kmOut) kmOut = core->lhs->lhs;
+                else if (!sameExpr(kmOut, core->lhs->lhs)) return false;
+                core = core->rhs;
+            } else {
+                if (masked == 1) return false;
+                masked = 0;
+            }
+            // Unwrap Select(cmp,1,0) when present.
+            if (core && core->kind == Expr::Kind::Select && core->lhs &&
+                core->rhs && core->rhs->kind == Expr::Kind::Imm &&
+                core->rhs->imm == 1 && core->selElse &&
+                core->selElse->kind == Expr::Kind::Imm &&
+                core->selElse->imm == 0) {
+                core = core->lhs;
+            }
+            if (!core || core->kind != Expr::Kind::Bin || !core->lhs ||
+                !core->rhs)
+                return false;
+            switch (core->binOp) {
+                case BinOp::Eq: case BinOp::Ne:
+                case BinOp::Lt: case BinOp::Le:
+                case BinOp::Gt: case BinOp::Ge:
+                case BinOp::LtU: case BinOp::LeU:
+                case BinOp::GtU: case BinOp::GeU:
+                    break;
+                default:
+                    return false;
+            }
+            if (!predSet) {
+                pred = core->binOp;
+                predSet = true;
+            } else if (core->binOp != pred)
+                return false;
+            for (int side = 0; side < 2; ++side) {
+                ExprPtr op2 = side == 0 ? core->lhs : core->rhs;
+                int extKind = 0;
+                while (op2 && (op2->kind == Expr::Kind::SignExt ||
+                               op2->kind == Expr::Kind::ZeroExt) &&
+                       op2->lhs) {
+                    const int k = op2->kind == Expr::Kind::SignExt ? 1 : 2;
+                    if (extKind == 0) extKind = k;
+                    else if (extKind != k) break;
+                    op2 = op2->lhs;
+                }
+                int& extTrack = side == 0 ? aExt : bExt;
+                if (extTrack < 0) extTrack = extKind;
+                else if (extTrack != extKind) return false;
+                ExprPtr& lo = side == 0 ? aLo : bLo;
+                ExprPtr& hi = side == 0 ? aHi : bHi;
+                int& hm = side == 0 ? hiModeA : hiModeB;
+                if (op2 && op2->kind == Expr::Kind::Imm) {
+                    if (side != 1 || (op2->imm & ~0xffull) != 0)
+                        return false;
+                    const int byteVal = static_cast<int>(op2->imm & 0xff);
+                    if (immB == -2) immB = byteVal;
+                    else if (immB != byteVal) return false;
+                    continue;
+                }
+                if (!op2 || op2->kind != Expr::Kind::Extract ||
+                    !op2->lhs || op2->bits != 8 || (op2->loBit % 8) != 0)
+                    return false;
+                const uint32_t elem = op2->loBit / 8;
+                if (lanes == 16) {
+                    if (elem != static_cast<uint32_t>(lane)) return false;
+                } else if (lane < 16) {
+                    if (elem != static_cast<uint32_t>(lane)) return false;
+                } else {
+                    const bool absolutePos =
+                        elem == static_cast<uint32_t>(lane);
+                    const bool localPos =
+                        elem == static_cast<uint32_t>(lane - 16);
+                    if (!absolutePos && !localPos) return false;
+                    if (hm == 0) hm = absolutePos ? 1 : 2;
+                    else if ((hm == 1) != absolutePos) return false;
+                }
+                ExprPtr& which = (lanes == 16 || lane < 16) ? lo : hi;
+                if (!which) {
+                    which = op2->lhs;
+                } else if (!sameExpr(which, op2->lhs)) {
+                    return false;
+                }
+            }
+        }
+        for (int i = 0; i < lanes; ++i)
+            if (!seen[i]) return false;
+        if (!aLo) return false;
+        if (lanes == 32) {
+            if (!aHi) return false;
+            if (hiModeA == 1 && !sameExpr(aLo, aHi)) return false;
+        }
+        if (immB < 0) {
+            if (!bLo) return false;
+            if (lanes == 32) {
+                if (!bHi) return false;
+                if (hiModeB == 1 && !sameExpr(bLo, bHi)) return false;
+            }
+            if (aExt != bExt) return false;
+        } else {
+            if (bLo || bHi) return false;
+        }
+        int op;
+        switch (pred) {
+            case BinOp::Eq: op = 0; break;
+            case BinOp::Ne: op = 1; break;
+            case BinOp::LtU: op = 2; break;
+            case BinOp::LeU: op = 3; break;
+            case BinOp::GtU: op = 4; break;
+            case BinOp::GeU: op = 5; break;
+            case BinOp::Lt: op = 6; break;
+            case BinOp::Le: op = 7; break;
+            case BinOp::Gt: op = 8; break;
+            case BinOp::Ge: op = 9; break;
+            default: return false;
+        }
+        lanesOut = lanes;
+        predOut = op;
+        immBOut = immB < 0 ? -1 : immB;
+        hiModeAOut = hiModeA;
+        hiModeBOut = hiModeB;
+        return true;
+    }
+
     static bool matchCmpMask8x256(const ExprPtr& e, ExprPtr& aLo,
                                   ExprPtr& aHi, ExprPtr& bLo,
                                   ExprPtr& bHi, int& opOut,

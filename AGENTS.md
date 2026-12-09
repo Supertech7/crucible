@@ -1,5 +1,28 @@
 # riscv-decomp — agent knowledge
 
+## compare-gather generalized matcher + x64 syscall syntax fix (post-341fbc5)
+
+Item 4a complete: matchCmpGatherG (emit_internal.hpp) generalizes the
+vpcmp compare-mask gather matcher to the full matrix — 16/32 lanes,
+masked (Select(Extract(km,i,1), cmp, 0)) and unmasked forms, all ten
+predicates (Eq/Ne + signed/unsigned Lt/Le/Gt/Ge), splat-immediate or
+vector b operands, unified/companion coordinate modes. Helpers
+dc_cmpmaskg8x256/dc_cmpmaskg8x128 take (op, km) — op encodes the
+predicate (0-9, >=6 signed byte domain), km the lane-conditioning mask
+(all-ones when unmasked). Verified 400k trials WSL. Corpus:
+10,706,031 -> 10,328,378 bytes; the entire verbose-vtmp class is now
+ELIMINATED (zero lines >1500 chars; longest lines are legitimate static
+data tables). The compression floor is reached — residual output mass
+is data tables, not vector assembly.
+
+Item 3d root cause (fix in same commit batch): ALL 27 x64 syntax
+failures were dc_x64_syscall naming rax/rdi/rsi/rdx/r10/r8/r9 bare while
+analyzeSignature never declares regs with no other use. Fixed by
+extending the existing ecall declaration pattern (emit_emit.cpp
+~3973): scan for kScX64Syscall statements, force-declare the seven
+syscall argument ids {1,8,7,3,11,9,10} as locals when not params.
+
+
 ## Item-1 arc state: shift/mul matchers + pmuludq correctness bug FIXED (validation in flight)
 
 Committed-in-progress arc atop 220d2e4:

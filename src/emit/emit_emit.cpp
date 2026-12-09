@@ -3972,15 +3972,30 @@ public:
         // when otherwise touched; params already count as declared.
         {
             bool hasEcall = false;
+            bool hasX64Syscall = false;
             for (const auto& b : fn_.blocks)
-                for (const auto& s : b.stmts)
-                    if (s.kind == StmtKind::Syscall && s.syscallNum <= 1) {
-                        hasEcall = true;
-                        break;
-                    }
+                for (const auto& s : b.stmts) {
+                    if (s.kind != StmtKind::Syscall) continue;
+                    if (s.syscallNum <= 1) hasEcall = true;
+                    if (s.syscallNum == kScX64Syscall) hasX64Syscall = true;
+                }
             if (hasEcall) {
                 for (uint32_t i = 0; i < arch_.conv.intArgRegs.size(); ++i) {
                     const uint32_t r = arch_.conv.intArgRegAt(i);
+                    const bool isParam =
+                        std::find(sig_.params.begin(), sig_.params.end(), r) !=
+                        sig_.params.end();
+                    if (!isParam &&
+                        std::find(sig_.locals.begin(), sig_.locals.end(), r) ==
+                            sig_.locals.end())
+                        sig_.locals.push_back(r);
+                }
+            }
+            if (hasX64Syscall) {
+                // dc_x64_syscall names rax/rdi/rsi/rdx/r10/r8/r9 directly —
+                // declare every one the function does not otherwise touch.
+                static const uint32_t kSyscallArgIds[] = {1, 8, 7, 3, 11, 9, 10};
+                for (uint32_t r : kSyscallArgIds) {
                     const bool isParam =
                         std::find(sig_.params.begin(), sig_.params.end(), r) !=
                         sig_.params.end();
@@ -5660,6 +5675,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         out += "static inline unsigned __int128 dc_vpermt2w8x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 ix){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 s=(ix>>(i*8))&(unsigned __int128)0xff;unsigned __int128 src=(s&(unsigned __int128)0x10)?b:a;unsigned sh=(unsigned)(s&(unsigned __int128)0xf)*8;r|=((src>>sh)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
         out += "static inline uint64_t dc_pmovmskb8x128(unsigned __int128 a){uint64_t r=0;for(int i=0;i<16;++i)r|=((a>>(i*8+7))&(unsigned __int128)1)<<i;return r;}\n";
         out += "static inline uint64_t dc_pmovmskb8x256(unsigned __int128 lo,unsigned __int128 hi){uint64_t r=0;for(int i=0;i<16;++i)r|=((lo>>(i*8+7))&(unsigned __int128)1)<<i;for(int i=0;i<16;++i)r|=((hi>>(i*8+7))&(unsigned __int128)1)<<(i+16);return r;}\n";
+        out += "static inline uint64_t dc_cmpmaskg8x256(unsigned __int128 alo,unsigned __int128 ahi,unsigned __int128 blo,unsigned __int128 bhi,int op,uint64_t km){uint64_t r=0;for(int i=0;i<32;++i){unsigned __int128 av=i<16?alo:ahi;unsigned __int128 bv=i<16?blo:bhi;unsigned sh=(unsigned)(i&15)*8;int x,y;if(op>=6){x=(int)(int8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(int8_t)((bv>>sh)&(unsigned __int128)0xff);}else{x=(int)(uint8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(uint8_t)((bv>>sh)&(unsigned __int128)0xff);}int c;if(op==0)c=(x==y);else if(op==1)c=(x!=y);else if(op==2)c=(x<y);else if(op==3)c=(x<=y);else if(op==4)c=(x>y);else if(op==5)c=(x>=y);else if(op==6)c=(x<y);else if(op==7)c=(x<=y);else if(op==8)c=(x>y);else c=(x>=y);r|=(uint64_t)(((km>>i)&1)?c:0)<<i;}return r;}\n";
+        out += "static inline uint64_t dc_cmpmaskg8x128(unsigned __int128 a,unsigned __int128 b,int op,uint64_t km){uint64_t r=0;for(int i=0;i<16;++i){unsigned sh=(unsigned)i*8;unsigned __int128 av=a,bv=b;int x,y;if(op>=6){x=(int)(int8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(int8_t)((bv>>sh)&(unsigned __int128)0xff);}else{x=(int)(uint8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(uint8_t)((bv>>sh)&(unsigned __int128)0xff);}int c;if(op==0)c=(x==y);else if(op==1)c=(x!=y);else if(op==2)c=(x<y);else if(op==3)c=(x<=y);else if(op==4)c=(x>y);else if(op==5)c=(x>=y);else if(op==6)c=(x<y);else if(op==7)c=(x<=y);else if(op==8)c=(x>y);else c=(x>=y);r|=(uint64_t)(((km>>i)&1)?c:0)<<i;}return r;}\n";
         out += "static inline uint64_t dc_cmpmask8x256(unsigned __int128 alo,unsigned __int128 ahi,unsigned __int128 blo,unsigned __int128 bhi,int op){uint64_t r=0;for(int i=0;i<32;++i){unsigned __int128 av=i<16?alo:ahi;unsigned __int128 bv=i<16?blo:bhi;unsigned sh=(unsigned)(i&15)*8;int x=(int)(int8_t)((av>>sh)&(unsigned __int128)0xff);int y=(int)(int8_t)((bv>>sh)&(unsigned __int128)0xff);int c=op==0?(x==y):(x!=y);r|=(uint64_t)(c&1)<<i;}return r;}\n";
         out += "static inline unsigned __int128 dc_vpermt2w16x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 ix){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 s=(ix>>(i*8))&(unsigned __int128)0xff;unsigned __int128 src=(s&(unsigned __int128)0x10)?b:a;unsigned sh=(unsigned)(s&(unsigned __int128)0xf)*16;r|=((src>>sh)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
         out += "static inline unsigned __int128 dc_vpermt2w32x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 ix){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 s=(ix>>(i*8))&(unsigned __int128)0xff;unsigned __int128 src=(s&(unsigned __int128)0x10)?b:a;unsigned sh=(unsigned)(s&(unsigned __int128)0xf)*32;r|=((src>>sh)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
