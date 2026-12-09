@@ -1,6 +1,46 @@
 # riscv-decomp — agent knowledge
 
-## Build & validate (Windows, MSVC)
+## Movemask/permute/dead-temp/compress arc state (uncommitted, validation in flight)
+
+Post-window-fix compression arc, all in the working tree atop dffc1ac:
+1. **Dead DAG-temp filtering** (emit_print.cpp): hoisted dcmN temp
+   declarations whose names never appear in the final RHS or later decls
+   are dropped at the assembly point. The parser must handle two-word
+   `unsigned __int128` decl types. −312KB on algo_static_x64_O2.
+   KEY INSIGHT: DAG hoisting does NOT block print-time IR matchers (they
+   inspect IR directly) — it only littered dead textual declarations.
+2. **Two-source vector permutes** (`dc_vpermt2w{8,16,32,64}x128`): lane i
+   of the result picks element (ix>>(i*8))&0xff, bit4 selecting source
+   b vs a. Matcher needs extraction-preserving stripping (unmaskLane
+   over-strips position-0 lanes to bare registers). All width helpers
+   randomized-WSL-verified.
+3. **pmovmskb sign-bit gathers** (`dc_pmovmskb8x128`/`8x256`): the lifter
+   assembles bit i = sign of byte lane i via Or(Shl(Zext(Extract(v,
+   i*8+7,1)),i)). Lane 0 folds away its shl — accept bare lane-0 terms
+   only at position 7. The 32-lane ymm form has two coordinate modes:
+   unified (absolute positions 135..255 on one wide base — slices print
+   via laneVectorText(base, 0/128)) or companion (half-local positions
+   7..127 on xmmN/xmmN_hi+ymmN_hi containers — print via vectorWideText).
+   hiMode consistency enforced per group — mixed coordinates on one base
+   would misread bits. Both helpers randomized-WSL-verified 100k trials.
+   Corpus: 11,886,535 → 11,261,019 bytes, 471+472 invocations.
+4. **vpcmp compare-mask gathers** (`dc_cmpmask8x256`, op 0=eq 1=neq):
+   bit i = byte-lane compare result of two vectors or a splat constant
+   (memchr/strlen scans). Lifter shape: Or(Shl(Select(Bin(Eq/Ne,
+   ext(xtr(a,i*8,8)), ext(xtr(b,i*8,8))), 1, 0), i)) — Select may fold
+   to the bare compare, exts may peel. Soundness rules: ext kinds must
+   match across the two vector sides; splat imm operand byte-exact
+   (<256, or <128 against sign-extended lanes, imm==0 always safe);
+   splat prints via splatLaneConstantText (replicated-byte u128
+   constant — NOT a bare imm, byte lanes above 0 would read zero!).
+   Helper verified 200k trials. Census target: ~243 lines/~600KB.
+5. REGRESSION tests for all shapes in tests/tests.cpp (vecperm/vecmm/
+   vecymm/veccm harnesses). WSL invocation gotcha: Git Bash mangles
+   /mnt/f/... args into C:/Program Files/Git/mnt/... — invoke with
+   MSYS_NO_PATHCONV=1 wsl.exe -e bash /mnt/f/... when driving the
+   realbench verify_corpus.sh manually.
+
+## # Build & validate (Windows, MSVC)
 - Build: `cmd.exe //c "call F:\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat >nul && cmake --build build-rel --config Release -j 8"`
 - Unit tests: run exes directly (`dc_tests dc_x86_tests dc_arm_tests dc_ir_path_emu_tests dc_ir_path_switch_tests dc_switch_ranges_tests dc_x64_interp_tests dc_arm_interp_tests`), exit 0 = pass. CLI suites via ctest: `callgraph_queries dot_callgraph reproj_cli dc_disasm_tests image_checks emulate_image_checks`.
 - Realbench: `ctest -R real_binary_benchmark` in build-rel (~6-10 min). **NEVER run parallel builds/benchmarks during realbench**: phase 3 (WSL syntax+execution, verify_corpus.sh) has a hard 1800s timeout — under parallel-machine load it silently produces ZERO syntax/truth rows (report header loses the syntax-clean line, executions recorded 0) while ctest still exits 0. The machine must be idle for the whole run. Report at `build-rel/realbench/report.md`. Correctness gate: 93/93 binaries, 0 failures, 93/93 syntax-clean. **Wall time is noise-dominated (323k-560k ms across clean runs)** — never attribute perf changes to it without interleaved idle-system A/B measurement via python subprocess timing.

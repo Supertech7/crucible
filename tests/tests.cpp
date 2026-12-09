@@ -20990,6 +20990,181 @@ void testVector128Emission() {
             nullptr, nullptr, nullptr, x64Arch());
         CHECK(rpout.find("dc_pcmpeq8x128(") != std::string::npos);
     }
+    // Two-source byte-permute compression: lanes are byte-aligned
+    // extractions from two uniform register bases in permuted order
+    // (vpermt2b/vpunpck byte-gather class).
+    {
+        Function pmfn;
+        pmfn.name = "vecpm";
+        pmfn.address = 0x2200;
+        pmfn.entry = 0;
+        BasicBlock pmblock;
+        pmblock.id = 0;
+        pmblock.start = 0x2200;
+        pmblock.end = 0x2210;
+        std::vector<ExprPtr> pmlanes;
+        for (int i = 0; i < 16; ++i) {
+            // alternate/interleave byte picks across two bases,
+            // descending byte indices like a vpunpckhbw-style interleave
+            const int srcsel = (i & 1);
+            const int byteidx = 8 + (i / 2);
+            ExprPtr x = Expr::makeExtract(
+                Expr::makeReg(srcsel ? 0x4002 : 0x4000), byteidx * 8, 8);
+            pmlanes.push_back(Expr::makeExtract(x, 0, 8));
+        }
+        ExprPtr pmjoined;
+        for (size_t i = pmlanes.size(); i-- > 0;)
+            pmjoined = pmjoined ? Expr::makeConcat(pmjoined, pmlanes[i])
+                                : pmlanes[i];
+        pmblock.stmts.push_back(Stmt::makeAssign(0x4003, pmjoined));
+        pmblock.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4003), 16));
+        pmblock.term.kind = TermKind::Return;
+        pmfn.blocks.push_back(pmblock);
+        const std::string pmout = emitFunction(
+            pmfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(pmout.find("dc_vpermt2w8x128(") != std::string::npos);
+    }
+    // Word-width permute reproduction: 8 lanes of 16-bit extractions
+    // from one xmm-class register in permuted order (the corpus
+    // xmm-split residual shape).
+    {
+        Function w16fn;
+        w16fn.name = "vecw16";
+        w16fn.address = 0x2240;
+        w16fn.entry = 0;
+        BasicBlock w16block;
+        w16block.id = 0;
+        w16block.start = 0x2240;
+        w16block.end = 0x2250;
+        std::vector<ExprPtr> w16lanes;
+        // permuted element order like the corpus sample: 3,1,5,0,7,2,6,4
+        const int order[8] = {3, 1, 5, 0, 7, 2, 6, 4};
+        for (int i = 0; i < 8; ++i) {
+            ExprPtr x = Expr::makeExtract(Expr::makeReg(0x4000),
+                                          order[i] * 16, 16);
+            w16lanes.push_back(Expr::makeExtract(x, 0, 16));
+        }
+        ExprPtr w16joined;
+        for (size_t i = w16lanes.size(); i-- > 0;)
+            w16joined = w16joined ? Expr::makeConcat(w16joined, w16lanes[i])
+                                  : w16lanes[i];
+        w16block.stmts.push_back(Stmt::makeAssign(0x4003, w16joined));
+        w16block.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(9), Expr::makeReg(0x4003), 16));
+        w16block.term.kind = TermKind::Return;
+        w16fn.blocks.push_back(w16block);
+        const std::string w16out = emitFunction(
+            w16fn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(w16out.find("dc_vpermt2w16x128(") != std::string::npos);
+    }
+    // pmovmskb compression: the lifter's exact sign-bit gather shape.
+    {
+        Function mmfn;
+        mmfn.name = "vecmm";
+        mmfn.address = 0x2280;
+        mmfn.entry = 0;
+        BasicBlock mmblock;
+        mmblock.id = 0;
+        mmblock.start = 0x2280;
+        mmblock.end = 0x2290;
+        ExprPtr v = Expr::makeReg(0x4000);
+        ExprPtr acc = Expr::makeImm(0);
+        for (int i = 0; i < 16; ++i) {
+            ExprPtr bit = Expr::makeExtract(v, i * 8 + 7, 1);
+            acc = Expr::makeBin(
+                BinOp::Or, acc,
+                Expr::makeBin(BinOp::Shl,
+                              Expr::makeZeroExt(bit, 64),
+                              Expr::makeImm(i)));
+        }
+        mmblock.stmts.push_back(Stmt::makeAssign(1, acc));
+        mmblock.term.kind = TermKind::Return;
+        mmfn.blocks.push_back(mmblock);
+        const std::string mmout = emitFunction(
+            mmfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(mmout.find("dc_pmovmskb8x128(") != std::string::npos);
+    }
+    // 32-lane ymm movemask: high lanes extract half-local positions from
+    // a companion register (the pass-rewritten corpus form).
+    {
+        Function ymfn;
+        ymfn.name = "vecymm";
+        ymfn.address = 0x22c0;
+        ymfn.entry = 0;
+        BasicBlock ymblock;
+        ymblock.id = 0;
+        ymblock.start = 0x22c0;
+        ymblock.end = 0x22d0;
+        ExprPtr vlo = Expr::makeReg(0x4000);
+        ExprPtr vhi = Expr::makeReg(0x4001);
+        ExprPtr yacc = Expr::makeImm(0);
+        for (int i = 0; i < 32; ++i) {
+            ExprPtr src = i < 16 ? vlo : vhi;
+            const int pos = (i & 15) * 8 + 7;
+            ExprPtr bit = Expr::makeExtract(src, pos, 1);
+            yacc = Expr::makeBin(
+                BinOp::Or, yacc,
+                Expr::makeBin(BinOp::Shl,
+                              Expr::makeZeroExt(bit, 64),
+                              Expr::makeImm(i)));
+        }
+        ymblock.stmts.push_back(Stmt::makeAssign(1, yacc));
+        ymblock.term.kind = TermKind::Return;
+        ymfn.blocks.push_back(ymblock);
+        const std::string ymout = emitFunction(
+            ymfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(ymout.find("dc_pmovmskb8x256(") != std::string::npos);
+    }
+    // 32-lane compare-mask gather: vpcmpb-style bit assembly where bit i
+    // is the byte-lane equality of two vectors (memchr scan shape).
+    {
+        Function cmfn;
+        cmfn.name = "veccm";
+        cmfn.address = 0x2300;
+        cmfn.entry = 0;
+        BasicBlock cmblock;
+        cmblock.id = 0;
+        cmblock.start = 0x2300;
+        cmblock.end = 0x2310;
+        ExprPtr va = Expr::makeReg(0x4000);
+        ExprPtr vb = Expr::makeReg(0x4001);
+        ExprPtr vaHi = Expr::makeReg(0x4002);
+        ExprPtr vbHi = Expr::makeReg(0x4003);
+        ExprPtr cacc = Expr::makeImm(0);
+        for (int i = 0; i < 32; ++i) {
+            ExprPtr sa = i < 16 ? va : vaHi;
+            ExprPtr sb = i < 16 ? vb : vbHi;
+            const int pos = (i & 15) * 8;
+            ExprPtr la = Expr::makeExtract(sa, pos, 8);
+            ExprPtr lb = Expr::makeExtract(sb, pos, 8);
+            ExprPtr cmp = Expr::makeSelect(
+                Expr::makeBin(BinOp::Eq,
+                              Expr::makeSignExt(la, 64),
+                              Expr::makeSignExt(lb, 64)),
+                Expr::makeImm(1), Expr::makeImm(0));
+            cacc = Expr::makeBin(
+                BinOp::Or, cacc,
+                Expr::makeBin(BinOp::Shl, cmp, Expr::makeImm(i)));
+        }
+        cmblock.stmts.push_back(Stmt::makeAssign(1, cacc));
+        cmblock.term.kind = TermKind::Return;
+        cmfn.blocks.push_back(cmblock);
+        const std::string cmout = emitFunction(
+            cmfn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch());
+        CHECK(cmout.find("dc_cmpmask8x256(") != std::string::npos);
+        CHECK(cmout.find(", 0)") != std::string::npos);
+    }
     }
     // Bisection probe for the corpus residual: identical lane tree but
     // the second operand extracts lanes of a wide MEMORY load (the
@@ -21199,7 +21374,10 @@ void testVector128Emission() {
     gblock.end = 0x3010;
     std::vector<ExprPtr> bytes;
     for (int i = 0; i < 16; ++i)
-        bytes.push_back(Expr::makeExtract(Expr::makeReg(0x4000), i * 8, 8));
+        // Three rotating bases defeat the two-source permute matcher so
+        // the tree exercises the intended verbose shift/or fallback path.
+        bytes.push_back(Expr::makeExtract(Expr::makeReg(0x4000 + (i % 3)),
+                                          i * 8, 8));
     ExprPtr acc;
     uint32_t accBits = 0;
     for (size_t i = bytes.size(); i-- > 0;) {

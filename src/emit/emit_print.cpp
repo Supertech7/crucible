@@ -1084,9 +1084,73 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
             rhs = fpBitcastAssignRhs(stmt.value, rhs, printer,
                                      typeName(types, stmt.dst, arch));
             if (!dagDecls.empty()) {
+                // Dead-temp filtering: lane compression fires inside the
+                // rhs print AFTER the hoisting analysis ran, and the
+                // compressed helper call no longer references the hoisted
+                // per-lane extraction nodes — their declarations would
+                // print as dead stores (~350KB of pure litter in the large
+                // static x64 corpus binary). Drop any temp not textually
+                // referenced by the final rhs, transitively: a live outer
+                // temp keeps the inner temps its own value references.
+                // Declarations are inner-first and references only point
+                // backward, so one reverse pass achieves the fixpoint.
+                const auto references = [](const std::string& haystack,
+                                           const std::string& needle) {
+                    size_t pos = 0;
+                    while ((pos = haystack.find(needle, pos)) !=
+                           std::string::npos) {
+                        const size_t end = pos + needle.size();
+                        const bool lOk =
+                            pos == 0 || (!isalnum(haystack[pos - 1]) &&
+                                         haystack[pos - 1] != '_');
+                        const bool rOk =
+                            end >= haystack.size() ||
+                            (!isalnum(haystack[end]) &&
+                             haystack[end] != '_');
+                        if (lOk && rOk) return true;
+                        ++pos;
+                    }
+                    return false;
+                };
+                const auto declName = [](const std::string& d) {
+                    // Declaration forms: `uint64_t dcmN = ...` and
+                    // `unsigned __int128 dcmN = ...` — the name is the
+                    // word immediately preceding the first " =".
+                    const size_t eq = d.find(" =");
+                    if (eq == std::string::npos) return std::string();
+                    size_t start = eq;
+                    while (start > 0 &&
+                           (isalnum(d[start - 1]) || d[start - 1] == '_'))
+                        --start;
+                    if (start == eq) return std::string();
+                    return d.substr(start, eq - start);
+                };
+                std::unordered_set<std::string> live;
+                for (const auto& d : dagDecls) {
+                    const std::string nm = declName(d);
+                    if (!nm.empty() && references(rhs, nm)) live.insert(nm);
+                }
+                std::vector<std::string> liveDecls;
+                for (auto it = dagDecls.rbegin(); it != dagDecls.rend();
+                     ++it) {
+                    const std::string nm = declName(*it);
+                    if (nm.empty() || !live.count(nm)) continue;
+                    liveDecls.push_back(*it);
+                    for (const auto& d2 : dagDecls) {
+                        const std::string nm2 = declName(d2);
+                        if (!nm2.empty() && nm2 != nm && !live.count(nm2) &&
+                            references(*it, nm2))
+                            live.insert(nm2);
+                    }
+                }
+                std::reverse(liveDecls.begin(), liveDecls.end());
+                if (liveDecls.empty())
+                    return nameOfReg(stmt.dst, names, arch) + " = " + rhs +
+                           ";";
                 std::string out = "{ ";
-                for (const auto& d : dagDecls) out += d + " ";
-                out += nameOfReg(stmt.dst, names, arch) + " = " + rhs + "; }";
+                for (const auto& d : liveDecls) out += d + " ";
+                out += nameOfReg(stmt.dst, names, arch) + " = " + rhs +
+                       "; }";
                 return out;
             }
             return nameOfReg(stmt.dst, names, arch) + " = " + rhs + ";";

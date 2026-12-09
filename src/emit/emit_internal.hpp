@@ -1042,6 +1042,74 @@ public:
                         precedence = 100;
                         break;
                     }
+                    // pmovmskb sign-bit gather: the lifter assembles the
+                    // scalar mask bit by bit (~60 chars per lane in the
+                    // arithmetic print), the helper is the exact gather.
+                    ExprPtr mmb, mmh;
+                    int mmLanes = 0, mmHiMode = 0;
+                    if (matchMovmskb128(expr, mmb, mmh, mmLanes,
+                                        mmHiMode)) {
+                        if (mmLanes == 16) {
+                            const std::string mmt = vectorWideText(mmb);
+                            if (!mmt.empty()) {
+                                text = "dc_pmovmskb8x128(" + mmt + ")";
+                                precedence = 100;
+                                break;
+                            }
+                        } else if (mmLanes == 32) {
+                            // Unified form slices the wide base into its
+                            // halves; the companion form reads each half
+                            // container directly.
+                            const std::string loT =
+                                mmHiMode == 1
+                                    ? laneVectorText(mmb, 0)
+                                    : vectorWideText(mmb);
+                            const std::string hiT =
+                                mmHiMode == 1
+                                    ? laneVectorText(mmb, 128)
+                                    : vectorWideText(mmh);
+                            if (!loT.empty() && !hiT.empty()) {
+                                text = "dc_pmovmskb8x256(" + loT + ", " +
+                                       hiT + ")";
+                                precedence = 100;
+                                break;
+                            }
+                        }
+                    }
+                    // vpcmp-style compare-mask gathers: bit i is the
+                    // byte-lane compare result (string/memchr scans).
+                    ExprPtr caLo, caHi, cbLo, cbHi;
+                    int cmOp = -1, cmImmB = -1, cmHmA = 0, cmHmB = 0;
+                    if (matchCmpMask8x256(expr, caLo, caHi, cbLo, cbHi,
+                                          cmOp, cmImmB, cmHmA, cmHmB)) {
+                        const std::string aloT =
+                            cmHmA == 1 ? laneVectorText(caLo, 0)
+                                       : vectorWideText(caLo);
+                        const std::string ahiT =
+                            cmHmA == 1 ? laneVectorText(caLo, 128)
+                                       : vectorWideText(caHi);
+                        std::string bloT, bhiT;
+                        if (cmImmB >= 0) {
+                            bloT = splatLaneConstantText(
+                                static_cast<uint64_t>(cmImmB), 8);
+                            bhiT = bloT;
+                        } else {
+                            bloT = cmHmB == 1
+                                       ? laneVectorText(cbLo, 0)
+                                       : vectorWideText(cbLo);
+                            bhiT = cmHmB == 1
+                                       ? laneVectorText(cbLo, 128)
+                                       : vectorWideText(cbHi);
+                        }
+                        if (!aloT.empty() && !ahiT.empty() &&
+                            !bloT.empty() && !bhiT.empty()) {
+                            text = "dc_cmpmask8x256(" + aloT + ", " +
+                                   ahiT + ", " + bloT + ", " + bhiT +
+                                   ", " + std::to_string(cmOp) + ")";
+                            precedence = 100;
+                            break;
+                        }
+                    }
                 }
                 // Bitfield extract on a recovered aggregate word: prints as
                 // the synthesized bitfield member (atomic, never parens).
@@ -1630,6 +1698,33 @@ public:
                                        vectorWideText(vctr) + ")";
                                 precedence = 100;
                                 break;
+                            }
+                        }
+                        {
+                            ExprPtr vpma, vpmb;
+                            uint64_t vpmLo = 0, vpmHi = 0;
+                            unsigned vpmW = 0;
+                            if (matchPermt2b128(eqLeaves, vpma, vpmb,
+                                                vpmLo, vpmHi, vpmW)) {
+                                const std::string ta =
+                                    laneVectorText(vpma, 0);
+                                const std::string tb =
+                                    vpmb ? laneVectorText(vpmb, 0) : ta;
+                                if (!ta.empty() && !tb.empty()) {
+                                    char ibuf[96];
+                                    snprintf(
+                                        ibuf, sizeof(ibuf),
+                                        "(((unsigned __int128)0x%llxull << "
+                                        "64) | 0x%llxull)",
+                                        (unsigned long long)vpmHi,
+                                        (unsigned long long)vpmLo);
+                                    text = "dc_vpermt2w" +
+                                           std::to_string(vpmW) + "x128(" +
+                                           ta + ", " + tb + ", " + ibuf +
+                                           ")";
+                                    precedence = 100;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -3783,6 +3878,334 @@ private:
                 return false;
         }
         return vtable && vctrl;
+    }
+
+    // Two-source byte permute (vpermt2b/vpermi2b class, and byte-gather
+    // interleaves generally): every lane is a byte-aligned extraction
+    // from one of at most two uniform bases, byte index in [0,16) of the
+    // base's low 128 bits. Compresses the byte-gather chains that
+    // otherwise print one DAG-hoisted temp per lane. Index byte per lane:
+    // bit4 selects the second base, bits[0:4] the byte within the base;
+    // packed as a u128 constant operand for the helper.
+    static bool matchPermt2b128(
+        const std::vector<std::pair<ExprPtr, unsigned>>& leaves,
+        ExprPtr& va, ExprPtr& vb, uint64_t& idxLo, uint64_t& idxHi,
+        unsigned& laneW) {
+        if (leaves.empty()) return false;
+        const unsigned w = leaves.front().second;
+        if (!(w == 8 || w == 16 || w == 32 || w == 64) ||
+            w * leaves.size() != 128)
+            return false;
+        const unsigned lanes = 128 / w;
+        ExprPtr bases[2];
+        int nbases = 0;
+        idxLo = idxHi = 0;
+        for (size_t pos = 0; pos < leaves.size(); ++pos) {
+            if (leaves[pos].second != w) return false;
+            const int lane = static_cast<int>(lanes) - 1 -
+                             static_cast<int>(pos);
+            // Strip redundant wrapper extractions only when they wrap
+            // ANOTHER extraction — unlike unmaskLane, the innermost
+            // extraction IS the lane producer here and must survive even
+            // at bit position 0 (where it is textually indistinguishable
+            // from a wrapper, so the wrapper test is structural: a
+            // redundant wrapper always has an extraction operand).
+            ExprPtr core = leaves[pos].first;
+            while (core && core->kind == Expr::Kind::Extract &&
+                   core->loBit == 0 && core->bits == w && core->lhs &&
+                   core->lhs->kind == Expr::Kind::Extract)
+                core = core->lhs;
+            if (!core || core->kind != Expr::Kind::Extract || !core->lhs ||
+                core->bits != w ||
+                (core->loBit % static_cast<int>(w)) != 0)
+                return false;
+            const unsigned elemIdx =
+                static_cast<unsigned>(core->loBit) / w;
+            if (elemIdx >= lanes) return false;
+            int bi = -1;
+            for (int k = 0; k < nbases; ++k)
+                if (sameExpr(bases[k], core->lhs)) {
+                    bi = k;
+                    break;
+                }
+            if (bi < 0) {
+                if (nbases == 2) return false;
+                bi = nbases;
+                bases[nbases++] = core->lhs;
+            }
+            const uint64_t ib =
+                static_cast<uint64_t>((bi ? 0x10 : 0) | elemIdx);
+            if (lane < 8) idxLo |= ib << (lane * 8);
+            else idxHi |= ib << ((lane - 8) * 8);
+        }
+        // Pure splats (every lane the same element of one base) defer to
+        // the splat path, which prints the more readable broadcast form;
+        // the permute encoding is exact but obscures the idiom.
+        if (nbases == 1) {
+            const uint64_t firstByte = idxLo & 0xff;
+            bool uniform = true;
+            for (unsigned lane = 1; lane < lanes; ++lane) {
+                const uint64_t ib =
+                    lane < 8 ? (idxLo >> (lane * 8)) & 0xff
+                             : (idxHi >> ((lane - 8) * 8)) & 0xff;
+                if (ib != firstByte) {
+                    uniform = false;
+                    break;
+                }
+            }
+            if (uniform) return false;
+        }
+        va = nbases > 0 ? bases[0] : nullptr;
+        vb = nbases > 1 ? bases[1] : nullptr;
+        laneW = w;
+        return nbases >= 1;
+    }
+
+    // pmovmskb bit-gather: bit i of the scalar result = bit 7 of byte
+    // lane i of the vector. Lifter shape: an Or-chain accumulated from
+    // imm(0) of Shl(ZeroExt(Extract(v, i*8+7, 1), 64), imm(i)) terms;
+    // simplification may drop the zero accumulator, the zext wrappers,
+    // or the lane-0 shl. Strictly positional: lane i's extraction bit
+    // must be exactly i*8+7, and every lane 0..15 must appear exactly
+    // once — the compressed helper reproduces the exact bit gather.
+    static bool matchMovmskb128(const ExprPtr& e, ExprPtr& base,
+                                ExprPtr& baseHi, int& laneCount,
+                                int& hiModeOut) {
+        if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Or)
+            return false;
+        laneCount = 0;
+        hiModeOut = 0;
+        std::vector<ExprPtr> terms;
+        std::vector<ExprPtr> stack;
+        stack.push_back(e);
+        while (!stack.empty()) {
+            ExprPtr cur = stack.back();
+            stack.pop_back();
+            if (!cur) return false;
+            if (cur->kind == Expr::Kind::Bin && cur->binOp == BinOp::Or) {
+                stack.push_back(cur->lhs);
+                stack.push_back(cur->rhs);
+                continue;
+            }
+            if (cur->kind == Expr::Kind::Imm && cur->imm == 0) continue;
+            terms.push_back(cur);
+        }
+        if (terms.size() != 16 && terms.size() != 32) return false;
+        const int lanes = static_cast<int>(terms.size());
+        bool seen[32] = {};
+        int hiMode = 0;
+        for (const ExprPtr& term : terms) {
+            ExprPtr core = term;
+            int lane = -1;
+            if (core->kind == Expr::Kind::Bin &&
+                core->binOp == BinOp::Shl && core->rhs &&
+                core->rhs->kind == Expr::Kind::Imm) {
+                lane = static_cast<int>(core->rhs->imm);
+                core = core->lhs;
+            } else {
+                // shl-by-zero folds away: the bare lane-0 term. Any
+                // other unshifted lane would misplace its bit in the
+                // result, so only position 7 is acceptable here.
+                lane = 0;
+            }
+            if (lane < 0 || lane >= lanes) return false;
+            while (core && core->kind == Expr::Kind::ZeroExt && core->lhs)
+                core = core->lhs;
+            if (!core || core->kind != Expr::Kind::Extract || !core->lhs ||
+                core->bits != 1 || (core->loBit % 8) != 7)
+                return false;
+            // Position consistency: lanes 0-15 always read positions
+            // 7..127 (absolute and half-local coincide). High lanes must
+            // be uniformly interpreted within their base group: either
+            // all absolute (unified wide base, positions 135..255) or
+            // all half-local (companion pseudo, positions 7..127) — mixed
+            // coordinates on one base would misread bits in the helper.
+            // The result shift amount is the lane truth.
+            const uint32_t elem = (core->loBit - 7) / 8;
+            if (lane < 16) {
+                if (elem != static_cast<uint32_t>(lane)) return false;
+            } else {
+                const bool absolutePos =
+                    elem == static_cast<uint32_t>(lane);
+                const bool localPos =
+                    elem == static_cast<uint32_t>(lane - 16);
+                if (!absolutePos && !localPos) return false;
+                if (hiMode == 0) hiMode = absolutePos ? 1 : 2;
+                else if ((hiMode == 1) != absolutePos) return false;
+            }
+            if (seen[lane]) return false;
+            seen[lane] = true;
+            ExprPtr& which = (lane < 16) ? base : baseHi;
+            if (!which) {
+                which = core->lhs;
+            } else if (!sameExpr(which, core->lhs)) {
+                return false;
+            }
+        }
+        // 16-lane form: single base required. 32-lane form: both halves
+        // must be present; when they are the same object the extraction
+        // is the unified lifter form (positions absolute), otherwise the
+        // companion form — both print through the two-half helper.
+        if (!base) return false;
+        if (lanes == 32 && !baseHi) return false;
+        if (lanes == 32 && hiMode == 1 && !sameExpr(base, baseHi))
+            return false;
+        laneCount = lanes;
+        hiModeOut = hiMode;
+        return true;
+    }
+
+    // vpcmp/EVEX compare-mask gather: the lifter assembles the k-mask
+    // bit by bit — bit i is Select(cmp_i, 1, 0) shifted into place,
+    // where cmp_i compares the i-th byte lanes of two vectors (or a
+    // splat constant). Only the dominant corpus shape: exactly 32 byte
+    // lanes, uniform eq/ne predicate. The coordinate/base-group logic
+    // mirrors the movemask matcher: low lanes read positions 0..127,
+    // high lanes either absolute (unified base) or half-local
+    // (companion pseudo), consistently within each vector operand.
+    // Returns the per-half bases; a splat-constant b side is reported
+    // in immBOut (-1 when both sides are vector lanes).
+    static bool matchCmpMask8x256(const ExprPtr& e, ExprPtr& aLo,
+                                  ExprPtr& aHi, ExprPtr& bLo,
+                                  ExprPtr& bHi, int& opOut,
+                                  int& immBOut, int& hiModeAOut,
+                                  int& hiModeBOut) {
+        if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Or)
+            return false;
+        opOut = -1;
+        immBOut = -1;
+        hiModeAOut = 0;
+        hiModeBOut = 0;
+        std::vector<ExprPtr> terms;
+        std::vector<ExprPtr> stack;
+        stack.push_back(e);
+        while (!stack.empty()) {
+            ExprPtr cur = stack.back();
+            stack.pop_back();
+            if (!cur) return false;
+            if (cur->kind == Expr::Kind::Bin && cur->binOp == BinOp::Or) {
+                stack.push_back(cur->lhs);
+                stack.push_back(cur->rhs);
+                continue;
+            }
+            if (cur->kind == Expr::Kind::Imm && cur->imm == 0) continue;
+            terms.push_back(cur);
+        }
+        if (terms.size() != 32) return false;
+        bool seen[32] = {};
+        int hiModeA = 0, hiModeB = 0;
+        BinOp cmpOp = BinOp::Eq;
+        bool opSet = false;
+        int immB = -2;  // -2 unset; >=0 uniform splat byte value
+        int aExt = -1, bExt = -1;  // -1 unset, 0 none, 1 sign, 2 zero
+        for (const ExprPtr& term : terms) {
+            ExprPtr core = term;
+            int lane = -1;
+            if (core->kind == Expr::Kind::Bin &&
+                core->binOp == BinOp::Shl && core->rhs &&
+                core->rhs->kind == Expr::Kind::Imm) {
+                lane = static_cast<int>(core->rhs->imm);
+                core = core->lhs;
+            } else {
+                lane = 0;
+            }
+            if (lane < 0 || lane >= 32) return false;
+            // Unwrap the compare: either the lifter's Select(c,1,0) or
+            // the simplification-folded bare compare.
+            while (core && core->kind == Expr::Kind::ZeroExt && core->lhs)
+                core = core->lhs;
+            if (core && core->kind == Expr::Kind::Select && core->lhs &&
+                core->rhs && core->rhs->kind == Expr::Kind::Imm &&
+                core->rhs->imm == 1 && core->selElse &&
+                core->selElse->kind == Expr::Kind::Imm &&
+                core->selElse->imm == 0) {
+                core = core->lhs;
+            }
+            if (!core || core->kind != Expr::Kind::Bin ||
+                (core->binOp != BinOp::Eq && core->binOp != BinOp::Ne) ||
+                !core->lhs || !core->rhs)
+                return false;
+            if (!opSet) {
+                cmpOp = core->binOp;
+                opSet = true;
+            } else if (core->binOp != cmpOp) {
+                return false;
+            }
+            for (int side = 0; side < 2; ++side) {
+                ExprPtr op2 = side == 0 ? core->lhs : core->rhs;
+                int extKind = 0;
+                while (op2 && (op2->kind == Expr::Kind::SignExt ||
+                               op2->kind == Expr::Kind::ZeroExt) &&
+                       op2->lhs) {
+                    const int k = op2->kind == Expr::Kind::SignExt ? 1 : 2;
+                    if (extKind == 0) extKind = k;
+                    else if (extKind != k) break;
+                    op2 = op2->lhs;
+                }
+                int& extTrack = side == 0 ? aExt : bExt;
+                if (extTrack < 0) extTrack = extKind;
+                else if (extTrack != extKind) return false;
+                ExprPtr& lo = side == 0 ? aLo : bLo;
+                ExprPtr& hi = side == 0 ? aHi : bHi;
+                int& hm = side == 0 ? hiModeA : hiModeB;
+                if (op2 && op2->kind == Expr::Kind::Imm) {
+                    // Splat-constant compare operand: only the b side is
+                    // accepted (canonicalize operand order below); the
+                    // value must truncate to one byte uniformly.
+                    if (side != 1 || (op2->imm & ~0xffull) != 0)
+                        return false;
+                    const int byteVal = static_cast<int>(op2->imm & 0xff);
+                    if (immB == -2) immB = byteVal;
+                    else if (immB != byteVal) return false;
+                    continue;
+                }
+                if (!op2 || op2->kind != Expr::Kind::Extract ||
+                    !op2->lhs || op2->bits != 8 || (op2->loBit % 8) != 0)
+                    return false;
+                const uint32_t elem = op2->loBit / 8;
+                if (lane < 16) {
+                    if (elem != static_cast<uint32_t>(lane)) return false;
+                } else {
+                    const bool absolutePos =
+                        elem == static_cast<uint32_t>(lane);
+                    const bool localPos =
+                        elem == static_cast<uint32_t>(lane - 16);
+                    if (!absolutePos && !localPos) return false;
+                    if (hm == 0) hm = absolutePos ? 1 : 2;
+                    else if ((hm == 1) != absolutePos) return false;
+                }
+                ExprPtr& which = (lane < 16) ? lo : hi;
+                if (!which) {
+                    which = op2->lhs;
+                } else if (!sameExpr(which, op2->lhs)) {
+                    return false;
+                }
+            }
+            if (seen[lane]) return false;
+            seen[lane] = true;
+        }
+        for (int i = 0; i < 32; ++i)
+            if (!seen[i]) return false;
+        // Operand-shape consistency: a must be vector lanes (the b side
+        // may be the splat constant). Extension kinds must agree across
+        // the two sides; a nonzero immediate against a sign-extended
+        // lane side is only exact below the sign boundary.
+        if (!aLo) return false;
+        if (!aHi) return false;
+        if (hiModeA == 1 && !sameExpr(aLo, aHi)) return false;
+        if (immB < 0) {
+            if (!bLo || !bHi) return false;
+            if (hiModeB == 1 && !sameExpr(bLo, bHi)) return false;
+            if (aExt != bExt) return false;
+        } else {
+            if (bLo || bHi) return false;  // mixed imm/vector b lanes
+            if (immB != 0 && aExt == 1 && immB >= 128) return false;
+        }
+        opOut = cmpOp == BinOp::Eq ? 0 : 1;
+        immBOut = immB < 0 ? -1 : immB;
+        hiModeAOut = hiModeA;
+        hiModeBOut = hiModeB;
+        return true;
     }
 
     // If a Concat tree repeatedly concatenates structurally identical
