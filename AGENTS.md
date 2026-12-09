@@ -2147,3 +2147,34 @@ vector-assignment emission. The decisive evidence was textual: verbose
 lines begin `{ unsigned __int128 vtmp = ` — the split-lane assignment
 path — which a grep of emit_print.cpp matched in minutes. Check WHERE
 verbose output is generated before analyzing WHAT it contains.
+
+## Post-window-fix residual census (after a930b91, 13.12MB baseline)
+
+Remaining verbosity classes in algo_static_x64_O2 (617 lines >800 chars,
+1.44MB of 13.12MB):
+
+1. **Multi-source byte-gather chains** (174 lines, 343KB) — the next
+   compression target. Shape: ~24 DAG-hoisted byte-extraction temps per
+   line (`dcm0 = (uint8_t)((xmm7_hi) >> 24)` etc., positions 8..120 across
+   MULTIPLE xmm/ymm_hi source registers), then reassembly into a
+   destination lane container. These are two-source byte interleaves /
+   permutes (vpunpck*/vpermt2b class) or multi-vector byte gathers. Needs
+   a multi-source byte-permute lane matcher generalizing matchPshufb128
+   (which is single-source and only fired 5x corpus-wide). The DAG
+   memoization hoists each lane extraction, so the matcher must run
+   pre-hoisting or recognize the hoisted assembly.
+
+2. xmm-split-read lines (79) — sub-1KB, moderate.
+
+3. 11 residual shift-or assemblies with NO selects — lane-broadcast or
+   permute shapes the splat/pshufb matchers don't cover through the
+   window path (splat matching may require identical leaf expr objects
+   that window-rebuilt leaves don't preserve — investigate
+   sameExpr-structural equality vs pointer equality there first).
+
+4. compare-in-blend 4-operand helper family (~2.5k DAG-substituted
+   candidates, documented earlier) — still open, now likely small in
+   absolute volume terms.
+
+Volume campaign totals: 150MB -> 13.12MB (-91%) on the canonical large
+static x64 binary; cmp-result verbose class eliminated (541 -> 0 lines).
