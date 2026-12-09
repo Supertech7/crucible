@@ -1536,7 +1536,8 @@ public:
                     const bool vectorBase =
                         expr->lhs && expr->lhs->kind == Expr::Kind::Reg &&
                         vector128Reg(expr->lhs->reg);
-                    if (vectorBase && expr->loBit >= 64 && wb <= 64) {
+                    if (vectorBase && expr->loBit >= 64 && wb <= 64 &&
+                        !extXmmPseudo(expr->lhs->reg)) {
                         // High-half lanes come directly from the companion
                         // uint64_t local; expanding the whole 128-bit vector
                         // for every byte lane is exact but needlessly enormous.
@@ -2658,7 +2659,19 @@ public:
     // Full 128-bit bit-container value of a vector register. The low lane
     // remains the historical double-typed local; the high lane is the
     // companion uint64_t emitted beside it.
+    // EVEX extended xmm chunks (lanes 16..31 low halves, ids 0x688..0x697)
+    // are full 128-bit containers in a single local — unlike architectural
+    // xmm0..15, whose low lane is the scalar double local with bits
+    // [127:64] in the companion xmmN_hi. Extract/print paths must NOT
+    // reference a companion for these: there is none.
+    bool extXmmPseudo(uint32_t reg) const {
+        return arch_.id == ArchId::X64 && reg >= 0x688 && reg < 0x698;
+    }
+
     std::string vectorReg128Text(uint32_t reg) const {
+        if (extXmmPseudo(reg))
+            return "((unsigned __int128)(" + nameOfReg(reg, names_, arch_) +
+                   "))";
         const std::string lo = fpBitsText(nameOfReg(reg, names_, arch_));
         return "(((unsigned __int128)(" + vectorHighName(reg) +
                ")) << 64 | (unsigned __int128)(" + lo + "))";

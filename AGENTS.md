@@ -1,5 +1,22 @@
 # riscv-decomp — agent knowledge
 
+## xmm16+ extended-register container fix (post-a2dbace, 90->93 syntax)
+
+The last 3 syntax failures (algo/hello/math_static_x64_O2) were xmm16_hi
+undeclared — and a CORRECTNESS bug beyond syntax: xmm16_hi was referenced
+349x in hello_static but never assigned. Root cause: the two vector
+container models diverge. Architectural xmm0-15 are SPLIT — scalar low
+lane + xmmN_hi companion for bits [127:64]. EVEX extended xmm16-31
+pseudo chunks (ids 0x688-0x697) are UNIFIED unsigned __int128 containers
+— writes go full-width into one local, no companion exists. vector128Reg
+covered both classes but vectorSplitReg/vectorReg128Text/the hi-half
+extract print path assumed the split model universally. Fix: extXmmPseudo
+discriminator — vectorReg128Text returns the bare container cast for
+extended regs; hi-half extracts of extended containers fall through to
+the generic exact 128-bit slicing instead of the companion. Syntax-clean
+corpus-wide: 93/93.
+
+
 ## compare-gather generalized matcher + x64 syscall syntax fix (post-341fbc5)
 
 Item 4a complete: matchCmpGatherG (emit_internal.hpp) generalizes the
