@@ -1,5 +1,45 @@
 # riscv-decomp — agent knowledge
 
+## Post-compression frontier — NEXT-GOAL execution plan (census-complete)
+
+The volume campaign ENDED at e481965: 10.33MB canonical output, 93/93
+syntax-clean, verbose-assembly class eliminated (zero vtmp lines >1500
+chars; longest lines are legitimate data tables). The frontier is now
+structural. Fresh census data (algo_static_*_O2 outputs):
+
+| arch | size | lines>1000 | ebreak | gotos |
+| aarch64 | 5.4MB | 106 | 3162 (!!) | 8444 |
+| rv64 | 3.9MB | 48 | 9 | 7808 |
+| x64 | 10.3MB | 90 | 13 | 13016 |
+
+ITEM 4 (parity) IS THE AARCH64 NEON GAP — 3162 ebreaks vs x64 13. NOT a
+compression issue: 1825 vN_hi companion decls prove AdvSIMD partially
+lifts (lane extract/concat model + arm64_simd_tables.hpp exist —
+table-driven coverage in libs/dc_arm/src/arm64_lift.cpp, 2767 lines).
+Next session: census which encodings miss the tables (need decode-level
+tooling, not objdump — WSL x64 objdump cannot read aarch64; use qemu-
+aarch64 objdump or the decompiler's own disassembler), then extend
+tables. v0_hi context lines directly precede many ebreaks.
+
+ITEM 1 (structurer/gotos) is the dominant readability frontier: 13k
+gotos x64, 8.4k aarch64, 7.8k rv64. Prior mapped groundwork: jump-
+threading reversal / duplicateThreadedTails implemented, join-
+consumption artifact documented, 157 residual indirect gotos triaged
+(see historical sections). Multi-session arc.
+
+ITEM 2 (recompilation validation) is RESEARCH-GRADE, not a session
+item: pseudo-C is not standalone-runnable — memory image reconstruction,
+syscall layer, init semantics all missing. verify_corpus.sh compiles
+syntax-only + executes ORIGINALS for truth hashes. Do not attempt
+without a dedicated milestone scope.
+
+ITEM 3 tails (x64): 13 ebreaks + 4 unsupported corpus-wide (instruction
+families uncensused — use the x64 ebreak tracer infrastructure), 64
+__dc_concat degraded lines (unproven-width nonzero concat extracts —
+width-inference gap), on-demand helper emission (helpers currently
+unconditional in every output file).
+
+
 ## xmm16+ extended-register container fix (post-a2dbace, 90->93 syntax)
 
 The last 3 syntax failures (algo/hello/math_static_x64_O2) were xmm16_hi
