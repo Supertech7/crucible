@@ -1,5 +1,36 @@
 # riscv-decomp — agent knowledge
 
+## x64 hlt/ud0/ud1/ud2 trap exits (post-433b99d, VALIDATED)
+
+Modeled x64 unconditional trap instructions as static no-normal-continuation
+exits. `hlt`, `ud0`, `ud1`, and `ud2` still keep their opaque side-effect
+marker (they are not lifted as ordinary dataflow), but the lifter now marks a
+trap-flagged `TermKind::Return`, reusing the AArch64 `brk` representation
+rather than adding a new terminator kind. `int`, `int1`, `int3`, and `into`
+deliberately remain fallthrough opaque gates because they are resumable or
+conditional in the architectural model. The user-space caveat is documented
+in the lifter: exception/interrupt handlers can technically resume execution
+(and kernel-mode `hlt` genuinely can), but decompiled control flow cannot
+represent that boundary; compilers emit the ud family for unreachable traps
+and glibc uses `hlt` exactly after fatal syscall-error paths.
+
+Corpus census on `algo_static_x64_O2` found 6 `hlt` and 3 `ud2` (no ud0/ud1);
+fresh output now has exactly 9 `__builtin_trap()` lines. `_Exit` no longer
+structures as a bogus retry loop around `exit_group`: the syscall error path
+falls through to one trap exit and the signature remains
+`void _Exit(int64_t rdi)`. `abort` is now correctly `void abort(void)` and
+ends in a trap; the two `*_buffer_flush.cold` ud2 bodies are zero-parameter
+void trap functions. Focused full-output measurement: statements 131770 ->
+131763 (-7), output 10374223 -> 10373657 bytes (-566), ebreak comments
+unchanged at 13 (surviving trap opcodes still use the generic opaque marker),
+gotos 13016 -> 13018 (+2 — control-flow truth, not a readability win). FULL
+REALBENCH VALIDATED: 93/93 binaries, 0 hard failures, 0 decompiler failures,
+93/93 syntax-clean, 93 truth executions; total wall 390336 ms
+(noise-dominated). dc_tests, dc_x86_tests, and dc_x64_interp_tests pass.
+Regression coverage checks direct lifting of all four trap mnemonics and an
+end-to-end ud2 CFG case that prunes trailing dead bytes without confusing the
+trap with a decodeHalt fallback.
+
 ## x64 syscall-number arity refinement (post-e09f18f, VALIDATED)
 
 Extended the AArch64 syscall-arity architecture to x86-64. The shared
@@ -29,10 +60,10 @@ exactly rdi/rsi/rdx. FULL REALBENCH VALIDATED: 93/93 binaries, 0 hard
 failures, 0 decompiler failures, 93/93 syntax-clean, 93 truth
 executions; total wall 410165 ms (noise-dominated). dc_tests,
 dc_x86_tests, dc_x64_interp_tests, dc_arm_tests, dc_arm_interp_tests,
-ir-path/switch suites pass. Residual limitations: x64 `_Exit` still
-prints a retry loop because hlt is not yet a trap terminator; syscall
-results and memory effects remain opaque; dynamic cancellation syscall
-numbers correctly stay conservative.
+ir-path/switch suites pass. Residual limitations after the follow-on trap
+batch: syscall results and memory effects remain opaque; dynamic cancellation
+syscall numbers correctly stay conservative. (`_Exit`'s hlt retry-loop
+artifact was fixed by the trap terminator batch documented above.)
 
 ## aarch64 syscall-number arity refinement (post-9391074, VALIDATED)
 

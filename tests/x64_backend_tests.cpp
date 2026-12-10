@@ -780,16 +780,29 @@ int main() {
             DecodedInsn d = dec(be, bytes, 0x11200);
             CHECK(hasUnsupportedMarker(be.liftDecoded(d)));
         }
-        // Trap family -> marker expected (syscall IS modeled now —
-        // see the kScX64Syscall contract test below).
+        // Resumable trap gates -> marker expected, but no static exit.
         for (const auto& bytes : std::vector<std::vector<uint8_t>>{
                  {0xCD, 0x03},          // int 3
                  {0xF1},                // int1
+             }) {
+            DecodedInsn d = dec(be, bytes, 0x11300);
+            const LiftedInsn l = be.liftDecoded(d);
+            CHECK(hasUnsupportedMarker(l));
+            CHECK(!l.term.trap);
+        }
+        // hlt/ud0/ud1/ud2 keep the opaque trap side effect but terminate
+        // the static CFG with a trap-flagged Return: no ordinary fallthrough.
+        for (const auto& bytes : std::vector<std::vector<uint8_t>>{
                  {0xF4},                // hlt
+                 {0x0F, 0xFF, 0xC0},    // ud0 eax, eax
+                 {0x0F, 0xB9, 0xC0},    // ud1 eax, eax
                  {0x0F, 0x0B},          // ud2
              }) {
             DecodedInsn d = dec(be, bytes, 0x11300);
-            CHECK(hasUnsupportedMarker(be.liftDecoded(d)));
+            const LiftedInsn l = be.liftDecoded(d);
+            CHECK(hasUnsupportedMarker(l));
+            CHECK(l.term.kind == TermKind::Return);
+            CHECK(l.term.trap);
         }
         // syscall (0F 05) -> kScX64Syscall marker + honest register
         // modeling: rax/r11 opaque, rcx = next rip.
@@ -1945,6 +1958,34 @@ int main() {
                 CHECK(!fn.blocks.empty());
                 for (const auto& b : fn.blocks)
                     CHECK(!b.term.decodeHalt);
+            }
+        }
+
+        // A real ud2 inside the extent is a trap exit: trailing bytes are
+        // decoded as leaders but pruned as unreachable, and the trap block
+        // is not confused with the decodeHalt fallback above.
+        const std::vector<uint8_t> kUd2Trap = {
+            0xB8, 0x07, 0x00, 0x00, 0x00,  // mov eax, 7     @+0
+            0x0F, 0x0B,                    // ud2            @+5
+            0xB8, 0x03, 0x00, 0x00, 0x00,  // mov eax, 3     @+7 dead
+            0xC3,                          // ret            @+12 dead
+        };
+        {
+            dc::BinaryImage img = makeX64Image(0x7100, kUd2Trap);
+            dc::ImageProgramView view(img);
+            auto fnR = dc::buildFunction(
+                view, x64Sym("ud2trap", 0x7100, kUd2Trap.size()));
+            CHECK(fnR.ok);
+            if (fnR.ok) {
+                const dc::Function& fn = fnR.value;
+                CHECK(fn.blocks.size() == 1);
+                if (!fn.blocks.empty()) {
+                    const dc::BasicBlock& b = fn.blocks[0];
+                    CHECK(b.end == 0x7107);
+                    CHECK(b.term.kind == dc::TermKind::Return);
+                    CHECK(b.term.trap);
+                    CHECK(!b.term.decodeHalt);
+                }
             }
         }
     }

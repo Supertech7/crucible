@@ -10442,9 +10442,28 @@ struct Lifter {
                 ok = true;
                 break;
             }
+            // hlt/ud0/ud1/ud2 have no ordinary user-mode continuation in the
+            // static model. Exception/interrupt handlers can technically
+            // resume execution (and kernel-mode hlt genuinely can), but a
+            // decompiled CFG cannot represent that privilege/interrupt
+            // boundary; compilers emit ud0/ud1/ud2 exactly for unreachable
+            // traps and glibc uses hlt after fatal syscall-error paths.
+            // Keep the opaque side-effect marker, then terminate the block
+            // with the same trap-flagged Return shape used for AArch64 brk.
+            case ZYDIS_MNEMONIC_HLT:
+            case ZYDIS_MNEMONIC_UD0:
+            case ZYDIS_MNEMONIC_UD1:
+            case ZYDIS_MNEMONIC_UD2:
+                out.stmts.push_back(Stmt::makeSyscall(kUnsupportedSyscall));
+                out.term.kind = TermKind::Return;
+                out.term.trap = true;
+                ok = true;
+                break;
             // The other trap/system opcodes carry no register-level IR
             // semantics — fall through to the opaque marker like every
-            // other unsupported instruction.
+            // other unsupported instruction. int/int3/into in particular
+            // are resumable control-transfer/trap gates, not unconditional
+            // static exits.
             case ZYDIS_MNEMONIC_SYSENTER:
             case ZYDIS_MNEMONIC_SYSEXIT:
             case ZYDIS_MNEMONIC_SYSRET:
@@ -10452,9 +10471,6 @@ struct Lifter {
             case ZYDIS_MNEMONIC_INT1:
             case ZYDIS_MNEMONIC_INT3:
             case ZYDIS_MNEMONIC_INTO:
-            case ZYDIS_MNEMONIC_HLT:
-            case ZYDIS_MNEMONIC_UD1:
-            case ZYDIS_MNEMONIC_UD2:
                 break;
             case ZYDIS_MNEMONIC_MOVNTI:
                 ok = liftMov();
