@@ -9,13 +9,17 @@ as Op::Hint but only imm==0 (nop) was skipped; the rest became opaque
 Syscall ebreaks. Fix: the entire HINT space is now silent in
 arm64_lift.cpp — sound because PAC/BTI affect runtime hardening only,
 never algorithmic dataflow (standard decompiler treatment). Result:
-ebreaks 3162 -> 640 (-80%) on algo_static_aarch64_O2. dc_arm_tests/
-dc_arm_interp_tests/dc_tests pass; FULL REALBENCH VALIDATION PENDING
-(next session — run ctest -R real_binary_benchmark and commit-verify).
-REMAINING: 640 ebreaks uncensused — candidates: mrs/msr system-register
-access (292 mrs in binary) and genuine AdvSIMD table gaps; census with
-aarch64-linux-gnu-objdump in WSL (it EXISTS there — x64 objdump cannot
-read aarch64), cross-referencing ebreak-function addresses.
+ebreaks 3162 -> 640 (-80%) on algo_static_aarch64_O2. FULL REALBENCH
+VALIDATED post-commit: 93/93 binaries, 0 hard failures, 0 decompiler-
+reported failures, 93/93 syntax-clean, 93 truth executions; total wall
+370938 ms (noise-dominated). REMAINING census (fresh objdump + output):
+640 `/* ebreak */`, 242 `/* unsupported vector instruction */`, 119
+`/* unsupported instruction */` on algo_static_aarch64_O2. Dominant
+system-instruction candidates: 292 mrs (268 tpidr_el0), 123 svc,
+47 dmb, 8 brk/chkfeat, 7 dc, small msr/GCS/smstop tails. Vector class:
+SVE boundary forms dominate (111 st1b, 64 ld1b, whilelo/ptrue/cnt*) plus
+a smaller genuine AdvSIMD table-gap residue. Unsupported class is mostly
+MTE (44 ldg, 13 irg/gmi, stg/stzg/st2g/stz2g) + single-digit MOPS.
 
 
 ## Post-compression frontier — NEXT-GOAL execution plan (census-complete)

@@ -21162,8 +21162,8 @@ void testVector128Emission() {
             cmfn, emptyElf, true,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, x64Arch());
-        CHECK(cmout.find("dc_cmpmask8x256(") != std::string::npos);
-        CHECK(cmout.find(", 0)") != std::string::npos);
+        CHECK(cmout.find("dc_cmpmaskg8x256(") != std::string::npos);
+        CHECK(cmout.find(", 0, 0xffffffffull)") != std::string::npos);
     }
     }
     // Bisection probe for the corpus residual: identical lane tree but
