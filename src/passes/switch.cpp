@@ -473,6 +473,17 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
     std::optional<SmtSolver> smt;
     int smtProversLeft = kMaxSmtProvers;
 
+    bool switchTmpScanned = false;
+    uint32_t nextSwitchTmp = 0;
+    auto allocSwitchIndexTemp = [&]() -> uint32_t {
+        if (!switchTmpScanned) {
+            nextSwitchTmp = nextFreeTmpReg(fn, arch);
+            switchTmpScanned = true;
+        }
+        if (nextSwitchTmp >= 256) return 0;
+        return CSE_REG_BASE + nextSwitchTmp;
+    };
+
     bool recoveredAny = false;
     for (auto& block : fn.blocks) {
         Terminator& term = block.term;
@@ -529,6 +540,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
         // classified (resolveSwitchIndex/freshness windows depend on the
         // exact index expr), and widens the freshness window to the whole
         // block: the substituted expr observes defs anywhere in it.
+        bool targetEnvComposed = false;
         TableDispatch td;
         if (!classifyTableTarget(target, td, arch)) {
             // Prefer substituting the terminator's OWN register expression
@@ -546,6 +558,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 if (direct && classifyTableTarget(direct, td, arch)) {
                     target = std::move(direct);
                     targetDefIdx = 0;
+                    targetEnvComposed = true;
                 }
             }
         }
@@ -575,6 +588,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 if (resolved && classifyTableTarget(resolved, td, arch)) {
                     target = std::move(resolved);
                     targetDefIdx = 0;
+                    targetEnvComposed = true;
                 }
             }
         }
@@ -597,7 +611,8 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                                 const std::vector<const std::vector<Stmt>*>& resolveOrder,
                                 const std::vector<std::pair<const std::vector<Stmt>*, size_t>>& freshWin,
                                 bool autoDefault,
-                                bool rawFallbackOk = false) -> bool {
+                                bool rawFallbackOk = false,
+                                bool entryTempOk = false) -> bool {
             // Flatten the proven set into the index values whose table
             // slots must be read. Gaps between ranges are deliberately
             // absent: they are unproven and must fall to `default`.
@@ -629,6 +644,8 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                         return false;
                 return true;
             };
+            uint32_t entryIndexTemp = 0;
+            ExprPtr entryIndexExpr;
             if (!freshOk(switchIndex)) {
                 // Cross-block resolution can produce an index expression
                 // whose leaves are clobbered by the very assign that
@@ -659,6 +676,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                 const bool rawFresh =
                     rawIndex &&
                     switchIndexFresh(rawIndex, block.stmts, 0, nullptr, 0, arch);
+                bool useRaw = rawFresh;
                 if (!rawFresh) {
                     // Idempotent-rebase exception: the movzbl byte-index
                     // idiom rewrites the index register inside the dispatch
@@ -679,12 +697,38 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                         composed &&
                         sameExpr(canonIdxCmpOp(composed),
                                  canonIdxCmpOp(rawIndex));
-                    if (!idempotent) {
-                        return false;
-                    }
+                    useRaw = idempotent;
                 }
-                switchIndex = rawIndex;
-                indexDelta = rawDelta;
+                if (useRaw) {
+                    switchIndex = rawIndex;
+                    indexDelta = rawDelta;
+                } else {
+                    // Env-composed indices are written over dispatch-entry
+                    // registers. When the dispatch later reuses one of those
+                    // registers as the jump-target scratch (the x86-64
+                    // movzbl/movslq/add sequence commonly does this in one
+                    // GPR), no terminator expression can name the index any
+                    // longer — but the value is still well defined at block
+                    // entry. Materialize it into a fresh tmp_N before the
+                    // block's first statement and switch on that temp.
+                    //
+                    // The proof-print link remains the original one: the
+                    // calling attempt had to prove its bound about this
+                    // exact td.idx value (entryTempOk), the target had to
+                    // classify through the block-entry-composed env, and
+                    // resolution must not have rewritten td.idx into some
+                    // other block's program-point terms. Without all three
+                    // this would be the stale-index miscompile the freshness
+                    // gate exists to reject.
+                    const bool entryTerms = targetEnvComposed &&
+                                            sameExpr(ri.expr, td.idx);
+                    if (!entryTempOk || !entryTerms || !isPure(switchIndex))
+                        return false;
+                    entryIndexTemp = allocSwitchIndexTemp();
+                    if (!entryIndexTemp) return false;
+                    entryIndexExpr = switchIndex;
+                    switchIndex = Expr::makeReg(entryIndexTemp);
+                }
             }
 
             // Read every proven slot first so an automatic default can be
@@ -782,6 +826,11 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             }
             if (cases.empty()) return false;
 
+            if (entryIndexTemp) {
+                block.stmts.insert(block.stmts.begin(),
+                                   Stmt::makeAssign(entryIndexTemp, entryIndexExpr));
+                ++nextSwitchTmp;
+            }
             term.isSwitch = true;
             term.switchIndex = switchIndex;
             term.switchCases = std::move(cases);
@@ -892,7 +941,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                         }
                         if (commitSwitch({{0, count - 1}}, defaultAddr,
                                          {{guard, block.start}}, order, fw, false,
-                                         parsedComposed))
+                                         parsedComposed, parsedComposed))
                             continue;
                     }
                      else if (edgeOk && defaultAddr != 0) {
@@ -912,7 +961,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                             fw = {{&block.stmts, static_cast<size_t>(targetDefIdx)}};
                         }
                         if (commitSwitch({{0, count - 1}}, 0, {}, order, fw, true,
-                                         parsedComposed))
+                                         parsedComposed, parsedComposed))
                             continue;
                     }
                 }
@@ -1091,7 +1140,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                     // denotes at the terminator (the movzbl idiom rebases
                     // the index register inside the dispatch block).
                     if (commitSwitch({{0, m}}, guardDef, {}, {&block.stmts}, fw, autoDef,
-                                     true))
+                                     true, widthBoundOf(td.idx) == m))
                         recoveredAny = true;
                 }
             } else if (idxE && idxE->kind == Expr::Kind::Bin && idxE->binOp == BinOp::And) {

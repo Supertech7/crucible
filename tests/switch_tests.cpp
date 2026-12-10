@@ -683,6 +683,71 @@ void testSwitchWidthNonIdempotentAborts() {
     // not a freshness violation.
 }
 
+// The movzbl/movslq/add x86-64 PIC-table sequence often reuses the index
+// GPR as the jump-target scratch. After the add, no terminator expression
+// naming that GPR denotes the index any longer. When the table target was
+// classified through the block-entry-composed environment, recovery must
+// snapshot the entry-valued index into a fresh tmp_N instead of rejecting
+// the dispatch (or, worse, printing the stale register).
+dc::Function makeSwitchFnWidthTargetScratch() {
+    using namespace dc;
+    Function fn;
+    fn.name = "swwidthscratch";
+    fn.address = 0x2000;
+    fn.size = 0x60;
+    fn.hasIndirectJump = true;
+
+    BasicBlock d;
+    d.id = 0; d.start = 0x2000; d.end = 0x2010;
+    d.stmts.push_back(Stmt::makeAssign(
+        rv::A0, Expr::makeZeroExt(
+            Expr::makeExtract(Expr::makeReg(rv::A0), 0, 3), 32)));
+    d.stmts.push_back(Stmt::makeAssign(rv::T4, Expr::makeImm(0x1000)));
+    ExprPtr addr = Expr::makeBin(
+        BinOp::Add,
+        Expr::makeBin(BinOp::Shl, Expr::makeReg(rv::A0), Expr::makeImm(2)),
+        Expr::makeReg(rv::T4));
+    d.stmts.push_back(Stmt::makeAssign(rv::T3, Expr::makeLoad(addr, 4, true)));
+    d.stmts.push_back(Stmt::makeAssign(
+        rv::A0, Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T3),
+                              Expr::makeReg(rv::T4))));
+    d.term.kind = TermKind::IndirectJump;
+    d.term.targetExpr = Expr::makeReg(rv::A0);
+
+    fn.blocks.push_back(d);
+    for (int i = 0; i < 8; ++i) {
+        BasicBlock b;
+        b.id = 1 + i; b.start = 0x3010 + i * 8; b.end = 0x3018 + i * 8;
+        b.term.kind = TermKind::Return;
+        fn.blocks.push_back(b);
+    }
+    fn.entry = 0;
+    return fn;
+}
+
+void testSwitchWidthTargetScratchRecovery() {
+    const std::vector<uint32_t> words = {
+        0x2010, 0x2018, 0x2020, 0x2028, 0x2030, 0x2038, 0x2040, 0x2048};
+    auto elf = makeTableElf(0x1000, words);
+    auto fn = makeSwitchFnWidthTargetScratch();
+    dc::recoverSwitches(fn, elf);
+    const auto& d = fn.blocks[0];
+    const auto& t = d.term;
+    CHECK(t.isSwitch);
+    CHECK(t.switchIndex && t.switchIndex->kind == dc::Expr::Kind::Reg &&
+          t.switchIndex->reg >= 0x1000 && t.switchIndex->reg < 0x1100);
+    CHECK(!d.stmts.empty() && d.stmts.front().kind == dc::StmtKind::Assign &&
+          t.switchIndex && d.stmts.front().dst == t.switchIndex->reg);
+    CHECK(!d.stmts.empty() && d.stmts.front().value &&
+          d.stmts.front().value->kind == dc::Expr::Kind::Extract);
+    CHECK(t.switchCases.size() == 7);
+    if (t.switchCases.size() == 7) {
+        CHECK(t.switchCases[0].first == 1 && t.switchCases[0].second == 0x3018);
+        CHECK(t.switchCases[6].first == 7 && t.switchCases[6].second == 0x3048);
+    }
+    CHECK(t.switchDefault == 0x3010);
+}
+
 void testSwitchMaskRecovery() {
     const std::vector<uint32_t> words = {
         0x2010, 0x2018, 0x2020, 0x2028, 0x2030, 0x2038, 0x2040, 0x2048};
@@ -894,6 +959,7 @@ int runSwitchTests() {
     testSwitchMaskRecovery();
     testSwitchWidthRecovery();
     testSwitchWidthNonIdempotentAborts();
+    testSwitchWidthTargetScratchRecovery();
     testCompareChainExprKey();
     testCompareChainWrappers();
     testCompareChainLooserRejects();

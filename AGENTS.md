@@ -2950,3 +2950,87 @@ Remaining verbosity classes in algo_static_x64_O2 (617 lines >800 chars,
 
 Volume campaign totals: 150MB -> 13.12MB (-91%) on the canonical large
 static x64 binary; cmp-result verbose class eliminated (541 -> 0 lines).
+
+## Dispatch-entry switch-index snapshots — IMPLEMENTED (validation complete)
+
+The dominant x64 PIC jump-table blocker in the glibc mode-string cascade
+(`_IO_new_file_fopen`, movzbl/movslq/add/`notrack jmp` over signed rel32
+entries) was NOT table classification. The table shape classified after
+substituting the terminator register through the dispatch block's composed
+end-of-block environment, but that environment expresses values in terms of
+block-ENTRY registers. x64 then reuses the same GPR as index scratch, table
+load destination, and final jump target, so no terminator expression naming
+that GPR still denotes the index. Example: `(uint8_t)rax` is correct at
+dispatch entry, while at the terminator `rax` is the loaded target. The
+idempotent-rebase exception correctly rejects this shape — composing the
+index through the env produces the table-load expression, not the original
+index — so the dispatch stayed an indirect goto.
+
+Fix in recoverSwitches (src/passes/switch.cpp): when the normal resolved
+index, the raw fallback, and the idempotent-rebase exception all fail, a
+narrow entry-temp rescue may materialize the index as a fresh tmp_N inserted
+at the START of the dispatch block, then switch on tmp_N. The assignment is
+inserted only after every table slot, target, default, and case validates;
+failed commits do not consume tmp numbers. Temps come from nextFreeTmpReg in
+the shared CSE_REG_BASE range, so later CSE scans skip them.
+
+SOUNDNESS GATE — do not broaden casually. Entry-temp rescue requires ALL:
+1. the target classified specifically through the block-entry-composed env
+   (targetEnvComposed) — otherwise td.idx is not known to be entry-valued;
+2. resolveSwitchIndex did not rewrite the index into another program point's
+   terms (`sameExpr(ri.expr, td.idx)`);
+3. the expression is pure (no load/intrinsic/opaque — hoisting must not
+   change memory ordering or trap behavior);
+4. the calling attempt proved its bound about THIS td.idx value. Attempt A
+   passes entryTempOk only when parsedComposed established the guard parse
+   against the env-composed index. Width proofs pass it only when
+   `widthBoundOf(td.idx) == m` — a defs-hop-expanded idxE can prove a width
+   about a different value and must not authorize snapshotting td.idx.
+The raw-fallback proof-print invariant from the earlier gate remains intact:
+the printed switch index must denote exactly the value for which the range
+proof holds.
+
+Regression coverage: testSwitchWidthTargetScratchRecovery in
+tests/switch_tests.cpp (movzbl-style extraction, table base/load/add target
+scratch reusing the index reg, snapshot inserted at block head, sparse slots
+recover). Build/test gates after the final clean tree: dc_tests,
+dc_switch_ranges_tests, dc_ir_path_switch_tests, dc_badedge_tests,
+dc_x86_tests all pass; legacy decompile_* 134/134; realbench 93/93 binaries,
+0 failures, 93/93 syntax-clean, 93 truth rows, wall 423995 ms (within the
+documented noise band). Difftests intentionally not run — no lifter/evaluator
+change.
+
+Measured corpus effect (realbench outputs, x64 aggregate over 27 files):
+switches 33 -> 78, indirect `goto *` 456 -> 435, ordinary label gotos
+39243 -> 39546, bytes 31,677,745 -> 31,813,939. Canonical
+algo_static_x64_O2: switches 11 -> 26, indirect gotos 152 -> 145, ordinary
+gotos 13016 -> 13117, bytes 10,377,837 -> 10,423,235. `_IO_new_file_fopen`
+now has ZERO indirect gotos and its six-dispatch cascade prints structured
+switches on tmp_0..tmp_5 (14 switch instances after threaded-tail
+duplication), but its ordinary gotos rise 110 -> 190 and its body grows
+because recovery exposes the pre-existing join/threading artifact. This is
+an intentional intermediate state: exact dispatch structure is now visible,
+while join establishment/tail merging remains the readability frontier.
+
+Cosmetic noise: the dead table-target chain often remains immediately before
+a structured switch (`r10 = base; rax = load; flags; rax += base; switch
+(tmp_N)`) because flag/dataflow cleanup does not yet prove the whole chain
+dead. Do not "fix" this by hiding the chain textually; use sound dead-code
+elimination.
+
+NEXT STRUCTURER HYPOTHESIS (strong, from `_IO_new_file_fopen` output):
+the dominant residual in-switch gotos are merges into a NON-postdominating
+arm-entry tail. Example first cascade switch: cases 1/11 end `goto
+L_4270a0`, where L_4270a0 is also the default arm entry and performs
+`rdi = r13`; case 0 bypasses it, so L_4270a0 correctly does NOT postdominate
+the dispatch and splitJoinArmEntries must not trampoline it. The needed fix
+is selective tail duplication: copy the small default-entry tail into the
+merging case arms (or otherwise duplicate enough of the tail for them to
+break), while the original default arm keeps its entry. Current
+duplicateThreadedTails cannot see this shape because forwardReach stops
+BEFORE every other arm entry; the merge target is therefore absent from the
+per-arm reach/partial-sharing sets. Fixture to add: switch with case0
+bypassing the join, cases 1/2 merging into default entry D, D doing one or
+two statements then joining; assert no `goto L_D` remains and D's work is
+duplicated exactly in the merging arms. Preserve fixture-12 behavior: if D
+participates in a cross-arm cycle, duplication must still veto.
