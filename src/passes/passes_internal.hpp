@@ -185,8 +185,6 @@ int evalRegCmp(uint32_t r, BinOp op, int64_t k, const RegFacts& facts, const Arc
 
 bool isBoolExpr(const ExprPtr& e, const ArchInfo& arch = rv32Arch());
 
-bool syscallClobbers(uint32_t r, const ArchInfo& arch = rv32Arch());
-
 int evalBoolExpr(const ExprPtr& e, const BasicBlock& b, const RegFacts& facts,
                  int depth, const ArchInfo& arch = rv32Arch());
 

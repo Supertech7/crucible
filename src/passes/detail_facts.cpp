@@ -268,8 +268,11 @@ int countStmtRegReads(const Stmt& stmt, uint32_t r, const ArchInfo& arch) {
 // a-registers for argument slots its args vector does not cover — including
 // null arg exprs, which read their ABI register implicitly.
 bool stmtImplicitRegRead(const Stmt& stmt, uint32_t r, const ArchInfo& arch) {
-    if (stmt.kind == StmtKind::Syscall)
-        return stmt.syscallNum <= 1 && arch.conv.isArgReg(r);
+    if (stmt.kind == StmtKind::Syscall) {
+        std::unordered_set<uint32_t> sysReads;
+        collectSyscallReads(stmt.syscallNum, sysReads, arch);
+        return sysReads.count(r) != 0;
+    }
     if (stmt.kind != StmtKind::Call) return false;
     if (arch.conv.isFpArgReg(r)) {
         int fidx = -1;
@@ -424,19 +427,13 @@ std::vector<std::set<uint32_t>> liveOutSets(const Function& fn, const ArchInfo& 
                         if (isCallerSaved(r, arch)) defined.insert(r), blkDef[i].insert(r);
                     break;
                 }
-                case StmtKind::Syscall:
-                    if (s.syscallNum <= 1) {
-                        // Match collectStmtDefs: ecall/ebreak define only
-                        // a0..a7 and t0..t6 — not ra or other caller-saved
-                        // registers the ABI model doesn't clobber here.
-                        for (uint32_t r : arch.conv.intArgRegs)
-                            defined.insert(r), blkDef[i].insert(r);
-                        for (uint32_t r : arch.conv.scratchRegs)
-                            defined.insert(r), blkDef[i].insert(r);
-                    }
-                    // ecall preserves FP registers (the kernel saves them),
-                    // matching collectStmtDefs which leaves them untouched.
+                case StmtKind::Syscall: {
+                    std::unordered_set<uint32_t> sysDefs;
+                    collectSyscallDefs(s.syscallNum, sysDefs, arch);
+                    for (uint32_t r : sysDefs)
+                        defined.insert(r), blkDef[i].insert(r);
                     break;
+                }
             }
         }
         const Terminator& t = fn.blocks[i].term;
@@ -744,13 +741,12 @@ std::optional<RegFacts> transferFacts(const std::optional<RegFacts>& in,
                 for (uint32_t r : arch.regs.intIds())
                     if (isCallerSaved(r, arch)) kill(r);
                 break;
-            case StmtKind::Syscall:
-                if (s.syscallNum <= 1) {
-                    for (uint32_t r : arch.conv.intArgRegs) kill(r);
-                    for (uint32_t r : arch.conv.scratchRegs)
-                        kill(r);
-                }
+            case StmtKind::Syscall: {
+                std::unordered_set<uint32_t> sysDefs;
+                collectSyscallDefs(s.syscallNum, sysDefs, arch);
+                for (uint32_t r : sysDefs) kill(r);
                 break;
+            }
             case StmtKind::Store:
                 break;
         }
@@ -849,11 +845,6 @@ bool isBoolExpr(const ExprPtr& e, const ArchInfo& arch) {
     return e->kind == Expr::Kind::Bin && isSignedCmp(e->binOp, arch);
 }
 
-bool syscallClobbers(uint32_t r, const ArchInfo& arch) {
-    return arch.conv.isArgReg(r) || arch.conv.isScratchReg(r);
-}
-
-
 // Evaluate a register's boolean value through its latest same-block pure
 // boolean def (`t = a < b; ...; if (t != 0)`), provided nothing the def
 // reads was redefined before the terminator. Returns 1/0/-1 or 0 unknown.
@@ -861,10 +852,13 @@ int evalLocalBoolDef(uint32_t reg, const BasicBlock& b, const RegFacts& facts,
                      int depth, const ArchInfo& arch) {
     for (int i = static_cast<int>(b.stmts.size()) - 1; i >= 0; --i) {
         const Stmt& s = b.stmts[i];
+        std::unordered_set<uint32_t> sysDefs;
+        if (s.kind == StmtKind::Syscall)
+            collectSyscallDefs(s.syscallNum, sysDefs, arch);
         const bool defines =
             (s.kind == StmtKind::Assign && s.dst == reg) ||
             (s.kind == StmtKind::Call && reg == arch.conv.retReg) ||
-            (s.kind == StmtKind::Syscall && s.syscallNum <= 1 && syscallClobbers(reg, arch));
+            (s.kind == StmtKind::Syscall && sysDefs.count(reg) != 0);
         if (!defines) continue;
         if (s.kind != StmtKind::Assign || !s.value || !isPure(s.value) ||
             !isBoolExpr(s.value, arch))
@@ -880,9 +874,11 @@ int evalLocalBoolDef(uint32_t reg, const BasicBlock& b, const RegFacts& facts,
                 for (uint32_t r2 : reads)
                     if (arch.regs.isInt(r2) && arch.conv.isCallerSaved(r2)) return 0;
             }
-            if (t.kind == StmtKind::Syscall && t.syscallNum <= 1) {
+            if (t.kind == StmtKind::Syscall) {
+                std::unordered_set<uint32_t> tSysDefs;
+                collectSyscallDefs(t.syscallNum, tSysDefs, arch);
                 for (uint32_t r2 : reads)
-                    if (syscallClobbers(r2, arch)) return 0;
+                    if (tSysDefs.count(r2)) return 0;
             }
         }
         return evalBoolExpr(s.value, b, facts, depth + 1, arch);

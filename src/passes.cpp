@@ -111,19 +111,15 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
                     sig.returnsValue = true;
                     break;
                 case StmtKind::Syscall:
-                    // Only ecall/ebreak model the ABI clobber/return-value
-                    // contract; privileged pseudo-syscalls (mret/sret/uret/
-                    // wfi/sfence.vma/fence.i) preserve registers and produce
-                    // no result (matches collectStmtDefs/collectStmtReadsAll).
-                    if (stmt.syscallNum <= 1) {
-                        // ecall/ebreak read a0..a7 as trap arguments —
+                    if (syscallHasAbiEffects(stmt.syscallNum, arch)) {
+                        // Kernel syscalls read their exact nr/argument set —
                         // without these reads a syscall-only function's
                         // params look dead and its signature collapses.
-                        for (uint32_t r : arch.conv.intArgRegs) {
-                            noteRead(Expr::makeReg(r));
-                            noteWrite(r);
-                        }
-                        for (uint32_t r : arch.conv.scratchRegs) noteWrite(r);
+                        std::unordered_set<uint32_t> sysReads, sysDefs;
+                        collectSyscallReads(stmt.syscallNum, sysReads, arch);
+                        collectSyscallDefs(stmt.syscallNum, sysDefs, arch);
+                        for (uint32_t r : sysReads) noteRead(Expr::makeReg(r));
+                        for (uint32_t r : sysDefs) noteWrite(r);
                         sig.returnsValue = true;
                     }
                     break;

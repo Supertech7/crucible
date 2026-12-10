@@ -248,12 +248,14 @@ void aliasStepStmt(const Stmt& stmt, AliasState& st, const ArchInfo& arch) {
             aliasEscapeCallArgs(stmt.args, stmt.argCount, st, arch);
             break;
         case StmtKind::Syscall:
-            if (stmt.syscallNum <= 1) {
-                // ecall/ebreak: intArgRegs + scratchRegs are clobbered and
-                // the argument registers' values escape to the kernel.
-                for (uint32_t r : arch.conv.intArgRegs) st.facts.erase(r);
-                for (uint32_t r : arch.conv.scratchRegs) st.facts.erase(r);
-                for (uint32_t r : arch.conv.intArgRegs) aliasNoteEscapeReg(r, st);
+            if (syscallHasAbiEffects(stmt.syscallNum, arch)) {
+                // Kernel ABI syscalls clobber their exact result/trap
+                // registers; the input argument values escape to the kernel.
+                std::unordered_set<uint32_t> sysDefs, sysReads;
+                collectSyscallDefs(stmt.syscallNum, sysDefs, arch);
+                collectSyscallReads(stmt.syscallNum, sysReads, arch);
+                for (uint32_t r : sysDefs) st.facts.erase(r);
+                for (uint32_t r : sysReads) aliasNoteEscapeReg(r, st);
             } else {
                 // Privileged pseudo-syscalls (mret/sret/...) have unknown
                 // effects: drop every fact rather than model them.

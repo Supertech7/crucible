@@ -192,11 +192,10 @@ ConstEnv meetEnv(const ConstEnv& a, const ConstEnv& b) {
 // Forward transfer for one statement. Mirrors the canonical clobber
 // models: Assign defines only dst (evalConst decides const vs unknown),
 // Call clobbers every caller-saved register and defines the return
-// register with the callee's proven fact (or unknown), Syscall clobbers
-// the argument/scratch set, Store defines nothing.
+// register with the callee's proven fact (or unknown), Syscall uses the
+// exact kernel ABI clobber set, Store defines nothing.
 void xferStmtA(ConstEnv& env, const Stmt& s, const ArchInfo& arch,
                const std::unordered_set<uint32_t>& callKill,
-               const std::unordered_set<uint32_t>& sysKill,
                const std::unordered_map<Addr, RetFact>& facts) {
     switch (s.kind) {
         case StmtKind::Assign: {
@@ -231,8 +230,10 @@ void xferStmtA(ConstEnv& env, const Stmt& s, const ArchInfo& arch,
             break;
         }
         case StmtKind::Syscall: {
+            std::unordered_set<uint32_t> sysDefs;
+            collectSyscallDefs(s.syscallNum, sysDefs, arch);
             for (auto it = env.begin(); it != env.end();) {
-                if (sysKill.count(it->first)) it = env.erase(it);
+                if (sysDefs.count(it->first)) it = env.erase(it);
                 else ++it;
             }
             break;
@@ -259,16 +260,13 @@ RetFact fnReturnFact(const Function& fn,
     std::vector<std::vector<int>> preds;
     derivePreds(succ, entry, n, reach, preds);
 
-    // Clobber sets shared by every statement transfer in this function.
-    std::unordered_set<uint32_t> callKill, sysKill;
-    for (uint32_t r : arch.regs.intIds()) {
+    // Clobber set shared by every Call transfer in this function; syscall
+    // clobbers are per-instruction and use collectSyscallDefs at the site.
+    std::unordered_set<uint32_t> callKill;
+    for (uint32_t r : arch.regs.intIds())
         if (isCallerSaved(r, arch)) callKill.insert(r);
-        if (syscallClobbers(r, arch)) sysKill.insert(r);
-    }
-    for (uint32_t r : arch.regs.fpIds()) {
+    for (uint32_t r : arch.regs.fpIds())
         if (isCallerSaved(r, arch)) callKill.insert(r);
-        if (syscallClobbers(r, arch)) sysKill.insert(r);
-    }
 
     // Must-constant dataflow. in[b] = meet over reachable predecessors'
     // out; out[b] = transfer over the block's statements. Facts are only
@@ -302,7 +300,7 @@ RetFact fnReturnFact(const Function& fn,
             }
             ConstEnv nout = nin;
             for (const Stmt& s : fn.blocks[bi].stmts)
-                xferStmtA(nout, s, arch, callKill, sysKill, facts);
+                xferStmtA(nout, s, arch, callKill, facts);
             if (nin != in[bi] || nout != out[bi]) {
                 in[bi] = std::move(nin);
                 out[bi] = std::move(nout);

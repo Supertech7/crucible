@@ -496,7 +496,8 @@ static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
                     if (cv.stmt >= 0 && cv.stmt < static_cast<int>(stmts.size())) {
                         const Stmt& cs = stmts[static_cast<size_t>(cv.stmt)];
                         if ((cs.kind == StmtKind::Call && reg == arch.conv.retReg) ||
-                            (cs.kind == StmtKind::Syscall && cs.syscallNum <= 1 &&
+                            (cs.kind == StmtKind::Syscall &&
+                             syscallHasAbiEffects(cs.syscallNum, arch) &&
                              reg == arch.conv.retReg)) {
                             resolved = true;
                         }
@@ -745,14 +746,14 @@ void annotateCallArgs(Function& fn, const ArchInfo& arch) {
                 // Direct callees get their real FP arity back from
                 // refineCallArgCounts.
                 fcur = -1;
-            } else if (stmt.kind == StmtKind::Syscall && stmt.syscallNum <= 1) {
-                // ecall produces a result in a0 (ebreak clobbers it);
-                // either way a0 holds a post-syscall value, matching the
-                // Call case. -1 would under-approximate and could drop
-                // argument materialization for a following call. FP
-                // registers are preserved across ecall, so fcur is
-                // unchanged. Privileged pseudo-syscalls (num > 1) preserve
-                // every register, so `cur` is likewise unchanged.
+            } else if (stmt.kind == StmtKind::Syscall &&
+                       syscallHasAbiEffects(stmt.syscallNum, arch)) {
+                // Kernel syscalls produce a result in the ABI return reg
+                // (a0/rax/x0), matching the Call case. -1 would under-
+                // approximate the monotone arg-write state and could drop
+                // argument materialization for a following call. FP regs
+                // are preserved across these kernel boundaries, so fcur is
+                // unchanged. Opaque pseudo-syscalls preserve `cur`.
                 cur = 0;
             }
         }
@@ -847,9 +848,15 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
             if (isCallerSaved(r, arch)) set.insert(r);
         }
     };
-    const auto addSyscallDefs = [&arch](std::set<uint32_t>& set) {
-        for (uint32_t r : arch.conv.intArgRegs) set.insert(r);
-        for (uint32_t r : arch.conv.scratchRegs) set.insert(r);
+    const auto addSyscallReads = [&arch](uint32_t num, std::set<uint32_t>& set) {
+        std::unordered_set<uint32_t> regs;
+        collectSyscallReads(num, regs, arch);
+        set.insert(regs.begin(), regs.end());
+    };
+    const auto addSyscallDefs = [&arch](uint32_t num, std::set<uint32_t>& set) {
+        std::unordered_set<uint32_t> regs;
+        collectSyscallDefs(num, regs, arch);
+        set.insert(regs.begin(), regs.end());
     };
 
     // Per-block use/def, plus the terminator-only reads: the reverse walk
@@ -876,12 +883,13 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
                     addClobberDefs(def[i]);
                     break;
                 case StmtKind::Syscall:
-                    // ecall reads a0..a7 as arguments and clobbers
-                    // a0..a7 + t0..t6 — mirror collectStmtReadsAll/Defs.
-                    // Privileged pseudo-syscalls (num > 1) touch no regs.
-                    if (stmt.syscallNum <= 1) {
-                        addArgReads(8, use[i]);
-                        addSyscallDefs(def[i]);
+                    // Kernel syscalls read their exact nr/argument set and
+                    // clobber their exact result/trap registers — mirror
+                    // collectStmtReadsAll/Defs. Opaque pseudo-syscalls touch
+                    // no architectural registers beyond explicit lifter stmts.
+                    if (syscallHasAbiEffects(stmt.syscallNum, arch)) {
+                        addSyscallReads(stmt.syscallNum, use[i]);
+                        addSyscallDefs(stmt.syscallNum, def[i]);
                     }
                     break;
             }
@@ -967,11 +975,13 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
                     addReads(stmt.mask, live);
                     break;
                 case StmtKind::Syscall:
-                    if (stmt.syscallNum <= 1) {
-                        for (uint32_t r : arch.conv.intArgRegs) live.erase(r);
-                        for (uint32_t r : arch.conv.scratchRegs) live.erase(r);
-                        // The syscall reads a0..a7 — defs kill, reads revive.
-                        for (uint32_t r : arch.conv.intArgRegs) live.insert(r);
+                    if (syscallHasAbiEffects(stmt.syscallNum, arch)) {
+                        std::unordered_set<uint32_t> sysDefs, sysReads;
+                        collectSyscallDefs(stmt.syscallNum, sysDefs, arch);
+                        collectSyscallReads(stmt.syscallNum, sysReads, arch);
+                        for (uint32_t r : sysDefs) live.erase(r);
+                        // Defs kill, reads revive.
+                        for (uint32_t r : sysReads) live.insert(r);
                     }
                     break;
             }

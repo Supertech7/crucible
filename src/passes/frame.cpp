@@ -510,9 +510,11 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                             closed = false;
                         }
                     }
-                } else if (stmt.kind == StmtKind::Syscall && stmt.syscallNum <= 1) {
-                    // ecall/ebreak implicitly read a0..a7.
-                    for (uint32_t r : arch.conv.intArgRegs) {
+                } else if (stmt.kind == StmtKind::Syscall) {
+                    // Kernel syscalls implicitly read their ABI argument set.
+                    std::unordered_set<uint32_t> sysReads;
+                    collectSyscallReads(stmt.syscallNum, sysReads, arch);
+                    for (uint32_t r : sysReads) {
                         if (r == Ru || r == S) closed = false;
                     }
                 }

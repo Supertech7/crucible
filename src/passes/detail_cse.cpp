@@ -227,11 +227,12 @@ void xcseStep(const Stmt& stmt, const ExprPtr& matchValue, XcseAvail& avail,
         case StmtKind::Call:
             xcseKillClobbered(avail, reads, arch);
             break;
-        case StmtKind::Syscall:
-            // Match the clobber set used by type inference: a0-a7, t0-t6.
-            for (uint32_t r : arch.conv.intArgRegs) xcseKillReg(avail, reads, r, arch);
-            for (uint32_t r : arch.conv.scratchRegs) xcseKillReg(avail, reads, r, arch);
+        case StmtKind::Syscall: {
+            std::unordered_set<uint32_t> sysDefs;
+            collectSyscallDefs(stmt.syscallNum, sysDefs, arch);
+            for (uint32_t r : sysDefs) xcseKillReg(avail, reads, r, arch);
             break;
+        }
         default:
             break;
     }

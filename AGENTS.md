@@ -1,5 +1,45 @@
 # riscv-decomp — agent knowledge
 
+## aarch64 Linux syscall boundary + canonical syscall effects (post-f3925eb, VALIDATED)
+
+Implemented `svc #0` as a real AArch64 Linux syscall boundary instead of
+an opaque ebreak: x8 is the syscall number, x0..x5 are arguments, x0 is
+the result, and Linux restores every other user register. The lifter emits
+`kScA64Syscall` plus an opaque x0 result; emission prints a side-effecting
+`dc_a64_syscall(x8,x0..x5)` helper. IR dumps name it `a64_syscall`.
+Centralized the register model in `syscallHasAbiEffects`,
+`collectSyscallReads`, and `collectSyscallDefs` (ir.cpp) and migrated the
+SSA/liveness/signature/type/frame/alias/switch/emit recovery users away
+from hand-rolled RV-only a0..a7+t0..t6 lists. This also corrected the
+pre-existing x64 SYSCALL model in passes: reads rax+rdi/rsi/rdx/r10/r8/r9
+and clobbers only rax/rcx/r11 rather than the SysV function-call set.
+Measured on fresh full `algo_static_aarch64_O2`: ebreak comments 333 ->
+192, `dc_a64_syscall` references 142 (123 objdump svc sites plus tail/CFG
+duplication), unsupported remains 9 (MOPS), vector remains 242. `_Exit`
+now shows the actual Linux syscall/error dataflow, including the TPIDR
+errno store; note the all-six-argument conservative model can still pull
+unused x4/x5 into syscall-wrapper signatures — proper arity requires
+nr-constant specialization plus a syscall table. FULL REALBENCH VALIDATED:
+93/93 binaries, 0 hard failures, 0 decompiler failures, 93/93 syntax-
+clean, 93 truth executions, total wall 356462 ms (noise-dominated).
+
+Residual-vector census correction: the 242 vector markers are almost
+entirely honest SVE/SME opacity, not AdvSIMD table gaps. Locations:
+__memcpy_a64fx 95, __memset_a64fx 45, __memmove_a64fx 43, SME save/
+disable 36, SVE memcpy/memmove 14, small unwind tails. Objdump shows
+ld1b/st1b/whilelo/ptrue/cnt[bhd] dominate. Do not extend fixed-width
+AdvSIMD tables for these; scalable predicate/vector-length semantics need
+a dedicated SVE model or must remain honestly opaque.
+
+Next high-value correctness item: AArch64 `brk #0x3e8` is used by glibc
+as a noreturn trap after exit/error paths, but the lifter currently keeps
+a Fall edge. That creates bogus loops/fallthrough structure in `_Exit` and
+abort paths. Candidate design: a trap flag on TermKind::Return (less
+invasive than a new TermKind) or a dedicated Trap terminator, emitted as
+an explicit no-continuation form. Validate carefully against signal-
+return semantics and all TermKind::Return consumers.
+
+
 ## aarch64 system-register + MTE dataflow repair (post-e8c6c8f, validating)
 
 Implemented the first residual-system batch after the HINT fix:

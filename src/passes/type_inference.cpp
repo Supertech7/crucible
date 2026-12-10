@@ -125,21 +125,15 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                         argTypeFeedback(static_cast<Addr>(stmt.callee->imm),
                                         stmt.args, 0);
                     break;
-                case StmtKind::Syscall:
-                    // Only ecall/ebreak model the ABI clobber set; privileged
-                    // pseudo-syscalls (mret/sret/uret/wfi/sfence/fence.i)
-                    // preserve all registers (matches collectStmtDefs).
-                    if (stmt.syscallNum <= 1) {
-                        for (uint32_t r : arch.conv.intArgRegs) {
-                            clobbered.insert(r);
-                            allRegs.insert(r);
-                        }
-                        for (uint32_t r : arch.conv.scratchRegs) {
-                            clobbered.insert(r);
-                            allRegs.insert(r);
-                        }
+                case StmtKind::Syscall: {
+                    std::unordered_set<uint32_t> sysDefs;
+                    collectSyscallDefs(stmt.syscallNum, sysDefs, arch);
+                    for (uint32_t r : sysDefs) {
+                        clobbered.insert(r);
+                        allRegs.insert(r);
                     }
                     break;
+                }
                 default:
                     break;
             }

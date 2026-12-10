@@ -24,13 +24,14 @@
 //   * Loads/stores cover every decoded AddrMode/PairMode including
 //     writeback (post/pre-index update the base register). prfm and the
 //     nop hint produce no statements.
-//   * Exception/privileged-system instructions (svc/hvc/smc/brk/hlt/dcps/
-//     barriers/daif/eret/drps, unknown msr/mrs) become opaque Syscall
-//     markers (kScArmBase + op*0x10000 + imm16) so they are never
-//     silently deleted; unknown mrs additionally defines Rd as Opaque.
-//     User-visible system registers with program-visible dataflow
-//     (TPIDR/TPIDR2/FPCR/FPSR/cache-or-feature ids/GCSPR) use the
-//     volatile CSR-state channel instead. The HINT space is silent:
+//   * Linux svc #0 uses the modeled syscall boundary (x8 nr, x0..x5
+//     args, x0 result). Other exception/privileged-system instructions
+//     (hvc/smc/brk/hlt/dcps/barriers/daif/eret/drps, unknown msr/mrs)
+//     become opaque Syscall markers (kScArmBase + op*0x10000 + imm16) so
+//     they are never silently deleted; unknown mrs additionally defines
+//     Rd as Opaque. User-visible system registers with program-visible
+//     dataflow (TPIDR/TPIDR2/FPCR/FPSR/cache-or-feature ids/GCSPR) use
+//     the volatile CSR-state channel instead. The HINT space is silent:
 //     PAC/BTI/chkfeat affect runtime hardening only, not algorithmic
 //     dataflow.
 //   * Bit-reverse/byte-reverse/clz/cls/register-ror have no IR node;
@@ -1700,8 +1701,20 @@ LiftedInsn liftInsn(const Insn& in) {
             }
             break;
 
+        // Linux user-space syscall boundary. The immediate is not the
+        // syscall number: SVC #0 reads x8 as nr and x0..x5 as arguments,
+        // returns in x0, and restores every other user register.
+        case Op::Svc:
+            if (in.imm == 0) {
+                out.stmts.push_back(Stmt::makeSyscall(kScA64Syscall));
+                out.stmts.push_back(Stmt::makeAssign(1u, Expr::makeOpaque()));
+            } else {
+                out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
+            }
+            break;
+
         // Exception/system: opaque side-effect markers.
-        case Op::Svc: case Op::Hvc: case Op::Smc:
+        case Op::Hvc: case Op::Smc:
         case Op::Brk: case Op::Hlt: case Op::Dcps:
         case Op::Dsb: case Op::Dmb: case Op::Isb: case Op::Clrex:
         case Op::DaifSet: case Op::DaifClr:

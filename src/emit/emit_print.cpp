@@ -1482,6 +1482,20 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 }
                 return "dc_x64_syscall(" + args + ");";
             }
+            if (stmt.syscallNum == kScA64Syscall) {
+                // Linux AArch64 syscall ABI: nr in x8, args x0..x5.
+                // As with x64 the x0 result is modeled by the lifter's own
+                // assignment; this helper is the kernel side-effect sink.
+                static const uint32_t kArgIds[] = {9, 1, 2, 3, 4, 5, 6};
+                std::string args;
+                for (uint32_t i = 0; i < 7; ++i) {
+                    if (i) args += ", ";
+                    args += "(" + std::string(wordIntType(arch)) +
+                            ")(intptr_t)(" +
+                            nameOfReg(kArgIds[i], names, arch) + ")";
+                }
+                return "dc_a64_syscall(" + args + ");";
+            }
             if (stmt.syscallNum <= 1) {
                 // The IR models the full integer ABI: a0-a7 are read as
                 // arguments and a0 is defined as the result. Emit an
@@ -1798,6 +1812,8 @@ std::string formatStmt(const Stmt& stmt, const ArchInfo& arch) {
                 case kScFenceI: return "fence.i";
                 case kScVector: return "unsupported vector instruction";
                 case kScUnsupported: return "unsupported instruction";
+                case kScX64Syscall: return "x64_syscall";
+                case kScA64Syscall: return "a64_syscall";
                 default: return "ebreak";
             }
         }

@@ -3973,11 +3973,13 @@ public:
         {
             bool hasEcall = false;
             bool hasX64Syscall = false;
+            bool hasA64Syscall = false;
             for (const auto& b : fn_.blocks)
                 for (const auto& s : b.stmts) {
                     if (s.kind != StmtKind::Syscall) continue;
                     if (s.syscallNum <= 1) hasEcall = true;
                     if (s.syscallNum == kScX64Syscall) hasX64Syscall = true;
+                    if (s.syscallNum == kScA64Syscall) hasA64Syscall = true;
                 }
             if (hasEcall) {
                 for (uint32_t i = 0; i < arch_.conv.intArgRegs.size(); ++i) {
@@ -3995,6 +3997,20 @@ public:
                 // dc_x64_syscall names rax/rdi/rsi/rdx/r10/r8/r9 directly —
                 // declare every one the function does not otherwise touch.
                 static const uint32_t kSyscallArgIds[] = {1, 8, 7, 3, 11, 9, 10};
+                for (uint32_t r : kSyscallArgIds) {
+                    const bool isParam =
+                        std::find(sig_.params.begin(), sig_.params.end(), r) !=
+                        sig_.params.end();
+                    if (!isParam &&
+                        std::find(sig_.locals.begin(), sig_.locals.end(), r) ==
+                            sig_.locals.end())
+                        sig_.locals.push_back(r);
+                }
+            }
+            if (hasA64Syscall) {
+                // dc_a64_syscall names x8/x0..x5 directly — declare every
+                // one the function does not otherwise touch.
+                static const uint32_t kSyscallArgIds[] = {9, 1, 2, 3, 4, 5, 6};
                 for (uint32_t r : kSyscallArgIds) {
                     const bool isParam =
                         std::find(sig_.params.begin(), sig_.params.end(), r) !=
@@ -5833,6 +5849,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     bool anyAtomic = false;
     bool anySyscall = false;
     bool anyX64Syscall = false;
+    bool anyA64Syscall = false;
     bool anyClmul = false;
     // Zbc clmul ops print as dc_clmul* helper calls; the helpers are emitted
     // only when some expression actually uses them.
@@ -5857,6 +5874,9 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                 if (st.kind == StmtKind::Syscall &&
                     st.syscallNum == kScX64Syscall)
                     anyX64Syscall = true;
+                if (st.kind == StmtKind::Syscall &&
+                    st.syscallNum == kScA64Syscall)
+                    anyA64Syscall = true;
                 if (!anyClmul &&
                     (exprUsesClmul(st.value, exprUsesClmul) ||
                      exprUsesClmul(st.addr, exprUsesClmul) ||
@@ -6038,6 +6058,16 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     if (anyX64Syscall) {
         const std::string wi = wordIntType(arch);
         out += "static inline void dc_x64_syscall(" + wi + " nr," + wi +
+               " a1," + wi + " a2," + wi + " a3," + wi + " a4," + wi +
+               " a5," + wi + " a6){(void)nr;(void)a1;(void)a2;(void)a3;" +
+               "(void)a4;(void)a5;(void)a6;}\n\n";
+    }
+    // AArch64 Linux SVC #0 marker: x8=nr, x0..x5=args, result x0. The
+    // result modeling lives in the lifter's assignments; Linux restores
+    // all other user registers.
+    if (anyA64Syscall) {
+        const std::string wi = wordIntType(arch);
+        out += "static inline void dc_a64_syscall(" + wi + " nr," + wi +
                " a1," + wi + " a2," + wi + " a3," + wi + " a4," + wi +
                " a5," + wi + " a6){(void)nr;(void)a1;(void)a2;(void)a3;" +
                "(void)a4;(void)a5;(void)a6;}\n\n";

@@ -216,17 +216,16 @@ private:
                 // reach — the slot model is intra-function only.
                 env.mem.clear();
                 return;
-            case StmtKind::Syscall:
-                for (uint32_t r : arch.conv.intArgRegs) {
-                    env.regs.erase(r);
-                    defs.erase(r);
-                }
-                for (uint32_t r : arch.conv.scratchRegs) {
+            case StmtKind::Syscall: {
+                std::unordered_set<uint32_t> sysDefs;
+                collectSyscallDefs(s.syscallNum, sysDefs, arch);
+                for (uint32_t r : sysDefs) {
                     env.regs.erase(r);
                     defs.erase(r);
                 }
                 env.mem.clear();
                 return;
+            }
             case StmtKind::Store: {
                 // Unknown-address, atomic, and masked stores may write
                 // anywhere — conservatively drop every tracked slot.
@@ -458,7 +457,11 @@ private:
     bool stmtKillsReg(const Stmt& s, uint32_t r) const {
         if (s.kind == StmtKind::Assign) return s.dst == r;
         if (s.kind == StmtKind::Call) return isCallerSaved(r, arch);
-        if (s.kind == StmtKind::Syscall) return detail::syscallClobbers(r, arch);
+        if (s.kind == StmtKind::Syscall) {
+            std::unordered_set<uint32_t> sysDefs;
+            collectSyscallDefs(s.syscallNum, sysDefs, arch);
+            return sysDefs.count(r) != 0;
+        }
         return false;
     }
 

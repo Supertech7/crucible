@@ -601,11 +601,9 @@ void recoverIrPathSwitches(Function& fn, const ProgramView& elf,
                             lastAssign.erase(r);
                         }
                 } else if (s.kind == StmtKind::Syscall) {
-                    for (uint32_t r : arch.conv.intArgRegs) {
-                        defs.erase(r);
-                        lastAssign.erase(r);
-                    }
-                    for (uint32_t r : arch.conv.scratchRegs) {
+                    std::unordered_set<uint32_t> sysDefs;
+                    collectSyscallDefs(s.syscallNum, sysDefs, arch);
+                    for (uint32_t r : sysDefs) {
                         defs.erase(r);
                         lastAssign.erase(r);
                     }

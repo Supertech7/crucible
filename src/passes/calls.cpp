@@ -68,16 +68,15 @@ void resolveIndirectCallTargets(Function& fn, const ProgramView& elf,
                         defs.erase(r);
                     }
                 return;
-            case StmtKind::Syscall:
-                for (uint32_t r : arch.conv.intArgRegs) {
-                    env.erase(r);
-                    defs.erase(r);
-                }
-                for (uint32_t r : arch.conv.scratchRegs) {
+            case StmtKind::Syscall: {
+                std::unordered_set<uint32_t> sysDefs;
+                collectSyscallDefs(s.syscallNum, sysDefs, arch);
+                for (uint32_t r : sysDefs) {
                     env.erase(r);
                     defs.erase(r);
                 }
                 return;
+            }
             case StmtKind::Store:
                 return;
         }

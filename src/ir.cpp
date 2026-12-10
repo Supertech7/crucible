@@ -2066,18 +2066,62 @@ void collectStmtReads(const Stmt& stmt, std::unordered_set<uint32_t>& reads) {
     }
 }
 
+bool syscallHasAbiEffects(uint32_t syscallNum, const ArchInfo& arch) {
+    if (syscallNum <= 1) return true;  // RV ecall/ebreak contract
+    if (arch.id == ArchId::X64 && syscallNum == kScX64Syscall) return true;
+    if (arch.id == ArchId::AARCH64 && syscallNum == kScA64Syscall) return true;
+    return false;
+}
+
+void collectSyscallReads(uint32_t syscallNum,
+                         std::unordered_set<uint32_t>& reads,
+                         const ArchInfo& arch) {
+    if (syscallNum <= 1) {
+        for (uint32_t r : arch.conv.intArgRegs) reads.insert(r);
+        return;
+    }
+    if (arch.id == ArchId::X64 && syscallNum == kScX64Syscall) {
+        // x64 Linux: rax=nr, rdi/rsi/rdx/r10/r8/r9=args. Register ids are
+        // the fixed IR numbering used by x64_lift.cpp (rax=1, rdx=3,
+        // rsi=7, rdi=8, r8=9, r9=10, r10=11).
+        for (uint32_t r : {1u, 8u, 7u, 3u, 11u, 9u, 10u}) reads.insert(r);
+        return;
+    }
+    if (arch.id == ArchId::AARCH64 && syscallNum == kScA64Syscall) {
+        // AArch64 Linux: x8=nr, x0..x5=args. x0..x5 are ids 1..6, x8 id 9.
+        reads.insert(9);
+        for (uint32_t r = 1; r <= 6; ++r) reads.insert(r);
+        return;
+    }
+}
+
+void collectSyscallDefs(uint32_t syscallNum,
+                        std::unordered_set<uint32_t>& defs,
+                        const ArchInfo& arch) {
+    if (syscallNum <= 1) {
+        for (uint32_t r : arch.conv.intArgRegs) defs.insert(r);
+        for (uint32_t r : arch.conv.scratchRegs) defs.insert(r);
+        return;
+    }
+    if (arch.id == ArchId::X64 && syscallNum == kScX64Syscall) {
+        // rax=result; the SYSCALL instruction itself destroys rcx/r11.
+        for (uint32_t r : {1u, 2u, 12u}) defs.insert(r);
+        return;
+    }
+    if (arch.id == ArchId::AARCH64 && syscallNum == kScA64Syscall) {
+        // Linux restores every user register except the x0 result.
+        defs.insert(1);
+        return;
+    }
+}
+
 void collectStmtReadsAll(const Stmt& stmt, std::unordered_set<uint32_t>& reads,
                          const ArchInfo& arch) {
     collectStmtReads(stmt, reads);
     const CallingConv& conv = arch.conv;
     switch (stmt.kind) {
         case StmtKind::Syscall:
-            // Only real traps (ecall=0/ebreak=1) consume the integer
-            // argument registers; the privileged pseudo-syscalls
-            // (mret/sret/uret/wfi/sfence/fence.i) neither read nor write
-            // the integer registers.
-            if (stmt.syscallNum <= 1)
-                for (uint32_t r : conv.intArgRegs) reads.insert(r);
+            collectSyscallReads(stmt.syscallNum, reads, arch);
             break;
         case StmtKind::Call: {
             // Slots the args vector does not cover — argCount tail slots
@@ -2114,13 +2158,7 @@ void collectStmtDefs(const Stmt& stmt, std::unordered_set<uint32_t>& defs,
                 if (conv.isCallerSaved(e.id)) defs.insert(e.id);
             break;
         case StmtKind::Syscall:
-            // Only ecall/ebreak clobber the integer ABI; privileged
-            // pseudo-syscalls preserve every register. Defs = argument
-            // registers U scratch registers (a0..a7 + t0..t6 on RV32).
-            if (stmt.syscallNum <= 1) {
-                for (uint32_t r : conv.intArgRegs) defs.insert(r);
-                for (uint32_t r : conv.scratchRegs) defs.insert(r);
-            }
+            collectSyscallDefs(stmt.syscallNum, defs, arch);
             break;
         case StmtKind::Store:
             break;

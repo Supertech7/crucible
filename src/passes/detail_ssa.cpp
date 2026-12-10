@@ -189,10 +189,12 @@ void countStmtUses(const Stmt& stmt, int block, int stmtIdx, const SsaForm& ssa,
                 bumpImplicit(arch.conv.fpArgRegAt(static_cast<uint32_t>(j)));
             break;
         }
-        case StmtKind::Syscall:
-            if (stmt.syscallNum <= 1)
-                for (uint32_t r : arch.conv.intArgRegs) bumpImplicit(r);
+        case StmtKind::Syscall: {
+            std::unordered_set<uint32_t> sysReads;
+            collectSyscallReads(stmt.syscallNum, sysReads, arch);
+            for (uint32_t r : sysReads) bumpImplicit(r);
             break;
+        }
     }
 }
 

@@ -81,8 +81,11 @@ void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
                     if (it != ssa.readVersion.end()) pinned.insert(it->second);
                 }
             } else if (s.kind == StmtKind::Syscall) {
-                // ecall/ebreak implicitly read a0..a7 (collectStmtReadsAll).
-                for (uint32_t r : arch.conv.intArgRegs) {
+                // Kernel syscalls implicitly read their exact ABI argument
+                // set (collectStmtReadsAll/collectSyscallReads).
+                std::unordered_set<uint32_t> sysReads;
+                collectSyscallReads(s.syscallNum, sysReads, arch);
+                for (uint32_t r : sysReads) {
                     const auto it = ssa.readVersion.find(
                         std::make_tuple(b, static_cast<int>(i), r));
                     if (it != ssa.readVersion.end()) pinned.insert(it->second);

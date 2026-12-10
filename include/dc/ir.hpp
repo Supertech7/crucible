@@ -363,13 +363,27 @@ ExprPtr resolveRegExprs(const ExprPtr& e,
 void collectReads(const ExprPtr& expr, std::unordered_set<uint32_t>& reads);
 void collectStmtReads(const Stmt& stmt, std::unordered_set<uint32_t>& reads);
 
+// Kernel/ABI syscall register models. syscallHasAbiEffects distinguishes
+// real register-contract traps (RV ecall/ebreak, x64 SYSCALL, AArch64
+// Linux SVC) from opaque pseudo-instruction markers. The collect helpers
+// append the exact implicit register reads/defs for the matching model.
+bool syscallHasAbiEffects(uint32_t syscallNum,
+                          const ArchInfo& arch = rv32Arch());
+void collectSyscallReads(uint32_t syscallNum,
+                         std::unordered_set<uint32_t>& reads,
+                         const ArchInfo& arch = rv32Arch());
+void collectSyscallDefs(uint32_t syscallNum,
+                        std::unordered_set<uint32_t>& defs,
+                        const ArchInfo& arch = rv32Arch());
+
 // ABI-complete variants. collectStmtReadsAll adds the implicit reads
-// collectStmtReads misses: Syscall consumes the int arg registers
-// (a0..a7 on RV32), and a Call reads every arg-register slot its args
-// vector does not cover (argCount tail slots and null arg exprs).
-// collectStmtDefs models register writes: Assign dst; Call clobbers all
-// caller-saved regs; Syscall clobbers intArgRegs + scratchRegs
-// (a0..a7 + t0..t6 on RV32). collectTermReadsAll adds terminator
+// collectStmtReads misses: an ABI Syscall consumes its kernel argument
+// registers (a0..a7 on RV32, the arch-specific nr/argument set on x64 and
+// AArch64), and a Call reads every arg-register slot its args vector does
+// not cover (argCount tail slots and null arg exprs). collectStmtDefs
+// models register writes: Assign dst; Call clobbers all caller-saved regs;
+// Syscall uses the exact kernel clobber contract (RV arg+scratch regs,
+// x64 rax/rcx/r11, AArch64 x0 only). collectTermReadsAll adds terminator
 // implicit reads on top of the explicit expr reads: bare `return` reads
 // retReg (+fpRetReg, reported conservatively); a TailCall (or
 // function-leaving CondJump — caller supplies the CFG check via
@@ -653,6 +667,10 @@ constexpr uint32_t kScUnsupported = 9;
 // result rax, rcx/r11 clobbered. Unlike the marker values above this one
 // IS rendered as a real helper-call statement (see emit_print.cpp).
 constexpr uint32_t kScX64Syscall = 10;
+// AArch64 Linux SVC #0: x8=nr, args x0..x5, result x0. Linux restores
+// every other user register across the kernel boundary (unlike a normal
+// AAPCS call), so only x0 is modeled as clobbered.
+constexpr uint32_t kScA64Syscall = 11;
 
 enum class TermKind {
     Fall,

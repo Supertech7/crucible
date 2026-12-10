@@ -619,8 +619,11 @@ struct VcallFlow {
     bool stmtKillsReg(const Stmt& s, uint32_t r) const {
         if (s.kind == StmtKind::Assign) return s.dst == r;
         if (s.kind == StmtKind::Call) return isCallerSaved(r, arch);
-        if (s.kind == StmtKind::Syscall)
-            return arch.conv.isArgReg(r) || arch.conv.isScratchReg(r);
+        if (s.kind == StmtKind::Syscall) {
+            std::unordered_set<uint32_t> sysDefs;
+            collectSyscallDefs(s.syscallNum, sysDefs, arch);
+            return sysDefs.count(r) != 0;
+        }
         return false;
     }
 
@@ -1492,8 +1495,9 @@ ExprPtr resolveStoreExpr(const Function& fn, VcallFlow& flow,
             for (uint32_t r : arch.regs.intIds())
                 if (isCallerSaved(r, arch)) defs.erase(r);
         } else if (s.kind == StmtKind::Syscall) {
-            for (uint32_t r : arch.conv.intArgRegs) defs.erase(r);
-            for (uint32_t r : arch.conv.scratchRegs) defs.erase(r);
+            std::unordered_set<uint32_t> sysDefs;
+            collectSyscallDefs(s.syscallNum, sysDefs, arch);
+            for (uint32_t r : sysDefs) defs.erase(r);
         }
     }
     ExprPtr v = resolveRegExprs(value, defs);
@@ -1583,13 +1587,16 @@ bool tryVptrStorePromotion(const ExprPtr& resolved, const Stmt& call,
 }
 
 // Clobber predicate for a register under the IR's call/syscall model:
-// Call kills caller-saved registers; Syscall kills the argument+scratch
-// set (mirroring syscallClobbers). Shared by annotateVtableCalls'
-// this-pointer tracking and the v5 hoisted-this proof.
+// Call kills caller-saved registers; Syscall uses the exact kernel ABI
+// clobber set. Shared by annotateVtableCalls' this-pointer tracking and
+// the v5 hoisted-this proof.
 bool stmtClobbersReg(const Stmt& s, uint32_t reg, const ArchInfo& arch) {
     if (s.kind == StmtKind::Call) return isCallerSaved(reg, arch);
-    if (s.kind == StmtKind::Syscall)
-        return arch.conv.isArgReg(reg) || arch.conv.isScratchReg(reg);
+    if (s.kind == StmtKind::Syscall) {
+        std::unordered_set<uint32_t> sysDefs;
+        collectSyscallDefs(s.syscallNum, sysDefs, arch);
+        return sysDefs.count(reg) != 0;
+    }
     return false;
 }
 
@@ -2017,8 +2024,7 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
         thisParamEnabled = !fnVts.empty();
     }
     // Clobber predicate for the this register: Call kills it when it is
-    // caller-saved; Syscall kills the argument+scratch set (the IR's
-    // syscall clobber model, mirroring syscallClobbers).
+    // caller-saved; Syscall uses the exact kernel ABI clobber set.
     const auto clobbersThis = [&](const Stmt& s) -> bool {
         return stmtClobbersReg(s, thisReg, arch);
     };
@@ -2158,16 +2164,15 @@ void annotateVtableCalls(Function& fn, const ProgramView& elf,
                             defPos.erase(r);
                         }
                     break;
-                case StmtKind::Syscall:
-                    for (uint32_t r : arch.conv.intArgRegs) {
-                        defs.erase(r);
-                        defPos.erase(r);
-                    }
-                    for (uint32_t r : arch.conv.scratchRegs) {
+                case StmtKind::Syscall: {
+                    std::unordered_set<uint32_t> sysDefs;
+                    collectSyscallDefs(s.syscallNum, sysDefs, arch);
+                    for (uint32_t r : sysDefs) {
                         defs.erase(r);
                         defPos.erase(r);
                     }
                     break;
+                }
                 case StmtKind::Store:
                     break;
             }

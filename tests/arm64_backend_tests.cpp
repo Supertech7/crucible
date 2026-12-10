@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -1998,11 +1999,10 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         CHECK(l.stmts[0].dst == 0x4000);
     }
     {
-        // svc -> opaque syscall marker, never dropped.
+        // svc #0 -> modeled Linux syscall marker, never dropped.
         DecodedInsn d = decWord(be, 0xD4000001);
         LiftedInsn l = be.liftDecoded(d);
-        CHECK(hasSyscall(l, kScArmBase +
-            static_cast<uint32_t>(dc::arm64::Op::Svc) * 0x10000u));
+        CHECK(hasSyscall(l, dc::kScA64Syscall));
     }
     {
         // Flag-setting op writes the NZCV pseudo-registers.
@@ -3272,6 +3272,31 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
                   l.stmts[0].value->kind == dc::Expr::Kind::Reg &&
                   l.stmts[0].value->reg == 20);  // x19 -> id 20
         }
+    }
+    {
+        const auto liftWord = [&](uint32_t w) -> LiftedInsn {
+            return be.liftDecoded(decWord(be, w));
+        };
+
+        // Linux svc #0 is a modeled syscall boundary: x8/x0..x5 are the
+        // implicit inputs and x0 alone is the kernel-clobbered result.
+        LiftedInsn l = liftWord(0xD4000001u);  // svc #0
+        CHECK(l.stmts.size() == 2);
+        if (l.stmts.size() == 2) {
+            CHECK(l.stmts[0].kind == StmtKind::Syscall &&
+                  l.stmts[0].syscallNum == dc::kScA64Syscall);
+            CHECK(l.stmts[1].kind == StmtKind::Assign &&
+                  l.stmts[1].dst == 1 &&
+                  l.stmts[1].value &&
+                  l.stmts[1].value->kind == dc::Expr::Kind::Opaque);
+        }
+        std::unordered_set<uint32_t> reads, defs;
+        dc::collectStmtReadsAll(l.stmts[0], reads, dc::arm64Arch());
+        dc::collectStmtDefs(l.stmts[0], defs, dc::arm64Arch());
+        CHECK(reads.count(9) == 1);  // x8 syscall number
+        for (uint32_t r = 1; r <= 6; ++r) CHECK(reads.count(r) == 1);
+        CHECK(reads.count(7) == 0 && reads.count(8) == 0);
+        CHECK(defs.size() == 1 && defs.count(1) == 1);
     }
     {
         const auto liftWord = [&](uint32_t w) -> LiftedInsn {

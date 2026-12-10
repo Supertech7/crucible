@@ -500,8 +500,9 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                     for (uint32_t r : arch.regs.intIds())
                         if (isCallerSaved(r, arch)) defs.erase(r);
                 } else if (s.kind == StmtKind::Syscall) {
-                    for (uint32_t r : arch.conv.intArgRegs) defs.erase(r);
-                    for (uint32_t r : arch.conv.scratchRegs) defs.erase(r);
+                    std::unordered_set<uint32_t> sysDefs;
+                    collectSyscallDefs(s.syscallNum, sysDefs, arch);
+                    for (uint32_t r : sysDefs) defs.erase(r);
                 }
                 ++si;
             }
