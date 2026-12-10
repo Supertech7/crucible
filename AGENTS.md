@@ -1,5 +1,20 @@
 # riscv-decomp — agent knowledge
 
+## Legacy decompile CTest regex maintenance (post-5f2137b)
+
+Repaired nine stale `decompile_*` expectations without touching decompiler
+code: the signed-`intptr_t` negative checks now exclude the leading-u
+`uintptr_t` helper spelling, ustash pass-through callers expect the
+recovered `int32_t *` parameter and explicit call-boundary cast, `strref`
+accepts the current string-address cast chain, and `poke_ret` only rejects
+indented function-body `return` statements rather than the unconditional
+`dc_load128` helper body's return. `ctest -R '^decompile_'` is now 133/134.
+The remaining `decompile_swconem` failure is NOT stale regex debt: commit
+28c8661 intentionally tightened it to require private case-prefix inlining,
+and current output regressed to `case 1: goto L_1dcc` while remaining
+semantically valid. Do not weaken that regex; treat it as a small M3
+structurer regression/quality bug to fix in code.
+
 ## x64 lazy-flag unsigned comparison display recovery (post-9735a6d, VALIDATED)
 
 Recovered native unsigned comparisons from x64 lazy EFLAGS boolean algebra

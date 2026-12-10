@@ -388,7 +388,7 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(decompile_main PROPERTIES
         FIXTURES_REQUIRED sample_elf
         PASS_REGULAR_EXPRESSION "add\\("
-        FAIL_REGULAR_EXPRESSION "intptr_t")
+        FAIL_REGULAR_EXPRESSION "[^u]intptr_t")
 
     # Recursive export: --with-callees emits main plus its direct callee add.
     # Export mode keeps the call visible (no whole-program call folding).
@@ -510,7 +510,7 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     set_tests_properties(decompile_locals PROPERTIES
         FIXTURES_REQUIRED sample_elf
         PASS_REGULAR_EXPRESSION "return tmp_0 \\* tmp_1"
-        FAIL_REGULAR_EXPRESSION "intptr_t")
+        FAIL_REGULAR_EXPRESSION "[^u]intptr_t")
 
     # keepslot's s0 save slot forwards to the entry value, so the spill
     # dance collapses; the post-restore read keeps `s0` live.
@@ -531,7 +531,7 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     set_tests_properties(decompile_rvc PROPERTIES
         FIXTURES_REQUIRED sample_elf
         PASS_REGULAR_EXPRESSION "return a0 < 10 \\?"
-        FAIL_REGULAR_EXPRESSION "intptr_t")
+        FAIL_REGULAR_EXPRESSION "[^u]intptr_t")
 
     add_test(NAME decompile_rvc2 COMMAND $<TARGET_FILE:riscv-decomp> --func rvc2 ${DC_FIXTURE})
     set_tests_properties(decompile_rvc2 PROPERTIES
@@ -601,7 +601,7 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     add_test(NAME decompile_wrapustash COMMAND $<TARGET_FILE:riscv-decomp> --func wrapustash ${DC_FIXTURE})
     set_tests_properties(decompile_wrapustash PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "wrapustash\\(uint32_t a0, int32_t a1\\).*ustash\\(a0,"
+        PASS_REGULAR_EXPRESSION "wrapustash\\(uint32_t a0, int32_t \\* a1\\).*ustash\\(a0,"
         FAIL_REGULAR_EXPRESSION "wrapustash\\(int32_t a0"
 )
 
@@ -617,7 +617,7 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     add_test(NAME decompile_tailustash COMMAND $<TARGET_FILE:riscv-decomp> --func tailustash ${DC_FIXTURE})
     set_tests_properties(decompile_tailustash PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "tailustash\\(uint32_t a0, int32_t a1\\).*return ustash\\(a0,"
+        PASS_REGULAR_EXPRESSION "tailustash\\(uint32_t a0, int32_t \\* a1\\).*return ustash\\(a0,"
         FAIL_REGULAR_EXPRESSION "tailustash\\(int32_t a0"
 )
 
@@ -629,21 +629,21 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     add_test(NAME decompile_midustash COMMAND $<TARGET_FILE:riscv-decomp> --func midustash ${DC_FIXTURE})
     set_tests_properties(decompile_midustash PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "midustash\\(uint32_t a0, int32_t a1\\).*return ustash\\(a0,"
+        PASS_REGULAR_EXPRESSION "midustash\\(uint32_t a0, int32_t \\* a1\\).*return ustash\\(a0,"
         FAIL_REGULAR_EXPRESSION "midustash\\(int32_t a0"
 )
 
     add_test(NAME decompile_deepustash COMMAND $<TARGET_FILE:riscv-decomp> --func deepustash ${DC_FIXTURE})
     set_tests_properties(decompile_deepustash PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "deepustash\\(uint32_t a0, int32_t a1\\).*return midustash\\(a0, a1\\)"
+        PASS_REGULAR_EXPRESSION "deepustash\\(uint32_t a0, int32_t \\* a1\\).*return midustash\\(a0,"
         FAIL_REGULAR_EXPRESSION "deepustash\\(void\\)|deepustash\\(int32_t a0"
 )
 
     add_test(NAME decompile_strref COMMAND $<TARGET_FILE:riscv-decomp> --func strref ${DC_FIXTURE})
     set_tests_properties(decompile_strref PROPERTIES
         FIXTURES_REQUIRED sample_elf
-        PASS_REGULAR_EXPRESSION "char str_3040\\[15\\] = \"Hidden string!\".*uint8_t \\* strref\\(void\\).*return \\(uint8_t \\*\\)\\(str_3040")
+        PASS_REGULAR_EXPRESSION "char str_3040\\[15\\] = \"Hidden string!\".*uint8_t \\* strref\\(void\\).*return .*str_3040")
 
     # gvar is a 4-byte STT_OBJECT accessed only as int32_t: it collapses to
     # a scalar global and references print the bare name.
@@ -898,7 +898,7 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     set_tests_properties(decompile_poke_ret PROPERTIES
         FIXTURES_REQUIRED sample_elf
         PASS_REGULAR_EXPRESSION "\\*a1 = a2"
-        FAIL_REGULAR_EXPRESSION "return")
+        FAIL_REGULAR_EXPRESSION "\n  return")
 
     # Memory-store DCE: the first store in deadstore is fully overwritten
     # before any read/call/address change and must disappear (its 111 value
