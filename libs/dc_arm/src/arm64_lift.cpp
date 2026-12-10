@@ -27,8 +27,9 @@
 //   * Linux svc #0 uses the modeled syscall boundary (x8 nr, x0..x5
 //     args, x0 result). Other exception/privileged-system instructions
 //     (hvc/smc/brk/hlt/dcps/barriers/daif/eret/drps, unknown msr/mrs)
-//     become opaque Syscall markers (kScArmBase + op*0x10000 + imm16) so
-//     they are never silently deleted; unknown mrs additionally defines
+//     become opaque Syscall markers (kScArmBase plus the stable public
+//     op/payload encoding in dc/ir.hpp) so they are never silently
+//     deleted; unknown mrs additionally defines
 //     Rd as Opaque. User-visible system registers with program-visible
 //     dataflow (TPIDR/TPIDR2/FPCR/FPSR/cache-or-feature ids/GCSPR) use
 //     the volatile CSR-state channel instead. The HINT space is silent:

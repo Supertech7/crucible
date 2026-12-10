@@ -35,14 +35,15 @@ constexpr uint32_t kFlagZ = 0x601;
 constexpr uint32_t kFlagC = 0x602;
 constexpr uint32_t kFlagV = 0x603;
 
-// Syscall pseudo-number base for system/exception instructions the v1
-// lifter does not model (svc/hvc/smc/brk/hlt/dcps/msr/mrs/hint/barriers/
-// daif/eret/drps and anything decode rejects downstream). Numbers are
-//   kScArmBase + op*0x10000 + (imm & 0xffff)
-// so every Op gets a distinct, aux-carrying marker; they are opaque side
-// effects that no pass may delete (same contract as x64's
+// Syscall pseudo-number base for opaque system/exception instructions
+// (svc/hvc/smc/brk/hlt/dcps/msr/mrs/barriers/daif/eret/drps, atomic
+// ordering markers, and anything decode rejects downstream). The public
+// encoding contract lives in dc/ir.hpp: the emitter must be able to
+// distinguish ordering/barrier/system markers from real traps without
+// depending on this backend's internal Op enum order. They remain opaque
+// side effects that no pass may delete (same contract as x64's
 // kUnsupportedSyscall).
-constexpr uint32_t kScArmBase = 0x8000;
+constexpr uint32_t kScArmBase = kScA64OpaqueBase;
 
 // Intrinsic id for the operations the IR cannot express directly:
 // bit-reverse, sub-word byte reverses (rev16/rev32/rev at either width),
@@ -116,10 +117,52 @@ inline uint32_t vecSel(uint32_t sub, uint32_t esizeCode, bool Q,
     return (sub << 12) | (esizeCode << 8) | (extra << 4) | (Q ? 1u : 0u);
 }
 
-// Syscall pseudo-number for one decoded system/exception instruction.
+// Syscall pseudo-number for one decoded system/exception instruction,
+// using the stable public opaque-op encoding from dc/ir.hpp. Low bits keep
+// the instruction immediate where architecturally meaningful (notably the
+// brk/svc imm16 and barrier option). MRS/MSR/system-maintenance carriers
+// instead keep the packed 16-bit system encoding, which is the exact
+// architectural operand identity.
 inline uint32_t sysScNum(const Insn& in) {
-    return kScArmBase + static_cast<uint32_t>(in.op) * 0x10000u +
-           static_cast<uint32_t>(in.imm & 0xffff);
+    uint32_t op = kScA64OpInvalid;
+    switch (in.op) {
+        case Op::Svc:       op = kScA64OpSvc; break;
+        case Op::Hvc:       op = kScA64OpHvc; break;
+        case Op::Smc:       op = kScA64OpSmc; break;
+        case Op::Brk:       op = kScA64OpBrk; break;
+        case Op::Hlt:       op = kScA64OpHlt; break;
+        case Op::Dcps:      op = kScA64OpDcps; break;
+        case Op::Msr:
+        case Op::Mrs: {
+            // The decoder keeps system-instruction encodings outside the
+            // modeled subset alive in the Msr/Mrs carrier so CFG
+            // construction does not truncate valid library routines.
+            // Architecturally, however, op0==0/1 is PSTATE or system-
+            // maintenance space rather than a register transfer. Use the
+            // packed fields to avoid mislabeling smstop/dc/GCS operations.
+            const uint32_t op0 = static_cast<uint32_t>(in.imm2) & 3u;
+            if (op0 == 0) op = kScA64OpPstate;
+            else if (op0 == 1) op = kScA64OpSysMaint;
+            else op = in.op == Op::Msr ? kScA64OpMsr : kScA64OpMrs;
+            break;
+        }
+        case Op::Dmb:       op = kScA64OpDmb; break;
+        case Op::Dsb:       op = kScA64OpDsb; break;
+        case Op::Isb:       op = kScA64OpIsb; break;
+        case Op::Clrex:     op = kScA64OpClrex; break;
+        case Op::DaifSet:   op = kScA64OpDaifSet; break;
+        case Op::DaifClr:   op = kScA64OpDaifClr; break;
+        case Op::Eret:      op = kScA64OpEret; break;
+        case Op::Drps:      op = kScA64OpDrps; break;
+        case Op::Exclusive: op = kScA64OpExclusive; break;
+        case Op::Cas:       op = kScA64OpCas; break;
+        case Op::Atomic:    op = kScA64OpAtomic; break;
+        default: break;
+    }
+    const bool systemCarrier = in.op == Op::Msr || in.op == Op::Mrs;
+    const uint32_t payload = static_cast<uint32_t>(
+        (systemCarrier ? in.imm2 : in.imm) & 0xffff);
+    return kScArmBase + op * 0x10000u + payload;
 }
 
 }  // namespace arm64

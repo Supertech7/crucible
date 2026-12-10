@@ -16018,6 +16018,63 @@ void testA64SyscallArity() {
     }
 }
 
+void testA64OpaqueMarkerText() {
+    using namespace dc;
+
+    // AArch64 opaque side effects are not all traps. The stable public
+    // encoding must render atomic orderings, barriers, system-register
+    // access, and genuinely unsupported system instructions distinctly
+    // instead of collapsing every marker to the x86/RISC-V-style "ebreak".
+    Function fn;
+    fn.name = "a64opaque";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1004;
+    const std::pair<uint32_t, const char*> cases[] = {
+        {kScA64OpaqueBase + kScA64OpDmb * 0x10000u + 15,
+         "/* dmb memory barrier */ ;"},
+        {kScA64OpaqueBase + kScA64OpIsb * 0x10000u + 15,
+         "/* isb instruction barrier */ ;"},
+        {kScA64OpaqueBase + kScA64OpExclusive * 0x10000u,
+         "/* atomic load/store ordering */ ;"},
+        {kScA64OpaqueBase + kScA64OpCas * 0x10000u,
+         "/* cas atomic ordering */ ;"},
+        {kScA64OpaqueBase + kScA64OpAtomic * 0x10000u,
+         "/* atomic read-modify-write ordering */ ;"},
+        {kScA64OpaqueBase + kScA64OpMrs * 0x10000u,
+         "/* aarch64 system-register read */ ;"},
+        {kScA64OpaqueBase + kScA64OpPstate * 0x10000u,
+         "/* aarch64 PSTATE operation */ ;"},
+        {kScA64OpaqueBase + kScA64OpSysMaint * 0x10000u,
+         "/* aarch64 system maintenance */ ;"},
+        {kScA64OpaqueBase + kScA64OpInvalid * 0x10000u,
+         "/* unsupported aarch64 instruction */ ;"},
+        {kScA64OpaqueBase + kScA64OpBrk * 0x10000u + 0x3e8,
+         "/* brk trap */ ;"},
+    };
+    for (const auto& c : cases)
+        b.stmts.push_back(Stmt::makeSyscall(c.first));
+    b.term.kind = TermKind::Return;
+    fn.blocks.push_back(b);
+
+    ElfFile emptyElf;
+    const std::string out = emitFunction(
+        fn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, arm64Arch());
+    for (const auto& c : cases) {
+        CHECK(out.find(c.second) != std::string::npos);
+    }
+    CHECK(out.find("/* ebreak */") == std::string::npos);
+
+    // Negative control: the legacy x64/SLEIGH unsupported value 0xffff must
+    // remain outside the AArch64 opaque range rather than being relabeled.
+    CHECK(formatStmt(Stmt::makeSyscall(0xffff), arm64Arch()) == "ebreak");
+}
+
 void testX64SyscallArity() {
     using namespace dc;
 
@@ -23163,6 +23220,7 @@ int main() {
     testExternRelocations();
     testTrapReturnSignature();
     testA64SyscallArity();
+    testA64OpaqueMarkerText();
     testX64SyscallArity();
     testRvSyscallArity();
     testSretDetection();

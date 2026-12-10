@@ -518,6 +518,13 @@ Result<void> decodeBranchSystem(Addr pc, uint32_t word, Insn& out) {
         }
         // MRS/MSR register forms. Sysreg fields packed into imm2:
         // op0 | op1<<2 | CRn<<5 | CRm<<9 | op2<<13.
+        // Strictly, only op0==2/3 is register-transfer space; op0==0/1 is
+        // PSTATE/cache/GCS/etc system maintenance. Those encodings (whether
+        // valid maintenance operations or reserved space) are kept in this
+        // carrier rather than rejected so library routines do not truncate
+        // at an unsupported system instruction. The lifter reclassifies
+        // op0==0/1 through the packed fields before emitting
+        // an opaque marker, so they are never treated as register accesses.
         out.rd = rt;
         out.imm2 = static_cast<int64_t>(op0 | (op1 << 2) | (crn << 5) |
                                        (crm << 9) | (op2 << 13));

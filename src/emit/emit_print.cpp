@@ -756,6 +756,41 @@ const char* atomicHelperName(AtomicOp op) {
     return "dc_amo";
 }
 
+// Decode the stable AArch64 opaque-marker numbering from dc/ir.hpp. These
+// markers are side-effect preserves, not x86/RISC-V-style ebreak traps:
+// printing atomic orderings and memory barriers as "ebreak" both misnamed
+// the instruction and made the residual-opacity census meaningless.
+const char* a64OpaqueMarkerText(uint32_t num) {
+    if (num < kScA64OpaqueBase ||
+        num >= kScA64OpaqueBase + kScA64OpaqueLimit * 0x10000u)
+        return nullptr;
+    switch ((num - kScA64OpaqueBase) >> 16) {
+        case kScA64OpInvalid:   return "unsupported aarch64 instruction";
+        case kScA64OpSvc:       return "svc";
+        case kScA64OpHvc:       return "hvc";
+        case kScA64OpSmc:       return "smc";
+        case kScA64OpBrk:       return "brk trap";
+        case kScA64OpHlt:       return "hlt";
+        case kScA64OpDcps:      return "dcps";
+        case kScA64OpMsr:       return "aarch64 system-register write";
+        case kScA64OpMrs:       return "aarch64 system-register read";
+        case kScA64OpDmb:       return "dmb memory barrier";
+        case kScA64OpDsb:       return "dsb memory barrier";
+        case kScA64OpIsb:       return "isb instruction barrier";
+        case kScA64OpClrex:     return "clrex exclusive-monitor clear";
+        case kScA64OpDaifSet:   return "daifset interrupt-mask set";
+        case kScA64OpDaifClr:   return "daifclr interrupt-mask clear";
+        case kScA64OpEret:      return "eret exception return";
+        case kScA64OpDrps:      return "drps exception return";
+        case kScA64OpExclusive: return "atomic load/store ordering";
+        case kScA64OpCas:       return "cas atomic ordering";
+        case kScA64OpAtomic:    return "atomic read-modify-write ordering";
+        case kScA64OpPstate:    return "aarch64 PSTATE operation";
+        case kScA64OpSysMaint:  return "aarch64 system maintenance";
+        default:                return "unsupported aarch64 instruction";
+    }
+}
+
 std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* types,
                      CalleeTypes* calleeTypes, const StructMap* structs,
                      const ScalarObjectMap* scalarObjs,
@@ -1466,7 +1501,10 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 case kScFenceI: text = "fence.i"; break;
                 case kScVector: text = "unsupported vector instruction"; break;
                 case kScUnsupported: text = "unsupported instruction"; break;
-                default: text = "ebreak"; break;
+                default:
+                    text = a64OpaqueMarkerText(stmt.syscallNum);
+                    if (!text) text = "ebreak";
+                    break;
             }
             if (stmt.syscallNum == kScX64Syscall) {
                 // Linux x86-64 syscall ABI: nr in rax, args in
@@ -1832,7 +1870,10 @@ std::string formatStmt(const Stmt& stmt, const ArchInfo& arch) {
                 case kScUnsupported: return "unsupported instruction";
                 case kScX64Syscall: return "x64_syscall";
                 case kScA64Syscall: return "a64_syscall";
-                default: return "ebreak";
+                default:
+                    if (const char* opaque = a64OpaqueMarkerText(stmt.syscallNum))
+                        return opaque;
+                    return "ebreak";
             }
         }
     }

@@ -685,6 +685,44 @@ constexpr uint32_t kScX64Syscall = 10;
 // AAPCS call), so only x0 is modeled as clobbered.
 constexpr uint32_t kScA64Syscall = 11;
 
+// AArch64 opaque system/exception markers. The lifter keeps these as
+// opaque side effects because the IR has no privilege/ordering/monitor
+// model, but they are not all traps: atomic ordering, barriers, system
+// registers, and exception-generation instructions need distinct display
+// treatment. Values are kScA64OpaqueBase + op*0x10000 + a 16-bit operand
+// payload (the instruction immediate, barrier option, or packed system
+// encoding, depending on the operation). The op numbering is a stable IR
+// encoding contract (append-only), unlike the backend's internal
+// arm64::Op enum order.
+constexpr uint32_t kScA64OpaqueBase = 0x40000000;
+constexpr uint32_t kScA64OpInvalid = 0;
+constexpr uint32_t kScA64OpSvc = 1;
+constexpr uint32_t kScA64OpHvc = 2;
+constexpr uint32_t kScA64OpSmc = 3;
+constexpr uint32_t kScA64OpBrk = 4;
+constexpr uint32_t kScA64OpHlt = 5;
+constexpr uint32_t kScA64OpDcps = 6;
+constexpr uint32_t kScA64OpMsr = 7;
+constexpr uint32_t kScA64OpMrs = 8;
+constexpr uint32_t kScA64OpDmb = 9;
+constexpr uint32_t kScA64OpDsb = 10;
+constexpr uint32_t kScA64OpIsb = 11;
+constexpr uint32_t kScA64OpClrex = 12;
+constexpr uint32_t kScA64OpDaifSet = 13;
+constexpr uint32_t kScA64OpDaifClr = 14;
+constexpr uint32_t kScA64OpEret = 15;
+constexpr uint32_t kScA64OpDrps = 16;
+constexpr uint32_t kScA64OpExclusive = 17;
+constexpr uint32_t kScA64OpCas = 18;
+constexpr uint32_t kScA64OpAtomic = 19;
+// System instructions outside the MRS/MSR register-transfer spaces:
+// op0==0 is PSTATE/hint space (after the decoded hint/barrier subset is
+// removed) and op0==1 is cache/TLB/GCS/prediction maintenance. They are
+// distinct because neither is a system-register read or write.
+constexpr uint32_t kScA64OpPstate = 20;
+constexpr uint32_t kScA64OpSysMaint = 21;
+constexpr uint32_t kScA64OpaqueLimit = 32;
+
 // Number of x0..x5 input arguments read by a Linux asm-generic/AArch64
 // syscall number, or -1 when the number is unknown/newer than the table.
 // Covers the legacy asm-generic range, kexec_file_load (294), and the

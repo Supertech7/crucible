@@ -91,8 +91,8 @@ void expectDecodeFail(const dc::IArchBackend& be, uint32_t w) {
     }
 }
 
-// Syscall pseudo base for arm64 system markers (arm64_common.hpp).
-constexpr uint32_t kScArmBase = 0x8000;
+// Syscall pseudo base for arm64 system markers (dc/ir.hpp encoding).
+constexpr uint32_t kScArmBase = dc::kScA64OpaqueBase;
 
 bool hasSyscall(const LiftedInsn& l, uint32_t num) {
     for (const auto& s : l.stmts) {
@@ -2010,10 +2010,40 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         DecodedInsn d = decWord(be, 0xD4207D00);
         LiftedInsn l = be.liftDecoded(d);
         CHECK(!l.stmts.empty() && l.stmts[0].kind == StmtKind::Syscall);
+        CHECK(hasSyscall(l, kScArmBase +
+            dc::kScA64OpBrk * 0x10000u + 0x3e8));
         CHECK(l.term.kind == TermKind::Return && l.term.trap);
         std::unordered_set<uint32_t> termReads;
         dc::collectTermReadsAll(l.term, termReads, false, dc::arm64Arch());
         CHECK(termReads.empty());
+    }
+    {
+        // dmb sy keeps the barrier option in the stable opaque encoding.
+        DecodedInsn d = decWord(be, 0xD5033FBF);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(hasSyscall(l, kScArmBase +
+            dc::kScA64OpDmb * 0x10000u + 15));
+    }
+    {
+        // op0==0/1 system instructions are PSTATE/cache/GCS maintenance,
+        // not MRS/MSR register transfers. The decoder keeps them alive in
+        // the system carrier and the lifter must reclassify the opaque
+        // marker using the packed op0 field.
+        LiftedInsn l = be.liftDecoded(decWord(be, 0xD503467F));  // smstop
+        CHECK(hasSyscall(l, kScArmBase +
+            dc::kScA64OpPstate * 0x10000u + 0x6c8c));
+        l = be.liftDecoded(decWord(be, 0xD50B7423));  // dc zva, x3
+        CHECK(hasSyscall(l, kScArmBase +
+            dc::kScA64OpSysMaint * 0x10000u + 0x28ed));
+        l = be.liftDecoded(decWord(be, 0xD52B773F));  // gcspopm
+        CHECK(hasSyscall(l, kScArmBase +
+            dc::kScA64OpSysMaint * 0x10000u + 0x2eed));
+
+        // A genuine unknown register transfer stays in the MRS class and
+        // carries its packed system-register operand in the low 16 bits.
+        l = be.liftDecoded(decWord(be, 0xD53B4200));  // mrs x0, s3_3_c4_c2_0
+        CHECK(hasSyscall(l, kScArmBase +
+            dc::kScA64OpMrs * 0x10000u + 0x048f));
     }
     {
         // Flag-setting op writes the NZCV pseudo-registers.
@@ -2071,7 +2101,7 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         }
         CHECK(sawStore && sawStatus);
         CHECK(hasSyscall(l, kScArmBase +
-            static_cast<uint32_t>(dc::arm64::Op::Exclusive) * 0x10000u));
+            dc::kScA64OpExclusive * 0x10000u));
     }
     {
         // cas: Ws gets the loaded old value + opaque marker.
@@ -2085,7 +2115,7 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         }
         CHECK(sawLoadAssign);
         CHECK(hasSyscall(l, kScArmBase +
-            static_cast<uint32_t>(dc::arm64::Op::Cas) * 0x10000u));
+            dc::kScA64OpCas * 0x10000u));
     }
     {
         // ldadd: old value to w9, RMW store, opaque marker.
@@ -2098,7 +2128,7 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         }
         CHECK(sawAssign && sawStore);
         CHECK(hasSyscall(l, kScArmBase +
-            static_cast<uint32_t>(dc::arm64::Op::Atomic) * 0x10000u));
+            dc::kScA64OpAtomic * 0x10000u));
     }
     {
         // smull: 64-bit product of sign-extended W operands into x0.

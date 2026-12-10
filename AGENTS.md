@@ -1,5 +1,54 @@
 # riscv-decomp — agent knowledge
 
+## AArch64 stable opaque system markers (post-bc83ab2, VALIDATED)
+
+AArch64 opaque system/atomic markers no longer depend on the backend's
+internal `arm64::Op` enum ordinals and no longer collapse to misleading
+`/* ebreak */` text. `include/dc/ir.hpp` now owns a stable append-only
+encoding: `kScA64OpaqueBase (0x40000000) + public_op*0x10000 + payload`.
+The range is deliberately clear of the legacy `0xffff` unsupported markers
+and the plugin high-marker space. Payloads preserve the architecturally
+meaningful low 16 bits: exception immediates, barrier options, or the
+packed system-instruction encoding for MRS/MSR/system-maintenance forms.
+`sysScNum` in `arm64_common.hpp` is the only internal-Op-to-public-op map.
+
+System-instruction classification correction: only `op0==2/3` is MRS/MSR
+register-transfer space. `op0==0/1` covers PSTATE/cache/GCS/prediction
+maintenance. The decoder intentionally keeps those encodings in the
+Msr/Mrs carrier so CFG construction does not truncate valid library
+routines, but the lifter now reclassifies them through packed `imm2` as
+`Pstate`/`SysMaint`; they are never treated as register accesses. This is
+still display/encoding stabilization only: atomics, barriers, privileged
+state, cache maintenance, and traps remain opaque side effects, not modeled
+semantics.
+
+Current post-HINT census correction for `algo_static_aarch64_O2`: the
+pre-change output had 440 opaque visible markers, not the older stale
+640/119 split — 189 generic `/* ebreak */`, 9 `/* unsupported instruction */`
+(FEAT_MOPS), and 242 `/* unsupported vector instruction */`. The vector
+class is SVE/SME-boundary opacity, not primarily an AdvSIMD table gap:
+`kScVector` is emitted only by `Op::Sve`; objdump static sites are dominated
+by st1b x111, ld1b x64, whilelo x15, ld1 x12, cntd x8, cntb x5, ptrue x4,
+cnt x2, addsvl x2. The 189 generic ebreaks reclassify exactly as atomic
+load/store x96 + cas x5 + atomic RMW x14, dmb x49, PSTATE x4 (smstop),
+system maintenance x14 (dc zva/GCS), and brk x7. No unknown-MRS/MSR marker
+survives in this corpus binary; user-visible system registers are already
+on the CSR-state channel. MOPS x9 remains `/* unsupported instruction */`,
+which is accurate because its implementation-defined copy/set state machine
+is unmodeled.
+
+Validation: `dc_tests`, `dc_arm_tests`, `dc_arm_interp_tests`,
+`dc_x86_tests`, and `dc_badedge_tests` pass; full legacy suite
+`ctest -R '^decompile_'` 134/134. Direct probe of `algo_static_aarch64_O2`:
+962 functions, 76792 statements, 0 failures; output lines 137965 and
+goto-count 8456 unchanged, while `/* ebreak */` went 189 -> 0 and the 189
+statements were exactly reclassified as above. FULL REALBENCH VALIDATED:
+93/93 binaries, 9792 functions, 0 hard failures, 0 decompiler-reported
+failures, 93/93 syntax-clean, 93 truth executions, total wall 330345 ms
+(noise-dominated). Corpus output line count, `goto L_` count, and switch
+count are unchanged (1419139 / 88548 / 33); total output bytes moved
+61734116 -> 61744262 solely because the replacement comments are longer.
+
 ## Switch-arm shared-cycle emission vetoes (post-5510c67, VALIDATED)
 
 `decompile_swconem` was a structuring regression, not stale regex debt. Its
@@ -357,14 +406,12 @@ never algorithmic dataflow (standard decompiler treatment). Result:
 ebreaks 3162 -> 640 (-80%) on algo_static_aarch64_O2. FULL REALBENCH
 VALIDATED post-commit: 93/93 binaries, 0 hard failures, 0 decompiler-
 reported failures, 93/93 syntax-clean, 93 truth executions; total wall
-370938 ms (noise-dominated). REMAINING census (fresh objdump + output):
-640 `/* ebreak */`, 242 `/* unsupported vector instruction */`, 119
-`/* unsupported instruction */` on algo_static_aarch64_O2. Dominant
-system-instruction candidates: 292 mrs (268 tpidr_el0), 123 svc,
-47 dmb, 8 brk/chkfeat, 7 dc, small msr/GCS/smstop tails. Vector class:
-SVE boundary forms dominate (111 st1b, 64 ld1b, whilelo/ptrue/cnt*) plus
-a smaller genuine AdvSIMD table-gap residue. Unsupported class is mostly
-MTE (44 ldg, 13 irg/gmi, stg/stzg/st2g/stz2g) + single-digit MOPS.
+370938 ms (noise-dominated). SUPERSEDED CENSUS NOTE: the residual counts
+in the newest top section replace older intermediate 640/119 numbers. In
+the current tree the vector residue is SVE/SME-boundary opacity (not a
+primarily AdvSIMD table gap), MTE support removed most of the old generic
+unsupported class, and the surviving non-vector opaque markers have stable
+distinct AArch64 labels rather than `ebreak`.
 
 
 ## Post-compression frontier — NEXT-GOAL execution plan (census-complete)
