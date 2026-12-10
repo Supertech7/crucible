@@ -1487,6 +1487,7 @@ def main() -> int:
         # fp-space SUBPIECE view prints as masked terms on the double
         # registers (same raw-bits approximation as fcfid/stfiwx).
         check((("fr1 &" in out and "fr2 &" in out) or
+               ("dc_d64u(fr1) &" in out and "dc_d64u(fr2) &" in out) or
                ("(double)(fr1)" in out and "(double)(fr2)" in out and
                 ").u &" in out)),
               "fnfpscr: mtfsf did not read FRB's low word:\n" + out)
