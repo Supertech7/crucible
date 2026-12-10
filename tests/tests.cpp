@@ -11171,6 +11171,143 @@ void testFlagCarrySubPointerCompare() {
     }
 }
 
+void testX64UnsignedFlagCompareRecovery() {
+    // Lazy x64 flags after SSA propagation: unsigned cmp branches appear as
+    // boolean algebra over CarrySub and the subtraction-zero test. The
+    // display RulePool must recover the single source-level unsigned comparison,
+    // including the Add form produced when the subtrahend is a negative
+    // immediate, while refusing impure or narrowed shapes that would change
+    // the comparison domain.
+    using namespace dc;
+    constexpr uint32_t RDI = 8, RSI = 7;
+    const auto reg = [](uint32_t r) { return Expr::makeReg(r); };
+    const auto bin = [](BinOp op, ExprPtr a, ExprPtr b) {
+        return Expr::makeBin(op, std::move(a), std::move(b));
+    };
+    const auto norm = [&](const ExprPtr& e, const ArchInfo& arch) {
+        return normalizeUnsignedFlagCompareText(e, arch);
+    };
+
+    // Bare carry-borrow is exactly unsigned less-than.
+    const ExprPtr borrow = Expr::makeFlag(FlagOp::CarrySub, reg(RDI), reg(RSI));
+    const ExprPtr lt = norm(borrow, x64Arch());
+    CHECK(lt && lt->kind == Expr::Kind::Bin && lt->binOp == BinOp::LtU);
+    if (lt && lt->kind == Expr::Kind::Bin) {
+        CHECK(sameExpr(lt->lhs, reg(RDI)));
+        CHECK(sameExpr(lt->rhs, reg(RSI)));
+    }
+
+    // Direct Sub shape: (x <u y) | ((x - y) == 0) == x <=u y.
+    const ExprPtr zDirect = bin(BinOp::Eq,
+        bin(BinOp::Sub, reg(RDI), Expr::makeImm(32)), Expr::makeImm(0));
+    const ExprPtr orDirect = bin(BinOp::Or,
+        Expr::makeFlag(FlagOp::CarrySub, reg(RDI), Expr::makeImm(32)), zDirect);
+    const ExprPtr le = norm(orDirect, x64Arch());
+    CHECK(le && le->kind == Expr::Kind::Bin && le->binOp == BinOp::LeU);
+    if (le && le->kind == Expr::Kind::Bin) {
+        CHECK(sameExpr(le->lhs, reg(RDI)));
+        CHECK(le->rhs && le->rhs->kind == Expr::Kind::Imm && le->rhs->imm == 32);
+    }
+
+    // Subtraction of a negative immediate canonicalizes to Add; match the
+    // same cmp provenance through that algebraic spelling. The outer Eq-0
+    // inversion (the jnbe shape) then becomes unsigned greater-than.
+    const ExprPtr negBorrow = Expr::makeFlag(
+        FlagOp::CarrySub, reg(RDI), Expr::makeImm(-0x1000));
+    const ExprPtr negDiff = bin(BinOp::Sub, reg(RDI), Expr::makeImm(-0x1000));
+    CHECK(negDiff && negDiff->kind == Expr::Kind::Bin &&
+          negDiff->binOp == BinOp::Add);  // construction canonicalization
+    const ExprPtr negZf = bin(BinOp::Eq, negDiff, Expr::makeImm(0));
+    const ExprPtr nbe = bin(BinOp::Eq,
+        bin(BinOp::Or, negBorrow, negZf), Expr::makeImm(0));
+    const ExprPtr gt = norm(nbe, x64Arch());
+    CHECK(gt && gt->kind == Expr::Kind::Bin && gt->binOp == BinOp::GtU);
+    if (gt && gt->kind == Expr::Kind::Bin) {
+        CHECK(sameExpr(gt->lhs, reg(RDI)));
+        CHECK(gt->rhs && gt->rhs->kind == Expr::Kind::Imm &&
+              gt->rhs->imm == -0x1000);
+    }
+
+    // Raw-rebuilt comparison/zero wrappers invert/pass through exactly.
+    const ExprPtr cmp = bin(BinOp::LtU, reg(RDI), reg(RSI));
+    const ExprPtr inv = norm(bin(BinOp::Eq, cmp, Expr::makeImm(0)), x64Arch());
+    CHECK(inv && inv->kind == Expr::Kind::Bin && inv->binOp == BinOp::GeU);
+    const ExprPtr pass = norm(bin(BinOp::Ne, cmp, Expr::makeImm(0)), x64Arch());
+    CHECK(pass && pass->kind == Expr::Kind::Bin && pass->binOp == BinOp::LtU);
+
+    // Condition tidying can negate the still-opaque lazy Or before the
+    // printer sees it; bottom-up display recovery still yields the inverse
+    // unsigned comparison rather than `!(... <= ...)`.
+    const ExprPtr negated = norm(Expr::makeUn(UnOp::LogNot, orDirect), x64Arch());
+    CHECK(negated && negated->kind == Expr::Kind::Bin &&
+          negated->binOp == BinOp::GtU);
+
+    // jae/value-position complement of a bare borrow becomes unsigned
+    // greater-or-equal rather than `!(... < ...)`.
+    const ExprPtr bareNeg = norm(Expr::makeUn(UnOp::LogNot, borrow), x64Arch());
+    CHECK(bareNeg && bareNeg->kind == Expr::Kind::Bin &&
+          bareNeg->binOp == BinOp::GeU);
+    const ExprPtr eqBorrowZero = norm(
+        bin(BinOp::Eq, Expr::makeFlag(FlagOp::CarrySub, reg(RDI), reg(RSI)),
+            Expr::makeImm(0)), x64Arch());
+    CHECK(eqBorrowZero && eqBorrowZero->kind == Expr::Kind::Bin &&
+          eqBorrowZero->binOp == BinOp::GeU);
+
+    // Negative control: the equality half must come from the same operand
+    // pair; a nearby but unrelated subtraction is not the cmp's ZF.
+    const ExprPtr mismatchOr = bin(BinOp::Or,
+        Expr::makeFlag(FlagOp::CarrySub, reg(RDI), Expr::makeImm(32)),
+        bin(BinOp::Eq, bin(BinOp::Sub, reg(RSI), Expr::makeImm(32)),
+            Expr::makeImm(0)));
+    const ExprPtr mismatchOut = norm(mismatchOr, x64Arch());
+    CHECK(mismatchOut && mismatchOut->kind == Expr::Kind::Bin &&
+          mismatchOut->binOp == BinOp::Or);
+
+    // Negative control: collapsing two reads of an impure memory expression
+    // into one would erase a load, so the composite must not rewrite.
+    const ExprPtr mem = Expr::makeLoad(reg(RDI), 8, false);
+    const ExprPtr impureOr = bin(BinOp::Or,
+        Expr::makeFlag(FlagOp::CarrySub, mem, reg(RSI)),
+        bin(BinOp::Eq, bin(BinOp::Sub, mem, reg(RSI)), Expr::makeImm(0)));
+    const ExprPtr impureOut = norm(impureOr, x64Arch());
+    CHECK(impureOut && impureOut->kind == Expr::Kind::Bin &&
+          impureOut->binOp == BinOp::Or);
+
+    // Negative control: a narrowed subtraction equality only tests low
+    // bits. Without a proof both operands are confined to that width it is
+    // not full equality, so no <= recovery is sound.
+    const ExprPtr narrowZf = bin(BinOp::Eq,
+        Expr::makeExtract(bin(BinOp::Sub, reg(RDI), Expr::makeImm(32)), 0, 8),
+        Expr::makeImm(0));
+    const ExprPtr narrowOr = bin(BinOp::Or,
+        Expr::makeFlag(FlagOp::CarrySub, reg(RDI), Expr::makeImm(32)), narrowZf);
+    const ExprPtr narrowOut = norm(narrowOr, x64Arch());
+    CHECK(narrowOut && narrowOut->kind == Expr::Kind::Bin &&
+          narrowOut->binOp == BinOp::Or);
+
+    // End-to-end emission uses the display normalization without rewriting
+    // the pipeline IR: the lazy-flag helper disappears and the source-level
+    // unsigned comparison is printed directly.
+    Function fn;
+    fn.name = "cmp_display";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1004;
+    b.term.kind = TermKind::Return;
+    b.term.retVal = orDirect;
+    fn.blocks.push_back(std::move(b));
+    ElfFile emptyElf;
+    const std::string emitted = emitFunction(
+        fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, x64Arch());
+    CHECK(emitted.find("__dc_flag_carry_sub") == std::string::npos);
+    CHECK(emitted.find("(uint64_t)(rdi) <= (uint64_t)(32)") !=
+          std::string::npos);
+}
+
 void testPtrPtrArith() {
     // `a1 = a1 + a0` where both registers infer as pointers must not emit
     // `a1 += a0` — pointer+pointer is invalid C. The emitter spells the
@@ -22967,6 +23104,7 @@ int main() {
     testSplitRegVersionsMemcmpShape();
     testSplitRegVersionsIRv2Rewrite();
     testFlagCarrySubPointerCompare();
+    testX64UnsignedFlagCompareRecovery();
     testPtrObjAssignCast();
     testStringUseAnnotation();
     testStructurerContinueArm();

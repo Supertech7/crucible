@@ -608,6 +608,15 @@ private:
 // are validated against the differential harness.
 const RulePool& defaultRulePool();
 
+// Display-only lazy-flag comparison normalization used by the emitter.
+// Rewrites exact x64-style shapes such as Flag(CarrySub,a,b) and
+// `(a <u b) | ((a - b) == 0)` to canonical unsigned comparisons for
+// pseudo-C text. Deliberately outside defaultRulePool: running this in the
+// IR pipeline exposes conditions to the structurer and can trigger known
+// tail-duplication artifacts. The rewrite itself is semantics-preserving.
+ExprPtr normalizeUnsignedFlagCompareText(const ExprPtr& e,
+                                         const ArchInfo& arch = rv32Arch());
+
 // Conservative statement-level inlining: a callee that is a single basic
 // block of plain assignments ending in Return, with exactly one call site
 // in `fns`, is spliced into its caller at the call site. Callee argument

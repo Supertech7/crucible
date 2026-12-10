@@ -1,5 +1,50 @@
 # riscv-decomp — agent knowledge
 
+## x64 lazy-flag unsigned comparison display recovery (post-9735a6d, VALIDATED)
+
+Recovered native unsigned comparisons from x64 lazy EFLAGS boolean algebra
+as a DISPLAY-ONLY emitter normalization. `Flag(CarrySub,a,b)` prints as
+`a <u b`; the exact cmp/ZF composite `(a <u b) | ((a - b) == 0)` prints as
+`a <=u b`, including the `Add(a,+k)` spelling produced when the original
+subtrahend was a negative immediate. Complement forms used by ja/jae and
+condition tidying invert algebraically (`!(a <=u b)` -> `a >u b`,
+`CF == 0` -> `a >=u b`). The matcher is deliberately strict: the equality
+half must be an UNWRAPPED subtraction of the same operand pair, mismatched
+pairs are rejected, impure operands are not collapsed (would erase one
+load/evaluation), and extracted/masked narrow zero tests are left opaque
+unless the operands themselves prove the same domain. These rules are in a
+dedicated `normalizeUnsignedFlagCompareText` RulePool in
+`src/passes/arith.cpp`, invoked from `ExprPrinter`; they are NOT in
+`defaultRulePool`.
+
+HARD-WON STRUCTURER MEASUREMENT: do not move this canonicalization into
+the IR pipeline prematurely. An IR-level experiment (same rules in
+`defaultRulePool`) made comparisons visible to loop/structuring logic and
+exploded `__libc_start_main_impl` in `algo_static_x64_O2` from 185 lines /
+13 gotos to 443 lines / 27 gotos through large shared-tail duplication;
+whole-file lines, gotos, and statement counts also increased slightly. The
+final display-only form keeps those structural counts EXACTLY identical to
+baseline (203364 lines, 13170 gotos, 172168 text statements) while removing
+every use. Type inference already treats `Flag(CarrySub)` as comparison
+evidence and switch recovery has `normalizeUnsignedGuardCmp`, so the IR
+canonicalization is not currently needed for those consumers. Revisit only
+after the join-consumption/tail-duplication artifacts are fixed.
+
+Measured on fresh full `algo_static_x64_O2`: canonical LF output size
+10373657 -> 10367725 bytes (-5932); `__dc_flag_carry_sub` uses 3892 -> 0
+(the macro definition remains because helper emission is unconditional);
+uint64-comparison-shaped text 3102 -> 6460. Remaining flag helper uses are
+overflow_sub x1318, carry_add x1209, overflow_add x829. `_Exit` now reads
+`if (((uint64_t)(rax) > (uint64_t)(-0x1000)))` instead of the verbose
+CarrySub/subtraction-zero boolean chain, with no CFG restructuring.
+Regression coverage in `testX64UnsignedFlagCompareRecovery` checks jb,
+jbe, ja/jae complement forms, negative-immediate Add canonicalization,
+mismatched operand pairs, impure operands, narrowed zero tests, and
+end-to-end emission. Focused dc_tests/dc_x86_tests/dc_arm_tests and
+dc_x64_interp_tests pass. FULL REALBENCH VALIDATED: 93/93 binaries, 0
+hard failures, 0 decompiler failures, 93/93 syntax-clean, 93 truth
+executions; total wall 325920 ms (noise-dominated).
+
 ## RISC-V Linux ecall/ebreak boundary + syscall arity (post-23bbae6, VALIDATED)
 
 Implemented the exact Linux user-space RISC-V syscall model. `ecall` is a

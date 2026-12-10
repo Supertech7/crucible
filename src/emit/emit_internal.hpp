@@ -760,6 +760,57 @@ public:
             if (sit != dagSubst_.end() && !sit->second.empty())
                 return sit->second;
         }
+        // Display-only lazy-flag recovery: x64 cmp/jcc shapes otherwise
+        // print as boolean assembly over __dc_flag_* helpers. Normalize a
+        // copy for notation only; the IR seen by passes and the structurer
+        // is unchanged (IR-level canonicalization currently exposes the
+        // known tail-duplication artifacts). Gate the pool call narrowly —
+        // most arithmetic Bin nodes cannot match these rules.
+        const auto borrowLike = [](const ExprPtr& x) {
+            return x &&
+                   ((x->kind == Expr::Kind::Flag &&
+                     x->auxOp == static_cast<uint32_t>(FlagOp::CarrySub)) ||
+                    (x->kind == Expr::Kind::Bin &&
+                     isUnsignedComparison(x->binOp)));
+        };
+        bool maybeLazyFlagCompare =
+            expr->kind == Expr::Kind::Flag &&
+            expr->auxOp == static_cast<uint32_t>(FlagOp::CarrySub);
+        if (!maybeLazyFlagCompare && expr->kind == Expr::Kind::Un &&
+            expr->unOp == UnOp::LogNot && expr->lhs &&
+            ((expr->lhs->kind == Expr::Kind::Bin &&
+              (expr->lhs->binOp == BinOp::Or ||
+               isComparison(expr->lhs->binOp))) ||
+             (expr->lhs->kind == Expr::Kind::Flag &&
+              expr->lhs->auxOp == static_cast<uint32_t>(FlagOp::CarrySub)))) {
+            maybeLazyFlagCompare = true;
+        }
+        if (!maybeLazyFlagCompare && expr->kind == Expr::Kind::Bin) {
+            if (expr->binOp == BinOp::Or) {
+                // Composite roots need a direct borrow/comparison child;
+                // deeper valid subshapes print through their own recursive
+                // Or node. This keeps vector mask Or trees out of the pool.
+                maybeLazyFlagCompare = borrowLike(expr->lhs) ||
+                                       borrowLike(expr->rhs);
+            } else if (expr->binOp == BinOp::Eq || expr->binOp == BinOp::Ne) {
+                const ExprPtr& nz = expr->lhs && expr->lhs->kind == Expr::Kind::Imm &&
+                                            expr->lhs->imm == 0
+                                        ? expr->rhs
+                                        : expr->lhs;
+                maybeLazyFlagCompare =
+                    nz &&
+                    ((nz->kind == Expr::Kind::Bin &&
+                      (isComparison(nz->binOp) || nz->binOp == BinOp::Or)) ||
+                     (nz->kind == Expr::Kind::Flag &&
+                      nz->auxOp == static_cast<uint32_t>(FlagOp::CarrySub)));
+            }
+        }
+        if (maybeLazyFlagCompare) {
+            const ExprPtr display =
+                normalizeUnsignedFlagCompareText(expr, arch_);
+            if (display.get() != expr.get())
+                return print(display, parentPrecedence, valuePos);
+        }
         // `s0 - k` in value position is a slot/member address (`&s`,
         // `&p.x`) — only at top level, where no enclosing arithmetic
         // could misinterpret the pointer as a byte offset.

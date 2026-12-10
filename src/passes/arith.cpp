@@ -139,6 +139,172 @@ ExprPtr RulePool::rewriteNode(const ExprPtr& e, RewriteState& st, int depth,
 
 namespace detail {
 
+// ---- lazy-flag unsigned comparison recovery ----------------------------
+//
+// x64 branches arrive as boolean algebra over the individual flags of one
+// cmp/sub. After SSA propagation the common 64-bit unsigned shape is
+//   Or(Flag(CarrySub, a, b), Eq(Sub(a, b), 0))
+// (with Sub often canonicalized to Add when b is a negative immediate).
+// The first atom is unsigned `<`, the second is equality, so the union is
+// unsigned `<=`. These rules are deliberately narrower than the switch
+// guard normalizer: they only accept an unwrapped subtraction, where the
+// compare and equality domains are the same bitvector width by construction.
+// Masked/extracted narrow-width zero tests need a width proof and are left
+// for a follow-up rather than guessed. This is intentionally separate from
+// normalizeUnsignedGuardCmp: that helper performs guard-specific narrow-width
+// wrapper convergence for switch recovery, while these rules are general
+// expression-display rewrites and only accept a domain-identical subtraction.
+
+static bool unsignedBorrowOperands(const ExprPtr& e, ExprPtr& a, ExprPtr& b) {
+    if (!e) return false;
+    if (e->kind == Expr::Kind::Flag &&
+        e->auxOp == static_cast<uint32_t>(FlagOp::CarrySub) && e->lhs && e->rhs) {
+        a = e->lhs;
+        b = e->rhs;
+        return true;
+    }
+    if (e->kind != Expr::Kind::Bin || !e->lhs || !e->rhs) return false;
+    // Expr::makeBin canonicalizes comparisons so immediates sit on the
+    // right; that can express the original borrow either as a <u b or as
+    // b >u a. Normalize both orientations back to the subtraction operands.
+    if (e->binOp == BinOp::LtU) {
+        a = e->lhs;
+        b = e->rhs;
+        return true;
+    }
+    if (e->binOp == BinOp::GtU) {
+        a = e->rhs;
+        b = e->lhs;
+        return true;
+    }
+    return false;
+}
+
+static bool isZeroImm(const ExprPtr& e) {
+    return e && e->kind == Expr::Kind::Imm && e->imm == 0;
+}
+
+// True when `diff` is the unwrapped modular subtraction `a - b`. The IR
+// canonicalizer rewrites subtraction of a negative immediate as addition
+// of its negation, so accept that equivalent immediate form too. Positive
+// or non-immediate subtrahends remain in direct Sub form.
+static bool matchUnwrappedSub(const ExprPtr& diff, const ExprPtr& a,
+                              const ExprPtr& b) {
+    if (!diff || diff->kind != Expr::Kind::Bin || !a || !b) return false;
+    if (diff->binOp == BinOp::Sub && diff->lhs && diff->rhs &&
+        sameExpr(diff->lhs, a) && sameExpr(diff->rhs, b))
+        return true;
+    if (diff->binOp == BinOp::Add && b->kind == Expr::Kind::Imm) {
+        const uint64_t bu = static_cast<uint64_t>(b->imm);
+        for (int ord = 0; ord < 2; ++ord) {
+            const ExprPtr& x = ord ? diff->rhs : diff->lhs;
+            const ExprPtr& k = ord ? diff->lhs : diff->rhs;
+            if (!x || !k || k->kind != Expr::Kind::Imm || !sameExpr(x, a))
+                continue;
+            const uint64_t ku = static_cast<uint64_t>(k->imm);
+            if (bu + ku == 0) return true;  // mod-2^64 additive inverse
+        }
+    }
+    return false;
+}
+
+static bool zeroEqualityOfSub(const ExprPtr& e, const ExprPtr& a,
+                              const ExprPtr& b) {
+    if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Eq ||
+        !e->lhs || !e->rhs)
+        return false;
+    const ExprPtr* diff = nullptr;
+    if (isZeroImm(e->rhs)) diff = &e->lhs;
+    else if (isZeroImm(e->lhs)) diff = &e->rhs;
+    return diff && matchUnwrappedSub(*diff, a, b);
+}
+
+// `carry_sub(a,b)` is exactly `a <u b` at the enclosing bitvector width.
+// Narrow IR values are zero-extended when used at a wider width, so the
+// conversion is width-preserving even though the Flag evaluator always
+// materializes a machine-word comparison.
+ExprPtr ruleCarrySubCompare(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    ExprPtr a, b;
+    if (!e || e->kind != Expr::Kind::Flag ||
+        e->auxOp != static_cast<uint32_t>(FlagOp::CarrySub))
+        return nullptr;
+    a = e->lhs;
+    b = e->rhs;
+    if (!a || !b) return nullptr;
+    return Expr::makeBin(BinOp::LtU, a, b);
+}
+
+// `(a <u b) | ((a - b) == 0)` ==> `a <=u b`, either operand order.
+// The duplicate a/b operands collapse to one evaluation each, so they must
+// be pure (the same discipline as the boolean factorization rules).
+ExprPtr ruleBorrowOrEqualCompare(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Or ||
+        !e->lhs || !e->rhs)
+        return nullptr;
+    for (int ord = 0; ord < 2; ++ord) {
+        const ExprPtr& bor = ord ? e->rhs : e->lhs;
+        const ExprPtr& zf = ord ? e->lhs : e->rhs;
+        ExprPtr a, b;
+        if (!unsignedBorrowOperands(bor, a, b)) continue;
+        if (!zeroEqualityOfSub(zf, a, b)) continue;
+        if (!isPure(a) || !isPure(b)) continue;
+        return Expr::makeBin(BinOp::LeU, a, b);
+    }
+    return nullptr;
+}
+
+static BinOp invertCmpOp(BinOp op) {
+    switch (op) {
+        case BinOp::Eq: return BinOp::Ne;
+        case BinOp::Ne: return BinOp::Eq;
+        case BinOp::Lt: return BinOp::Ge;
+        case BinOp::Le: return BinOp::Gt;
+        case BinOp::Gt: return BinOp::Le;
+        case BinOp::Ge: return BinOp::Lt;
+        case BinOp::LtU: return BinOp::GeU;
+        case BinOp::LeU: return BinOp::GtU;
+        case BinOp::GtU: return BinOp::LeU;
+        case BinOp::GeU: return BinOp::LtU;
+        default: return op;
+    }
+}
+
+// RulePool rebuilds parents with raw interning, so the `(cmp) == 0` fold
+// inside Expr::makeBin does not re-fire after a child comparison rewrite.
+// Keep the same exact boolean inverse available at pool level.
+ExprPtr ruleCompareEqZero(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    if (!e || e->kind != Expr::Kind::Bin ||
+        (e->binOp != BinOp::Eq && e->binOp != BinOp::Ne) || !e->lhs || !e->rhs)
+        return nullptr;
+    const ExprPtr* cmp = nullptr;
+    if (isZeroImm(e->rhs) && e->lhs->kind == Expr::Kind::Bin &&
+        isComparison(e->lhs->binOp)) {
+        cmp = &e->lhs;
+    } else if (isZeroImm(e->lhs) && e->rhs->kind == Expr::Kind::Bin &&
+               isComparison(e->rhs->binOp)) {
+        cmp = &e->rhs;
+    }
+    if (!cmp) return nullptr;
+    if (e->binOp == BinOp::Ne) return *cmp;
+    return Expr::makeBin(invertCmpOp((*cmp)->binOp), (*cmp)->lhs, (*cmp)->rhs);
+}
+
+// Logical negation of a comparison is the exact inverse comparison. The
+// emitter's condition tidying often constructs LogNot around the lazy-flag
+// Or before the printer can see the recovered comparison; keep this
+// display-only inverse in the same pool so `!(a <=u b)` prints as `a >u b`.
+ExprPtr ruleLogNotCompare(const ExprPtr& e, const ArchInfo& arch) {
+    (void)arch;
+    if (!e || e->kind != Expr::Kind::Un || e->unOp != UnOp::LogNot ||
+        !e->lhs || e->lhs->kind != Expr::Kind::Bin ||
+        !isComparison(e->lhs->binOp))
+        return nullptr;
+    return Expr::makeBin(invertCmpOp(e->lhs->binOp), e->lhs->lhs, e->lhs->rhs);
+}
+
 // `(x << k) + x`  ==>  `x * (2^k + 1)`   (either operand order, k in [1,4]).
 // Migrated verbatim from recoverArithIdioms' inline Add match: the
 // multiplier 2^k+1 is never a power of two, so Expr::makeBin keeps the Mul.
@@ -825,6 +991,25 @@ const RulePool& defaultRulePool() {
     return pool;
 }
 
+
+ExprPtr normalizeUnsignedFlagCompareText(const ExprPtr& e, const ArchInfo& arch) {
+    // Dedicated display pool. These rules are deliberately NOT in
+    // defaultRulePool: canonicalizing lazy flags in the IR makes opaque
+    // branch conditions visible to the structurer, where the known
+    // tail-duplication/join-consumption artifacts can duplicate large
+    // shared regions (observed in __libc_start_main_impl). The rewrite is
+    // semantics-preserving and valuable as pseudo-C notation, so emission
+    // applies it to a display copy of each expression instead.
+    static const RulePool pool = [] {
+        RulePool p;
+        p.addRule({"carrysub_compare", 5, ruleCarrySubCompare});
+        p.addRule({"borrow_or_equal_compare", 6, ruleBorrowOrEqualCompare});
+        p.addRule({"compare_eq_zero", 7, ruleCompareEqZero});
+        p.addRule({"lognot_compare", 8, ruleLogNotCompare});
+        return p;
+    }();
+    return pool.rewrite(e, arch);
+}
 
 void foldRedundantMasks(Function& fn, const ArchInfo& arch) {
     // Dedicated pool: the range rules are emission-prep cleanups, kept out
