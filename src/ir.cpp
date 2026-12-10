@@ -2389,6 +2389,15 @@ std::string csrName(uint32_t csr) {
         {0xc80, "cycleh"}, {0xc81, "timeh"}, {0xc82, "instreth"},
         {0xf11, "mvendorid"}, {0xf12, "marchid"}, {0xf13, "mimpid"},
         {0xf14, "mhartid"}, {0xf15, "mconfigptr"},
+        // AArch64 user-visible system-register state (virtual indices;
+        // see ir.hpp). These use the same volatile-state emission channel
+        // as RV32 CSRs so reads/writes survive optimization and remain
+        // shared across functions.
+        {kCsrA64TpidrEl0, "tpidr_el0"},
+        {kCsrA64Tpidr2El0, "tpidr2_el0"},
+        {kCsrA64Fpcr, "fpcr"}, {kCsrA64Fpsr, "fpsr"},
+        {kCsrA64DczidEl0, "dczid_el0"}, {kCsrA64CtrEl0, "ctr_el0"},
+        {kCsrA64MidrEl1, "midr_el1"}, {kCsrA64GcsprEl0, "gcspr_el0"},
     };
     for (const auto& [num, name] : kNames)
         if (num == csr) return name;

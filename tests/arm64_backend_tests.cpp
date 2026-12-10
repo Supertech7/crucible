@@ -3175,55 +3175,57 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         }
     }
     {
-        // MTE LDG preserves the CFG and makes the tag-loaded result
-        // explicitly opaque.
+        // MTE allocation tags are hardening metadata. LDG/IRG preserve the
+        // exact underlying address dataflow; tag-only effects are silent.
         const auto liftWord = [&](uint32_t w) -> LiftedInsn {
             return be.liftDecoded(decWord(be, w));
         };
         LiftedInsn l = liftWord(0xD9600000u);  // ldg x0, [x0]
-        CHECK(l.stmts.size() == 2);
-        if (l.stmts.size() == 2) {
-            CHECK(l.stmts[0].kind == StmtKind::Syscall &&
-                  l.stmts[0].syscallNum == dc::kScUnsupported);
-            CHECK(l.stmts[1].kind == StmtKind::Assign &&
-                  l.stmts[1].dst == 1 &&
-                  l.stmts[1].value &&
-                  l.stmts[1].value->kind == dc::Expr::Kind::Opaque);
+        CHECK(l.stmts.size() == 1);
+        if (l.stmts.size() == 1) {
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 1 &&
+                  l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Reg &&
+                  l.stmts[0].value->reg == 1);
         }
 
         // STZG emits the exact two 64-bit zero stores for one granule.
         l = liftWord(0xD9600800u);  // stzg x0, [x0]
-        CHECK(l.stmts.size() == 3);
-        if (l.stmts.size() == 3) {
+        CHECK(l.stmts.size() == 2);
+        if (l.stmts.size() == 2) {
+            CHECK(l.stmts[0].kind == StmtKind::Store &&
+                  l.stmts[0].width == 8);
             CHECK(l.stmts[1].kind == StmtKind::Store &&
                   l.stmts[1].width == 8);
-            CHECK(l.stmts[2].kind == StmtKind::Store &&
-                  l.stmts[2].width == 8);
         }
 
         // STZ2G emits four exact zero stores for two granules.
         l = liftWord(0xD9E00800u);  // stz2g x0, [x0]
-        CHECK(l.stmts.size() == 5);
-        if (l.stmts.size() == 5) {
-            for (size_t i = 1; i < 5; ++i)
+        CHECK(l.stmts.size() == 4);
+        if (l.stmts.size() == 4) {
+            for (size_t i = 0; i < 4; ++i)
                 CHECK(l.stmts[i].kind == StmtKind::Store &&
                       l.stmts[i].width == 8);
         }
 
         // Post-index tag stores write back even when imm==0.
         l = liftWord(0xD9200400u);  // stg x0, [x0], #0
-        CHECK(l.stmts.size() == 2);
-        if (l.stmts.size() == 2)
-            CHECK(l.stmts[1].kind == StmtKind::Assign &&
-                  l.stmts[1].dst == 1);
+        CHECK(l.stmts.size() == 1);
+        if (l.stmts.size() == 1)
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 1);
 
-        // IRG is random/VL-state-dependent: opaque destination plus marker.
+        // IRG's random allocation tag is metadata; the address bits are the
+        // input base exactly.
         l = liftWord(0x9AC11000u);  // irg x0, x0, x1
-        CHECK(l.stmts.size() == 2);
-        if (l.stmts.size() == 2)
-            CHECK(l.stmts[1].kind == StmtKind::Assign &&
-                  l.stmts[1].value &&
-                  l.stmts[1].value->kind == dc::Expr::Kind::Opaque);
+        CHECK(l.stmts.size() == 1);
+        if (l.stmts.size() == 1)
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 1 &&
+                  l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Reg &&
+                  l.stmts[0].value->reg == 1);
 
         // GMI is exact integer arithmetic and needs no unsupported marker.
         l = liftWord(0x9AC11401u);  // gmi x1, x0, x1
@@ -3234,6 +3236,42 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
                   l.stmts[0].value &&
                   l.stmts[0].value->kind == dc::Expr::Kind::Bin &&
                   l.stmts[0].value->binOp == dc::BinOp::Or);
+    }
+    {
+        const auto liftWord = [&](uint32_t w) -> LiftedInsn {
+            return be.liftDecoded(decWord(be, w));
+        };
+
+        // User-visible system registers share the volatile CSR state
+        // channel: MRS reads the state lvalue, MSR writes it, and neither
+        // degenerates to an opaque marker.
+        LiftedInsn l = liftWord(0xD53BD040u);  // mrs x0, tpidr_el0
+        CHECK(l.stmts.size() == 1);
+        if (l.stmts.size() == 1) {
+            CHECK(l.stmts[0].kind == StmtKind::Assign &&
+                  l.stmts[0].dst == 1);
+            CHECK(l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Un &&
+                  l.stmts[0].value->unOp == dc::UnOp::CsrRead);
+            CHECK(l.stmts[0].value && l.stmts[0].value->lhs &&
+                  l.stmts[0].value->lhs->kind == dc::Expr::Kind::Imm &&
+                  l.stmts[0].value->lhs->imm == dc::kCsrA64TpidrEl0);
+        }
+        l = liftWord(0xD51BD053u);  // msr tpidr_el0, x19
+        CHECK(l.stmts.size() == 1);
+        if (l.stmts.size() == 1) {
+            CHECK(l.stmts[0].kind == StmtKind::Store &&
+                  l.stmts[0].width == 8);
+            CHECK(l.stmts[0].addr &&
+                  l.stmts[0].addr->kind == dc::Expr::Kind::Un &&
+                  l.stmts[0].addr->unOp == dc::UnOp::CsrAddr);
+            CHECK(l.stmts[0].addr && l.stmts[0].addr->lhs &&
+                  l.stmts[0].addr->lhs->kind == dc::Expr::Kind::Imm &&
+                  l.stmts[0].addr->lhs->imm == dc::kCsrA64TpidrEl0);
+            CHECK(l.stmts[0].value &&
+                  l.stmts[0].value->kind == dc::Expr::Kind::Reg &&
+                  l.stmts[0].value->reg == 20);  // x19 -> id 20
+        }
     }
     {
         const auto liftWord = [&](uint32_t w) -> LiftedInsn {

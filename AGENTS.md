@@ -1,5 +1,35 @@
 # riscv-decomp — agent knowledge
 
+## aarch64 system-register + MTE dataflow repair (post-e8c6c8f, validating)
+
+Implemented the first residual-system batch after the HINT fix:
+1. User-visible MRS/MSR system registers now use the existing volatile
+   CSR-state emission channel instead of opaque ebreak+zero. Covered:
+   tpidr_el0/tpidr2_el0 (the malloc TLS/arena state), fpcr/fpsr,
+   dczid_el0/ctr_el0/midr_el1, gcspr_el0. Virtual CSR indices start at
+   0x1000 so they cannot collide with architectural 12-bit RISC-V CSRs;
+   emit declares e.g. `static volatile uint64_t csr_tpidr_el0` once per
+   program. TPIDR dataflow in `__libc_malloc2` now reaches the TLS arena
+   loads/stores instead of degenerating to `(0 + 0x50)`-class accesses.
+2. MTE allocation tags are treated as hardening metadata: ldg/irg now
+   preserve the exact underlying address bits, tag-only stg/st2g are
+   silent except writeback, and stzg/stz2g retain exact data-zeroing
+   stores. This is a decompiler readability/dataflow model, NOT a proof
+   of tag-checking semantics. GMI was already exact arithmetic.
+Measured on a fresh full `algo_static_aarch64_O2` output: ebreak comments
+640 -> 333, unsupported-instruction comments 110/119 -> 9 (the 9 residue
+is exactly the MOPS memcpy/memset/memmove stage instructions), vector
+markers unchanged at 242, output syntax-checks with gcc (warnings only).
+`dc_arm_tests`, `dc_arm_interp_tests`, and `dc_tests` pass before the
+virtual-index adjustment; rebuild+rerun after that adjustment before
+commit. Remaining ebreak classes: svc Linux syscalls (123 objdump sites),
+dmb/dsb/isb barriers, brk/hlt, dc zva/gva/gzva, GCS/SME PSTATE ops, and a
+not-yet-exactly-classified residue. Next high-value batch: model `svc #0`
+as the AArch64 Linux syscall boundary (x8 nr, x0..x5 args, x0 result)
+with pass/read/write/clobber/emission support; do not treat barriers as
+PAC/BTI-style no-ops without a memory-ordering design.
+
+
 ## aarch64 ebreak mystery SOLVED — PAC/BTI security markers, not NEON
 
 The 3162 aarch64 ebreaks were NOT a NEON lifting gap: objdump census

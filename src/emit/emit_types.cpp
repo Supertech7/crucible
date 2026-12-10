@@ -28,10 +28,12 @@ std::string nameOfReg(uint32_t reg, const RegNames* names,
 }
 
 
-// CSR number carried in the Imm operand of a CsrRead/CsrAddr Un node.
+// CSR/system-state index carried in the Imm operand of a CsrRead/CsrAddr
+// Un node. Architectural RV CSR indices are masked to 12 bits by the
+// lifter; values above that range are virtual per-architecture state ids.
 uint32_t csrIndex(const ExprPtr& e) {
     return e && e->lhs && e->lhs->kind == Expr::Kind::Imm
-               ? static_cast<uint32_t>(e->lhs->imm) & 0xfffu
+               ? static_cast<uint32_t>(e->lhs->imm)
                : 0;
 }
 

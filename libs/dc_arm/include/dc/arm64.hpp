@@ -116,9 +116,10 @@ enum class Op : uint16_t {
                               // ldsmin/ldumax/ldumin/swp + A/R orderings
 
     // ---- Memory Tagging Extension ----------------------------------------
-    // Recognized MTE instructions. Tag memory/state is outside the IR, so
-    // tag-only operations lift as explicit opaque side effects; zeroing tag
-    // stores still emit their exact data-zeroing stores. aux:
+    // Recognized MTE instructions. Allocation-tag memory/state is outside
+    // the IR. LDG/IRG therefore preserve only the exact underlying address
+    // bits (tag bits are metadata), tag-only stores are silent, and zeroing
+    // tag stores still emit their exact data-zeroing stores. aux:
     //   1=ldg, 2=stg, 3=stzg, 4=st2g, 5=stz2g, 6=irg, 7=gmi
     Mte,
 

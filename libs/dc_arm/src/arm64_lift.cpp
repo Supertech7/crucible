@@ -24,10 +24,15 @@
 //   * Loads/stores cover every decoded AddrMode/PairMode including
 //     writeback (post/pre-index update the base register). prfm and the
 //     nop hint produce no statements.
-//   * System/exception instructions (svc/hvc/smc/brk/hlt/dcps/msr/mrs/
-//     non-nop hints/barriers/daif/eret/drps) become opaque Syscall
+//   * Exception/privileged-system instructions (svc/hvc/smc/brk/hlt/dcps/
+//     barriers/daif/eret/drps, unknown msr/mrs) become opaque Syscall
 //     markers (kScArmBase + op*0x10000 + imm16) so they are never
-//     silently deleted; mrs additionally defines its Rd as Opaque.
+//     silently deleted; unknown mrs additionally defines Rd as Opaque.
+//     User-visible system registers with program-visible dataflow
+//     (TPIDR/TPIDR2/FPCR/FPSR/cache-or-feature ids/GCSPR) use the
+//     volatile CSR-state channel instead. The HINT space is silent:
+//     PAC/BTI/chkfeat affect runtime hardening only, not algorithmic
+//     dataflow.
 //   * Bit-reverse/byte-reverse/clz/cls/register-ror have no IR node;
 //     they emit kIntrinsicA64 with a packed (subop,width) selector.
 //
@@ -1192,6 +1197,30 @@ void liftVec(const Insn& in, LiftedInsn& out) {
     vIntr(out, in.rd, std::move(args), sub, in.size, in.is64, extra);
 }
 
+// Packed MRS/MSR system-register encoding, matching arm64_decode.cpp's
+// imm2 layout: op0 | op1<<2 | CRn<<5 | CRm<<9 | op2<<13.
+constexpr int64_t sysregPack(unsigned op0, unsigned op1, unsigned crn,
+                             unsigned crm, unsigned op2) {
+    return static_cast<int64_t>(op0 | (op1 << 2) | (crn << 5) |
+                                (crm << 9) | (op2 << 13));
+}
+
+// User-visible system registers with decompilation-relevant state. They
+// share the existing volatile CSR emission channel: reads are impure and
+// writes survive DCE, so TLS/FPCR/state dataflow is preserved instead of
+// degenerating to opaque zeroes. Unknown/privileged registers stay opaque.
+uint32_t a64SysregCsr(int64_t packed) {
+    if (packed == sysregPack(3, 3, 13, 0, 2)) return kCsrA64TpidrEl0;
+    if (packed == sysregPack(3, 3, 13, 0, 5)) return kCsrA64Tpidr2El0;
+    if (packed == sysregPack(3, 3, 4, 4, 0)) return kCsrA64Fpcr;
+    if (packed == sysregPack(3, 3, 4, 4, 1)) return kCsrA64Fpsr;
+    if (packed == sysregPack(3, 3, 0, 0, 7)) return kCsrA64DczidEl0;
+    if (packed == sysregPack(3, 3, 0, 0, 1)) return kCsrA64CtrEl0;
+    if (packed == sysregPack(3, 0, 0, 0, 0)) return kCsrA64MidrEl1;
+    if (packed == sysregPack(3, 3, 2, 5, 1)) return kCsrA64GcsprEl0;
+    return 0;
+}
+
 }  // namespace
 
 // Scratch pseudo-registers in the CSE-temp range (0x1000+, same range
@@ -1688,15 +1717,28 @@ LiftedInsn liftInsn(const Insn& in) {
             // treatment is silence. 2500+ per-binary ebreaks in glibc
             // builds were these markers.
             break;
-        case Op::Msr:
-            out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
+        case Op::Msr: {
+            const uint32_t csr = a64SysregCsr(in.imm2);
+            if (csr != 0) {
+                out.stmts.push_back(Stmt::makeStore(
+                    Expr::makeUn(UnOp::CsrAddr, imm(csr)), dreg(in.rd), 8));
+            } else {
+                out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
+            }
             break;
-        case Op::Mrs:
-            out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
-            if (in.rd != 31)
-                out.stmts.push_back(Stmt::makeAssign(
-                    in.rd + 1, Expr::makeOpaque()));
+        }
+        case Op::Mrs: {
+            const uint32_t csr = a64SysregCsr(in.imm2);
+            if (csr != 0) {
+                assign(in.rd, Expr::makeUn(UnOp::CsrRead, imm(csr)));
+            } else {
+                out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
+                if (in.rd != 31)
+                    out.stmts.push_back(Stmt::makeAssign(
+                        in.rd + 1, Expr::makeOpaque()));
+            }
             break;
+        }
 
         // ---- loads / stores ---------------------------------------------------
         case Op::LoadStore: {
@@ -2654,32 +2696,34 @@ LiftedInsn liftInsn(const Insn& in) {
                 break;
             }
 
-            // Tag memory and random tag generation are outside the IR.
-            // Preserve an explicit side effect; model architectural data
-            // zeroing/writeback exactly where the instruction has one.
-            out.stmts.push_back(Stmt::makeSyscall(kScUnsupported));
-
-            if (in.aux == 1) {          // ldg: tag-loaded pointer result
-                assign(in.rd, Expr::makeOpaque());
-                break;
-            }
-            if (in.aux == 6) {          // irg: random-tagged pointer result
-                if (in.rd == 31)
-                    out.stmts.push_back(Stmt::makeAssign(33u,
-                                                         Expr::makeOpaque()));
-                else
-                    assign(in.rd, Expr::makeOpaque());
-                break;
-            }
-
+            // Allocation-tag memory/state is hardening metadata outside the
+            // IR. As with PAC/BTI, dropping the tag operation does not change
+            // the algorithmic dataflow being decompiled: LDG/IRG alter only
+            // pointer tag bits [59:56], while the address bits are exactly
+            // their input address. Model those results as the underlying
+            // address (instead of opaque zeroes — that destroyed every MTE
+            // malloc/free memory access), keep STG/ST2G tag-only writes
+            // silent, and model STZG/STZ2G's architecturally visible data
+            // zeroing exactly.
             const ExprPtr oldBase = base(in.rn);
             ExprPtr access = oldBase;
             if (in.mode != 1 && in.imm != 0)
                 access = Expr::makeBin(BinOp::Add, oldBase, imm(in.imm));
 
+            if (in.aux == 1) {          // ldg: address result + ignored tag
+                assign(in.rd, access);
+                break;
+            }
+            if (in.aux == 6) {          // irg: random tag bits ignored
+                if (in.rd == 31)
+                    out.stmts.push_back(Stmt::makeAssign(33u, base(in.rn)));
+                else
+                    assign(in.rd, base(in.rn));
+                break;
+            }
+
             // STZG/STZ2G zero one/two 16-byte granules. The allocation-tag
-            // write itself is represented by the unsupported marker above;
-            // these are the exact architecturally visible data stores.
+            // write itself is metadata; these are the exact data stores.
             if (in.aux == 3 || in.aux == 5) {
                 const int stores = (in.aux == 3) ? 2 : 4;
                 for (int i = 0; i < stores; ++i) {

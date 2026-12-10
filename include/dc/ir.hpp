@@ -467,9 +467,19 @@ inline bool fpArgRegIndex(uint32_t reg, int& index) {
 // ArchInfo::regs) and keeps the IR pseudo-register spellings
 // (local_N/tmp_N/<arch>_<n>) for non-architectural ids.
 std::string regName(uint32_t reg, const ArchInfo& arch = rv32Arch());
-// Zicsr CSR name for pseudocode emission (`csr.<name>`): known architectural
-// names, or "csr_0xNNN" for unrecognized numbers. RV32-specific by nature —
-// deliberately not parameterized on ArchInfo.
+// CSR/system-state name for pseudocode emission (`csr.<name>`): known
+// architectural names, or "csr_0xNNN" for unrecognized numbers. The index
+// namespace originated with RV32 Zicsr; values at/above 0x1000 are virtual
+// indices (architectural RV CSRs are 12-bit) and currently identify
+// AArch64 user-visible system registers.
+constexpr uint32_t kCsrA64TpidrEl0  = 0x1000;
+constexpr uint32_t kCsrA64Tpidr2El0 = 0x1001;
+constexpr uint32_t kCsrA64Fpcr      = 0x1002;
+constexpr uint32_t kCsrA64Fpsr      = 0x1003;
+constexpr uint32_t kCsrA64DczidEl0  = 0x1004;
+constexpr uint32_t kCsrA64CtrEl0    = 0x1005;
+constexpr uint32_t kCsrA64MidrEl1   = 0x1006;
+constexpr uint32_t kCsrA64GcsprEl0  = 0x1007;
 std::string csrName(uint32_t csr);
 bool isCallerSaved(uint32_t reg, const ArchInfo& arch = rv32Arch());
 bool isCalleeSaved(uint32_t reg, const ArchInfo& arch = rv32Arch());
