@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cstdlib>
 #include <mutex>
 #include <thread>
@@ -74,6 +75,120 @@ bool emitDetailProgressEnabled() {
         return v && v[0] != 0 && v[0] != '0';
     }();
     return enabled;
+}
+
+// Demand-driven helper-prelude selection. The vector/memory/FP helpers are
+// generated as one-line definitions into a side buffer because helper use
+// is a print-time property of the finished bodies, which do not exist when
+// the prelude is first assembled. After body emission, identifier tokens
+// in the fixed prelude plus body text seed a dependency closure over the
+// helper definitions (for example dc_store128 itself needs dc_memcpy).
+// Unused helper definitions are then left out entirely. False positives
+// are safe (they only retain a helper); false negatives would be a syntax
+// bug, so matching deliberately uses whole identifier tokens rather than
+// trying to parse C call syntax.
+bool helperIdentChar(unsigned char c) {
+    return std::isalnum(c) || c == '_';
+}
+
+void collectHelperTokens(const std::string& text,
+                         std::unordered_set<std::string>& tokens) {
+    size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        if (!std::isalpha(c) && c != '_') {
+            ++i;
+            continue;
+        }
+        const size_t start = i++;
+        while (i < text.size() &&
+               helperIdentChar(static_cast<unsigned char>(text[i])))
+            ++i;
+        const size_t len = i - start;
+        if ((len >= 3 && text.compare(start, 3, "dc_") == 0) ||
+            (len >= 5 && text.compare(start, 5, "__dc_") == 0))
+            tokens.insert(text.substr(start, len));
+    }
+}
+
+std::string helperDefName(const std::string& line) {
+    size_t pos = std::string::npos;
+    if (line.find("#define ") != std::string::npos) {
+        pos = line.find("#define ") + 8;
+    } else if (line.find("static inline ") != std::string::npos) {
+        const size_t paren = line.find('(');
+        if (paren == std::string::npos) return {};
+        pos = paren;
+        while (pos > 0 && line[pos - 1] != ' ' && line[pos - 1] != '\t')
+            --pos;
+    } else {
+        return {};
+    }
+    size_t end = pos;
+    while (end < line.size() &&
+           helperIdentChar(static_cast<unsigned char>(line[end])))
+        ++end;
+    if (end == pos) return {};
+    const std::string name = line.substr(pos, end - pos);
+    if (name.rfind("dc_", 0) == 0 || name.rfind("__dc_", 0) == 0)
+        return name;
+    return {};
+}
+
+struct HelperPreludeDef {
+    std::string name;
+    std::string text;
+};
+
+std::vector<HelperPreludeDef> parseHelperPreludeDefs(
+        const std::string& defs) {
+    std::vector<HelperPreludeDef> parsed;
+    size_t pos = 0;
+    while (pos < defs.size()) {
+        size_t end = defs.find('\n', pos);
+        if (end == std::string::npos) end = defs.size();
+        const std::string line = defs.substr(pos, end - pos);
+        pos = end + 1;
+        if (line.empty()) continue;
+        const std::string name = helperDefName(line);
+        if (!name.empty()) parsed.push_back({name, line + '\n'});
+    }
+    return parsed;
+}
+
+std::string selectHelperPrelude(
+        const std::string& defs,
+        const std::unordered_set<std::string>& seedTokens) {
+    const std::vector<HelperPreludeDef> parsed = parseHelperPreludeDefs(defs);
+    std::unordered_map<std::string, size_t> index;
+    for (size_t i = 0; i < parsed.size(); ++i)
+        index.emplace(parsed[i].name, i);
+
+    std::vector<bool> used(parsed.size(), false);
+    std::vector<size_t> work;
+    for (size_t i = 0; i < parsed.size(); ++i) {
+        if (!seedTokens.count(parsed[i].name)) continue;
+        used[i] = true;
+        work.push_back(i);
+    }
+    while (!work.empty()) {
+        const size_t cur = work.back();
+        work.pop_back();
+        std::unordered_set<std::string> deps;
+        collectHelperTokens(parsed[cur].text, deps);
+        for (const std::string& dep : deps) {
+            const auto it = index.find(dep);
+            if (it == index.end() || used[it->second]) continue;
+            used[it->second] = true;
+            work.push_back(it->second);
+        }
+    }
+
+    std::string out;
+    for (size_t i = 0; i < parsed.size(); ++i)
+        if (used[i]) out += parsed[i].text;
+    if (!out.empty()) out += '\n';
+    return out;
 }
 
 
@@ -5593,150 +5708,161 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
            std::string(arch.id == ArchId::RV32 ? "RV32I" : "RV64I") +
            "). Pseudocode, not guaranteed to recompile. */\n";
     out += "#include <stdint.h>\n#include <math.h>\n\n";
-    out += "static inline void dc_memcpy(void *d, const void *s, uint64_t n){"
+    // Memory/vector/FP helper definitions are collected off to the
+    // side here. Which ones are needed is a print-time property of
+    // the finished bodies, so the actual prelude is selected after
+    // body emission and inserted at helperPreludeSentinel below.
+    std::string demandHelperDefs;
+    demandHelperDefs += "static inline void dc_memcpy(void *d, const void *s, uint64_t n){"
            "unsigned char *dd=(unsigned char *)d;const unsigned char *ss=(const unsigned char *)s;"
            "for(uint64_t i=0;i<n;++i)dd[i]=ss[i];}\n\n";
-    // 128-bit memory access helpers are emitted for every architecture:
+    // 128-bit memory access helpers are candidates for every architecture:
     // wide-slice printing (vector memory decomposition) can reference them
     // on any target whose lifter produces >64-bit memory accesses.
-    out += "static inline unsigned __int128 dc_load128(uintptr_t a){"
+    demandHelperDefs += "static inline unsigned __int128 dc_load128(uintptr_t a){"
            "uint64_t lo,hi;dc_memcpy(&lo,(const void *)a,8);"
            "dc_memcpy(&hi,(const void *)(a+8),8);"
            "return ((unsigned __int128)hi<<64)|(unsigned __int128)lo;}\n";
-    out += "static inline void dc_store128(uintptr_t a,unsigned __int128 v){"
+    demandHelperDefs += "static inline void dc_store128(uintptr_t a,unsigned __int128 v){"
            "uint64_t lo=(uint64_t)v,hi=(uint64_t)(v>>64);"
            "dc_memcpy((void *)a,&lo,8);dc_memcpy((void *)(a+8),&hi,8);}\n\n";
     if (arch.id == ArchId::X64 || arch.id == ArchId::AARCH64) {
-        out += "static inline unsigned __int128 dc_splat8(uint64_t x){"
+        demandHelperDefs += "static inline unsigned __int128 dc_splat8(uint64_t x){"
                "unsigned __int128 v=(uint8_t)x;v|=v<<8;v|=v<<16;v|=v<<32;v|=v<<64;return v;}\n";
-        out += "static inline unsigned __int128 dc_splat16(uint64_t x){"
+        demandHelperDefs += "static inline unsigned __int128 dc_splat16(uint64_t x){"
                "unsigned __int128 v=(uint16_t)x;v|=v<<16;v|=v<<32;v|=v<<64;return v;}\n";
-        out += "static inline unsigned __int128 dc_splat32(uint64_t x){"
+        demandHelperDefs += "static inline unsigned __int128 dc_splat32(uint64_t x){"
                "unsigned __int128 v=(uint32_t)x;v|=v<<32;v|=v<<64;return v;}\n";
-        out += "static inline unsigned __int128 dc_splat64(uint64_t x){"
+        demandHelperDefs += "static inline unsigned __int128 dc_splat64(uint64_t x){"
                "unsigned __int128 v=x;return v|(v<<64);}\n";
-        out += "static inline unsigned __int128 dc_pcmpeq8x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pcmpeq8x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<16;++i){"
                "unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;"
                "unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;"
                "r|=((x==y)?(unsigned __int128)0xff:(unsigned __int128)0)<<(i*8);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pcmpeq16x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pcmpeq16x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<8;++i){"
                "unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;"
                "unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;"
                "r|=((x==y)?(unsigned __int128)0xffff:(unsigned __int128)0)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pcmpeq32x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pcmpeq32x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<4;++i){"
                "unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffff;"
                "unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffff;"
                "r|=((x==y)?(unsigned __int128)0xffffffff:(unsigned __int128)0)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pcmpeq64x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pcmpeq64x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<2;++i){"
                "unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;"
                "unsigned __int128 y=(b>>(i*64))&(unsigned __int128)0xffffffffffffffffull;"
                "r|=((x==y)?(unsigned __int128)0xffffffffffffffffull:(unsigned __int128)0)<<(i*64);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pcmpgt8x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pcmpgt8x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<16;++i){"
                "int8_t x=(int8_t)(uint8_t)(a>>(i*8));int8_t y=(int8_t)(uint8_t)(b>>(i*8));"
                "r|=((x>y)?(unsigned __int128)0xff:(unsigned __int128)0)<<(i*8);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pcmpgt16x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pcmpgt16x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<8;++i){"
                "int16_t x=(int16_t)(uint16_t)(a>>(i*16));int16_t y=(int16_t)(uint16_t)(b>>(i*16));"
                "r|=((x>y)?(unsigned __int128)0xffff:(unsigned __int128)0)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pcmpgt32x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pcmpgt32x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<4;++i){"
                "int32_t x=(int32_t)(uint32_t)(a>>(i*32));int32_t y=(int32_t)(uint32_t)(b>>(i*32));"
                "r|=((x>y)?(unsigned __int128)0xffffffffull:(unsigned __int128)0)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pcmpgt64x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pcmpgt64x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<2;++i){"
                "int64_t x=(int64_t)(uint64_t)(a>>(i*64));int64_t y=(int64_t)(uint64_t)(b>>(i*64));"
                "r|=((x>y)?(unsigned __int128)0xffffffffffffffffull:(unsigned __int128)0)<<(i*64);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pminu8x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pminu8x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;r|=((x<y)?x:y)<<(i*8);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmins8x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pmins8x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<16;++i){int8_t x=(int8_t)(uint8_t)(a>>(i*8));int8_t y=(int8_t)(uint8_t)(b>>(i*8));r|=((x<y)?(unsigned __int128)(uint8_t)x:(unsigned __int128)(uint8_t)y)<<(i*8);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmaxu8x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pmaxu8x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;r|=((x>y)?x:y)<<(i*8);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmaxs8x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pmaxs8x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<16;++i){int8_t x=(int8_t)(uint8_t)(a>>(i*8));int8_t y=(int8_t)(uint8_t)(b>>(i*8));r|=((x>y)?(unsigned __int128)(uint8_t)x:(unsigned __int128)(uint8_t)y)<<(i*8);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pminu16x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pminu16x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=((x<y)?x:y)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmins16x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pmins16x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<8;++i){int16_t x=(int16_t)(uint16_t)(a>>(i*16));int16_t y=(int16_t)(uint16_t)(b>>(i*16));r|=((x<y)?(unsigned __int128)(uint16_t)x:(unsigned __int128)(uint16_t)y)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmaxu16x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pmaxu16x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=((x>y)?x:y)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmaxs16x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pmaxs16x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<8;++i){int16_t x=(int16_t)(uint16_t)(a>>(i*16));int16_t y=(int16_t)(uint16_t)(b>>(i*16));r|=((x>y)?(unsigned __int128)(uint16_t)x:(unsigned __int128)(uint16_t)y)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pminu32x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pminu32x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=((x<y)?x:y)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmins32x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pmins32x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<4;++i){int32_t x=(int32_t)(uint32_t)(a>>(i*32));int32_t y=(int32_t)(uint32_t)(b>>(i*32));r|=((x<y)?(unsigned __int128)(uint32_t)x:(unsigned __int128)(uint32_t)y)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmaxu32x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pmaxu32x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=((x>y)?x:y)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmaxs32x128(unsigned __int128 a,unsigned __int128 b){"
+        demandHelperDefs += "static inline unsigned __int128 dc_pmaxs32x128(unsigned __int128 a,unsigned __int128 b){"
                "unsigned __int128 r=0;for(int i=0;i<4;++i){int32_t x=(int32_t)(uint32_t)(a>>(i*32));int32_t y=(int32_t)(uint32_t)(b>>(i*32));r|=((x>y)?(unsigned __int128)(uint32_t)x:(unsigned __int128)(uint32_t)y)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_padd8x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;r|=((x+y)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
-        out += "static inline unsigned __int128 dc_padd16x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=((x+y)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_padd32x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=((x+y)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_padd64x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 y=(b>>(i*64))&(unsigned __int128)0xffffffffffffffffull;r|=((x+y)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psub8x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;r|=((x-y)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psub16x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=((x-y)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psub32x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=((x-y)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psub64x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 y=(b>>(i*64))&(unsigned __int128)0xffffffffffffffffull;r|=((x-y)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmuldq32x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int j=0;j<2;++j){int64_t x=(int32_t)(uint32_t)(a>>(j*64));int64_t y=(int32_t)(uint32_t)(b>>(j*64));r|=((unsigned __int128)(uint64_t)(x*y))<<(j*64);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmuludq32x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int j=0;j<2;++j){uint64_t x=(uint32_t)(a>>(j*64));uint64_t y=(uint32_t)(b>>(j*64));r|=((unsigned __int128)(x*y))<<(j*64);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmull16x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=((x*y)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_pmull32x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=((x*y)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psll16x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 s=(unsigned __int128)(c>=16?0:((x<<c)&(unsigned __int128)0xffff));r|=(s&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psrl16x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 s=(unsigned __int128)(c>=16?0:(x>>c));r|=(s&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psra16x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 s=(c>=16?((((int16_t)x)<0)?(unsigned __int128)0xffff:(unsigned __int128)0):(unsigned __int128)(((int16_t)x)>>c));r|=(s&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psll32x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 s=(unsigned __int128)(c>=32?0:((x<<c)&(unsigned __int128)0xffffffffull));r|=(s&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psrl32x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 s=(unsigned __int128)(c>=32?0:(x>>c));r|=(s&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psra32x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 s=(c>=32?((((int32_t)x)<0)?(unsigned __int128)0xffffffffull:(unsigned __int128)0):(unsigned __int128)(((int32_t)x)>>c));r|=(s&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psll64x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 s=(unsigned __int128)(c>=64?0:((x<<c)&(unsigned __int128)0xffffffffffffffffull));r|=(s&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psrl64x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 s=(unsigned __int128)(c>=64?0:(x>>c));r|=(s&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
-        out += "static inline unsigned __int128 dc_psra64x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 s=(c>=64?((((int64_t)x)<0)?(unsigned __int128)0xffffffffffffffffull:(unsigned __int128)0):(unsigned __int128)(((int64_t)x)>>c));r|=(s&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
-        out += "static inline unsigned __int128 dc_kmerge8x128(unsigned __int128 a,unsigned __int128 b,uint64_t k){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;r|=(((k>>i)&1?x:y)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
-        out += "static inline unsigned __int128 dc_kzero8x128(unsigned __int128 a,uint64_t k){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;r|=(((k>>i)&1?x:(unsigned __int128)0)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
-        out += "static inline unsigned __int128 dc_bblend8x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 m){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;unsigned __int128 mm=(m>>(i*8))&(unsigned __int128)0xff;r|=((mm?x:y)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
-        out += "static inline unsigned __int128 dc_kmerge16x128(unsigned __int128 a,unsigned __int128 b,uint64_t k){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=(((k>>i)&1?x:y)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_kzero16x128(unsigned __int128 a,uint64_t k){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;r|=(((k>>i)&1?x:(unsigned __int128)0)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_bblend16x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 m){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 mm=(m>>(i*16))&(unsigned __int128)0xffff;r|=((mm?x:y)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_kmerge32x128(unsigned __int128 a,unsigned __int128 b,uint64_t k){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=(((k>>i)&1?x:y)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_kzero32x128(unsigned __int128 a,uint64_t k){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;r|=(((k>>i)&1?x:(unsigned __int128)0)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_bblend32x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 m){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 mm=(m>>(i*32))&(unsigned __int128)0xffffffffull;r|=((mm?x:y)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_kmerge64x128(unsigned __int128 a,unsigned __int128 b,uint64_t k){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 y=(b>>(i*64))&(unsigned __int128)0xffffffffffffffffull;r|=(((k>>i)&1?x:y)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
-        out += "static inline unsigned __int128 dc_kzero64x128(unsigned __int128 a,uint64_t k){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;r|=(((k>>i)&1?x:(unsigned __int128)0)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
-        out += "static inline unsigned __int128 dc_bblend64x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 m){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 y=(b>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 mm=(m>>(i*64))&(unsigned __int128)0xffffffffffffffffull;r|=((mm?x:y)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
-        out += "    static inline uint64_t dc_vpcmpb8x128_msk(unsigned __int128 a,unsigned __int128 b,uint64_t k){uint64_t r=0;for(int i=0;i<16;++i)if((k>>i)&1)r|=(uint64_t)(((uint8_t)(a>>(i*8)))==((uint8_t)(b>>(i*8))))<<i;return r;}\n\nstatic inline unsigned __int128 dc_pshufb8x128(unsigned __int128 t,unsigned __int128 c){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 cb=(c>>(i*8))&(unsigned __int128)0xff;if(!(cb&(unsigned __int128)0x80)){unsigned __int128 b=(t>>((cb&(unsigned __int128)0xf)*8))&(unsigned __int128)0xff;r|=b<<(i*8);}}return r;}\n";
-        out += "static inline unsigned __int128 dc_vpermt2w8x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 ix){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 s=(ix>>(i*8))&(unsigned __int128)0xff;unsigned __int128 src=(s&(unsigned __int128)0x10)?b:a;unsigned sh=(unsigned)(s&(unsigned __int128)0xf)*8;r|=((src>>sh)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
-        out += "static inline uint64_t dc_pmovmskb8x128(unsigned __int128 a){uint64_t r=0;for(int i=0;i<16;++i)r|=((a>>(i*8+7))&(unsigned __int128)1)<<i;return r;}\n";
-        out += "static inline uint64_t dc_pmovmskb8x256(unsigned __int128 lo,unsigned __int128 hi){uint64_t r=0;for(int i=0;i<16;++i)r|=((lo>>(i*8+7))&(unsigned __int128)1)<<i;for(int i=0;i<16;++i)r|=((hi>>(i*8+7))&(unsigned __int128)1)<<(i+16);return r;}\n";
-        out += "static inline uint64_t dc_cmpmaskg8x256(unsigned __int128 alo,unsigned __int128 ahi,unsigned __int128 blo,unsigned __int128 bhi,int op,uint64_t km){uint64_t r=0;for(int i=0;i<32;++i){unsigned __int128 av=i<16?alo:ahi;unsigned __int128 bv=i<16?blo:bhi;unsigned sh=(unsigned)(i&15)*8;int x,y;if(op>=6){x=(int)(int8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(int8_t)((bv>>sh)&(unsigned __int128)0xff);}else{x=(int)(uint8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(uint8_t)((bv>>sh)&(unsigned __int128)0xff);}int c;if(op==0)c=(x==y);else if(op==1)c=(x!=y);else if(op==2)c=(x<y);else if(op==3)c=(x<=y);else if(op==4)c=(x>y);else if(op==5)c=(x>=y);else if(op==6)c=(x<y);else if(op==7)c=(x<=y);else if(op==8)c=(x>y);else c=(x>=y);r|=(uint64_t)(((km>>i)&1)?c:0)<<i;}return r;}\n";
-        out += "static inline uint64_t dc_cmpmaskg8x128(unsigned __int128 a,unsigned __int128 b,int op,uint64_t km){uint64_t r=0;for(int i=0;i<16;++i){unsigned sh=(unsigned)i*8;unsigned __int128 av=a,bv=b;int x,y;if(op>=6){x=(int)(int8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(int8_t)((bv>>sh)&(unsigned __int128)0xff);}else{x=(int)(uint8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(uint8_t)((bv>>sh)&(unsigned __int128)0xff);}int c;if(op==0)c=(x==y);else if(op==1)c=(x!=y);else if(op==2)c=(x<y);else if(op==3)c=(x<=y);else if(op==4)c=(x>y);else if(op==5)c=(x>=y);else if(op==6)c=(x<y);else if(op==7)c=(x<=y);else if(op==8)c=(x>y);else c=(x>=y);r|=(uint64_t)(((km>>i)&1)?c:0)<<i;}return r;}\n";
-        out += "static inline uint64_t dc_cmpmask8x256(unsigned __int128 alo,unsigned __int128 ahi,unsigned __int128 blo,unsigned __int128 bhi,int op){uint64_t r=0;for(int i=0;i<32;++i){unsigned __int128 av=i<16?alo:ahi;unsigned __int128 bv=i<16?blo:bhi;unsigned sh=(unsigned)(i&15)*8;int x=(int)(int8_t)((av>>sh)&(unsigned __int128)0xff);int y=(int)(int8_t)((bv>>sh)&(unsigned __int128)0xff);int c=op==0?(x==y):(x!=y);r|=(uint64_t)(c&1)<<i;}return r;}\n";
-        out += "static inline unsigned __int128 dc_vpermt2w16x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 ix){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 s=(ix>>(i*8))&(unsigned __int128)0xff;unsigned __int128 src=(s&(unsigned __int128)0x10)?b:a;unsigned sh=(unsigned)(s&(unsigned __int128)0xf)*16;r|=((src>>sh)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
-        out += "static inline unsigned __int128 dc_vpermt2w32x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 ix){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 s=(ix>>(i*8))&(unsigned __int128)0xff;unsigned __int128 src=(s&(unsigned __int128)0x10)?b:a;unsigned sh=(unsigned)(s&(unsigned __int128)0xf)*32;r|=((src>>sh)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
-        out += "static inline unsigned __int128 dc_vpermt2w64x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 ix){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 s=(ix>>(i*8))&(unsigned __int128)0xff;unsigned __int128 src=(s&(unsigned __int128)0x10)?b:a;unsigned sh=(unsigned)(s&(unsigned __int128)0xf)*64;r|=((src>>sh)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_padd8x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;r|=((x+y)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_padd16x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=((x+y)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_padd32x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=((x+y)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_padd64x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 y=(b>>(i*64))&(unsigned __int128)0xffffffffffffffffull;r|=((x+y)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psub8x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;r|=((x-y)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psub16x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=((x-y)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psub32x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=((x-y)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psub64x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 y=(b>>(i*64))&(unsigned __int128)0xffffffffffffffffull;r|=((x-y)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_pmuldq32x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int j=0;j<2;++j){int64_t x=(int32_t)(uint32_t)(a>>(j*64));int64_t y=(int32_t)(uint32_t)(b>>(j*64));r|=((unsigned __int128)(uint64_t)(x*y))<<(j*64);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_pmuludq32x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int j=0;j<2;++j){uint64_t x=(uint32_t)(a>>(j*64));uint64_t y=(uint32_t)(b>>(j*64));r|=((unsigned __int128)(x*y))<<(j*64);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_pmull16x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=((x*y)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_pmull32x128(unsigned __int128 a,unsigned __int128 b){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=((x*y)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psll16x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 s=(unsigned __int128)(c>=16?0:((x<<c)&(unsigned __int128)0xffff));r|=(s&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psrl16x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 s=(unsigned __int128)(c>=16?0:(x>>c));r|=(s&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psra16x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 s=(c>=16?((((int16_t)x)<0)?(unsigned __int128)0xffff:(unsigned __int128)0):(unsigned __int128)(((int16_t)x)>>c));r|=(s&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psll32x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 s=(unsigned __int128)(c>=32?0:((x<<c)&(unsigned __int128)0xffffffffull));r|=(s&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psrl32x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 s=(unsigned __int128)(c>=32?0:(x>>c));r|=(s&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psra32x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 s=(c>=32?((((int32_t)x)<0)?(unsigned __int128)0xffffffffull:(unsigned __int128)0):(unsigned __int128)(((int32_t)x)>>c));r|=(s&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psll64x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 s=(unsigned __int128)(c>=64?0:((x<<c)&(unsigned __int128)0xffffffffffffffffull));r|=(s&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psrl64x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 s=(unsigned __int128)(c>=64?0:(x>>c));r|=(s&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_psra64x128(unsigned __int128 a,unsigned c){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 s=(c>=64?((((int64_t)x)<0)?(unsigned __int128)0xffffffffffffffffull:(unsigned __int128)0):(unsigned __int128)(((int64_t)x)>>c));r|=(s&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_kmerge8x128(unsigned __int128 a,unsigned __int128 b,uint64_t k){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;r|=(((k>>i)&1?x:y)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_kzero8x128(unsigned __int128 a,uint64_t k){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;r|=(((k>>i)&1?x:(unsigned __int128)0)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_bblend8x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 m){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 x=(a>>(i*8))&(unsigned __int128)0xff;unsigned __int128 y=(b>>(i*8))&(unsigned __int128)0xff;unsigned __int128 mm=(m>>(i*8))&(unsigned __int128)0xff;r|=((mm?x:y)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_kmerge16x128(unsigned __int128 a,unsigned __int128 b,uint64_t k){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;r|=(((k>>i)&1?x:y)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_kzero16x128(unsigned __int128 a,uint64_t k){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;r|=(((k>>i)&1?x:(unsigned __int128)0)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_bblend16x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 m){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 x=(a>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 y=(b>>(i*16))&(unsigned __int128)0xffff;unsigned __int128 mm=(m>>(i*16))&(unsigned __int128)0xffff;r|=((mm?x:y)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_kmerge32x128(unsigned __int128 a,unsigned __int128 b,uint64_t k){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;r|=(((k>>i)&1?x:y)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_kzero32x128(unsigned __int128 a,uint64_t k){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;r|=(((k>>i)&1?x:(unsigned __int128)0)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_bblend32x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 m){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 x=(a>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 y=(b>>(i*32))&(unsigned __int128)0xffffffffull;unsigned __int128 mm=(m>>(i*32))&(unsigned __int128)0xffffffffull;r|=((mm?x:y)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_kmerge64x128(unsigned __int128 a,unsigned __int128 b,uint64_t k){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 y=(b>>(i*64))&(unsigned __int128)0xffffffffffffffffull;r|=(((k>>i)&1?x:y)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_kzero64x128(unsigned __int128 a,uint64_t k){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;r|=(((k>>i)&1?x:(unsigned __int128)0)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_bblend64x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 m){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 x=(a>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 y=(b>>(i*64))&(unsigned __int128)0xffffffffffffffffull;unsigned __int128 mm=(m>>(i*64))&(unsigned __int128)0xffffffffffffffffull;r|=((mm?x:y)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
+        demandHelperDefs += "    static inline uint64_t dc_vpcmpb8x128_msk(unsigned __int128 a,unsigned __int128 b,uint64_t k){uint64_t r=0;for(int i=0;i<16;++i)if((k>>i)&1)r|=(uint64_t)(((uint8_t)(a>>(i*8)))==((uint8_t)(b>>(i*8))))<<i;return r;}\n\nstatic inline unsigned __int128 dc_pshufb8x128(unsigned __int128 t,unsigned __int128 c){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 cb=(c>>(i*8))&(unsigned __int128)0xff;if(!(cb&(unsigned __int128)0x80)){unsigned __int128 b=(t>>((cb&(unsigned __int128)0xf)*8))&(unsigned __int128)0xff;r|=b<<(i*8);}}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_vpermt2w8x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 ix){unsigned __int128 r=0;for(int i=0;i<16;++i){unsigned __int128 s=(ix>>(i*8))&(unsigned __int128)0xff;unsigned __int128 src=(s&(unsigned __int128)0x10)?b:a;unsigned sh=(unsigned)(s&(unsigned __int128)0xf)*8;r|=((src>>sh)&(unsigned __int128)0xff)<<(i*8);}return r;}\n";
+        demandHelperDefs += "static inline uint64_t dc_pmovmskb8x128(unsigned __int128 a){uint64_t r=0;for(int i=0;i<16;++i)r|=((a>>(i*8+7))&(unsigned __int128)1)<<i;return r;}\n";
+        demandHelperDefs += "static inline uint64_t dc_pmovmskb8x256(unsigned __int128 lo,unsigned __int128 hi){uint64_t r=0;for(int i=0;i<16;++i)r|=((lo>>(i*8+7))&(unsigned __int128)1)<<i;for(int i=0;i<16;++i)r|=((hi>>(i*8+7))&(unsigned __int128)1)<<(i+16);return r;}\n";
+        demandHelperDefs += "static inline uint64_t dc_cmpmaskg8x256(unsigned __int128 alo,unsigned __int128 ahi,unsigned __int128 blo,unsigned __int128 bhi,int op,uint64_t km){uint64_t r=0;for(int i=0;i<32;++i){unsigned __int128 av=i<16?alo:ahi;unsigned __int128 bv=i<16?blo:bhi;unsigned sh=(unsigned)(i&15)*8;int x,y;if(op>=6){x=(int)(int8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(int8_t)((bv>>sh)&(unsigned __int128)0xff);}else{x=(int)(uint8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(uint8_t)((bv>>sh)&(unsigned __int128)0xff);}int c;if(op==0)c=(x==y);else if(op==1)c=(x!=y);else if(op==2)c=(x<y);else if(op==3)c=(x<=y);else if(op==4)c=(x>y);else if(op==5)c=(x>=y);else if(op==6)c=(x<y);else if(op==7)c=(x<=y);else if(op==8)c=(x>y);else c=(x>=y);r|=(uint64_t)(((km>>i)&1)?c:0)<<i;}return r;}\n";
+        demandHelperDefs += "static inline uint64_t dc_cmpmaskg8x128(unsigned __int128 a,unsigned __int128 b,int op,uint64_t km){uint64_t r=0;for(int i=0;i<16;++i){unsigned sh=(unsigned)i*8;unsigned __int128 av=a,bv=b;int x,y;if(op>=6){x=(int)(int8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(int8_t)((bv>>sh)&(unsigned __int128)0xff);}else{x=(int)(uint8_t)((av>>sh)&(unsigned __int128)0xff);y=(int)(uint8_t)((bv>>sh)&(unsigned __int128)0xff);}int c;if(op==0)c=(x==y);else if(op==1)c=(x!=y);else if(op==2)c=(x<y);else if(op==3)c=(x<=y);else if(op==4)c=(x>y);else if(op==5)c=(x>=y);else if(op==6)c=(x<y);else if(op==7)c=(x<=y);else if(op==8)c=(x>y);else c=(x>=y);r|=(uint64_t)(((km>>i)&1)?c:0)<<i;}return r;}\n";
+        demandHelperDefs += "static inline uint64_t dc_cmpmask8x256(unsigned __int128 alo,unsigned __int128 ahi,unsigned __int128 blo,unsigned __int128 bhi,int op){uint64_t r=0;for(int i=0;i<32;++i){unsigned __int128 av=i<16?alo:ahi;unsigned __int128 bv=i<16?blo:bhi;unsigned sh=(unsigned)(i&15)*8;int x=(int)(int8_t)((av>>sh)&(unsigned __int128)0xff);int y=(int)(int8_t)((bv>>sh)&(unsigned __int128)0xff);int c=op==0?(x==y):(x!=y);r|=(uint64_t)(c&1)<<i;}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_vpermt2w16x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 ix){unsigned __int128 r=0;for(int i=0;i<8;++i){unsigned __int128 s=(ix>>(i*8))&(unsigned __int128)0xff;unsigned __int128 src=(s&(unsigned __int128)0x10)?b:a;unsigned sh=(unsigned)(s&(unsigned __int128)0xf)*16;r|=((src>>sh)&(unsigned __int128)0xffff)<<(i*16);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_vpermt2w32x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 ix){unsigned __int128 r=0;for(int i=0;i<4;++i){unsigned __int128 s=(ix>>(i*8))&(unsigned __int128)0xff;unsigned __int128 src=(s&(unsigned __int128)0x10)?b:a;unsigned sh=(unsigned)(s&(unsigned __int128)0xf)*32;r|=((src>>sh)&(unsigned __int128)0xffffffffull)<<(i*32);}return r;}\n";
+        demandHelperDefs += "static inline unsigned __int128 dc_vpermt2w64x128(unsigned __int128 a,unsigned __int128 b,unsigned __int128 ix){unsigned __int128 r=0;for(int i=0;i<2;++i){unsigned __int128 s=(ix>>(i*8))&(unsigned __int128)0xff;unsigned __int128 src=(s&(unsigned __int128)0x10)?b:a;unsigned sh=(unsigned)(s&(unsigned __int128)0xf)*64;r|=((src>>sh)&(unsigned __int128)0xffffffffffffffffull)<<(i*64);}return r;}\n";
     }
+    // Placeholder replaced after body emission with only the helper
+    // definitions whose names survive in the fixed prelude or body
+    // text (plus their helper-internal dependencies).
+    const std::string helperPreludeSentinel =
+        "/*__DC_HELPER_PRELUDE__*/\n";
+    out += helperPreludeSentinel;
+
     // Width/vector placeholders: exact arbitrary-width semantics cannot be
     // represented in portable scalar C. These definitions keep the emitted
     // pseudocode syntactically self-contained; narrow cases are printed as
     // exact native bit operations whenever their widths are known.
     if (anyWidthIrv2) {
-        out += "#define __dc_zext(x,b) ((uint64_t)(uintptr_t)(x) & ((b)>=64?~(uint64_t)0:((1ull<<(b))-1ull)))\n";
-        out += "#define __dc_sext(x,b) ((uint64_t)(uintptr_t)(x))\n";
-        out += "#define __dc_extract(x,lo,b) (((uint64_t)(uintptr_t)(x)>>(lo))&((b)>=64?~(uint64_t)0:((1ull<<(b))-1ull)))\n";
-        out += "#define __dc_concat(hi,lo) ((uint64_t)(uintptr_t)(hi)|(uint64_t)(uintptr_t)(lo))\n";
-        out += "#define __dc_wide_vector() (0 /* wide vector expression not recovered */)\n";
+        demandHelperDefs += "#define __dc_zext(x,b) ((uint64_t)(uintptr_t)(x) & ((b)>=64?~(uint64_t)0:((1ull<<(b))-1ull)))\n";
+        demandHelperDefs += "#define __dc_sext(x,b) ((uint64_t)(uintptr_t)(x))\n";
+        demandHelperDefs += "#define __dc_extract(x,lo,b) (((uint64_t)(uintptr_t)(x)>>(lo))&((b)>=64?~(uint64_t)0:((1ull<<(b))-1ull)))\n";
+        demandHelperDefs += "#define __dc_concat(hi,lo) ((uint64_t)(uintptr_t)(hi)|(uint64_t)(uintptr_t)(lo))\n";
+        demandHelperDefs += "#define __dc_wide_vector() (0 /* wide vector expression not recovered */)\n";
     }
     if (anyFlagIrv2) {
-        out += "#define __dc_flag_carry_add(a,b) (((uint64_t)(uintptr_t)(a)+(uint64_t)(uintptr_t)(b))<(uint64_t)(uintptr_t)(a))\n";
-        out += "#define __dc_flag_carry_sub(a,b) ((uint64_t)(uintptr_t)(a)<(uint64_t)(uintptr_t)(b))\n";
-        out += "#define __dc_flag_overflow_add(a,b) ((((uint64_t)(uintptr_t)(a)^((uint64_t)(uintptr_t)(a)+(uint64_t)(uintptr_t)(b)))&((uint64_t)(uintptr_t)(b)^((uint64_t)(uintptr_t)(a)+(uint64_t)(uintptr_t)(b))))>>63)\n";
-        out += "#define __dc_flag_overflow_sub(a,b) ((((uint64_t)(uintptr_t)(a)^(uint64_t)(uintptr_t)(b))&((uint64_t)(uintptr_t)(a)^((uint64_t)(uintptr_t)(a)-(uint64_t)(uintptr_t)(b))))>>63)\n";
+        demandHelperDefs += "#define __dc_flag_carry_add(a,b) (((uint64_t)(uintptr_t)(a)+(uint64_t)(uintptr_t)(b))<(uint64_t)(uintptr_t)(a))\n";
+        demandHelperDefs += "#define __dc_flag_carry_sub(a,b) ((uint64_t)(uintptr_t)(a)<(uint64_t)(uintptr_t)(b))\n";
+        demandHelperDefs += "#define __dc_flag_overflow_add(a,b) ((((uint64_t)(uintptr_t)(a)^((uint64_t)(uintptr_t)(a)+(uint64_t)(uintptr_t)(b)))&((uint64_t)(uintptr_t)(b)^((uint64_t)(uintptr_t)(a)+(uint64_t)(uintptr_t)(b))))>>63)\n";
+        demandHelperDefs += "#define __dc_flag_overflow_sub(a,b) ((((uint64_t)(uintptr_t)(a)^(uint64_t)(uintptr_t)(b))&((uint64_t)(uintptr_t)(a)^((uint64_t)(uintptr_t)(a)-(uint64_t)(uintptr_t)(b))))>>63)\n";
     }
-    if (anyWidthIrv2 || anyFlagIrv2) out += "\n";
     // x64 widening multiply/divide intrinsics. The 128-bit forms use GCC's
     // integer extension in emitted pseudocode; narrow div inputs are already
     // sign/zero-extended by the lifter, with overflow/fault behavior remaining
@@ -5949,17 +6075,18 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         }
     }
     if (anyFp) {
-        // FP helpers used by RV32F/D codegen: raw bit moves and fclass.
-        out += "static inline uint32_t dc_f2u32(float f){uint32_t u;dc_memcpy(&u,&f,4);return u;}\n";
-        out += "static inline float dc_u32f(uint32_t u){float f;dc_memcpy(&f,&u,4);return f;}\n";
-        out += "static inline double dc_u64d(uint64_t u){double d;dc_memcpy(&d,&u,8);return d;}\n";
-        out += "static inline uint64_t dc_d64u(double d){uint64_t u;dc_memcpy(&u,&d,8);return u;}\n";
-        out += "static inline int dc_fclass_s(float f){uint32_t u=dc_f2u32(f);"
+        // FP helper candidates: raw bit moves, fclass, and conversion
+        // routines. Demand selection below keeps only the ones printed.
+        demandHelperDefs += "static inline uint32_t dc_f2u32(float f){uint32_t u;dc_memcpy(&u,&f,4);return u;}\n";
+        demandHelperDefs += "static inline float dc_u32f(uint32_t u){float f;dc_memcpy(&f,&u,4);return f;}\n";
+        demandHelperDefs += "static inline double dc_u64d(uint64_t u){double d;dc_memcpy(&d,&u,8);return d;}\n";
+        demandHelperDefs += "static inline uint64_t dc_d64u(double d){uint64_t u;dc_memcpy(&u,&d,8);return u;}\n";
+        demandHelperDefs += "static inline int dc_fclass_s(float f){uint32_t u=dc_f2u32(f);"
                "uint32_t e=(u>>23)&0xff,fr=u&0x7fffff;int s=u>>31;"
                "if(e==0xff){if(fr)return (fr&0x400000)?512:256;return s?1:128;}"
                "if(e==0){if(!fr)return s?8:16;return s?4:32;}"
                "return s?2:64;}\n";
-        out += "static inline int dc_fclass_d(double d){uint64_t u;dc_memcpy(&u,&d,8);"
+        demandHelperDefs += "static inline int dc_fclass_d(double d){uint64_t u;dc_memcpy(&u,&d,8);"
                "uint64_t e=(u>>52)&0x7ff,fr=u&0xfffffffffffffull;int s=(int)(u>>63);"
                "if(e==0x7ff){if(fr)return (fr&0x8000000000000ull)?512:256;return s?1:128;}"
                "if(e==0){if(!fr)return s?8:16;return s?4:32;}"
@@ -5967,14 +6094,14 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         // fp16/bf16 <-> fp32 and round-to-odd narrows (IR UnOps FCvtSH/HS/
         // SB/BS/TO). Helpers take and return raw bit patterns — vector lanes
         // carry bits, not host floats.
-        out += "static inline uint32_t dc_f16_to_f32_bits(uint32_t h){"
+        demandHelperDefs += "static inline uint32_t dc_f16_to_f32_bits(uint32_t h){"
                "uint32_t s=(h&0x8000u)<<16,e=(h>>10)&31u,f=h&1023u;"
                "if(e==0){if(!f)return s;int p=0;uint32_t m=f;"
                "while(m>>=1)++p;return s|((uint32_t)(p+103)<<23)|"
                "((f-(1u<<p))<<(23-p));}"
                "if(e==31)return s|0x7f800000u|(f?0x00400000u|(f<<13):0u);"
                "return s|((e+112u)<<23)|(f<<13);}\n";
-        out += "static inline uint32_t dc_f32_to_f16_bits(uint32_t u){"
+        demandHelperDefs += "static inline uint32_t dc_f32_to_f16_bits(uint32_t u){"
                "uint32_t s=(u>>16)&0x8000u,e=(u>>23)&0xffu,f=u&0x7fffffu;"
                "if(e==0xffu)return s|(f?0x7e00u:0x7c00u);"
                "if(e==0)return s;"
@@ -5990,14 +6117,14 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                "if(top==0x800u){top=0;++eh;}"
                "if(eh>=31)return s|0x7c00u;"
                "return s|((uint32_t)eh<<10)|(top&0x3ffu);}\n";
-        out += "static inline uint32_t dc_bf16_to_f32_bits(uint32_t b){return b<<16;}\n";
-        out += "static inline uint32_t dc_f32_to_bf16_bits(uint32_t u){"
+        demandHelperDefs += "static inline uint32_t dc_bf16_to_f32_bits(uint32_t b){return b<<16;}\n";
+        demandHelperDefs += "static inline uint32_t dc_f32_to_bf16_bits(uint32_t u){"
                "if((u&0x7f800000u)==0x7f800000u){uint32_t s=(u>>16)&0x8000u;"
                "return s|((u&0x7fffffu)?0x7fc0u:0x7f80u);}"
                "uint32_t kept=u>>16,rem=u&0xffffu;"
                "if(rem>0x8000u||(rem==0x8000u&&(kept&1u)))return kept+1;"
                "return kept;}\n";
-        out += "static inline uint32_t dc_f64_to_f32_rto_bits(uint64_t u){"
+        demandHelperDefs += "static inline uint32_t dc_f64_to_f32_rto_bits(uint64_t u){"
                "uint32_t s=(uint32_t)((u>>32)&0x80000000ull);"
                "uint32_t e=(uint32_t)((u>>52)&0x7ffu);"
                "uint64_t fr=u&0xfffffffffffffull;"
@@ -6863,6 +6990,25 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         }
     };
     runEmitPool(emitOne);
+
+    // Select the memory/vector/FP helper prelude only after every body has
+    // been printed: helper use is introduced by print-time compression and
+    // wide-slice emission, not by a stable IR-node kind. The fixed prelude
+    // is scanned too so file-scope uses participate in the same dependency
+    // closure. This replacement happens before bodies
+    // are concatenated, so SourceSpan offsets below still describe the final
+    // byte layout.
+    std::unordered_set<std::string> helperTokens;
+    collectHelperTokens(out, helperTokens);
+    for (const EmitDocument& doc : fnDocs)
+        collectHelperTokens(doc.text, helperTokens);
+    const std::string helperPrelude =
+        selectHelperPrelude(demandHelperDefs, helperTokens);
+    const size_t helperPos = out.find(helperPreludeSentinel);
+    if (helperPos != std::string::npos) {
+        out.replace(helperPos, helperPreludeSentinel.size(), helperPrelude);
+    }
+
     note("emit phase concatenate");
     // Concatenation stays serial and index-ordered: byte-identical to the
     // historical single pass regardless of worker scheduling.

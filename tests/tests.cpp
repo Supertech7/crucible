@@ -22264,6 +22264,94 @@ void testWideSliceEmission() {
     }
 }
 
+void testDemandHelperPrelude() {
+    using namespace dc;
+    ElfFile emptyElf;
+
+    const auto countOccurrences = [](const std::string& text,
+                                     const std::string& needle) {
+        size_t count = 0;
+        size_t pos = 0;
+        while ((pos = text.find(needle, pos)) != std::string::npos) {
+            ++count;
+            pos += needle.size();
+        }
+        return count;
+    };
+
+    // An integer-only x64 program must not pay for the vector/memory/FP
+    // helper battery. Helper use is print-time information, so this is a
+    // program-level test rather than an emitFunction test.
+    {
+        Function fn;
+        fn.name = "novector";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x1000;
+        block.end = 0x1004;
+        block.term.kind = TermKind::Return;
+        fn.blocks.push_back(block);
+        std::vector<Function> fns = {fn};
+        const std::string prog = emitProgram(
+            fns, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch()).text;
+        CHECK(prog.find("static inline unsigned __int128 dc_pcmpeq8x128") ==
+              std::string::npos);
+        CHECK(prog.find("static inline void dc_memcpy") ==
+              std::string::npos);
+        CHECK(prog.find("static inline uint64_t dc_d64u") ==
+              std::string::npos);
+    }
+
+    // A vectorized shape keeps exactly its dependency closure: the splat
+    // helper and wide-store decomposition are needed, dc_store128 drags in
+    // dc_memcpy, and scalar xmm low-lane access drags in the fp bitcast
+    // helpers actually printed. Unrelated compare/conversion helpers stay
+    // out, and dc_load128 is not emitted for a store-only shape.
+    {
+        Function fn;
+        fn.name = "vecdemand";
+        fn.address = 0x2000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x2000;
+        block.end = 0x2010;
+        const ExprPtr lane32 = Expr::makeExtract(Expr::makeReg(0x4000), 0, 32);
+        const ExprPtr pair64 = Expr::makeConcat(lane32, lane32);
+        const ExprPtr triple96 = Expr::makeConcat(pair64, lane32);
+        const ExprPtr c128 = Expr::makeConcat(triple96, lane32);
+        block.stmts.push_back(Stmt::makeAssign(0x4000, c128));
+        block.stmts.push_back(Stmt::makeStore(
+            Expr::makeReg(8), Expr::makeReg(0x4000), 16));
+        block.term.kind = TermKind::Return;
+        fn.blocks.push_back(block);
+        std::vector<Function> fns = {fn};
+        const std::string prog = emitProgram(
+            fns, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, x64Arch()).text;
+        CHECK(countOccurrences(prog, "dc_splat32(") >= 2);
+        CHECK(prog.find("static inline unsigned __int128 dc_splat32") !=
+              std::string::npos);
+        CHECK(prog.find("static inline unsigned __int128 dc_pcmpeq8x128") ==
+              std::string::npos);
+        CHECK(prog.find("static inline void dc_store128") !=
+              std::string::npos);
+        CHECK(prog.find("static inline unsigned __int128 dc_load128") ==
+              std::string::npos);
+        CHECK(prog.find("static inline void dc_memcpy") !=
+              std::string::npos);
+        CHECK(prog.find("static inline uint64_t dc_d64u") !=
+              std::string::npos);
+        CHECK(prog.find("static inline uint32_t dc_f16_to_f32_bits") ==
+              std::string::npos);
+        CHECK(prog.find("static inline int dc_fclass_s") ==
+              std::string::npos);
+    }
+}
+
 
 void maskedLoadProbeN(int nlanes, const char* tag) {
     using namespace dc;
@@ -23235,6 +23323,7 @@ int main() {
     testPshufbMaskBisect();
     testByteSelectChainCompaction();
     testWideSliceEmission();
+    testDemandHelperPrelude();
     testMaskedLoadSliceProbe();
     testLaneInputProbe();
     testVectorReturnClassification();

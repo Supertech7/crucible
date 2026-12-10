@@ -1,5 +1,42 @@
 # riscv-decomp — agent knowledge
 
+## Demand-driven helper preludes (post-509341d, VALIDATED)
+
+The large unconditional helper battery is gone. `emitProgram` now collects
+memory/vector/FP/width/flag helper definitions into a side buffer and emits
+only a sentinel in the prelude. After all function bodies have been printed
+(but before concatenation, so `SourceSpan` offsets still describe final
+bytes), it scans the fixed prelude plus body text for whole `dc_`/`__dc_`
+identifier tokens, closes helper-internal dependencies (for example
+`dc_store128`/FP bitcast helpers need `dc_memcpy`, and `dc_fclass_s` needs
+`dc_f2u32`), and replaces the sentinel with only the required one-line
+definitions. False-positive token hits are safe because they merely retain
+a helper; false negatives would be syntax failures, so the scan deliberately
+avoids trying to parse C call syntax.
+
+Covered candidates: `dc_memcpy`, `dc_load128`/`dc_store128`, the large
+x64/AArch64 lane/permute/compare/blend helper set, FP bit-move/fclass/
+conversion helpers, and the `__dc_zext/sext/extract/concat/wide_vector` plus
+lazy-flag macros. Widening intrinsics were already individually demand-driven;
+atomic/clmul/syscall helper groups remain small group-level demand blocks.
+The scan is print-text-based because many helpers are introduced by print-time
+compression and wide-slice emission rather than stable IR-node kinds.
+
+Focused measurements: `bitops_x64_O2` output 50645 -> 25955 bytes (prelude
+26672 -> 1982 bytes); `widths_x64_O2` 45114 -> 20424; `bitops_rv64_O2`
+10796 -> 9829. Full-corpus aggregate after validation: bytes 61744961 ->
+60448098 (-1296863), lines 1419118 -> 1414304 (-4814), while `goto L_`
+count 88542 and switch count 33 are unchanged. Per-arch byte reductions:
+x64 -622973, AArch64 -623493, RV64 -40850, RV32 -9547.
+
+Validation: full build; `dc_tests` passes (including
+`testDemandHelperPrelude` positive/negative dependency-closure pins); full
+legacy suite `ctest -R '^decompile_'` 134/134; direct WSL
+`x86_64-linux-gnu-gcc -fsyntax-only` probe passes. FULL REALBENCH VALIDATED:
+93/93 binaries, 9792 functions, 0 hard failures, 0 decompiler-reported
+failures, 93/93 syntax-clean, 93 truth executions, total wall 352055 ms
+(noise-dominated). x64 remains zero generic ebreak/unsupported text.
+
 ## x64 residual instruction census closed (post-4983656, VALIDATED)
 
 The x64 `/* ebreak */` tail is now closed corpus-wide. The pre-change
