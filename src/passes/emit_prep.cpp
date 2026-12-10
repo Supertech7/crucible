@@ -555,7 +555,8 @@ bool indirectTargetsResolved(const Function& fn) {
 // retargeted, or the region holds an unresolved computed goto.
 bool splitBadEdgeLoop(Function& fn, int u, int v,
                       const std::unordered_map<int, std::set<int>>& loops,
-                      size_t dupBudget) {
+                      size_t dupBudget,
+                      const std::vector<int>* fullIdom) {
     const int n = static_cast<int>(fn.blocks.size());
     if (u < 0 || u >= n || v < 0 || v >= n || u == v) return false;
 
@@ -575,6 +576,44 @@ bool splitBadEdgeLoop(Function& fn, int u, int v,
         if (!body || b.size() < body->size()) body = &b;
     }
     if (!body || body->empty()) return false;
+    // A cycle nested under a resolved switch dispatch AND containing one
+    // of that dispatch's arm entries belongs to the switch's arm structure.
+    // (Dominance proves there is no clean non-switch path into the cycle.)
+    // Splitting it copies case bodies across arm boundaries and leaves
+    // sibling arms entering synthetic loop fragments — materially worse
+    // than the honest shared tail the switch structurer already knows how
+    // to emit. This does NOT veto the intended dispatch-into-loop shape:
+    // there at least one clean path bypasses the dispatch, so the dispatch
+    // does not dominate the cycle target. A loop wholly private to one arm
+    // normally contains no arm entry and remains splittable.
+    if (fullIdom) {
+        const auto dominatesFull = [&](int a, int b) {
+            while (b >= 0 && b < static_cast<int>(fullIdom->size())) {
+                if (b == a) return true;
+                if ((*fullIdom)[b] == b || (*fullIdom)[b] == -1) break;
+                b = (*fullIdom)[b];
+            }
+            return false;
+        };
+        const auto targetInBody = [&](Addr a) {
+            for (int x : *body)
+                if (fn.blocks[x].start == a) return true;
+            return false;
+        };
+        for (int d = 0; d < n; ++d) {
+            const Terminator& dt = fn.blocks[d].term;
+            if (dt.kind != TermKind::IndirectJump || !dt.isSwitch ||
+                !dt.switchIndex || d == v || body->count(d) ||
+                !dominatesFull(d, v))
+                continue;
+            bool armInCycle = targetInBody(dt.switchDefault);
+            for (const auto& c : dt.switchCases) {
+                if (armInCycle) break;
+                armInCycle = targetInBody(c.second);
+            }
+            if (armInCycle) return false;
+        }
+    }
     constexpr size_t kMaxLoopBody = 64;
     if (body->size() > kMaxLoopBody || body->size() > dupBudget) return false;
     if (body->count(u)) return false;  // internal edge: retarget hits the copy
@@ -930,6 +969,21 @@ void splitIrreducibleEntries(Function& fn, const ArchInfo& arch) {
         const auto bad = irreducibleEdges(fn.blocks, entry);
         if (bad.empty()) break;
         const auto loops = filteredLoopBodies(fn.blocks, entry, bad);
+        // Full-graph dominators for the switch-nested-cycle veto below.
+        // (filteredLoopBodies deliberately uses a filtered/rooted graph;
+        // this one must reflect the real reachability or a bypass edge
+        // would be invisible — exactly the distinction the veto depends on.)
+        const int nDom = static_cast<int>(fn.blocks.size());
+        std::vector<std::vector<int>> fullSucc(nDom), fullPred(nDom);
+        for (int x = 0; x < nDom; ++x) {
+            for (int y : fn.blocks[x].succ) {
+                if (y < 0 || y >= nDom) continue;
+                fullSucc[x].push_back(y);
+                fullPred[y].push_back(x);
+            }
+        }
+        const auto fullRpo = splitRpoOf(fullSucc, entry);
+        const auto fullIdom = splitDomOf(fullPred, entry, fullRpo);
         // Deterministic candidate order: lowest (source,target) key first.
         std::vector<uint64_t> edges(bad.begin(), bad.end());
         std::sort(edges.begin(), edges.end());
@@ -941,7 +995,8 @@ void splitIrreducibleEntries(Function& fn, const ArchInfo& arch) {
             if (splitBadEdgeLoop(fn, u, v, loops,
                                  kMaxDupTotal - dupTotal > 0
                                      ? kMaxDupTotal - dupTotal
-                                     : 0)) {
+                                     : 0,
+                                 &fullIdom)) {
                 dupTotal += fn.blocks.size() - before;
                 progressed = true;
                 break;  // recompute analysis on the mutated graph
@@ -1075,6 +1130,55 @@ void duplicateThreadedTails(Function& fn, const ArchInfo& arch) {
                 if (region.empty()) continue;
                 const size_t budget = kMaxDupTotal - dupTotal;
                 if (region.size() > budget) continue;
+                // A region that escapes into another arm entry which can
+                // flow BACK into the same region is part of a cross-arm
+                // cycle, not an acyclic jump-threaded tail. Copying only
+                // the slice before that entry splits the cycle at an
+                // arbitrary point: the copy still exits into the shared
+                // arm, while the keeper's original region becomes that
+                // arm's private loop. The result is worse structuring than
+                // the honest shared-tail gotos this pass is meant to avoid
+                // (swconem's diamond-escape cycle is the pinned shape).
+                // Acyclic inter-case fallthrough does not reenter the
+                // region and remains duplicable.
+                bool cyclicCrossArm = false;
+                std::unordered_map<int, bool> reentryMemo;
+                const auto armReentersRegion = [&](int y) {
+                    const auto mi = reentryMemo.find(y);
+                    if (mi != reentryMemo.end()) return mi->second;
+                    // Same dispatch-clipping discipline as the reach slices:
+                    // reentering after a fresh loop iteration through the
+                    // dispatch is not a cross-arm cycle within one switch
+                    // execution. The budget keeps this quality probe cheap;
+                    // truncation merely declines the veto (never a
+                    // correctness decision).
+                    const std::set<int> back =
+                        forwardReach(fn.blocks, y, std::set<int>{d},
+                                     kReachBudget);
+                    bool hit = false;
+                    for (int z : back) {
+                        if (region.count(z)) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    reentryMemo[y] = hit;
+                    return hit;
+                };
+                for (int x : region) {
+                    if (x < 0 || x >= n) continue;
+                    for (int y : fn.blocks[x].succ) {
+                        if (y < 0 || y >= n || region.count(y) ||
+                            !armSet.count(y))
+                            continue;
+                        if (armReentersRegion(y)) {
+                            cyclicCrossArm = true;
+                            break;
+                        }
+                    }
+                    if (cyclicCrossArm) break;
+                }
+                if (cyclicCrossArm) continue;
                 // Entry sources: blocks in reach[i] outside the region plus
                 // the dispatch itself (arms entering the shared chain
                 // directly from the switch edge — the common gcc shape).

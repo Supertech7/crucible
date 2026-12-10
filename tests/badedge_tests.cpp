@@ -767,6 +767,99 @@ std::string emitNestedMixedSwitch() {
     return dc::emitFunction(fn, elf).text;
 }
 
+// ---------------------------------------------------------------------------
+// Fixture 12: switch-arm shared cycle — case 1 and default both enter a
+// shared test/escape diamond whose failing arm re-enters the default body:
+//
+//   b0:  switch (a0): 0 -> C0, 1 -> C1, 2 -> C2, default -> D
+//   C0/C2: private prefixes -> J
+//   C1:  a0 += 1; goto S
+//   S:   if (t0 > 0) goto DT else DE
+//   DE:  a0 -= 1; goto D          // escape into ANOTHER arm entry
+//   DT:  a0 += 10; goto J
+//   D:   a0 = -1; goto S
+//   J:   return
+//
+// The S/DE/DT slice is partially shared, but it is NOT an acyclic threaded
+// tail: D flows back into S. Duplicating the slice for case 1 splits the
+// cycle at an arbitrary point, and irreducible-entry splitting then copies
+// case bodies into synthetic loop fragments; both degrade the arm to a
+// goto. The passes must decline this shape so the shared diamond emits once
+// after the switch and each arm inlines only its private prefix.
+// ---------------------------------------------------------------------------
+std::string emitSwitchEscapeCycle() {
+    ElfFile elf;
+    Function fn;
+    fn.name = "swescycle";
+    fn.address = 0x4000;
+    fn.entry = 0;
+    fn.hasIndirectJump = true;
+
+    auto b0 = blk(0, 0x4000, 0x4004);  // dispatch
+    b0.term.kind = TermKind::IndirectJump;
+    b0.term.isSwitch = true;
+    b0.term.switchIndex = reg(dc::rv::A0);
+    b0.term.switchCases = {{0, 0x4010}, {1, 0x4020}, {2, 0x4030}};
+    b0.term.switchDefault = 0x4070;
+    // Default-first successor order reproduces the real fixture's DFS
+    // orientation: the case-1 edge into the shared cycle is the bad entry.
+    b0.succ = {7, 3, 2, 1};
+
+    auto b1 = blk(1, 0x4010, 0x4014);  // C0
+    b1.stmts.push_back(Stmt::makeAssign(
+        dc::rv::A0, Expr::makeBin(BinOp::Add, reg(dc::rv::A0), imm(2))));
+    b1.term.kind = TermKind::Jump;
+    b1.term.target = 0x4080;
+    b1.succ = {8};
+
+    auto b2 = blk(2, 0x4020, 0x4024);  // C1 private prefix
+    b2.stmts.push_back(Stmt::makeAssign(
+        dc::rv::A0, Expr::makeBin(BinOp::Add, reg(dc::rv::A0), imm(1))));
+    b2.term.kind = TermKind::Jump;
+    b2.term.target = 0x4040;
+    b2.succ = {4};
+
+    auto b3 = blk(3, 0x4030, 0x4034);  // C2
+    b3.stmts.push_back(Stmt::makeAssign(
+        dc::rv::A0, Expr::makeBin(BinOp::Add, reg(dc::rv::A0), imm(4))));
+    b3.term.kind = TermKind::Jump;
+    b3.term.target = 0x4080;
+    b3.succ = {8};
+
+    auto b4 = blk(4, 0x4040, 0x4044);  // S shared test
+    b4.term.kind = TermKind::CondJump;
+    b4.term.cond = gt0(dc::rv::T0);
+    b4.term.target = 0x4060;      // DT
+    b4.term.fallthrough = 0x4050; // DE
+    b4.succ = {6, 5};
+
+    auto b5 = blk(5, 0x4050, 0x4054);  // DE: escape into default
+    b5.stmts.push_back(Stmt::makeAssign(
+        dc::rv::A0, Expr::makeBin(BinOp::Sub, reg(dc::rv::A0), imm(1))));
+    b5.term.kind = TermKind::Jump;
+    b5.term.target = 0x4070;
+    b5.succ = {7};
+
+    auto b6 = blk(6, 0x4060, 0x4064);  // DT: path to join
+    b6.stmts.push_back(Stmt::makeAssign(
+        dc::rv::A0, Expr::makeBin(BinOp::Add, reg(dc::rv::A0), imm(10))));
+    b6.term.kind = TermKind::Jump;
+    b6.term.target = 0x4080;
+    b6.succ = {8};
+
+    auto b7 = blk(7, 0x4070, 0x4074);  // D default body
+    b7.stmts.push_back(Stmt::makeAssign(dc::rv::A0, imm(-1)));
+    b7.term.kind = TermKind::Jump;
+    b7.term.target = 0x4040;
+    b7.succ = {4};
+
+    auto b8 = blk(8, 0x4080, 0x4084);  // J join
+    b8.term.kind = TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3, b4, b5, b6, b7, b8};
+    return dc::emitFunction(fn, elf).text;
+}
+
 }  // namespace
 
 int main() {
@@ -931,6 +1024,34 @@ int main() {
          p = nm.find("break;", p + 1))
         ++nmbreaks;
     CHECK(nmbreaks == 6);  // 3 inner + case2 cascade + case1 + outer default
+
+    // Fixture 12: cross-arm shared cycles must stay shared. Neither
+    // jump-thread reversal nor irreducible-entry splitting may duplicate
+    // the cycle across case boundaries; case 1 inlines its private prefix
+    // and then jumps to the single shared diamond.
+    const std::string sec = emitSwitchEscapeCycle();
+    std::fprintf(stderr, "=== switch escape cycle ===\n%s\n", sec.c_str());
+    CHECK(sec.find("switch (") != std::string::npos);
+    CHECK(sec.find("case 1: goto") == std::string::npos);
+    const size_t c1pos = sec.find("case 1:");
+    const size_t incPos = c1pos == std::string::npos
+                              ? std::string::npos
+                              : sec.find("a0 += 1;", c1pos);
+    const size_t sharedPos = incPos == std::string::npos
+                                 ? std::string::npos
+                                 : sec.find("goto L_4040;", incPos);
+    CHECK(c1pos != std::string::npos && incPos != std::string::npos &&
+          sharedPos != std::string::npos);
+    const auto countOccur = [](const std::string& hay, const std::string& needle) {
+        int count = 0;
+        for (size_t p = hay.find(needle); p != std::string::npos;
+             p = hay.find(needle, p + 1))
+            ++count;
+        return count;
+    };
+    CHECK(countOccur(sec, "a0 -= 1;") == 1);
+    CHECK(countOccur(sec, "a0 = -1;") == 1);
+    CHECK(countOccur(sec, "t0 > 0") == 1);
 
     if (failures == 0) std::printf("dc_badedge_tests: all checks passed\n");
     return failures == 0 ? 0 : 1;

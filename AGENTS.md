@@ -1,5 +1,52 @@
 # riscv-decomp — agent knowledge
 
+## Switch-arm shared-cycle emission vetoes (post-5510c67, VALIDATED)
+
+`decompile_swconem` was a structuring regression, not stale regex debt. Its
+case-1/default control flow enters a shared test diamond; the diamond's
+escape arm enters the default body, and the default body jumps back into
+the diamond. That is a cross-arm cycle, not an acyclic jump-threaded tail.
+Two quality-oriented emission-preparation passes compounded the shape:
+
+1. `duplicateThreadedTails` could copy only the slice before another arm
+   entry even when that arm flowed back into the copied region, splitting
+   the cycle at an arbitrary point instead of privatizing a true tail.
+2. `splitIrreducibleEntries` could then duplicate the natural loop across
+   switch-case boundaries, copying arm-entry bodies into synthetic loop
+   fragments and degrading case 1 to a bare goto.
+
+Both fixes are vetoes only: they decline a duplication/split transform, so
+they cannot change semantics. In `duplicateThreadedTails`, a candidate
+region is not duplicated when it exits into another arm entry that can
+re-enter the same region without passing back through the dispatch. The
+dispatch remains a clip point because re-entry on the next switch iteration
+is not a cross-arm cycle within one execution; acyclic inter-case
+fallthrough therefore remains duplicable. In `splitBadEdgeLoop`,
+full-graph dominators veto a split when a resolved switch dispatch outside
+the candidate loop dominates the bad-edge target AND the loop body contains
+one of that dispatch's arm entries. Full-graph dominance is required because
+`filteredLoopBodies` deliberately uses a filtered/rooted view in which the
+clean bypass distinction is invisible. Fixture 7's dispatch-into-loop shape
+still splits: the clean non-switch path means the dispatch does not dominate
+the cycle target. A loop wholly private to one arm normally contains no arm
+entry and also remains splittable.
+
+Regression coverage is fixture 12 (`emitSwitchEscapeCycle`) in
+`tests/badedge_tests.cpp`, with default-first successor order matching the
+real fixture. It requires case 1 to inline `a0 += 1` before jumping to the
+shared diamond, no `case 1: goto` degradation, and exactly one occurrence
+of the shared cycle bodies. `decompile_swconem` now passes with the shared
+diamond emitted once after the switch.
+
+Validation: full legacy suite `ctest -R '^decompile_'` 134/134, focused
+switch/bad-edge suite 50/50, `dc_badedge_tests`, `dc_tests`, `dc_x86_tests`,
+`dc_arm_tests`, `dc_ir_path_switch_tests`, and `dc_switch_ranges_tests` all
+pass. FULL REALBENCH VALIDATED: 93/93 binaries, 9792 functions, 0 hard
+failures, 0 decompiler failures, 93/93 syntax-clean, 93 truth executions,
+total wall 317767 ms (noise-dominated). Per-binary output sizes, line
+counts, goto counts, and semicolon/statement-count proxies were
+unchanged across all 93 corpus outputs; the largest x64 binary was byte-identical.
+
 ## Legacy decompile CTest regex maintenance (post-5f2137b)
 
 Repaired nine stale `decompile_*` expectations without touching decompiler
@@ -8,12 +55,12 @@ code: the signed-`intptr_t` negative checks now exclude the leading-u
 recovered `int32_t *` parameter and explicit call-boundary cast, `strref`
 accepts the current string-address cast chain, and `poke_ret` only rejects
 indented function-body `return` statements rather than the unconditional
-`dc_load128` helper body's return. `ctest -R '^decompile_'` is now 133/134.
-The remaining `decompile_swconem` failure is NOT stale regex debt: commit
-28c8661 intentionally tightened it to require private case-prefix inlining,
-and current output regressed to `case 1: goto L_1dcc` while remaining
-semantically valid. Do not weaken that regex; treat it as a small M3
-structurer regression/quality bug to fix in code.
+`dc_load128` helper body's return. After that regex-only batch,
+`ctest -R '^decompile_'` was 133/134. The remaining `decompile_swconem`
+failure was NOT stale regex debt: commit 28c8661 intentionally tightened it
+to require private case-prefix inlining, and output had regressed to
+`case 1: goto L_1dcc` while remaining semantically valid. The regex was
+correctly left strict; the structurer bug is fixed by the batch above.
 
 ## x64 lazy-flag unsigned comparison display recovery (post-9735a6d, VALIDATED)
 
