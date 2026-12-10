@@ -16075,6 +16075,41 @@ void testA64OpaqueMarkerText() {
     CHECK(formatStmt(Stmt::makeSyscall(0xffff), arm64Arch()) == "ebreak");
 }
 
+void testX64OpaqueMarkerText() {
+    using namespace dc;
+
+    // XSAVE-family state saves are opaque because their architectural
+    // image is dynamic, but they are ordinary non-trapping instructions.
+    // They must render as named opacity rather than a bogus ebreak.
+    Function fn;
+    fn.name = "x64opaque";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1004;
+    b.stmts.push_back(Stmt::makeSyscall(kScX64Xsave));
+    b.stmts.push_back(Stmt::makeSyscall(kScX64Xsavec));
+    b.term.kind = TermKind::Return;
+    fn.blocks.push_back(b);
+
+    ElfFile emptyElf;
+    const std::string out = emitFunction(
+        fn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, x64Arch());
+    CHECK(out.find("/* xsave processor-state save (opaque) */ ;") !=
+          std::string::npos);
+    CHECK(out.find("/* xsavec processor-state save (opaque) */ ;") !=
+          std::string::npos);
+    CHECK(out.find("/* ebreak */") == std::string::npos);
+    CHECK(formatStmt(Stmt::makeSyscall(kScX64Xsave), x64Arch()) ==
+          "xsave processor-state save (opaque)");
+    CHECK(formatStmt(Stmt::makeSyscall(kScX64Xsavec), x64Arch()) ==
+          "xsavec processor-state save (opaque)");
+}
+
 void testX64SyscallArity() {
     using namespace dc;
 
@@ -23221,6 +23256,7 @@ int main() {
     testTrapReturnSignature();
     testA64SyscallArity();
     testA64OpaqueMarkerText();
+    testX64OpaqueMarkerText();
     testX64SyscallArity();
     testRvSyscallArity();
     testSretDetection();

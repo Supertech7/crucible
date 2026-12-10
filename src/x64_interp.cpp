@@ -862,13 +862,23 @@ int X64Emu::stepExec(uint64_t stepBudget) {
             return -4;    // evalExpr unsupported node
         }
         if (s.kind == StmtKind::Syscall) {
-            // The lifter emits the same 0xffff marker for trap/syscall
-            // opcodes (syscall/sysenter/int3/hlt/ud2/...) and for every
-            // instruction outside its coverage — both stop here.
+            // Syscall-like statements are machine stops: syscall/sysenter/
+            // int gates, opaque xstate markers, and unsupported instructions
+            // all halt the concrete interpreter here.
             lastError_ = "x64 emu: syscall/trap/unsupported instruction "
                          "at pc " + std::to_string(pc_);
             return -3;
         }
+    }
+
+    // hlt/ud0/ud1/ud2 carry no unsupported syscall stmt anymore: the
+    // trap-flagged Return is the machine-level stop itself. Stop at the
+    // same point the legacy marker did — after every (empty) stmt of the
+    // instruction, before counting a completed fallthrough step.
+    if (lifted.term.trap) {
+        lastError_ = "x64 emu: trap instruction at pc " +
+                     std::to_string(pc_);
+        return -3;
     }
 
     ++steps_;

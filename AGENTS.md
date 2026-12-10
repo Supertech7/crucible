@@ -1,5 +1,79 @@
 # riscv-decomp — agent knowledge
 
+## x64 residual instruction census closed (post-4983656, VALIDATED)
+
+The x64 `/* ebreak */` tail is now closed corpus-wide. The pre-change
+`DC_X64_LIFT_TRACE=1` histogram for the remaining static-glibc sites was
+small and exact: correct static traps (`hlt`/`ud2`), CET `saveprevssp`,
+SSE4.2 `pcmpistrm`, and `xsave`/`xsavec` — not a broad instruction-table
+gap. The batch makes four distinct soundness/display decisions:
+
+1. `hlt`/`ud0`/`ud1`/`ud2` no longer carry the generic unsupported
+   syscall marker at all. The trap-flagged `Return` is itself the side
+   effect/control-flow exit; emission already prints `__builtin_trap()`.
+   Both the concrete `X64Emu` and the IR differential walker now stop on
+   `term.trap` before applying ordinary return-address semantics.
+2. `saveprevssp` joins `incssp`/`rstorssp` as silent CET shadow-stack
+   bookkeeping. It has no application-visible register dataflow in the
+   current model.
+3. `xsave`/`xsave64`/`xsavec`/`xsavec64` use stable architecture-specific
+   opaque markers `kScX64Xsave=12` and `kScX64Xsavec=13`, printed as
+   `/* xsave processor-state save (opaque) */` or the xsavec spelling.
+   This is intentionally still opaque: the architectural xstate image is
+   XCR0/CPUID-sized and compaction-dependent, so a fixed-width memory
+   write would be dishonest. These are not traps and no longer pollute
+   the ebreak census.
+4. `pcmpistrm`/`vpcmpistrm` reuse the proven intrinsic-21 byte string
+   matrix (the same IntRes2/flag evidence as `pcmpistri`). XMM0 receives
+   either the zero-extended low 16-bit bit mask (`imm[6]==0`) or the
+   all-ones/all-zero byte expansion (`imm[6]==1`, the PBLENDVB-style
+   mask); ECX is architecturally untouched. Only byte elements with
+   equal-any/equal-each aggregation are lifted; word elements and other
+   aggregations remain generic-opaque negative controls. Hardware probe
+   pins: needle `q` in src1 vs `abcq` in src2 gives bit mask `1<<3`,
+   byte-expanded mask `0xff` at byte 3, ECX preserved at `0x55`, CF from
+   nonzero IntRes2, and the no-match case produces mask 0/CF 0.
+
+Validation: full build; `dc_tests`, `dc_x86_tests`,
+`dc_x64_interp_tests` pass. `ctest -R '^ir_difftest_x64$'` passes
+(206.75s). FULL REALBENCH VALIDATED: 93/93 binaries, 9792 functions,
+0 hard failures, 0 decompiler-reported failures, 93/93 syntax-clean,
+93 truth executions, total wall 329136 ms (noise-dominated). Corpus x64
+outputs now have ZERO `/* ebreak */` and zero `unsupported instruction`
+text (the old 13 unique static-glibc sites are gone). Aggregate corpus
+size moved only 61744262 -> 61744961 bytes (+699); lines 1419139 ->
+1419118 and `goto L_` count 88548 -> 88542, so the batch did not cause a
+structuring/volume regression. AArch64 remains zero generic ebreak after
+its marker batch; the 24 aggregate corpus ebreaks now reported are RV64
+sites and are a separate census item, not an x64 regression.
+
+## Switch-inside-loop veto evidence (analysis only, no fix yet)
+
+Instrumented pre-vote arm tracing around `_dl_relocate_object_no_relro`
+showed that the obvious "switch in a loop" reproduction is not sufficient.
+For the `cur=443344` dispatch, `joinG` and even the pre-vote global join
+are absent because almost every arm is rejected before join voting. The
+dominant rejection is not the broad loop cone veto: many exits are direct
+`loopEntry` targets (for example `e90`, `e736`, `e749`, `e114`) in the
+continuation/latch chain, while other shared arms are already
+`consumed`/`stop` owned. One remaining non-ARM body exits directly into
+another case-entry trampoline, so it cannot define a unique join either.
+Other nearby dispatches have a different residual shape: most arms already
+exit toward one block (for example 561), yet inter-case trampoline edges
+and the shared consumed/default body still prevent a global join.
+
+Implication: do not spend time on a minimal fixture that merely places an
+ordinary switch inside a loop and expects the loopBlocks cone proof to be
+the first blocker. The corpus shape requires loop-aware treatment of
+latch/header/exit edges plus inter-case reentry. A plausible direction is
+to reuse the existing `advance()` classification (loop latch/header as
+`continue`, loop exit as `break`, outer-loop or consumed target as a
+specialized goto) when assessing arm exits, instead of blanket-vetoing
+every `loopEntry` exit. That must be proven arm-by-arm: continuing a loop
+from inside one case is only valid if the emitted switch structure really
+preserves that path. Diagnostic instrumentation was reverted; no source
+fix or fixture is committed yet.
+
 ## AArch64 stable opaque system markers (post-bc83ab2, VALIDATED)
 
 AArch64 opaque system/atomic markers no longer depend on the backend's

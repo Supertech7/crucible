@@ -1057,6 +1057,71 @@ void testPcmpistri() {
     }
 }
 
+// pcmpistrm xmm0, xmm1, imm = 66 0F 3A 62 C1 ib. Same matrix and flags
+// as pcmpistri, but the result is a bit/byte mask written to xmm0; ecx
+// is architecturally untouched.
+void testPcmpistrm() {
+    const auto build = [](uint8_t ib) {
+        return std::vector<uint8_t>{
+            0x48, 0xB8, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xF3, 0x0F, 0x6F, 0x00,
+            0x48, 0xB8, 0x10, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xF3, 0x0F, 0x6F, 0x08,
+            0xB9, 0x55, 0x00, 0x00, 0x00,   // mov ecx, 0x55
+            0x66, 0x0F, 0x3A, 0x62, 0xC1, ib,
+            0xC3,
+        };
+    };
+    const auto runCase = [&](uint8_t ib, uint64_t aLo, uint64_t aHi,
+                             uint64_t bLo, uint64_t bHi) {
+        X64Emu emu = makeMachine(build(ib), kCode);
+        CHECK(emu.write(kData, 8, aLo));
+        CHECK(emu.write(kData + 8, 8, aHi));
+        CHECK(emu.write(kData + 16, 8, bLo));
+        CHECK(emu.write(kData + 24, 8, bHi));
+        const auto res = emu.run(kCode);
+        if (!res.ok) {
+            std::fprintf(stderr, "pcmpistrm run failed: err=%s\n",
+                         emu.lastError().c_str());
+            ++failures;
+        }
+        return emu;
+    };
+
+    // Needle 'q' in src1 hits byte 3 of src2 "abcq": bit-mask output is
+    // IntRes2 == 1<<3 zero-extended into xmm0, while ecx keeps 0x55.
+    {
+        X64Emu emu = runCase(0x02, 0x71, 0, 0x71636261, 0);
+        const auto x0 = emu.regWide(0x4000);
+        CHECK(x0.size() >= 2);
+        CHECK(x0[0] == 8);
+        CHECK(x0[1] == 0);
+        CHECK(emu.reg(2) == 0x55);
+        CHECK(emu.reg(0x600) == 1);   // CF: IntRes2 nonzero
+        CHECK(emu.reg(0x603) == 0);   // OF: result bit 0 is clear
+        CHECK(emu.reg(0x602) == 1);   // SF: src1 is null-terminated
+        CHECK(emu.reg(0x601) == 1);   // ZF: src2 is null-terminated
+    }
+    // imm[6]=1 expands result bits to byte lanes: only byte 3 is 0xff.
+    {
+        X64Emu emu = runCase(0x42, 0x71, 0, 0x71636261, 0);
+        const auto x0 = emu.regWide(0x4000);
+        CHECK(x0.size() >= 2);
+        CHECK(x0[0] == 0x00000000ff000000ull);
+        CHECK(x0[1] == 0);
+        CHECK(emu.reg(2) == 0x55);
+    }
+    // Miss negative control: empty IntRes2 writes a zero mask and CF=0.
+    {
+        X64Emu emu = runCase(0x02, 0x7A, 0, 0x71636261, 0);  // 'z'
+        const auto x0 = emu.regWide(0x4000);
+        CHECK(x0.size() >= 2);
+        CHECK(x0[0] == 0);
+        CHECK(x0[1] == 0);
+        CHECK(emu.reg(0x600) == 0);
+    }
+}
+
 int main() {
     testAluBranchCall();
     testArgsAndStack();
@@ -1067,6 +1132,7 @@ int main() {
     testStopConditions();
     testFixedBugs();
     testPcmpistri();
+    testPcmpistrm();
     testTraceRewind();
     if (failures == 0) {
         std::printf("x64_interp_tests: all checks passed\n");

@@ -1501,6 +1501,8 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 case kScFenceI: text = "fence.i"; break;
                 case kScVector: text = "unsupported vector instruction"; break;
                 case kScUnsupported: text = "unsupported instruction"; break;
+                case kScX64Xsave: text = "xsave processor-state save (opaque)"; break;
+                case kScX64Xsavec: text = "xsavec processor-state save (opaque)"; break;
                 default:
                     text = a64OpaqueMarkerText(stmt.syscallNum);
                     if (!text) text = "ebreak";
@@ -1868,6 +1870,8 @@ std::string formatStmt(const Stmt& stmt, const ArchInfo& arch) {
                 case kScFenceI: return "fence.i";
                 case kScVector: return "unsupported vector instruction";
                 case kScUnsupported: return "unsupported instruction";
+                case kScX64Xsave: return "xsave processor-state save (opaque)";
+                case kScX64Xsavec: return "xsavec processor-state save (opaque)";
                 case kScX64Syscall: return "x64_syscall";
                 case kScA64Syscall: return "a64_syscall";
                 default:

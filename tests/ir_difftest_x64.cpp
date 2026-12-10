@@ -1609,6 +1609,15 @@ IrResult runIr(const IrFuncTab& tab, int fi,
         curShadow = nullptr;
         switch (term.kind) {
             case TermKind::Return: {
+                // hlt/ud0/ud1/ud2 are trap-flagged Returns with no
+                // unsupported-stmt marker. X64Emu stops at the trap flag
+                // before any return-address pop; mirror that outcome here.
+                if (term.trap) {
+                    const auto it = env.find(1);   // kRax
+                    r.retval = it == env.end() ? 0ull : it->second;
+                    r.outcome = IrOutcome::Syscall;
+                    return r;
+                }
                 // Synthetic decode-halt Return: buildFunction stopped
                 // decoding at fn->decodeHaltPc (e.g. an encoding Zydis
                 // rejects, like `into` in 64-bit mode), so the machine

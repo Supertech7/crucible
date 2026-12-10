@@ -6433,10 +6433,10 @@ struct Lifter {
 
     // ------------------------------------------------------------------
     // pcmpistri/vpcmpistri — implicit-length string compare returning an
-    // index in ECX. Implemented for BYTE elements with the equal-each
-    // aggregation (the glibc strcmp/strncmp/strcasecmp form — imm
-    // [3:2]==10b covers 146 of 152 corpus uses); every other mode stays
-    // opaque rather than risk a wrong answer.
+    // index in ECX; pcmpistrm/vpcmpistrm returns the same IntRes2 as a
+    // mask in XMM0. Implemented for BYTE elements with the equal-each or
+    // equal-any aggregation; every other mode stays opaque rather than
+    // risk a wrong answer.
     //
     // Semantics (Intel SDM 4.1): each byte is valid only below the
     // least-significant null byte (the null itself is invalid).
@@ -6451,7 +6451,10 @@ struct Lifter {
     // AF/PF reset.
     // ------------------------------------------------------------------
     bool liftPcmpistri(ZydisMnemonic m) {
-        if (m != ZYDIS_MNEMONIC_PCMPISTRI &&
+        const bool maskForm =
+            m == ZYDIS_MNEMONIC_PCMPISTRM ||
+            m == ZYDIS_MNEMONIC_VPCMPISTRM;
+        if (!maskForm && m != ZYDIS_MNEMONIC_PCMPISTRI &&
             m != ZYDIS_MNEMONIC_VPCMPISTRI) {
             return false;
         }
@@ -6488,6 +6491,28 @@ struct Lifter {
                                  imm(0)));
         assignFlag(kFlagOF, Expr::makeExtract(pk, 0, 1));
         assignFlag(kFlagPF, imm(0));
+        if (maskForm) {
+            // PCMPISTRM returns IntRes2 in xmm0 instead of the index in
+            // ecx. imm[6] is an output-shape selector here: 0 is the low
+            // 16-bit bit mask, 1 expands every result bit to an all-ones
+            // byte lane (the PBLENDVB mask form). ECX is unaffected.
+            ExprPtr outv;
+            if ((ctrl & 0x40) != 0) {
+                std::vector<ExprPtr> lanes;
+                lanes.reserve(16);
+                for (int i = 0; i < 16; ++i) {
+                    lanes.push_back(maskTo(
+                        Expr::makeSelect(Expr::makeExtract(pk, i, 1),
+                                         imm(0xff), imm(0)),
+                        8));
+                }
+                outv = simdJoin(std::move(lanes), 8);
+            } else {
+                outv = zextTo(Expr::makeExtract(pk, 0, 16), kSimdBits);
+            }
+            assign(xmmId(ZYDIS_REGISTER_XMM0), std::move(outv));
+            return true;
+        }
         const uint32_t ecxId = gprId(ZYDIS_REGISTER_RCX);
         if (ecxId == 0) return false;
         writeGpr(ecxId,
@@ -9573,6 +9598,7 @@ struct Lifter {
             case ZYDIS_MNEMONIC_INCSSPD:
             case ZYDIS_MNEMONIC_INCSSPQ:
             case ZYDIS_MNEMONIC_RSTORSSP:
+            case ZYDIS_MNEMONIC_SAVEPREVSSP:
                 // CET shadow-stack pointer adjustment / token restore:
                 // the shadow stack is not application-visible state in
                 // this model — no register-visible effect.
@@ -10165,6 +10191,8 @@ struct Lifter {
                 break;
             case ZYDIS_MNEMONIC_PCMPISTRI:
             case ZYDIS_MNEMONIC_VPCMPISTRI:
+            case ZYDIS_MNEMONIC_PCMPISTRM:
+            case ZYDIS_MNEMONIC_VPCMPISTRM:
                 ok = liftPcmpistri(m);
                 break;
             case ZYDIS_MNEMONIC_PMINUB:
@@ -10370,6 +10398,24 @@ struct Lifter {
             case ZYDIS_MNEMONIC_XRSTORS64:
                 ok = liftX87EnvFx(m);
                 break;
+            // XSAVE/XSAVEC write a dynamic XCR0/CPUID-sized xstate image
+            // (the compaction bitmaps make even its size control-dependent).
+            // Keep an architecture-specific opaque side-effect marker rather
+            // than either pretending the variable image is fixed-width IR or
+            // mislabeling the instruction as a trap.
+            case ZYDIS_MNEMONIC_XSAVE:
+            case ZYDIS_MNEMONIC_XSAVE64:
+            case ZYDIS_MNEMONIC_XSAVEC:
+            case ZYDIS_MNEMONIC_XSAVEC64:
+                if (explicitMem()) {
+                    out.stmts.push_back(Stmt::makeSyscall(
+                        (m == ZYDIS_MNEMONIC_XSAVEC ||
+                         m == ZYDIS_MNEMONIC_XSAVEC64)
+                            ? kScX64Xsavec
+                            : kScX64Xsave));
+                    ok = true;
+                }
+                break;
             // x87 forms with no register-visible effect under the
             // model: fldcw (FCW unmodeled), fnclex (exception flags
             // unmodeled), fnop/fwait, fdisi/feni 8087 nops.
@@ -10448,13 +10494,13 @@ struct Lifter {
             // decompiled CFG cannot represent that privilege/interrupt
             // boundary; compilers emit ud0/ud1/ud2 exactly for unreachable
             // traps and glibc uses hlt after fatal syscall-error paths.
-            // Keep the opaque side-effect marker, then terminate the block
-            // with the same trap-flagged Return shape used for AArch64 brk.
+            // The trap-flagged Return is itself the side effect: no ordinary
+            // fallthrough exists, and no opaque marker should render as a
+            // misleading ebreak before the explicit __builtin_trap exit.
             case ZYDIS_MNEMONIC_HLT:
             case ZYDIS_MNEMONIC_UD0:
             case ZYDIS_MNEMONIC_UD1:
             case ZYDIS_MNEMONIC_UD2:
-                out.stmts.push_back(Stmt::makeSyscall(kUnsupportedSyscall));
                 out.term.kind = TermKind::Return;
                 out.term.trap = true;
                 ok = true;

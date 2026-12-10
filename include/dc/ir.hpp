@@ -684,6 +684,12 @@ constexpr uint32_t kScX64Syscall = 10;
 // every other user register across the kernel boundary (unlike a normal
 // AAPCS call), so only x0 is modeled as clobbered.
 constexpr uint32_t kScA64Syscall = 11;
+// x86-64 XSAVE-family processor-state saves. The xstate layout is dynamic
+// (XCR0/CPUID-sized, with compaction variants), so these remain opaque
+// side-effect markers rather than memory-write IR. They are not traps;
+// distinct display treatment keeps them out of the misleading ebreak census.
+constexpr uint32_t kScX64Xsave = 12;
+constexpr uint32_t kScX64Xsavec = 13;
 
 // AArch64 opaque system/exception markers. The lifter keeps these as
 // opaque side effects because the IR has no privilege/ordering/monitor

@@ -790,8 +790,8 @@ int main() {
             CHECK(hasUnsupportedMarker(l));
             CHECK(!l.term.trap);
         }
-        // hlt/ud0/ud1/ud2 keep the opaque trap side effect but terminate
-        // the static CFG with a trap-flagged Return: no ordinary fallthrough.
+        // hlt/ud0/ud1/ud2 have no ordinary fallthrough and need no opaque
+        // instruction marker: the trap-flagged Return is the explicit exit.
         for (const auto& bytes : std::vector<std::vector<uint8_t>>{
                  {0xF4},                // hlt
                  {0x0F, 0xFF, 0xC0},    // ud0 eax, eax
@@ -800,7 +800,8 @@ int main() {
              }) {
             DecodedInsn d = dec(be, bytes, 0x11300);
             const LiftedInsn l = be.liftDecoded(d);
-            CHECK(hasUnsupportedMarker(l));
+            CHECK(!hasUnsupportedMarker(l));
+            CHECK(l.stmts.empty());
             CHECK(l.term.kind == TermKind::Return);
             CHECK(l.term.trap);
         }
@@ -817,6 +818,56 @@ int main() {
                     sawSc = true;
             }
             CHECK(sawSc);
+        }
+        // CET saveprevssp is shadow-stack bookkeeping only: silent in the
+        // application dataflow model, just like incssp/rstorssp.
+        {
+            DecodedInsn d = dec(be, {0xF3, 0x0F, 0x01, 0xEA}, 0x11320);
+            const LiftedInsn l = be.liftDecoded(d);
+            CHECK(!hasUnsupportedMarker(l));
+            CHECK(l.stmts.empty());
+            CHECK(l.term.kind == TermKind::Fall);
+        }
+        // xsave/xsavec keep distinct opaque processor-state markers instead
+        // of collapsing to the generic unsupported-instruction ebreak.
+        for (const auto& tc : std::vector<std::pair<std::vector<uint8_t>, uint32_t>>{
+                 {{0x0F, 0xAE, 0x64, 0x24, 0x40}, dc::kScX64Xsave},   // xsave 0x40(rsp)
+                 {{0x0F, 0xC7, 0x64, 0x24, 0x40}, dc::kScX64Xsavec},  // xsavec 0x40(rsp)
+             }) {
+            DecodedInsn d = dec(be, tc.first, 0x11330);
+            const LiftedInsn l = be.liftDecoded(d);
+            CHECK(!hasUnsupportedMarker(l));
+            bool sawMarker = false;
+            for (const auto& s : l.stmts)
+                sawMarker |= s.kind == StmtKind::Syscall &&
+                             s.syscallNum == tc.second;
+            CHECK(sawMarker);
+            CHECK(l.term.kind == TermKind::Fall);
+        }
+        // pcmpistrm uses the same string matrix as pcmpistri but returns
+        // the IntRes2 mask in xmm0; crucially it must not write ecx.
+        {
+            DecodedInsn d = dec(be, {0x66, 0x0F, 0x3A, 0x62, 0xCB, 0x02},
+                                0x11340);
+            const LiftedInsn l = be.liftDecoded(d);
+            CHECK(!hasUnsupportedMarker(l));
+            bool writesXmm0 = false;
+            bool writesRcx = false;
+            for (const auto& s : l.stmts) {
+                if (s.kind != StmtKind::Assign) continue;
+                writesXmm0 |= s.dst == 0x4000;
+                writesRcx |= s.dst == 2;
+            }
+            CHECK(writesXmm0);
+            CHECK(!writesRcx);
+        }
+        // Negative controls: word elements and aggregations outside the
+        // proven equal-any/equal-each matrix must remain opaque rather than
+        // risk a wrong string result.
+        for (uint8_t ib : {0x01, 0x04}) {
+            DecodedInsn d = dec(be, {0x66, 0x0F, 0x3A, 0x62, 0xCB, ib},
+                                0x11350);
+            CHECK(hasUnsupportedMarker(be.liftDecoded(d)));
         }
     }
 
