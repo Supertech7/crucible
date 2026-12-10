@@ -3216,7 +3216,9 @@ struct Lifter {
             merge = regE(did);
         }
         ExprPtr hi = Expr::makeExtract(merge, eb, kSimdBits - eb);
-        assign(did, Expr::makeConcat(std::move(hi), std::move(lo)));
+        assign(did, Expr::makeConcat(std::move(hi), std::move(lo),
+                                     static_cast<uint32_t>(kSimdBits - eb),
+                                     static_cast<uint32_t>(eb)));
         return true;
     }
 
@@ -3370,7 +3372,9 @@ struct Lifter {
                 merge = regE(did);
             }
             ExprPtr hi = Expr::makeExtract(merge, eb, kSimdBits - eb);
-            assign(did, Expr::makeConcat(std::move(hi), std::move(fv)));
+            assign(did, Expr::makeConcat(std::move(hi), std::move(fv),
+                                         static_cast<uint32_t>(kSimdBits - eb),
+                                         static_cast<uint32_t>(eb)));
             return true;
         }
         // FP -> int: dst is a GPR (r32 or r64), src is xmm/m32/m64.
@@ -3726,11 +3730,15 @@ struct Lifter {
                 if (isShl) {
                     res = Expr::makeConcat(
                         Expr::makeExtract(src, 0, kSimdBits - k),
-                        simdZero(k));
+                        simdZero(k),
+                        static_cast<uint32_t>(kSimdBits - k),
+                        static_cast<uint32_t>(k));
                 } else {
                     res = Expr::makeConcat(
                         simdZero(k),
-                        Expr::makeExtract(src, k, kSimdBits - k));
+                        Expr::makeExtract(src, k, kSimdBits - k),
+                        static_cast<uint32_t>(k),
+                        static_cast<uint32_t>(kSimdBits - k));
                 }
             }
             laneVec.push_back(std::move(res));
@@ -5536,7 +5544,7 @@ struct Lifter {
             if (!st) return false;
             // 16-byte slot: low 8 bytes = double bits, high 8 = 0.
             storeAt(addr, 32 + i * 16,
-                    Expr::makeConcat(imm(0), std::move(st)), 128);
+                    Expr::makeConcat(imm(0), std::move(st), 64, 64), 128);
         }
         for (int i = 0; i < 16; ++i) {
             const uint32_t id = 0x4000u + static_cast<uint32_t>(i);
@@ -5544,7 +5552,8 @@ struct Lifter {
         }
         // Reserved tail (416..511): XMM hi halves / avail — store 0.
         for (int off = 416; off < 512; off += 16)
-            storeAt(addr, off, Expr::makeConcat(imm(0), imm(0)), 128);
+            storeAt(addr, off, Expr::makeConcat(imm(0), imm(0), 64, 64),
+                    128);
         return true;
     }
     bool liftFxrstor(const ExprPtr& addr) {
@@ -6681,10 +6690,12 @@ struct Lifter {
             }
             if (toD) {
                 ExprPtr hi = Expr::makeExtract(merge, 64, 64);
-                assign(did, Expr::makeConcat(std::move(hi), std::move(lo)));
+                assign(did, Expr::makeConcat(std::move(hi), std::move(lo),
+                                             64, 64));
             } else {
                 ExprPtr hi = Expr::makeExtract(merge, 32, 96);
-                assign(did, Expr::makeConcat(std::move(hi), std::move(lo)));
+                assign(did, Expr::makeConcat(std::move(hi), std::move(lo),
+                                             96, 32));
             }
             return true;
         }
@@ -6792,7 +6803,7 @@ struct Lifter {
                 ExprPtr r1 = Expr::makeUn(UnOp::FCvtDS,
                                           simdLane(vs, 1, 32));
                 assign(did, Expr::makeConcat(std::move(r1),
-                                             std::move(r0)));
+                                             std::move(r0), 64, 64));
                 return true;
             }
             // f64x2 (low qword) -> f32x2 in low 64, upper 64 zero
@@ -6859,7 +6870,7 @@ struct Lifter {
                 ExprPtr r1 = Expr::makeUn(UnOp::FCvtDW,
                                           simdLane(vs, 1, 32));
                 assign(did, Expr::makeConcat(std::move(r1),
-                                             std::move(r0)));
+                                             std::move(r0), 64, 64));
                 return true;
             }
             // f64x2 (low qword) -> i32x2 in low 64, upper 64 zero

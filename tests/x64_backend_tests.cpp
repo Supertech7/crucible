@@ -403,7 +403,22 @@ int main() {
             CHECK(countAssigns(l, 0x602) >= 1);  // SF cleared
         }
         // int <-> FP conversions.
-        lifted({0xF3, 0x0F, 0x2A, 0xC1}, 0x10230);       // cvtsi2ss xmm0,ecx
+        {
+            LiftedInsn l = lifted({0xF3, 0x0F, 0x2A, 0xC1}, 0x10230);
+            const dc::Expr* cat = nullptr;
+            for (const auto& st : l.stmts) {
+                if (st.kind == StmtKind::Assign && st.dst == 0x4000 &&
+                    st.value && st.value->kind == dc::Expr::Kind::Concat) {
+                    cat = st.value.get();
+                    break;
+                }
+            }
+            CHECK(cat != nullptr);  // cvtsi2ss xmm0,ecx
+            if (cat) {
+                CHECK(cat->concatHiBits == 96);
+                CHECK(cat->concatLoBits == 32);
+            }
+        }
         lifted({0xF3, 0x0F, 0x2D, 0xC1}, 0x10234);       // cvtss2si eax,xmm1
         lifted({0xF2, 0x48, 0x0F, 0x2C, 0xC1}, 0x10238); // cvttsd2si rax,xmm1
         // packed integer ALU (incl. SSE4.1 q forms).
@@ -457,6 +472,27 @@ int main() {
         lifted({0x66, 0x0F, 0x71, 0xF0, 0x05}, 0x10260); // psllw xmm0,5
         lifted({0x66, 0x0F, 0xE1, 0xC1}, 0x10266);       // psraw xmm0,xmm1
         lifted({0x66, 0x0F, 0x73, 0xD8, 0x04}, 0x1026A); // psrldq xmm0,4
+        {
+            // Byte shift by exactly 8: the zero half is a bare 64-bit
+            // immediate (maskTo is identity at 64), so the concat must
+            // carry both lane widths explicitly or emission cannot prove
+            // the 64:64 layout.
+            LiftedInsn l = lifted({0x66, 0x0F, 0x73, 0xFA, 0x08}, 0x1026B);
+            const dc::Expr* cat = nullptr;
+            for (const auto& st : l.stmts) {
+                if (st.kind == StmtKind::Assign && st.dst == 0x4002 &&
+                    st.value && st.value->kind == dc::Expr::Kind::Concat) {
+                    cat = st.value.get();
+                    break;
+                }
+            }
+            CHECK(cat != nullptr);
+            if (cat) {
+                CHECK(cat->concatHiBits == 64);
+                CHECK(cat->concatLoBits == 64);
+                CHECK(cat->bits == 128);
+            }
+        }
         lifted({0xC5, 0xE9, 0x71, 0xD0, 0x05}, 0x1026F); // vpsrlw xmm2,xmm0,5
         // unpack + shuffle.
         lifted({0x66, 0x0F, 0x60, 0xC1}, 0x10274);       // punpcklbw
@@ -584,8 +620,25 @@ int main() {
         lifted({0xC4, 0xE2, 0x79, 0x04, 0xC1}, 0x1044F); // vpmaddubsw
         lifted({0xC4, 0xE2, 0x79, 0x1C, 0xC1}, 0x10454); // vpabsb
         // ---- FP<->FP / int<->FP packed conversions ----
-        lifted({0xF3, 0x0F, 0x5A, 0xC1}, 0x10459);       // cvtss2sd
-        lifted({0xF2, 0x0F, 0x5A, 0xC1}, 0x1045D);       // cvtsd2ss
+        {
+            auto checkScalarCvt = [&](std::vector<uint8_t> bytes, Addr pc,
+                                      unsigned hiBits, unsigned loBits) {
+                LiftedInsn l = lifted(std::move(bytes), pc);
+                bool found = false;
+                for (const auto& st : l.stmts) {
+                    if (st.kind != StmtKind::Assign || st.dst != 0x4000 ||
+                        !st.value || st.value->kind != dc::Expr::Kind::Concat)
+                        continue;
+                    found = true;
+                    CHECK(st.value->concatHiBits == hiBits);
+                    CHECK(st.value->concatLoBits == loBits);
+                    break;
+                }
+                CHECK(found);
+            };
+            checkScalarCvt({0xF3, 0x0F, 0x5A, 0xC1}, 0x10459, 64, 64);
+            checkScalarCvt({0xF2, 0x0F, 0x5A, 0xC1}, 0x1045D, 96, 32);
+        }
         lifted({0x0F, 0x5A, 0xC1}, 0x10461);             // cvtps2pd
         lifted({0x66, 0x0F, 0x5A, 0xC1}, 0x10464);       // cvtpd2ps
         lifted({0x0F, 0x5B, 0xC1}, 0x10468);             // cvtdq2ps
@@ -711,7 +764,28 @@ int main() {
         // modeled 64-bit double patterns; loads read them back.
         CHECK(hasStore(lifted({0xD9, 0x30}, 0x11080)));   // fnstenv [rax]
         CHECK(hasStore(lifted({0xDD, 0x30}, 0x11082)));   // fnsave [rax]
-        CHECK(hasStore(lifted({0x0F, 0xAE, 0x00}, 0x11084))); // fxsave [rax]
+        {
+            // fxsave ST/MM slots are fixed 64:64 concatenations: low qword
+            // = modeled double bits, high qword = zero. The zero operands
+            // cannot carry width metadata structurally (constant extraction
+            // folds), so the lifter must record the layout explicitly.
+            LiftedInsn l = lifted({0x0F, 0xAE, 0x00}, 0x11084); // fxsave [rax]
+            bool sawStSlot = false;
+            bool sawZeroSlot = false;
+            for (const auto& st : l.stmts) {
+                if (st.kind != StmtKind::Store || st.width != 16 ||
+                    !st.value || st.value->kind != dc::Expr::Kind::Concat ||
+                    st.value->concatHiBits != 64 ||
+                    st.value->concatLoBits != 64)
+                    continue;
+                if (st.value->rhs && st.value->rhs->kind == dc::Expr::Kind::Imm)
+                    sawZeroSlot = true;
+                else
+                    sawStSlot = true;
+            }
+            CHECK(sawStSlot);
+            CHECK(sawZeroSlot);
+        }
         lifted({0xD9, 0x28}, 0x11088);                    // fldenv [rax]
         lifted({0xDD, 0x20}, 0x1108A);                    // frstor [rax]
         {

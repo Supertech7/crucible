@@ -3365,20 +3365,32 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         // register receives a two-lane concat whose low lane is a 64-bit add.
         l = liftWord(0x5EF1BBDFu);  // addp d31, v30.2d
         CHECK(l.stmts.size() == 1);
-        if (!l.stmts.empty())
+        if (!l.stmts.empty()) {
             CHECK(l.stmts[0].kind == StmtKind::Assign &&
                   l.stmts[0].dst == 0x4000u + 31 &&
                   l.stmts[0].value &&
                   l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+            if (l.stmts[0].value &&
+                l.stmts[0].value->kind == dc::Expr::Kind::Concat) {
+                CHECK(l.stmts[0].value->concatHiBits == 64);
+                CHECK(l.stmts[0].value->concatLoBits == 64);
+            }
+        }
 
         // Scalar CMGE is exact integer comparison/mask generation.
         l = liftWord(0x7EE08BFFu);  // cmge d31, d31, #0
         CHECK(l.stmts.size() == 1);
-        if (!l.stmts.empty())
+        if (!l.stmts.empty()) {
             CHECK(l.stmts[0].kind == StmtKind::Assign &&
                   l.stmts[0].dst == 0x4000u + 31 &&
                   l.stmts[0].value &&
                   l.stmts[0].value->kind == dc::Expr::Kind::Concat);
+            if (l.stmts[0].value &&
+                l.stmts[0].value->kind == dc::Expr::Kind::Concat) {
+                CHECK(l.stmts[0].value->concatHiBits == 64);
+                CHECK(l.stmts[0].value->concatLoBits == 64);
+            }
+        }
     }
     {
         // SVE scalar broadcasts are exact in the modeled low 128 bits.

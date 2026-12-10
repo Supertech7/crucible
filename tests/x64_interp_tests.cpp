@@ -1057,6 +1057,39 @@ void testPcmpistri() {
     }
 }
 
+// pslldq by exactly 8 bytes exercises the 64-bit zero half of the lane
+// shift concat. Execution already evaluated immediates as 64-bit values;
+// this pins the architectural boundary while the backend/emission tests
+// pin the explicit metadata needed by print-time width proof.
+void testSimdByteShiftWidth() {
+    const uint64_t pattern = 0x1122334455667788ull;
+    const std::vector<uint8_t> code = {
+        0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        0x66, 0x48, 0x0F, 0x6E, 0xD0,       // movq xmm2, rax
+        0x66, 0x0F, 0x73, 0xFA, 0x08,       // pslldq xmm2, 8
+        0x48, 0xB8, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xF3, 0x0F, 0x7F, 0x10,             // movdqu [rax], xmm2
+        0xC3,
+    };
+    X64Emu emu = makeMachine(code, kCode);
+    const auto res = emu.run(kCode);
+    CHECK(res.ok);
+    if (!res.ok) {
+        std::fprintf(stderr, "pslldq run failed: err=%s\n",
+                     emu.lastError().c_str());
+        return;
+    }
+    uint64_t lo = 0, hi = 0;
+    CHECK(emu.read(kData, 8, lo));
+    CHECK(emu.read(kData + 8, 8, hi));
+    CHECK(lo == 0);
+    CHECK(hi == pattern);
+    const auto x2 = emu.regWide(0x4002);
+    CHECK(x2.size() >= 2);
+    CHECK(x2[0] == 0);
+    CHECK(x2[1] == pattern);
+}
+
 // pcmpistrm xmm0, xmm1, imm = 66 0F 3A 62 C1 ib. Same matrix and flags
 // as pcmpistri, but the result is a bit/byte mask written to xmm0; ecx
 // is architecturally untouched.
@@ -1133,6 +1166,7 @@ int main() {
     testFixedBugs();
     testPcmpistri();
     testPcmpistrm();
+    testSimdByteShiftWidth();
     testTraceRewind();
     if (failures == 0) {
         std::printf("x64_interp_tests: all checks passed\n");

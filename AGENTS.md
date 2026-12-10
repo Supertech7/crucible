@@ -1,6 +1,63 @@
 # riscv-decomp — agent knowledge
 
+## Concat lane-width recovery + arm64 IR-difftest opaque markers (VALIDATED)
+
+The residual degraded `__dc_concat` class is closed corpus-wide: the
+realbench outputs now contain **zero `__dc_concat` uses and zero macro
+definitions** (the pre-batch census had 209 textual hits across 8 files,
+concentrated in `math/algo_static_x64_O2` plus scalar ADDP/CMGE sites in
+AArch64 glibc). This was not one universal SSA-width inference blocker; it
+was three precise layout/printing issues:
+
+1. Concat operands may be wider than their semantic lane. Explicit concat
+   widths truncate the operands during evaluation, but the printer formerly
+   printed the whole operand in scalar context; a 256-bit ymm forest used as
+   the low 64-bit lane collapsed into the deliberately unshifted concat
+   marker. `ExprPrinter::concatOperandSliceText` now slices over-wide concat
+   operands structurally through `printWideSlice` before falling back to the
+   historical scalar print.
+2. Masked wide-vector stores reused the full value for lane zero. That is
+   only safe for genuine scalar integers; for a wide concat it emitted the
+   unshifted opaque marker rather than a truncation. Lane zero is now sliced
+   like every other lane. Unknown-width layouts must still print the honest
+   `__dc_concat` marker — the negative regression test pins that behavior.
+3. Some architectural lane widths cannot be inferred structurally because
+   constant lanes fold to bare immediates and conversion intrinsics carry no
+   reliable natural-width metadata. The x64 lifter now records exact concat
+   widths for `pslldq/psrldq` byte shifts, fxsave x87/XMM/reserved slots,
+   scalar FP arithmetic and int<->FP conversion merges, scalar
+   `cvtss2sd/cvtsd2ss`, and the low-qword packed `cvtps2pd/cvtdq2pd` forms.
+   AArch64 scalar `ADDP Dd,Vn.2d` / `CMGE Dd,Dn,#0` writes are explicit
+   64:64 concats (the scalar D write zeroes the upper lane).
+
+Encoding pitfall pinned by tests: legacy SSE byte shifts are `66 0F 73 /7`
+for `pslldq` and `/3` for `psrldq`; `/2` is the bit-shift `psrlq`, not a
+byte shift. Verify probe encodings with objdump before trusting test names.
+
+Validation/metrics: full MSVC build; `dc_tests`, `dc_x86_tests`,
+`dc_x64_interp_tests`, `dc_arm_tests`, and `dc_arm_interp_tests` pass;
+`ctest -R '^ir_difftest_x64$'` passes (260.96 s); `ctest -R
+'^ir_difftest_arm64$'` passes; full legacy `ctest -R '^decompile_'` is
+134/134; full realbench is 93/93 binaries, 9792 functions, 0 hard failures,
+0 decompiler-reported failures, 93/93 syntax-clean, 93 truth executions.
+Corpus aggregate changed from 60,448,098 to 60,536,895 bytes (+88,797, the
+cost of exact wide assembly replacing compact but incorrect placeholders),
+lines 1,414,304 -> 1,414,296, gotos 88,542 and switches 33 unchanged. x64
+remains at zero generic ebreak/unsupported text. Current non-x64 marker
+census: AArch64 27 unsupported/0 ebreak, RV64 117 unsupported/24 ebreak,
+RV32 zero.
+
+The AArch64 IR difftest failure exposed during this batch was a harness
+bug, not a lifter regression: it decoded atomic opaque markers by
+subtracting a stale hardcoded `0x8000` and comparing against the backend's
+internal `arm64::Op` enum values. The public contract is
+`kScA64OpaqueBase` (`0x40000000`) plus the stable `kScA64Op*` numbering in
+`include/dc/ir.hpp`. After decoding `Exclusive/Cas/Atomic` with those
+constants, the markers correctly act as single-hart NOPs and
+excl64/cas64/lse64 pass 300/300 cases each.
+
 ## Demand-driven helper preludes (post-509341d, VALIDATED)
+
 
 The large unconditional helper battery is gone. `emitProgram` now collects
 memory/vector/FP/width/flag helper definitions into a side buffer and emits

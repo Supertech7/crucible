@@ -2704,7 +2704,7 @@ LiftedInsn liftInsn(const Insn& in) {
             lanes.push_back(std::move(result));
             lanes.push_back(vZero(64));
             out.stmts.push_back(Stmt::makeAssign(0x4000u + in.rd,
-                                                 vJoin(std::move(lanes))));
+                                                 vJoin(std::move(lanes), 64)));
             break;
         }
 

@@ -22352,6 +22352,102 @@ void testDemandHelperPrelude() {
     }
 }
 
+void testConcatLaneWidthSlicing() {
+    using namespace dc;
+    ElfFile emptyElf;
+    const auto ymm = [](uint32_t hi, uint32_t xmm) {
+        return Expr::makeConcat(Expr::makeReg(hi), Expr::makeReg(xmm),
+                                128, 128);
+    };
+
+    // A concat lane width is a semantic truncation domain. In the real EVEX
+    // compare shape the low 64-bit operand of a 64:64 concat is an Xor of
+    // two full 256-bit ymm trees; printing that operand whole degenerates to
+    // the unshifted concat marker. Structural low slicing must instead read
+    // only the low xmm lanes.
+    {
+        Function fn;
+        fn.name = "concatlanes";
+        fn.address = 0x3000;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x3000;
+        block.end = 0x3010;
+        const ExprPtr xorymm = Expr::makeBin(
+            BinOp::Xor, ymm(0x620, 0x4000), ymm(0x621, 0x4001));
+        const ExprPtr hi64 = Expr::makeExtract(Expr::makeReg(0x4002), 64, 64);
+        Stmt st;
+        st.kind = StmtKind::Store;
+        st.addr = Expr::makeReg(8);
+        st.width = 16;
+        st.value = Expr::makeConcat(hi64, xorymm, 64, 64);
+        block.stmts.push_back(st);
+        block.term.kind = TermKind::Return;
+        fn.blocks.push_back(block);
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, x64Arch());
+        if (out.find("__dc_concat(") != std::string::npos ||
+            out.find("dc_d64u(xmm0)") == std::string::npos ||
+            out.find("dc_d64u(xmm1)") == std::string::npos)
+            std::fprintf(stderr, "concatlanes output:\n%s\n", out.c_str());
+        CHECK(out.find("__dc_concat(") == std::string::npos);
+        CHECK(out.find("dc_d64u(xmm0)") != std::string::npos);
+        CHECK(out.find("dc_d64u(xmm1)") != std::string::npos);
+    }
+
+    // Masked wide-vector lane stores slice even lane zero. The old lane-zero
+    // shortcut printed the full 256-bit concat and relied on the narrow store
+    // to truncate it, but the opaque concat marker is unshifted and therefore
+    // not a faithful truncation. Unknown-width layouts must stay opaque.
+    {
+        Function fn;
+        fn.name = "maskedlane";
+        fn.address = 0x3100;
+        fn.entry = 0;
+        BasicBlock block;
+        block.id = 0;
+        block.start = 0x3100;
+        block.end = 0x3110;
+        Stmt st;
+        st.kind = StmtKind::Store;
+        st.addr = Expr::makeReg(8);
+        st.width = 32;
+        st.mask = Expr::makeReg(2);
+        st.maskElemBytes = 1;
+        st.value = ymm(0x620, 0x4000);
+        block.stmts.push_back(st);
+        block.term.kind = TermKind::Return;
+        fn.blocks.push_back(block);
+        const std::string out = emitFunction(
+            fn, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, x64Arch());
+        CHECK(out.find("__dc_concat(") == std::string::npos);
+        CHECK(out.find(") + 0) = (uint8_t)") != std::string::npos);
+
+        Function unknown;
+        unknown.name = "maskedlane_unknown";
+        unknown.address = 0x3200;
+        unknown.entry = 0;
+        BasicBlock ublock;
+        ublock.id = 0;
+        ublock.start = 0x3200;
+        ublock.end = 0x3210;
+        Stmt ust = st;
+        // The low opaque operand has no proven concat lane width, so the
+        // layout is unknowable and the honest marker must remain.
+        ust.value = Expr::makeConcat(Expr::makeReg(0x620), Expr::makeOpaque());
+        ublock.stmts.push_back(ust);
+        ublock.term.kind = TermKind::Return;
+        unknown.blocks.push_back(ublock);
+        const std::string uout = emitFunction(
+            unknown, emptyElf, true, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, x64Arch());
+        CHECK(uout.find("__dc_concat(") != std::string::npos);
+    }
+}
+
 
 void maskedLoadProbeN(int nlanes, const char* tag) {
     using namespace dc;
@@ -23324,6 +23420,7 @@ int main() {
     testByteSelectChainCompaction();
     testWideSliceEmission();
     testDemandHelperPrelude();
+    testConcatLaneWidthSlicing();
     testMaskedLoadSliceProbe();
     testLaneInputProbe();
     testVectorReturnClassification();

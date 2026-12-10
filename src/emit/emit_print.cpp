@@ -1237,12 +1237,14 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                            "((intptr_t)(" + saddr + ") + " +
                            std::to_string(i * static_cast<uint64_t>(eb)) +
                            ") = ";
-                    // Lane 0 needs no extraction (the narrow store
-                    // truncates to exactly the low bits), but every higher
-                    // lane does — skipping it for wide lanes stored the
-                    // full value's LOW lane into every element.
+                    // A multi-lane value is wider than each destination
+                    // element, so even lane 0 needs an explicit low slice:
+                    // printing the whole wide concat can degrade to the
+                    // unshifted opaque concat marker, which is not the same
+                    // as truncating the value's low lane. A single-lane
+                    // store is already exactly element-width.
                     ExprPtr lane =
-                        (lanes == 1 || i == 0)
+                        lanes == 1
                             ? stmt.value
                             : Expr::makeExtract(
                                   stmt.value,

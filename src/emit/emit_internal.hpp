@@ -1945,10 +1945,12 @@ public:
                 if (whi != 0 && wlo != 0 && whi + wlo > 64 &&
                     whi + wlo <= 128) {
                     const std::string hiT =
-                        "(((unsigned __int128)(" + sliceOperandText(expr->lhs) +
+                        "(((unsigned __int128)(" +
+                        concatOperandSliceText(expr->lhs, whi) +
                         ")) & " + u128MaskText(whi) + ")";
                     const std::string loT =
-                        "(((unsigned __int128)(" + sliceOperandText(expr->rhs) +
+                        "(((unsigned __int128)(" +
+                        concatOperandSliceText(expr->rhs, wlo) +
                         ")) & " + u128MaskText(wlo) + ")";
                     text = "((" + hiT + " << " + std::to_string(wlo) + ") | " +
                            loT + ")";
@@ -1956,10 +1958,12 @@ public:
                     appendConcatPlaceholder(expr, text);
                 } else {
                     const std::string hiT =
-                        "((uint64_t)(" + sliceOperandText(expr->lhs) +
+                        "((uint64_t)(" +
+                        concatOperandSliceText(expr->lhs, whi) +
                         ") & 0x" + hexDigits((1ull << whi) - 1) + "ull)";
                     const std::string loT =
-                        "((uint64_t)(" + sliceOperandText(expr->rhs) +
+                        "((uint64_t)(" +
+                        concatOperandSliceText(expr->rhs, wlo) +
                         ") & 0x" + hexDigits((1ull << wlo) - 1) + "ull)";
                     text = "(" + hiT + " << " + std::to_string(wlo) + " | " +
                            loT + ")";
@@ -5077,6 +5081,21 @@ private:
         // forms such as `v1 << 3` do not become invalid double shifts.
         if (bitwiseFpTree(e)) return bitPatternText(e);
         return t;
+    }
+
+    // Text for one Concat operand in its semantic lane width. Explicit
+    // concat widths truncate/zero-extend the operand in the evaluators;
+    // merely printing an over-wide operand and masking the printed text is
+    // insufficient because the operand itself may have degraded to the
+    // unshifted concat marker. Slice wide operands structurally whenever
+    // possible, and keep the historical fallback otherwise.
+    std::string concatOperandSliceText(const ExprPtr& e, unsigned bits) const {
+        if (bits != 0 && exprWidth(e) > bits) {
+            if (const std::string ws = printWideSlice(e, 0, bits);
+                !ws.empty())
+                return ws;
+        }
+        return sliceOperandText(e);
     }
 
     // True when the printed expression is float/double-typed. Mirrors the
