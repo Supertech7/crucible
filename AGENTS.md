@@ -3034,3 +3034,86 @@ bypassing the join, cases 1/2 merging into default entry D, D doing one or
 two statements then joining; assert no `goto L_D` remains and D's work is
 duplicated exactly in the merging arms. Preserve fixture-12 behavior: if D
 participates in a cross-arm cycle, duplication must still veto.
+
+## Non-postdominating arm-entry tail duplication — IMPLEMENTED (validation complete)
+
+Supersedes the "NEXT STRUCTURER HYPOTHESIS" immediately above. The x64
+mode-string cascade shape is now handled in duplicateThreadedTails
+(src/passes/emit_prep.cpp):
+
+1. forwardReach has an includeTerminalStops mode. Other switch-arm entries
+   are still never expanded (crossing one would conflate arm bodies), but
+   they are recorded as terminal members of the per-arm reach set. This is
+   what makes "case arm merges into the default/arm entry" visible at all.
+2. A partially shared arm entry forces its owning arm to be the keeper:
+   the dispatch terminator still names that original entry, so copying the
+   owner itself would merely rename the sharing. Multiple partially shared
+   arm entries are a chain-of-arms shape and are conservatively skipped.
+3. The dispatch is added to the copy entry-source set only when the arm's
+   own entry is in the copied region; otherwise the retarget scan could
+   move the keeper/default dispatch edge onto a synthetic copy and recreate
+   the same sharing.
+4. Cross-arm cycles still veto duplication. Because terminal inclusion can
+   now place the owner entry inside the region, the pass also requires
+   bidirectional reachability before treating that shape as cyclic;
+   merely reaching downstream tail blocks is not a veto. Fixture 12
+   (emitSwitchEscapeCycle) remains green and its shared cycle bodies stay
+   single-instance.
+5. CRITICAL continuation filter: terminal inclusion truncates each arm
+   slice at the arm entries, so everything downstream initially looks
+   partially shared. Without correction the first `_IO_new_file_fopen`
+   dispatch produced 95-block copy regions containing entire downstream
+   dispatch cascades and monopolized every duplication round. When an arm
+   entry is a candidate, non-entry partial blocks are reclassified with an
+   unclipped dispatch-local walk; blocks reachable from every arm are
+   treated as post-switch continuation and are not copied. This is a
+   conservative quality heuristic (overapproximated reachability can only
+   decline duplication), not a correctness proof. Arm entries themselves
+   are exempt because reachability is not postdominance — copying the
+   small non-postdominating entry tail is the point of the pass.
+
+Regression coverage: fixture 13 in tests/badedge_tests.cpp
+(emitDefaultEntryMergeSwitch) has case0 bypass the join while cases 1/2
+merge into default entry D. Emission must contain no `goto L_`, exactly
+three copies of `t4 = 5;` (private copies for cases 1/2 plus the original
+default), and the common continuation after the switch must remain shared.
+The CFG-level assertions directly pin that duplication produces three
+copies of D's assignment but leaves the downstream continuation
+assignment single-instance.
+
+Validation after the clean implementation: dc_tests,
+dc_switch_ranges_tests, dc_ir_path_switch_tests, dc_x86_tests and
+dc_badedge_tests pass; sequential legacy decompile_* is 134/134; full
+real_binary_benchmark passes in 474 s with 93/93 binaries, 9792 functions,
+0 decompiler-reported failures, 0 hard failures, 93/93 pseudo-C
+syntax-clean, 93 truth rows, total decompile wall 404272 ms. Difftests
+intentionally not run — no lifter/evaluator change. One parallel legacy
+ctest attempt produced two transient 0xc0000374 exits in
+decompile_loopbreak/decompile_swmidn, but both tests and the full parallel
+and sequential suites passed on retry; treat that as fixture/parallel-test
+flakiness unless it reproduces sequentially.
+
+Measured corpus effect (realbench outputs, x64 aggregate over 27 files):
+bytes 31,813,939 -> 31,562,134 (-251,805), ordinary label gotos
+39,546 -> 38,970 (-576), indirect `goto *` unchanged at 435, switches
+78 -> 54. The switch-count decrease is NOT lost recovery: the continuation
+filter stops duplication of entire downstream dispatch cascades, so each
+recovered dispatch prints once instead of being copied into threaded tails.
+aarch64/rv64/rv32 outputs are byte-identical. Canonical
+algo_static_x64_O2: bytes 10,423,235 -> 10,339,300, ordinary gotos
+13,117 -> 12,925, indirect gotos unchanged at 145, switches 26 -> 18.
+`_IO_new_file_fopen` body: lines 1892 -> 874, bytes 73,745 -> 32,035,
+switch instances 14 -> 6 (the canonical six dispatches), ordinary gotos
+190 -> 93, synthetic efff labels 150 -> 16; it still has zero indirect
+gotos. Example final cascade: cases 1/11 now inline `r13 = rdi` and break
+instead of jumping into the default arm.
+
+Residual `_IO_new_file_fopen` frontier: the remaining 93 gotos are mostly
+NOT in-switch arm-entry merges. The largest class is out-of-switch x/a
+special-case control flow merging into the mode-cascade tail (ten gotos to
+L_427230, five to L_427233) plus scan-loop establishment/back-edge noise.
+Next structurer hypothesis: either generalize small shared-tail duplication
+beyond switch-arm threading (much riskier — needs dominance/loop-aware
+region selection) or attack loop establishment/irreducible entries in the
+x/a scanning chain. Do not simply trampoline L_427230: it is not a
+postdominating switch join for those external paths.

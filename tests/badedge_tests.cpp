@@ -8,6 +8,7 @@
 #include "dc/elf.hpp"
 #include "dc/emit.hpp"
 #include "dc/ir.hpp"
+#include "dc/passes.hpp"
 #include "dc/riscv.hpp"
 
 #include <cstdint>
@@ -860,6 +861,89 @@ std::string emitSwitchEscapeCycle() {
     return dc::emitFunction(fn, elf).text;
 }
 
+
+// ---------------------------------------------------------------------------
+// Fixture 13: non-postdominating default-entry merge — the exact residual
+// shape exposed by the x64 PIC-table cascades. Cases 1 and 2 merge into the
+// DEFAULT arm's entry block D, while case 0 bypasses D entirely. D therefore
+// cannot be split into a post-switch join trampoline (not every switch path
+// reaches it), but leaving it shared forces the merging cases to print
+// `goto L_D` from inside the switch.
+//
+//   b0:  switch (a0): 0 -> C0, 1 -> P1, 2 -> P2, default -> D
+//   C0:  t0 = 0; goto J           // bypasses D — D does not postdominate
+//   P1:  t0 = 1; goto D
+//   P2:  t0 = 2; goto D
+//   D:   t4 = 5; goto J           // default-entry tail shared by cases 1/2
+//   J:   t5 = 6; return           // common continuation — never duplicated
+//
+// The correct reversal is selective tail duplication: P1/P2 receive private
+// copies of D's tail while the original D remains the default arm's body.
+// ---------------------------------------------------------------------------
+Function defaultEntryMergeFn() {
+    Function fn;
+    fn.name = "defentrymerge";
+    fn.address = 0x4000;
+    fn.entry = 0;
+    fn.hasIndirectJump = true;
+
+    auto b0 = blk(0, 0x4000, 0x4004);  // dispatch
+    b0.term.kind = TermKind::IndirectJump;
+    b0.term.isSwitch = true;
+    b0.term.switchIndex = reg(dc::rv::A0);
+    b0.term.switchCases = {{0, 0x4010}, {1, 0x4020}, {2, 0x4030}};
+    b0.term.switchDefault = 0x4040;
+    b0.succ = {1, 2, 3, 4};
+
+    auto b1 = blk(1, 0x4010, 0x4014);  // C0 — bypasses D
+    b1.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(0)));
+    b1.term.kind = TermKind::Jump;
+    b1.term.target = 0x4050;
+    b1.succ = {5};
+
+    auto b2 = blk(2, 0x4020, 0x4024);  // P1
+    b2.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(1)));
+    b2.term.kind = TermKind::Jump;
+    b2.term.target = 0x4040;
+    b2.succ = {4};
+
+    auto b3 = blk(3, 0x4030, 0x4034);  // P2
+    b3.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(2)));
+    b3.term.kind = TermKind::Jump;
+    b3.term.target = 0x4040;
+    b3.succ = {4};
+
+    auto b4 = blk(4, 0x4040, 0x4044);  // D — default-entry tail
+    b4.stmts.push_back(Stmt::makeAssign(dc::rv::T4, imm(5)));
+    b4.term.kind = TermKind::Jump;
+    b4.term.target = 0x4050;
+    b4.succ = {5};
+
+    auto b5 = blk(5, 0x4050, 0x4054);  // J join continuation
+    b5.stmts.push_back(Stmt::makeAssign(dc::rv::T5, imm(6)));
+    b5.term.kind = TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3, b4, b5};
+    return fn;
+}
+
+std::string emitDefaultEntryMergeSwitch() {
+    ElfFile elf;
+    Function fn = defaultEntryMergeFn();
+    return dc::emitFunction(fn, elf).text;
+}
+
+int countImmAssigns(const Function& fn, uint32_t r, int64_t v) {
+    int count = 0;
+    for (const auto& b : fn.blocks)
+        for (const auto& s : b.stmts)
+            if (s.kind == dc::StmtKind::Assign && s.dst == r && s.value &&
+                s.value->kind == Expr::Kind::Imm && s.value->imm == v)
+                ++count;
+    return count;
+}
+
+
 }  // namespace
 
 int main() {
@@ -1052,6 +1136,29 @@ int main() {
     CHECK(countOccur(sec, "a0 -= 1;") == 1);
     CHECK(countOccur(sec, "a0 = -1;") == 1);
     CHECK(countOccur(sec, "t0 > 0") == 1);
+
+    // Fixture 13: cases merging into a non-postdominating default-entry
+    // tail must not jump back into the default arm. Tail duplication gives
+    // each merging case its own copy of D's one-statement tail (plus the
+    // original default copy), so the whole switch structures with breaks.
+    const std::string dem = emitDefaultEntryMergeSwitch();
+    std::fprintf(stderr, "=== default-entry merge switch ===\n%s\n", dem.c_str());
+    CHECK(dem.find("switch (") != std::string::npos);
+    CHECK(dem.find("goto *") == std::string::npos);
+    CHECK(dem.find("goto L_4040") == std::string::npos);
+    CHECK(countOccur(dem, "t4 = 5;") == 3);
+    CHECK(dem.find("goto L_") == std::string::npos);
+
+    // CFG-level pinning: only the non-postdominating default-entry block D
+    // is duplicated (one private copy for each merging case). The common
+    // post-switch continuation must remain single even though terminal
+    // reach clipping initially makes it look partially shared; copying that
+    // continuation is what turned real x64 cascades into 90+-block copies
+    // of entire downstream dispatch chains.
+    Function demCfg = defaultEntryMergeFn();
+    dc::duplicateThreadedTails(demCfg);
+    CHECK(countImmAssigns(demCfg, dc::rv::T4, 5) == 3);
+    CHECK(countImmAssigns(demCfg, dc::rv::T5, 6) == 1);
 
     if (failures == 0) std::printf("dc_badedge_tests: all checks passed\n");
     return failures == 0 ? 0 : 1;

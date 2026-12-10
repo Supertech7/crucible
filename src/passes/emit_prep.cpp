@@ -754,16 +754,19 @@ bool splitBadEdgeLoop(Function& fn, int u, int v,
     return true;
 }
 
-// Forward-reachable block-id set from `start`, bounded to `budget` blocks,
-// never traversing INTO any block in `stop` (the start itself is exempt).
-// The stop set clips the walk to the within-iteration slice: without it, a
-// switch inside a loop overapproximates — paths flowing through the join,
-// around the back-edge and through the dispatch again would reach every
-// arm, degenerating all blocks to universal and disabling duplication.
-// Truncation/clipping is a quality bound, never a correctness risk:
-// duplication is semantics-preserving regardless of reach-set completeness.
+// Forward-reachable block-id set from `start`, bounded to `budget` blocks.
+// Stop blocks are never expanded (the start itself is exempt); with
+// includeTerminalStops they are still recorded as terminal members of the
+// reach set. The stop set clips the walk to the within-iteration slice:
+// without it, a switch inside a loop overapproximates — paths flowing
+// through the join, around the back-edge and through the dispatch again
+// would reach every arm, degenerating all blocks to universal and disabling
+// duplication. Truncation/clipping is a quality bound, never a correctness
+// risk: duplication is semantics-preserving regardless of reach-set
+// completeness.
 std::set<int> forwardReach(const std::vector<BasicBlock>& blocks, int start,
-                           const std::set<int>& stop, size_t budget) {
+                           const std::set<int>& stop, size_t budget,
+                           bool includeTerminalStops = false) {
     std::set<int> out;
     const int n = static_cast<int>(blocks.size());
     if (start < 0 || start >= n) return out;
@@ -775,7 +778,10 @@ std::set<int> forwardReach(const std::vector<BasicBlock>& blocks, int start,
         if (x < 0 || x >= n) continue;
         for (int s : blocks[x].succ) {
             if (s < 0 || s >= n || out.count(s)) continue;
-            if (stop.count(s)) continue;
+            if (stop.count(s)) {
+                if (includeTerminalStops) out.insert(s);
+                continue;
+            }
             out.insert(s);
             wl.push_back(s);
         }
@@ -1027,10 +1033,11 @@ void splitIrreducibleEntries(Function& fn, const ArchInfo& arch) {
 // so the post-switch continuation still emits exactly once.
 //
 // Correctness notes:
-//   * Entry-edge exclusivity: an edge (u -> v) with v in arm i's copy
-//     region and u outside it is traversed ONLY by arm i. Proof: u is in
-//     R_i (or is the dispatch); were u in any other arm's reach set it
-//     would be partially shared and hence inside the copy region.
+//   * Entry-edge selection is a heuristic under the clipped reach
+//     approximation, not a semantic proof: terminal clipping can hide
+//     paths that first cross another arm entry. Misclassification only
+//     changes which identical copy an edge uses — the correctness argument
+//     is the next bullet, not exclusivity.
 //   * Copies are verbatim; duplication is always semantics-preserving.
 //   * The region never contains the dispatch itself and never crosses into
 //     universal (join) blocks.
@@ -1092,7 +1099,13 @@ void duplicateThreadedTails(Function& fn, const ArchInfo& arch) {
                 stop.insert(d);
                 for (size_t j = 0; j < k; ++j)
                     if (j != i) stop.insert(arms[j]);
-                reach.push_back(forwardReach(fn.blocks, arms[i], stop, kReachBudget));
+                // Record other arm entries as terminal blocks. They are
+                // still not expanded — crossing one would conflate arm
+                // bodies — but a merge INTO an entry is itself the shared
+                // tail shape this pass must see (notably cases merging into
+                // a non-postdominating default entry).
+                reach.push_back(forwardReach(fn.blocks, arms[i], stop,
+                                             kReachBudget, true));
                 for (int x : reach.back()) ++rcount[x];
             }
             // Partially-shared blocks: reached by 2..k-1 arms. Universal
@@ -1104,6 +1117,59 @@ void duplicateThreadedTails(Function& fn, const ArchInfo& arch) {
             if (partial.empty()) continue;
             // The dispatch never participates in copy regions.
             partial.erase(d);
+
+            // Terminal inclusion exposes merges into arm entries, but it
+            // also truncates each arm slice at those entries. Everything
+            // downstream can therefore look "partially shared" even when it
+            // is the common post-switch continuation reached by every arm.
+            // When an arm entry is a candidate, reclassify the non-entry
+            // blocks with an unclipped walk (still stopping at the
+            // dispatch). Blocks reachable from every arm are treated as
+            // continuation; that reachability is an overapproximation, so
+            // the filter can only decline a duplication opportunity, never
+            // create one. Copying continuation blocks can duplicate an
+            // arbitrary amount of downstream code. Arm entries are exempt:
+            // reachability is not postdominance, and copying the small
+            // non-postdominating entry tail is the purpose of this mode.
+            bool partialArmEntry = false;
+            for (int x : partial)
+                if (armSet.count(x)) partialArmEntry = true;
+            if (partialArmEntry) {
+                std::unordered_map<int, size_t> flowCount;
+                for (size_t i = 0; i < k; ++i) {
+                    const std::set<int> flow = forwardReach(
+                        fn.blocks, arms[i], std::set<int>{d}, kReachBudget);
+                    for (int x : flow) ++flowCount[x];
+                }
+                for (auto it = partial.begin(); it != partial.end();) {
+                    const auto fc = flowCount.find(*it);
+                    if (!armSet.count(*it) && fc != flowCount.end() &&
+                        fc->second >= k)
+                        it = partial.erase(it);
+                    else
+                        ++it;
+                }
+                if (partial.empty()) continue;
+            }
+
+            // An arm entry inside the partial set belongs to exactly one
+            // arm. That arm must keep the original block: the dispatch
+            // terminator still names it as a case/default target, and moving
+            // the entry itself would merely rename the sharing rather than
+            // reversing it. Multiple partial arm entries are a more complex
+            // chain-of-arms shape; leave those untouched rather than picking
+            // an arbitrary owner.
+            int forcedKeeper = -1;
+            for (int x : partial) {
+                if (!armSet.count(x)) continue;
+                if (forcedKeeper != -1) {
+                    forcedKeeper = -2;  // ambiguous: more than one arm entry
+                    break;
+                }
+                for (size_t i = 0; i < k; ++i)
+                    if (arms[i] == x) forcedKeeper = static_cast<int>(i);
+            }
+            if (forcedKeeper == -2) continue;
 
             // Keeper: the arm reaching the most partial blocks enters the
             // shared chain earliest — its paths stay on the originals.
@@ -1118,6 +1184,7 @@ void duplicateThreadedTails(Function& fn, const ArchInfo& arch) {
                     keeper = static_cast<int>(i);
                 }
             }
+            if (forcedKeeper >= 0) keeper = forcedKeeper;
 
             // First duplicable non-keeper arm wins this round.
             for (size_t i = 0; i < k && !progressed; ++i) {
@@ -1178,19 +1245,48 @@ void duplicateThreadedTails(Function& fn, const ArchInfo& arch) {
                     }
                     if (cyclicCrossArm) break;
                 }
+                // Terminal inclusion can also place the owner arm's entry
+                // inside the copy region. That is useful for acyclic merges
+                // (copy the small default tail into the merging cases), but
+                // if that entry participates in a cycle through the same
+                // region, copying would split the cycle at an arbitrary
+                // point — the fixture-12 failure mode. Detect a true cycle
+                // by requiring reachability in both directions; merely
+                // reaching downstream tail blocks is not a veto.
+                if (!cyclicCrossArm) {
+                    for (int y : region) {
+                        if (!armSet.count(y)) continue;
+                        const std::set<int> forward =
+                            forwardReach(fn.blocks, y, std::set<int>{d},
+                                         kReachBudget);
+                        for (int z : forward) {
+                            if (z == y || !region.count(z)) continue;
+                            const std::set<int> back =
+                                forwardReach(fn.blocks, z, std::set<int>{d},
+                                             kReachBudget);
+                            if (back.count(y)) {
+                                cyclicCrossArm = true;
+                                break;
+                            }
+                        }
+                        if (cyclicCrossArm) break;
+                    }
+                }
                 if (cyclicCrossArm) continue;
-                // Entry sources: blocks in reach[i] outside the region plus
-                // the dispatch itself (arms entering the shared chain
-                // directly from the switch edge — the common gcc shape).
+                // Entry sources: blocks in reach[i] outside the region.
                 // Universal (post-join) blocks are excluded: retargeting a
                 // join block's edge would misroute the other arms' genuine
-                // post-switch paths. (Correctness never depends on this —
-                // copies execute identically for any entrant — but
-                // structuring quality does.)
+                // post-switch paths. Include the dispatch itself only when
+                // this arm's own entry is being copied; otherwise the
+                // retarget scan could move the keeper/default edge onto the
+                // copy and recreate the sharing under a synthetic address.
+                // (Correctness never depends on this — copies execute
+                // identically for any entrant — but structuring quality
+                // does.)
                 std::set<int> enterFrom;
                 for (int x : reach[i])
                     if (!region.count(x) && rcount[x] < k) enterFrom.insert(x);
-                enterFrom.insert(d);
+                if (region.count(arms[i])) enterFrom.insert(d);
                 // One attempt per arm: failure is shape-deterministic —
                 // retrying the same arm next round never helps.
                 done.insert({d, arms[i]});
