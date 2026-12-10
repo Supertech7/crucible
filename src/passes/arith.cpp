@@ -1078,7 +1078,7 @@ void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
         for (const ExprPtr& e : {t.cond, t.targetExpr, t.retVal, t.switchIndex})
             collectReads(e, live);
         for (const auto& a : t.tailArgs) collectReads(a, live);
-        if (t.kind == TermKind::Return && !t.retVal) {
+        if (t.kind == TermKind::Return && !t.retVal && !t.trap) {
             live.insert(arch.conv.retReg);
             live.insert(arch.conv.fpRetReg);
         }

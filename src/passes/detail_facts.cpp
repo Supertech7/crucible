@@ -125,7 +125,7 @@ void eliminateRedundantLoads(Function& fn, const ArchInfo& arch) {
 void mergeIdenticalReturns(Function& fn, const ArchInfo& arch) {
     std::vector<int> rets;
     for (const auto& b : fn.blocks)
-        if (b.term.kind == TermKind::Return && b.stmts.empty())
+        if (b.term.kind == TermKind::Return && b.stmts.empty() && !b.term.trap)
             rets.push_back(b.id);
     for (size_t i = 0; i < rets.size(); ++i) {
         BasicBlock& loser = fn.blocks[rets[i]];
@@ -369,7 +369,7 @@ int countTermRegReads(const Terminator& term, uint32_t r, const ArchInfo& arch) 
     // argCount >= 0) reads the ABI argument registers — or argCount
     // registers when the arity is known, all eight when it is not. FP args
     // read fa0..fa{fpArgCount-1} implicitly.
-    if (term.kind == TermKind::Return && !term.retVal &&
+    if (term.kind == TermKind::Return && !term.retVal && !term.trap &&
         (r == arch.conv.retReg || r == arch.conv.fpRetReg)) ++n;
     const bool tailish = term.kind == TermKind::TailCall ||
         (term.kind == TermKind::CondJump && term.argCount >= 0);
@@ -445,7 +445,7 @@ std::vector<std::set<uint32_t>> liveOutSets(const Function& fn, const ArchInfo& 
         // the function's return type); a tail call / conditional tail call
         // with no folded tailArgs reads a0..a7 (or argCount registers) plus
         // fa0..fa{fpArgCount-1}.
-        if (t.kind == TermKind::Return && !t.retVal &&
+        if (t.kind == TermKind::Return && !t.retVal && !t.trap &&
             (!defined.count(arch.conv.retReg) || !defined.count(arch.conv.fpRetReg))) {
             if (!defined.count(arch.conv.retReg)) use[i].insert(arch.conv.retReg);
             if (!defined.count(arch.conv.fpRetReg)) use[i].insert(arch.conv.fpRetReg);

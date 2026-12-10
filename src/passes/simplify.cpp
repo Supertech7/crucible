@@ -215,7 +215,7 @@ static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
             collectReads(block.term.targetExpr, used);
             collectReads(block.term.switchIndex, used);
             collectReads(block.term.retVal, used);
-            if (block.term.kind == TermKind::Return) {
+            if (block.term.kind == TermKind::Return && !block.term.trap) {
                 if (!block.term.retVal) {
                     used.insert(arch.conv.retReg);
                     used.insert(arch.conv.fpRetReg);
@@ -448,7 +448,7 @@ static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
                     bumpImplicit(block.id, ts,
                                  arch.conv.fpArgRegAt(static_cast<uint32_t>(j)));
             };
-            if (t.kind == TermKind::Return) {
+            if (t.kind == TermKind::Return && !t.trap) {
                 // Bare return reads the result register: a0 for integer,
                 // fa0 for FP returns — count both (no signature here).
                 if (!t.retVal) {
@@ -898,7 +898,7 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
         addReads(block.term.targetExpr, termUse[i]);
         addReads(block.term.switchIndex, termUse[i]);
         addReads(block.term.retVal, termUse[i]);
-        if (block.term.kind == TermKind::Return) {
+        if (block.term.kind == TermKind::Return && !block.term.trap) {
             if (!block.term.retVal) {
                 termUse[i].insert(arch.conv.retReg);
                 // FP-returning functions read fa0 at a bare return; keep
@@ -1145,7 +1145,9 @@ void foldGuardedElseReturn(Function& fn, const ArchInfo& arch) {
             const int F = bid(g.term.fallthrough);
             if (T < 0 || F < 0 || T == F) continue;
             const BasicBlock& fb = fn.blocks[F];
-            if (!fb.stmts.empty() || fb.term.kind != TermKind::Return) continue;
+            if (!fb.stmts.empty() || fb.term.kind != TermKind::Return ||
+                fb.term.trap)
+                continue;
             const int J = ipdom[T];
             if (J < 0 || J >= n || J == F || J == T) continue;
             const BasicBlock& jb = fn.blocks[J];
@@ -1153,7 +1155,9 @@ void foldGuardedElseReturn(Function& fn, const ArchInfo& arch) {
             // makes its statements execute on a path that previously
             // returned immediately, and its return value must be evaluated
             // purely from the guard's exit env (no local redefinitions).
-            if (jb.term.kind != TermKind::Return || !jb.stmts.empty()) continue;
+            if (jb.term.kind != TermKind::Return || jb.term.trap ||
+                !jb.stmts.empty())
+                continue;
             const ExprPtr eJ = substRegEnv(retExprOf(jb), envOut[gi], arch);
             const ExprPtr eF = substRegEnv(retExprOf(fb), envOut[gi], arch);
             if (!eJ || !eF || !sameExpr(eJ, eF)) continue;

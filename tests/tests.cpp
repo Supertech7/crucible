@@ -15708,6 +15708,36 @@ void testExternRelocations() {
     CHECK(elf->fingerprint() == fp1);
 }
 
+void testTrapReturnSignature() {
+    using namespace dc;
+    const auto makeFn = [](bool trap) {
+        Function fn;
+        fn.name = trap ? "trap_exit" : "normal_exit";
+        fn.address = 0x1000;
+        fn.blocks.push_back(BasicBlock{});
+        BasicBlock& b = fn.blocks[0];
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1004;
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeOpaque()));
+        b.term.kind = TermKind::Return;
+        b.term.trap = trap;
+        return fn;
+    };
+
+    // A trap-flagged structural exit has no normal continuation: internal
+    // result-register writes are not evidence of a value return.
+    CHECK(!analyzeSignature(makeFn(true)).returnsValue);
+    // The same shape with an ordinary Return remains a value return.
+    CHECK(analyzeSignature(makeFn(false)).returnsValue);
+
+    ElfFile emptyElf;
+    Function trapFn = makeFn(true);
+    const std::string out = emitFunction(trapFn, emptyElf);
+    CHECK(out.find("__builtin_trap()") != std::string::npos);
+    CHECK(out.find("return a0") == std::string::npos);
+}
+
 void testSretDetection() {
     // Hidden struct-return pointer: a0 arrives as a pointer argument, is
     // used as a store base, is never clobbered, and the function returns
@@ -22602,6 +22632,7 @@ int main() {
     testIsaDecodeRegressions();
     testDecodeFuzz();
     testExternRelocations();
+    testTrapReturnSignature();
     testSretDetection();
     testIndirectCallTargetSets();
     testTableCallTargets();

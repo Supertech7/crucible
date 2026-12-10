@@ -1713,9 +1713,21 @@ LiftedInsn liftInsn(const Insn& in) {
             }
             break;
 
+        // brk raises a synchronous trap. Signal handlers can technically
+        // resume execution, but decompiled control flow cannot model that
+        // kernel-mediated boundary; the useful static fact is that there
+        // is no ordinary fallthrough (glibc uses brk #0x3e8 as a noreturn
+        // trap after exit/error paths). Keep the opaque side-effect marker
+        // and make the terminator a trap-flagged structural exit.
+        case Op::Brk:
+            out.stmts.push_back(Stmt::makeSyscall(sysScNum(in)));
+            out.term.kind = TermKind::Return;
+            out.term.trap = true;
+            break;
+
         // Exception/system: opaque side-effect markers.
         case Op::Hvc: case Op::Smc:
-        case Op::Brk: case Op::Hlt: case Op::Dcps:
+        case Op::Hlt: case Op::Dcps:
         case Op::Dsb: case Op::Dmb: case Op::Isb: case Op::Clrex:
         case Op::DaifSet: case Op::DaifClr:
         case Op::Eret: case Op::Drps:

@@ -2005,6 +2005,17 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         CHECK(hasSyscall(l, dc::kScA64Syscall));
     }
     {
+        // brk #0x3e8 keeps its opaque trap side effect but terminates the
+        // static fallthrough edge; unlike a real ret it reads no result reg.
+        DecodedInsn d = decWord(be, 0xD4207D00);
+        LiftedInsn l = be.liftDecoded(d);
+        CHECK(!l.stmts.empty() && l.stmts[0].kind == StmtKind::Syscall);
+        CHECK(l.term.kind == TermKind::Return && l.term.trap);
+        std::unordered_set<uint32_t> termReads;
+        dc::collectTermReadsAll(l.term, termReads, false, dc::arm64Arch());
+        CHECK(termReads.empty());
+    }
+    {
         // Flag-setting op writes the NZCV pseudo-registers.
         DecodedInsn d = decWord(be, 0xAB020020);   // adds x0, x1, x2
         LiftedInsn l = be.liftDecoded(d);

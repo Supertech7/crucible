@@ -2973,7 +2973,8 @@ private:
                     return nullptr;
                 }
                 const BasicBlock& bb = fn_.blocks[b];
-                if (!bb.stmts.empty() || bb.term.kind != TermKind::Return) {
+                if (!bb.stmts.empty() || bb.term.kind != TermKind::Return ||
+                    bb.term.trap) {
                     return nullptr;
                 }
                 for (int p : rpreds_[b]) {

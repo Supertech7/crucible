@@ -26,6 +26,24 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
     std::unordered_map<Addr, int> blockAt;
     for (const auto& block : fn.blocks) blockAt[block.start] = block.id;
 
+    // A register write is evidence for a value return only when the function
+    // has at least one normal exit that could observe it. Trap-only and
+    // infinite-loop functions may still write x0/a0 internally (syscalls and
+    // error paths do so), but no caller can ever receive that value. Unknown
+    // indirect exits stay conservative, as do tail calls and branches that
+    // leave the function extent.
+    bool hasNormalExit = false;
+    for (const auto& block : fn.blocks) {
+        const Terminator& t = block.term;
+        if (t.kind == TermKind::Return && !t.trap) hasNormalExit = true;
+        if (t.kind == TermKind::TailCall || t.kind == TermKind::IndirectJump)
+            hasNormalExit = true;
+        if (t.kind == TermKind::CondJump &&
+            (!blockAt.count(t.target) || !blockAt.count(t.fallthrough)))
+            hasNormalExit = true;
+        if (t.kind == TermKind::Fall && block.succ.empty()) hasNormalExit = true;
+    }
+
     // FP-return pre-scan: classify every function exit. fpReturn requires
     // positive FP evidence and no integer evidence — mixed or ambiguous
     // signatures keep the conservative a0 model.
@@ -75,7 +93,8 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
                     noteRead(stmt.value);
                     noteWrite(stmt.dst);
                     if (stmt.dst != arch.conv.zeroReg) touched.insert(stmt.dst);
-                    if (stmt.dst == arch.conv.retReg) sig.returnsValue = true;
+                    if (stmt.dst == arch.conv.retReg && hasNormalExit)
+                        sig.returnsValue = true;
                     break;
                 case StmtKind::Store:
                     noteRead(stmt.addr);
@@ -107,8 +126,8 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
                     for (uint32_t r : arch.regs.fpIds()) {
                         if (isCallerSaved(r, arch)) noteWrite(r);
                     }
-                    // a0 may hold the callee's result at a return.
-                    sig.returnsValue = true;
+                    // a0 may hold the callee's result at a normal return.
+                    if (hasNormalExit) sig.returnsValue = true;
                     break;
                 case StmtKind::Syscall:
                     if (syscallHasAbiEffects(stmt.syscallNum, arch)) {
@@ -120,7 +139,7 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
                         collectSyscallDefs(stmt.syscallNum, sysDefs, arch);
                         for (uint32_t r : sysReads) noteRead(Expr::makeReg(r));
                         for (uint32_t r : sysDefs) noteWrite(r);
-                        sig.returnsValue = true;
+                        if (hasNormalExit) sig.returnsValue = true;
                     }
                     break;
             }
@@ -129,7 +148,7 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
         noteRead(block.term.targetExpr);
         noteRead(block.term.switchIndex);
         noteRead(block.term.retVal);
-        if (block.term.kind == TermKind::Return) {
+        if (block.term.kind == TermKind::Return && !block.term.trap) {
             if (block.term.retVal) {
                 // The folded return value is explicit: the function returns
                 // whatever it computes, and the result register is no
@@ -219,9 +238,13 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
     // returns void: the live-in a0 is a phantom parameter, so drop it. Any
     // other genuine use of a0 keeps the conservative int32_t type. An
     // FP-returning function (fa0 carries the result, arch) is a value return too.
-    sig.fpReturn = fpReturn;
-    if (fpReturn) sig.returnsValue = true;
-    if (sig.returnsValue || a0Used) {
+    sig.fpReturn = fpReturn && hasNormalExit;
+    if (sig.fpReturn) sig.returnsValue = true;
+    if (!hasNormalExit) {
+        // Trap-only/no-exit functions cannot return a value even when their
+        // internal error handling reads or writes the result register.
+        sig.returnsValue = false;
+    } else if (sig.returnsValue || a0Used) {
         sig.returnsValue = true;
     } else {
         sig.params.erase(std::remove(sig.params.begin(), sig.params.end(), arch.conv.retReg),
@@ -244,7 +267,8 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
             const bool viaCall =
                 !block.stmts.empty() && block.stmts.back().retResult;
             bool need = !viaCall &&
-                        ((block.term.kind == TermKind::Return && !block.term.retVal) ||
+                        ((block.term.kind == TermKind::Return && !block.term.retVal &&
+                          !block.term.trap) ||
                          block.term.kind == TermKind::Fall ||
                          block.term.kind == TermKind::TailCall ||
                          (block.term.kind == TermKind::CondJump &&
@@ -268,7 +292,8 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
             const bool viaCall =
                 !block.stmts.empty() && block.stmts.back().retResult;
             if (sig.fpReturn && !viaCall &&
-                ((block.term.kind == TermKind::Return && !block.term.retVal) ||
+                ((block.term.kind == TermKind::Return && !block.term.retVal &&
+                  !block.term.trap) ||
                  block.term.kind == TermKind::Fall))
                 need = true;
             for (const auto& s : block.stmts)
@@ -577,7 +602,7 @@ ParamUseMap classifyParamUses(const Function& fn, const ArchInfo& arch) {
         termUseContexts(t, addr, esc, arch);
         for (uint32_t r : all)
             if (!expl.count(r)) esc.insert(r);
-        if (t.kind == TermKind::Return && !t.retVal) {
+        if (t.kind == TermKind::Return && !t.retVal && !t.trap) {
             // collectTermReadsAll conservatively reports BOTH a0 and fa0
             // for a bare return; mirror analyzeSignature's choice — fa0
             // for FP returns, a0 otherwise.
@@ -624,7 +649,9 @@ ParamUseMap classifyParamUses(const Function& fn, const ArchInfo& arch) {
 // only when a0 has no other reads between it and the return; otherwise it
 // stays for its remaining readers while the return still prints the expr.
 void foldReturnValues(BasicBlock& block, const ArchInfo& arch) {
-    if (block.term.kind != TermKind::Return || block.term.retVal) return;
+    if (block.term.kind != TermKind::Return || block.term.retVal ||
+        block.term.trap)
+        return;
     // `call; return` -> `return f(..., arch)`: the call leaves its result in a0,
     // which the return reads immediately after — nothing can intervene.
     if (!block.stmts.empty() && block.stmts.back().kind == StmtKind::Call) {

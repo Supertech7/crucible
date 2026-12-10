@@ -1095,6 +1095,7 @@ RetClass classifyExit(const BasicBlock& block, const ArchInfo& arch) {
     if (t.kind != TermKind::Return &&
         !(t.kind == TermKind::Fall && block.succ.empty()))
         return RetClass::Unknown;
+    if (t.kind == TermKind::Return && t.trap) return RetClass::Unknown;
     if (t.kind == TermKind::Return && t.retVal) {
         // Vector data in the FP result register is neither scalar-FP nor
         // integer evidence: void memcpy-shaped functions leave vmovdqu

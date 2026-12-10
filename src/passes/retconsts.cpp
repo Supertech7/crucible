@@ -343,6 +343,7 @@ RetFact fnReturnFact(const Function& fn,
         const Terminator& t = b.term;
         switch (t.kind) {
             case TermKind::Return: {
+                if (t.trap) break;  // not a normal value-returning exit
                 if (t.retIsFp) {
                     bad = true;  // FP return: int constants cannot describe it
                     break;
@@ -565,7 +566,7 @@ bool seedReturnConsts(Function& fn,
                 !b.stmts.empty() && b.stmts.back().kind == StmtKind::Call &&
                 b.stmts.back().retResult;
             if (b.term.kind == TermKind::Return && !b.term.retVal &&
-                !b.term.retIsFp && !viaCall) {
+                !b.term.trap && !b.term.retIsFp && !viaCall) {
                 b.term.retVal = Expr::makeImm(st.val);
                 replaced = true;
             }

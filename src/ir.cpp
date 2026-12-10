@@ -2173,9 +2173,10 @@ void collectTermReadsAll(const Terminator& term, std::unordered_set<uint32_t>& r
     collectReads(term.retVal, reads);
     collectReads(term.switchIndex, reads);
     for (const auto& a : term.tailArgs) collectReads(a, reads);
-    if (term.kind == TermKind::Return && !term.retVal) {
+    if (term.kind == TermKind::Return && !term.retVal && !term.trap) {
         // Integer returns read retReg; FP returns read fpRetReg. Report
-        // both — callers stay conservative without callee info.
+        // both — callers stay conservative without callee info. Traps are
+        // structural exits but have no normal result-register read.
         reads.insert(conv.retReg);
         reads.insert(conv.fpRetReg);
     } else if (term.kind == TermKind::TailCall) {

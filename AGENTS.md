@@ -1,5 +1,47 @@
 # riscv-decomp — agent knowledge
 
+## aarch64 brk trap exits + no-normal-exit signatures (post-72a914d, VALIDATED)
+
+`brk` now keeps its opaque trap side effect but terminates the static CFG:
+the lifter marks a trap-flagged `TermKind::Return` (deliberately not a new
+TermKind), so block splitting, unreachable-code pruning, and structurer
+exit handling reuse the existing Return machinery. The flag is semantic,
+not cosmetic: trap exits do not read a0/x0, do not participate in return
+type/fact inference, cannot have trailing assignments folded into retVal,
+and emit `__builtin_trap(); /* trap: no normal continuation */` instead of
+`return`. Signal handlers can technically resume after BRK, but decompiled
+control flow cannot model that kernel-mediated boundary; the documented
+static model is no ordinary fallthrough (glibc uses `brk #0x3e8` exactly
+as a noreturn trap). Also fixed return-value inference for trap-only/
+no-exit functions: internal result-register writes/calls/syscalls are not
+evidence of a caller-visible value unless at least one normal exit exists.
+`_Exit` and `abort` now decompile as `void` and end in explicit trap lines
+instead of bogus retry loops or fallthrough returns. Targeted output:
+blocks 21030 -> 21026, statements 77033 -> 77019, syscalls 584 -> 579 on
+`algo_static_aarch64_O2`; ebreak comments 192 -> 189 (dead post-trap code
+removed; surviving brk barrier/system markers still print ebreak). FULL
+REALBENCH VALIDATED: 93/93 binaries, 0 hard failures, 0 decompiler
+failures, 93/93 syntax-clean, 93 truth executions; total wall 486796 ms
+(noise-dominated). Unit/focused suites pass: dc_tests, dc_arm_tests,
+dc_arm_interp_tests, dc_x86_tests, dc_x64_interp_tests, ir-path/switch
+suites.
+
+Next highest-value syscall item: implement nr-constant AArch64 syscall
+argument-count refinement. Current modeled svc output is semantically
+conservative but signature-noisy: `__getpid` still takes x0..x5 and
+`_Exit` takes unused x4/x5 because the ABI contract assumes all six
+arguments when x8 is unknown. Objdump census of the tier-B glibc binary:
+121/123 svc sites have a simple constant x8; dominant numbers are futex
+98 (44), rt_sigprocmask 135 (10), openat/fcntl/prctl/getrandom, plus
+write/read/mmap/brk/exit/etc. Linux asm-generic arity facts are stable
+(getpid/gettid=0, exit=1, read/write=3, openat/rt_sigaction=4, prctl=5,
+mmap/futex=6, rseq=4). Correct design: record a proven per-Stmt
+syscallArgCount (unknown => all six), propagate constant x8 through the
+CFG conservatively, use exact reads in collectSyscallReads, print zeroes
+for ignored helper arguments, and never infer arity from register liveness
+(the machine code cannot distinguish unused arguments from live-in ones).
+
+
 ## aarch64 Linux syscall boundary + canonical syscall effects (post-f3925eb, VALIDATED)
 
 Implemented `svc #0` as a real AArch64 Linux syscall boundary instead of
@@ -30,15 +72,6 @@ disable 36, SVE memcpy/memmove 14, small unwind tails. Objdump shows
 ld1b/st1b/whilelo/ptrue/cnt[bhd] dominate. Do not extend fixed-width
 AdvSIMD tables for these; scalable predicate/vector-length semantics need
 a dedicated SVE model or must remain honestly opaque.
-
-Next high-value correctness item: AArch64 `brk #0x3e8` is used by glibc
-as a noreturn trap after exit/error paths, but the lifter currently keeps
-a Fall edge. That creates bogus loops/fallthrough structure in `_Exit` and
-abort paths. Candidate design: a trap flag on TermKind::Return (less
-invasive than a new TermKind) or a dedicated Trap terminator, emitted as
-an explicit no-continuation form. Validate carefully against signal-
-return semantics and all TermKind::Return consumers.
-
 
 ## aarch64 system-register + MTE dataflow repair (post-e8c6c8f, validating)
 

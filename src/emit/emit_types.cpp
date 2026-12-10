@@ -707,7 +707,7 @@ std::string returnTypeName(const Function& fn, const TypeMap* types,
     }
     std::string ret;
     for (const auto& b : fn.blocks) {
-        if (b.term.kind != TermKind::Return) continue;
+        if (b.term.kind != TermKind::Return || b.term.trap) continue;
         std::string t;
         if (b.term.retVal && b.term.retVal->kind == Expr::Kind::Reg) {
             t = typeName(types, b.term.retVal->reg, arch);
@@ -771,7 +771,7 @@ std::string fpForwardRetType(const Function& fn, const ProgramView& elf,
                              CalleeTypes& ct) {
     bool saw = false;
     for (const auto& b : fn.blocks) {
-        if (b.term.kind != TermKind::Return) continue;
+        if (b.term.kind != TermKind::Return || b.term.trap) continue;
         if (b.term.retVal || b.term.retIsFp) return "";
         if (b.stmts.empty() || !b.stmts.back().retResult ||
             !b.stmts.back().callee ||

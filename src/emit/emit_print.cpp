@@ -105,6 +105,8 @@ std::string returnStmt(const Terminator& term, bool returnsValue,
                        const FrameSlots* slots,
                        bool fpReturn, const ArchInfo& arch,
                        const std::string& expectedRetType) {
+    if (term.trap)
+        return "__builtin_trap();  /* trap: no normal continuation */";
     if (!returnsValue) return "return;";
     ExprPrinter printer(types, elf, structs, scalarObjs, names, slots, arch);
     if (term.retVal) {
@@ -165,7 +167,8 @@ bool callReturnsValue(const ProgramView& elf, CalleeTypes* calleeTypes,
 
 bool returnsViaCall(const BasicBlock& block, const ProgramView& elf,
                     CalleeTypes* calleeTypes) {
-    return !block.stmts.empty() && block.stmts.back().retResult &&
+    return !block.term.trap && !block.stmts.empty() &&
+           block.stmts.back().retResult &&
            callReturnsValue(elf, calleeTypes, block.stmts.back().callee);
 }
 

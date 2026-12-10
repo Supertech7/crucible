@@ -142,7 +142,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         scanExprUses(block.term.targetExpr, false, uses);
         scanExprUses(block.term.switchIndex, false, uses);
         scanExprUses(block.term.retVal, false, uses);
-        if (block.term.kind == TermKind::Return) {
+        if (block.term.kind == TermKind::Return && !block.term.trap) {
             if (block.term.retVal) {
                 // `return expr` is `a0 = expr; return a0`: the folded value
                 // is still a definition of the return register.
@@ -720,7 +720,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             }
         }
         scanArithTree(t.retVal, retShape);
-        if (t.kind == TermKind::Return) {
+        if (t.kind == TermKind::Return && !t.trap) {
             if (t.retVal && t.retVal->kind == Expr::Kind::Reg &&
                 t.retVal->reg != arch.conv.zeroReg) {
                 ++retReads[t.retVal->reg];

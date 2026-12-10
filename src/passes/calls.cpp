@@ -346,7 +346,8 @@ void foldConstCalls(std::vector<Function>& fns, const ArchInfo& arch) {
                     // args reads a0..a7, and a CondJump leaving the function
                     // is emitted as a tail call reading them too.
                     const bool implicitRet =
-                        block.term.kind == TermKind::Return && !block.term.retVal;
+                        block.term.kind == TermKind::Return && !block.term.retVal &&
+                        !block.term.trap;
                     const int termReads = countTermRegReads(block.term, arch.conv.retReg, arch);
                     bool implicitArgs = false;
                     if (block.term.kind == TermKind::TailCall && block.term.tailArgs.empty()) {

@@ -93,7 +93,8 @@ void splitRegVersions(Function& fn, const std::unordered_set<uint32_t>& blocked,
             }
         };
         for (size_t i = 0; i < blk.stmts.size(); ++i) pinStmtImplicit(i, blk.stmts[i]);
-        if (blk.term.kind == TermKind::Return && !blk.term.retVal) {
+        if (blk.term.kind == TermKind::Return && !blk.term.retVal &&
+            !blk.term.trap) {
             bareReturns.push_back(b);
         } else if (blk.term.kind == TermKind::TailCall && blk.term.tailArgs.empty()) {
             const int count = blk.term.argCount >= 0 ? std::min(blk.term.argCount, 8) : 8;

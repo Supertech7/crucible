@@ -729,6 +729,15 @@ struct Terminator {
     // Real Returns and extent fall-off Returns on fully decoded
     // functions leave this false. Only meaningful when kind == Return.
     bool decodeHalt = false;
+
+    // Trap marker: set ONLY on Returns synthesized from instructions
+    // that raise a synchronous trap with no normal continuation in the
+    // current function (AArch64 brk). Structurally this is an exit like
+    // Return — there is no fallthrough successor — but it must not read
+    // the result register, participate in return-type inference, or have
+    // a trailing assignment folded into retVal. Only meaningful when
+    // kind == Return.
+    bool trap = false;
 };
 
 struct BasicBlock {
