@@ -3967,18 +3967,21 @@ public:
             voidTailCallNeedsA0(fn_, elf_, &calleeTypes_)) {
             sig_.locals.push_back(retReg);
         }
-        // ecall/ebreak emit `a0 = dc_ecall(a0..a7)` — every integer ABI
-        // register the helper names must be declared. analyzeSignature
-        // defs them but never reads them, so they only appear in locals
-        // when otherwise touched; params already count as declared.
+        // Syscall helpers name their number register plus only the proven
+        // live argument prefix (ignored slots print as zero). Declare the
+        // union required by all syscall sites in the function; params
+        // already count as declared.
         {
-            bool hasEcall = false;
+            int rvSyscallMaxArgs = -2;   // -2: no ecall; unknown arity widens to 6
             int x64SyscallMaxArgs = -2;  // -2: no syscall; unknown arity widens to 6
             int a64SyscallMaxArgs = -2;  // -2: no svc; unknown arity widens to 6
             for (const auto& b : fn_.blocks)
                 for (const auto& s : b.stmts) {
                     if (s.kind != StmtKind::Syscall) continue;
-                    if (s.syscallNum <= 1) hasEcall = true;
+                    if (s.syscallNum == kScRvEcall) {
+                        const int count = s.syscallArgCount < 0 ? 6 : s.syscallArgCount;
+                        rvSyscallMaxArgs = std::max(rvSyscallMaxArgs, count);
+                    }
                     if (s.syscallNum == kScX64Syscall) {
                         const int count = s.syscallArgCount < 0 ? 6 : s.syscallArgCount;
                         x64SyscallMaxArgs = std::max(x64SyscallMaxArgs, count);
@@ -3988,9 +3991,14 @@ public:
                         a64SyscallMaxArgs = std::max(a64SyscallMaxArgs, count);
                     }
                 }
-            if (hasEcall) {
-                for (uint32_t i = 0; i < arch_.conv.intArgRegs.size(); ++i) {
-                    const uint32_t r = arch_.conv.intArgRegAt(i);
+            if (rvSyscallMaxArgs >= 0) {
+                // dc_ecall always names a7, plus a0..a{count-1}. a6 is not
+                // a Linux syscall input register and is never in the helper.
+                static const uint32_t kSyscallArgIds[] =
+                    {rv::A7, rv::A0, rv::A1, rv::A2, rv::A3, rv::A4, rv::A5};
+                for (uint32_t i = 0; i < 7; ++i) {
+                    if (i != 0 && static_cast<int>(i) > rvSyscallMaxArgs) continue;
+                    const uint32_t r = kSyscallArgIds[i];
                     const bool isParam =
                         std::find(sig_.params.begin(), sig_.params.end(), r) !=
                         sig_.params.end();
@@ -5882,7 +5890,8 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
             if (anyFp && anyAtomic && anySyscall && anyClmul) break;
             for (const auto& st : b.stmts) {
                 if (st.kind == StmtKind::Store && st.atomic) anyAtomic = true;
-                if (st.kind == StmtKind::Syscall && st.syscallNum <= 1)
+                if (st.kind == StmtKind::Syscall &&
+                    st.syscallNum == kScRvEcall)
                     anySyscall = true;
                 if (st.kind == StmtKind::Syscall &&
                     st.syscallNum == kScX64Syscall)
@@ -6050,20 +6059,19 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                "return (uint32_t)(dc_clmul64(a, b) >> 31); }\n\n";
     }
 
-    // ecall/ebreak helpers, emitted only when some function contains a real
-    // syscall. Syscall semantics are kernel-defined; the helpers model only
-    // the register contract — arguments in, result in a0 — by passing a0
-    // through unchanged. Privileged pseudo-syscalls stay comments.
+    // RISC-V Linux ECALL helper, emitted only when some function contains a
+    // real syscall. Syscall semantics are kernel-defined; the helper is a
+    // bare side-effect sink. The lifter separately models the a0 result as
+    // opaque rather than pretending the inputs compute it. ebreak is a trap
+    // marker/comment, not a helper with a fake register contract.
     if (anySyscall) {
         // Helper boundary uses the machine word type: int32_t on RV32,
         // int64_t on 64-bit targets.
         const std::string wi = wordIntType(arch);
-        out += "static inline " + wi + " dc_ecall(" + wi + " a0," + wi +
+        out += "static inline void dc_ecall(" + wi + " nr," + wi +
                " a1," + wi + " a2," + wi + " a3," + wi + " a4," + wi +
-               " a5," + wi + " a6," + wi + " a7){return a0;}\n";
-        out += "static inline " + wi + " dc_ebreak(" + wi + " a0," + wi +
-               " a1," + wi + " a2," + wi + " a3," + wi + " a4," + wi +
-               " a5," + wi + " a6," + wi + " a7){return a0;}\n\n";
+               " a5," + wi + " a6){(void)nr;(void)a1;(void)a2;(void)a3;" +
+               "(void)a4;(void)a5;(void)a6;}\n\n";
     }
     // x86-64 Linux SYSCALL marker: the register contract (result rax,
     // rcx/r11 clobbered) is modeled by the lifter's own assignments, so

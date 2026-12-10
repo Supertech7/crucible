@@ -1,5 +1,58 @@
 # riscv-decomp — agent knowledge
 
+## RISC-V Linux ecall/ebreak boundary + syscall arity (post-23bbae6, VALIDATED)
+
+Implemented the exact Linux user-space RISC-V syscall model. `ecall` is a
+real kernel boundary: a7 is the syscall number, only a0..a5 are syscall
+input registers, a0 is the result, and every other user register is
+preserved. The lifter emits the side-effect marker plus an explicit opaque
+a0 assignment instead of pretending a helper computes the result. `ebreak`
+keeps its opaque synchronous-trap side effect but now terminates the CFG
+with the shared trap-flagged `TermKind::Return` representation, so dead
+post-trap bytes are pruned and emission prints `/* ebreak */ ;` plus an
+explicit `__builtin_trap()` exit rather than a bogus fallthrough return.
+Centralized `collectSyscallReads`/`collectSyscallDefs` encode this model,
+so SSA, liveness, aliasing, frame recovery, type inference, signatures,
+and emission all consume the same facts. Architectural a6 is deliberately
+absent from syscall inputs: it is an ordinary function-call ABI register,
+not a Linux syscall argument register.
+
+Constant-number arity refinement now covers RV64 through
+`annotateSyscallArgCounts`: must-constant a7 values select entries in the
+asm-generic table, and a7 survives the boundary because the result is in
+separate a0. The shared asm-generic table was expanded beyond rseq/293 to
+kexec_file_load/294 and the modern common 424+ range shared with x86-64;
+`rv64LinuxSyscallArgCount` additionally special-cases
+`riscv_flush_icache`/259 as three arguments. RV32 intentionally remains
+conservative: 64-bit syscall arguments occupy register pairs there, so a
+logical C-argument count is not always a machine-register prefix count.
+Unknown or conflicting numbers correctly keep the full a0..a5 contract.
+`dc_ecall(nr,a1..a6)` is now a void side-effect sink whose positional a6
+parameter corresponds to architectural a5; ignored slots print as zero.
+
+Measured on fresh full `algo_static_rv64_O2`: statements 65593 -> 65189
+(-404), output 3925425 -> 3895660 bytes (-29765), emitted text statements
+18484 -> 18372, ebreak comments 17 -> 8, gotos 7808 -> 7806, functions
+unchanged at 908. In the output scan 68/141 syscall invocations have at
+least one zeroed architecturally ignored slot (222 slots total); the
+remaining 73 no-zero-slot sites are six-input or unknown/dynamic-number
+calls. `__getpid` is now
+`int64_t __getpid(void)` and `_Exit` is exactly `void _Exit(int64_t a0)`
+ending in the explicit trap; dynamic `__syscall_cancel` still conservatively
+passes all six inputs. FULL REALBENCH VALIDATED: 93/93 binaries, 0 hard
+failures, 0 decompiler failures, 93/93 syntax-clean, 93 truth executions;
+total wall 328964 ms (noise-dominated). dc_tests plus focused x86/ARM/RV
+backend, interpreter, CFG, IR difftest, and RV32/RV64 execution difftest
+suites pass. A broad legacy `ctest -R '^decompile_'` probe still has 10
+pre-existing regex-expectation failures in syscall-free fixtures (naive
+`intptr_t` substring matching against `uintptr_t`, plus stale exact-output
+regexes); they predate this batch and are test-maintenance debt, not a
+syscall regression. Residual limitations: syscall results and memory
+effects remain opaque; a7 still prints as a register rather than a syscall
+name/number constant; dead prologue/epilogue stores survive around noreturn
+syscalls because syscall memory effects are conservative; RV32 needs a
+width-aware register-pair arity model before table refinement is sound.
+
 ## x64 hlt/ud0/ud1/ud2 trap exits (post-433b99d, VALIDATED)
 
 Modeled x64 unconditional trap instructions as static no-normal-continuation
@@ -72,8 +125,9 @@ metadata. `annotateSyscallArgCounts` runs inside simplification and emit
 preparation, propagating a must-constant x8 value forward through the CFG
 with exact 64-bit evaluation (never the legacy 32-bit evalConst — high
 bits are part of the syscall number). Known nr values use the stable
-asm-generic ABI arity table through rseq/293; newer/unknown numbers keep
-the conservative all-six-argument contract. Exact reads feed SSA,
+asm-generic ABI arity table (initially through rseq/293, later extended
+to kexec_file_load/294 and the common modern 424+ range); newer/unknown
+numbers keep the conservative all-six-argument contract. Exact reads feed SSA,
 liveness, aliasing, frame recovery, type inference, and signatures; the
 `dc_a64_syscall` text prints zero in architecturally ignored slots. This
 is not register-liveness guessing: the kernel ABI table decides how many
@@ -91,9 +145,8 @@ inspectable constant sites matched their expected arity (futex/mmap=6,
 prctl=5, openat/rt_sigprocmask=4, read/write=3, close/exit/brk=1,
 getpid/gettid=0). Residual limitations: the syscall result x0 is still
 opaque, x8 is still printed as a register rather than a syscall name/nr,
-unknown/nonconstant x8 sites keep all six arguments, memory effects of
-every syscall remain conservatively opaque, and the arity table stops at
-293. FULL REALBENCH VALIDATED: 93/93 binaries, 0 hard failures, 0
+unknown/nonconstant x8 sites keep all six arguments and memory effects of
+every syscall remain conservatively opaque. FULL REALBENCH VALIDATED: 93/93 binaries, 0 hard failures, 0
 decompiler failures, 93/93 syntax-clean, 93 truth executions; total wall
 436101 ms (noise-dominated). Unit/focused suites pass.
 

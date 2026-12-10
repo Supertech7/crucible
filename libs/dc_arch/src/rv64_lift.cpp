@@ -760,10 +760,17 @@ LiftedInsn liftInsnRv64(const Insn& insn) {
             break;
         }
         case InsnId::Ecall:
-            out.stmts.push_back(Stmt::makeSyscall(0));
+            // Same Linux user-space boundary as the RV32 lifter: a7=nr,
+            // a0..a5=args, result a0, all other user registers preserved.
+            out.stmts.push_back(Stmt::makeSyscall(kScRvEcall));
+            out.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeOpaque()));
             break;
         case InsnId::Ebreak:
-            out.stmts.push_back(Stmt::makeSyscall(1));
+            // Synchronous noreturn trap in the static user-space model;
+            // see the RV32 lifter and the AArch64 brk precedent.
+            out.stmts.push_back(Stmt::makeSyscall(kScRvEbreak));
+            out.term.kind = TermKind::Return;
+            out.term.trap = true;
             break;
         default:
             // FP ids and RV32/RV64-shared ids this lifter does not model

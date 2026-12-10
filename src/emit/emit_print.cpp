@@ -1512,32 +1512,33 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 }
                 return "dc_a64_syscall(" + args + ");";
             }
-            if (stmt.syscallNum <= 1) {
-                // The IR models the full integer ABI: a0-a7 are read as
-                // arguments and a0 is defined as the result. Emit an
-                // explicit helper call so the result assignment is not
-                // silently dropped (a bare `/* ecall */;` left a0 stale).
-                // ABI registers may be pointer-typed — route every argument
-                // and the a0 result through intptr_t so the word-int helper
-                // boundary stays valid C.
+            if (stmt.syscallNum == kScRvEbreak) {
+                // ebreak is a trap side effect; the trap-flagged terminator
+                // prints the explicit __builtin_trap control-flow exit.
+                return "/* ebreak */ ;";
+            }
+            if (stmt.syscallNum == kScRvEcall) {
+                // Linux RISC-V syscall ABI: nr in a7, args a0..a5. The a0
+                // result is modeled by the lifter's own opaque assignment;
+                // this helper is only the kernel side-effect sink. a6 is
+                // deliberately absent: it is a function-call ABI register,
+                // not a Linux syscall input register.
+                static const uint32_t kArgIds[] =
+                    {rv::A7, rv::A0, rv::A1, rv::A2, rv::A3, rv::A4, rv::A5};
                 std::string args;
-                for (uint32_t i = 0; i < 8; ++i) {
+                for (uint32_t i = 0; i < 7; ++i) {
                     if (i) args += ", ";
+                    // a7 is always the number register. Slots beyond the
+                    // proven arity are architectural don't-cares and print
+                    // as zero rather than bogus live register uses.
+                    const bool live = i == 0 || stmt.syscallArgCount < 0 ||
+                                      static_cast<int>(i) <= stmt.syscallArgCount;
+                    const std::string operand =
+                        live ? nameOfReg(kArgIds[i], names, arch) : "0";
                     args += "(" + std::string(wordIntType(arch)) +
-                            ")(intptr_t)(" +
-                            nameOfReg(arch.conv.intArgRegAt(i), names, arch) + ")";
+                            ")(intptr_t)(" + operand + ")";
                 }
-                std::string rhs = std::string(stmt.syscallNum == 0
-                                                  ? "dc_ecall("
-                                                  : "dc_ebreak(") +
-                                     args + ")";
-                if (types) {
-                    const std::string dt = typeName(types, arch.conv.retReg, arch);
-                    if (isPtrType(dt))
-                        rhs = "(" + dt + ")(intptr_t)(" + rhs + ")";
-                }
-                return nameOfReg(arch.conv.retReg, names, arch) + " = " + rhs +
-                       "; /* " + text + " */";
+                return "dc_ecall(" + args + ");";
             }
             return std::string("/* ") + text + " */ ;";
         }

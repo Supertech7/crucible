@@ -248,6 +248,15 @@ const std::vector<uint8_t> kFallOff = {
     0x33, 0x85, 0xc5, 0x00,  // add a0, a1, a2      @0x8020
 };
 
+// ebreak is a real trap exit rather than a decode halt: trailing bytes in
+// the symbol extent decode as leaders but are unreachable and pruned.
+const std::vector<uint8_t> kEbreakTrap = {
+    0x33, 0x85, 0xc5, 0x00,  // add a0, a1, a2      @0x8030
+    0x73, 0x00, 0x10, 0x00,  // ebreak              @0x8034
+    0x33, 0x85, 0x75, 0x00,  // add a0, a1, a3      @0x8038 dead
+    0x67, 0x80, 0x00, 0x00,  // ret                 @0x803c dead
+};
+
 void testDecodeHaltFlag() {
     {   // Undecodable insn mid-extent.
         BinaryImage img = makeImage(ArchId::RV64, 0x8000, kDecodeHalt);
@@ -315,6 +324,29 @@ void testDecodeHaltFlag() {
         if (fn.blocks.size() != 1) return;
         CHECK(fn.blocks[0].term.kind == TermKind::Return);
         CHECK(!fn.blocks[0].term.decodeHalt);
+    }
+    {   // ebreak terminates the CFG as a trap; dead trailing bytes vanish.
+        BinaryImage img = makeImage(ArchId::RV64, 0x8030, kEbreakTrap);
+        ImageProgramView view(img);
+        auto fnR = buildFunction(
+            view, fnSym("ebreaktrap", 0x8030, kEbreakTrap.size()));
+        CHECK(fnR.ok);
+        if (!fnR) return;
+        const Function& fn = fnR.value;
+        CHECK(fn.decodeHaltPc == 0);
+        CHECK(fn.blocks.size() == 1);
+        if (fn.blocks.size() != 1) return;
+        const BasicBlock& b = fn.blocks[0];
+        CHECK(b.end == 0x8038);
+        CHECK(b.term.kind == TermKind::Return);
+        CHECK(b.term.trap);
+        CHECK(!b.term.decodeHalt);
+        bool sawEbreakMarker = false;
+        for (const auto& s : b.stmts)
+            if (s.kind == StmtKind::Syscall &&
+                s.syscallNum == kScRvEbreak)
+                sawEbreakMarker = true;
+        CHECK(sawEbreakMarker);
     }
 }
 

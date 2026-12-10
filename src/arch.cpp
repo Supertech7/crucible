@@ -46,8 +46,8 @@ CallingConv buildRv32Conv() {
     conv.intRegCount = 32;
     conv.fpRegCount = rv::FP_COUNT;
     conv.variadic = false;
-    // Trap-handler clobbers beyond the argument registers: t0..t6 — the
-    // same set collectStmtDefs unions with a0..a7 for Syscall defs.
+    // Ordinary psABI scratch/temporary registers exposed through the arch
+    // descriptor; syscall effects are not derived from this list.
     for (uint32_t r = rv::T0; r <= rv::T2; ++r) conv.scratchRegs.push_back(r);
     for (uint32_t r = rv::T3; r <= rv::T6; ++r) conv.scratchRegs.push_back(r);
 
@@ -248,8 +248,8 @@ CallingConv buildArm64Conv() {
     for (uint32_t r = kA64X0 + 19; r <= kA64X0 + 29; ++r)
         conv.calleeSaved.insert(r);
     conv.calleeSaved.insert(kA64Sp);
-    // Scratch clobbers for svc/brk-style traps beyond the arg regs:
-    // x8..x18 are caller-saved temporaries.
+    // Ordinary caller-saved temporary registers exposed through the arch
+    // descriptor; this is not an svc/brk clobber model.
     for (uint32_t r = kA64X0 + 8; r <= kA64X0 + 18; ++r)
         conv.scratchRegs.push_back(r);
 

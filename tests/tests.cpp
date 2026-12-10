@@ -1968,19 +1968,22 @@ void testCrossBlockStoreLoadForwarding() {
 void testAbiReadWriteModels() {
     // Shared ABI-complete read/write models (ir.cpp): every pass that
     // enumerates register reads or defs must see implicit ABI semantics —
-    // syscall a0..a7 reads, uncovered/null call arg slots, full call and
-    // syscall clobber sets, and terminator implicit reads.
+    // exact syscall inputs/results, uncovered/null call arg slots, full call
+    // clobber sets, and terminator implicit reads.
     using namespace dc;
     const auto has = [](const std::unordered_set<uint32_t>& s, uint32_t r) {
         return s.count(r) != 0;
     };
 
-    // Syscall reads a0..a7 even with no expression operands.
+    // An unknown-number ecall conservatively reads nr a7 plus syscall
+    // inputs a0..a5. a6 belongs only to the ordinary function-call ABI.
     {
-        Stmt sc = Stmt::makeSyscall(0);  // ecall reads a0..a7
+        Stmt sc = Stmt::makeSyscall(kScRvEcall);
         std::unordered_set<uint32_t> r;
         collectStmtReadsAll(sc, r);
-        for (uint32_t i = rv::A0; i <= rv::A7; ++i) CHECK(has(r, i));
+        for (uint32_t i = rv::A0; i <= rv::A5; ++i) CHECK(has(r, i));
+        CHECK(has(r, rv::A7));
+        CHECK(!has(r, rv::A6));
         CHECK(!has(r, rv::T0));
     }
     // Call argCount=3 with one arg expr: a1/a2 read implicitly.
@@ -2005,7 +2008,8 @@ void testAbiReadWriteModels() {
         CHECK(has(r, rv::A1));
     }
     // collectStmtDefs: Call clobbers ALL caller-saved regs (incl. t0),
-    // Syscall clobbers a0..a7 + t0..t6 but not s-regs.
+    // while Linux ecall clobbers only the a0 result register. The kernel
+    // preserves ordinary argument/scratch/saved registers.
     {
         auto call = Stmt::makeCall(Expr::makeImm(0x900), {});
         std::unordered_set<uint32_t> d;
@@ -2013,11 +2017,13 @@ void testAbiReadWriteModels() {
         CHECK(has(d, rv::T0));
         CHECK(has(d, rv::RA));
         CHECK(!has(d, rv::S0));
-        auto sc = Stmt::makeSyscall(0);  // ecall
+        auto sc = Stmt::makeSyscall(kScRvEcall);
         d.clear();
         collectStmtDefs(sc, d);
-        CHECK(has(d, rv::A7));
-        CHECK(has(d, rv::T6));
+        CHECK(has(d, rv::A0));
+        CHECK(!has(d, rv::A1));
+        CHECK(!has(d, rv::A7));
+        CHECK(!has(d, rv::T6));
         CHECK(!has(d, rv::S0));
         CHECK(!has(d, rv::RA));
         // Privileged pseudo-syscalls (mret/sret/uret/wfi/sfence/fence.i,
@@ -15747,6 +15753,8 @@ void testA64SyscallArity() {
     CHECK(a64LinuxSyscallArgCount(64) == 3);   // write
     CHECK(a64LinuxSyscallArgCount(222) == 6);  // mmap
     CHECK(a64LinuxSyscallArgCount(293) == 4);  // rseq
+    CHECK(a64LinuxSyscallArgCount(294) == 5);  // kexec_file_load
+    CHECK(a64LinuxSyscallArgCount(424) == 4);  // pidfd_send_signal
     CHECK(a64LinuxSyscallArgCount(9999) == -1);
 
     // Explicit arity narrows the implicit input reads but never removes the
@@ -15943,6 +15951,180 @@ void testX64SyscallArity() {
     CHECK(out.find("int64_t f_x64getpid_emit(void)") != std::string::npos);
     CHECK(out.find("dc_x64_syscall(") != std::string::npos);
     CHECK(out.find("(intptr_t)(rdi)") == std::string::npos);
+}
+
+void testRvSyscallArity() {
+    using namespace dc;
+
+    CHECK(rv64LinuxSyscallArgCount(172) == 0);  // getpid
+    CHECK(rv64LinuxSyscallArgCount(94) == 1);   // exit_group
+    CHECK(rv64LinuxSyscallArgCount(64) == 3);   // write
+    CHECK(rv64LinuxSyscallArgCount(222) == 6);  // mmap
+    CHECK(rv64LinuxSyscallArgCount(259) == 3);  // riscv_flush_icache
+    CHECK(rv64LinuxSyscallArgCount(293) == 4);  // rseq
+    CHECK(rv64LinuxSyscallArgCount(294) == 5);  // kexec_file_load
+    CHECK(rv64LinuxSyscallArgCount(424) == 4);  // pidfd_send_signal
+
+    Stmt sys = Stmt::makeSyscall(kScRvEcall);
+    sys.syscallArgCount = 0;
+    std::unordered_set<uint32_t> reads;
+    collectStmtReadsAll(sys, reads, rv64Arch());
+    CHECK(reads.count(rv::A7) == 1);
+    CHECK(reads.count(rv::A0) == 0);  // getpid has no input args
+    sys.syscallArgCount = 3;
+    reads.clear();
+    collectStmtReadsAll(sys, reads, rv64Arch());
+    CHECK(reads.count(rv::A0) == 1 && reads.count(rv::A1) == 1 &&
+          reads.count(rv::A2) == 1);
+    CHECK(reads.count(rv::A3) == 0);
+    CHECK(reads.count(rv::A6) == 0);  // never a Linux syscall input
+
+    std::unordered_set<uint32_t> defs;
+    collectStmtDefs(sys, defs, rv64Arch());
+    CHECK(defs.count(rv::A0) == 1);
+    CHECK(defs.count(rv::A1) == 0);
+    CHECK(defs.count(rv::T0) == 0);   // kernel preserves ordinary callers' regs
+
+    Stmt brk = Stmt::makeSyscall(kScRvEbreak);
+    reads.clear();
+    defs.clear();
+    collectStmtReadsAll(brk, reads, rv64Arch());
+    collectStmtDefs(brk, defs, rv64Arch());
+    CHECK(reads.empty());
+    CHECK(defs.empty());
+
+    // Both lifters model ecall's honest opaque a0 result; ebreak is a
+    // trap-flagged static exit rather than a fallthrough marker.
+    Insn insn;
+    CHECK(decodeInsn(0x1000, 0x00000073u, insn));
+    LiftedInsn l32 = liftInsn(insn);
+    CHECK(l32.stmts.size() == 2);
+    CHECK(l32.stmts[0].kind == StmtKind::Syscall);
+    CHECK(l32.stmts[0].syscallNum == kScRvEcall);
+    CHECK(l32.stmts[1].kind == StmtKind::Assign);
+    CHECK(l32.stmts[1].dst == rv::A0);
+    CHECK(l32.stmts[1].value->kind == Expr::Kind::Opaque);
+    CHECK(!l32.term.trap);
+
+    CHECK(decodeInsnRv64(0x1000, 0x00000073u, insn));
+    LiftedInsn l64 = liftInsnRv64(insn);
+    CHECK(l64.stmts.size() == 2);
+    CHECK(l64.stmts[1].kind == StmtKind::Assign);
+    CHECK(l64.stmts[1].dst == rv::A0);
+    CHECK(l64.stmts[1].value->kind == Expr::Kind::Opaque);
+
+    CHECK(decodeInsn(0x1000, 0x00100073u, insn));
+    l32 = liftInsn(insn);
+    CHECK(l32.stmts.size() == 1);
+    CHECK(l32.stmts[0].syscallNum == kScRvEbreak);
+    CHECK(l32.term.kind == TermKind::Return);
+    CHECK(l32.term.trap);
+
+    CHECK(decodeInsnRv64(0x1000, 0x00100073u, insn));
+    l64 = liftInsnRv64(insn);
+    CHECK(l64.stmts.size() == 1);
+    CHECK(l64.stmts[0].syscallNum == kScRvEbreak);
+    CHECK(l64.term.kind == TermKind::Return);
+    CHECK(l64.term.trap);
+
+    // Unlike x64 rax, a7 survives ecall because the result is a separate
+    // a0 write. A second syscall therefore keeps the same proven arity
+    // unless a7 is rewritten (as the kernel ABI requires).
+    Function fn;
+    fn.name = "f_rvexit_twice";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    fn.blocks.push_back(BasicBlock{});
+    BasicBlock& b = fn.blocks[0];
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1010;
+    b.stmts.push_back(Stmt::makeAssign(rv::A7, Expr::makeImm(94)));
+    b.stmts.push_back(Stmt::makeSyscall(kScRvEcall));
+    b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeOpaque()));
+    b.stmts.push_back(Stmt::makeSyscall(kScRvEcall));
+    b.term.kind = TermKind::Return;
+    b.term.trap = true;
+
+    annotateSyscallArgCounts(fn, rv64Arch());
+    CHECK(b.stmts[1].syscallArgCount == 1);
+    CHECK(b.stmts[3].syscallArgCount == 1);
+
+    // RV32 deliberately stays conservative: the LP64 arity table is not a
+    // machine-register count table there because 64-bit syscall arguments
+    // occupy register pairs.
+    Function fn32;
+    fn32.name = "f_rv32exit";
+    fn32.address = 0x1000;
+    fn32.entry = 0;
+    fn32.blocks.push_back(BasicBlock{});
+    BasicBlock& b32 = fn32.blocks[0];
+    b32.id = 0;
+    b32.start = 0x1000;
+    b32.end = 0x1008;
+    b32.stmts.push_back(Stmt::makeAssign(rv::A7, Expr::makeImm(94)));
+    b32.stmts.push_back(Stmt::makeSyscall(kScRvEcall));
+    b32.term.kind = TermKind::Return;
+    annotateSyscallArgCounts(fn32, rv32Arch());
+    CHECK(b32.stmts[1].syscallArgCount == -1);
+
+    // A proven zero-argument syscall no longer manufactures a0..a6
+    // parameters: getpid has only the a7 number setup and an opaque result.
+    Function emitFn;
+    emitFn.name = "f_rvgetpid_emit";
+    emitFn.address = 0x1000;
+    emitFn.entry = 0;
+    emitFn.blocks.push_back(BasicBlock{});
+    BasicBlock& eb = emitFn.blocks[0];
+    eb.id = 0;
+    eb.start = 0x1000;
+    eb.end = 0x100c;
+    eb.stmts.push_back(Stmt::makeAssign(rv::A7, Expr::makeImm(172)));
+    eb.stmts.push_back(Stmt::makeSyscall(kScRvEcall));
+    eb.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeOpaque()));
+    eb.term.kind = TermKind::Return;
+
+    ElfFile emptyElf;
+    const std::string out = emitFunction(
+        emitFn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, rv64Arch());
+    CHECK(out.find("int64_t f_rvgetpid_emit(void)") != std::string::npos);
+    const size_t scPos = out.find("dc_ecall(");
+    CHECK(scPos != std::string::npos);
+    if (scPos != std::string::npos) {
+        const size_t end = out.find('\n', scPos);
+        const std::string line = out.substr(
+            scPos, end == std::string::npos ? end : end - scPos);
+        CHECK(line.find("(intptr_t)(a7)") != std::string::npos);
+        CHECK(line.find("(intptr_t)(a0)") == std::string::npos);
+    }
+
+    // exit_group is arity one: a0 remains a real parameter, a1+ do not,
+    // and the trap terminator suppresses the bogus normal return.
+    Function exitFn;
+    exitFn.name = "f_rvexit_emit";
+    exitFn.address = 0x1000;
+    exitFn.entry = 0;
+    exitFn.blocks.push_back(BasicBlock{});
+    BasicBlock& xb = exitFn.blocks[0];
+    xb.id = 0;
+    xb.start = 0x1000;
+    xb.end = 0x100c;
+    xb.stmts.push_back(Stmt::makeAssign(rv::A7, Expr::makeImm(94)));
+    xb.stmts.push_back(Stmt::makeSyscall(kScRvEcall));
+    xb.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeOpaque()));
+    xb.term.kind = TermKind::Return;
+    xb.term.trap = true;
+    const std::string xout = emitFunction(
+        exitFn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, rv64Arch());
+    CHECK(xout.find("void f_rvexit_emit(int64_t a0)") != std::string::npos);
+    CHECK(xout.find("(intptr_t)(a0)") != std::string::npos);
+    CHECK(xout.find("(intptr_t)(a1)") == std::string::npos);
+    CHECK(xout.find("__builtin_trap()") != std::string::npos);
+    CHECK(xout.find("return a0") == std::string::npos);
 }
 
 void testSretDetection() {
@@ -16211,15 +16393,17 @@ void testEmitAuditFixes() {
         return fn;
     };
 
-    // ecall: the IR defs a0 as the syscall result — emission must assign
-    // it explicitly instead of leaving a bare `/* ecall */;` comment that
-    // silently preserved the stale value.
+    // ecall: the lifter shape is a kernel side-effect sink followed by an
+    // honest opaque a0 result. Emission must not resurrect the stale input
+    // value through a fake `return a0` helper boundary.
     {
-        auto fn = mkFn({Stmt::makeSyscall(0)}, Expr::makeReg(rv::A0));
+        auto fn = mkFn({Stmt::makeSyscall(kScRvEcall),
+                        Stmt::makeAssign(rv::A0, Expr::makeOpaque())},
+                       Expr::makeReg(rv::A0));
         const std::string out = emitFunction(fn, emptyElf);
         CHECK(out.find("dc_ecall(") != std::string::npos);
-        CHECK(out.find("a0 = dc_ecall((int32_t)(intptr_t)(a0)") !=
-              std::string::npos);
+        CHECK(out.find("a0 = dc_ecall(") == std::string::npos);
+        CHECK(out.find("a0 = 0 /* unknown */;") != std::string::npos);
     }
 
     // FP immediates: integral floats need a decimal point (`5f` is not a
@@ -22842,6 +23026,7 @@ int main() {
     testTrapReturnSignature();
     testA64SyscallArity();
     testX64SyscallArity();
+    testRvSyscallArity();
     testSretDetection();
     testIndirectCallTargetSets();
     testTableCallTargets();

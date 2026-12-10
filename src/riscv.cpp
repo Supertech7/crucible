@@ -1821,10 +1821,21 @@ LiftedInsn liftInsn(const Insn& insn) {
             break;
         }
         case InsnId::Ecall:
-            out.stmts.push_back(Stmt::makeSyscall(0));
+            // Linux user-space syscall boundary: a7 is the syscall number,
+            // a0..a5 are inputs, a0 is the result, and every other user
+            // register is preserved. The exact input prefix is refined later
+            // from constant a7 values; the result itself remains opaque.
+            out.stmts.push_back(Stmt::makeSyscall(kScRvEcall));
+            out.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeOpaque()));
             break;
         case InsnId::Ebreak:
-            out.stmts.push_back(Stmt::makeSyscall(1));
+            // Compilers use ebreak as a noreturn trap. A debugger/kernel
+            // trap handler can technically resume execution, but static
+            // decompiled control flow cannot model that boundary; use the
+            // same trap-flagged Return representation as AArch64 brk.
+            out.stmts.push_back(Stmt::makeSyscall(kScRvEbreak));
+            out.term.kind = TermKind::Return;
+            out.term.trap = true;
             break;
         case InsnId::Invalid:
             break;

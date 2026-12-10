@@ -705,8 +705,14 @@ void foldPathConditions(Function& fn, const ArchInfo& arch) {
 void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
     const bool isA64 = arch.id == ArchId::AARCH64;
     const bool isX64 = arch.id == ArchId::X64;
-    if (!isA64 && !isX64) return;
-    const uint32_t syscallMarker = isA64 ? kScA64Syscall : kScX64Syscall;
+    // The arity table counts LP64 syscall argument registers. RV32 splits
+    // 64-bit syscall arguments into register pairs, so applying the same
+    // counts there can under-read the high words; unknown RV32 numbers keep
+    // the conservative a0..a5 contract until a width-aware table exists.
+    const bool isRv = arch.id == ArchId::RV64;
+    if (!isA64 && !isX64 && !isRv) return;
+    const uint32_t syscallMarker =
+        isA64 ? kScA64Syscall : (isX64 ? kScX64Syscall : kScRvEcall);
     const size_t n = fn.blocks.size();
     if (n == 0) return;
 
@@ -748,15 +754,16 @@ void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
                 .push_back(static_cast<int>(i));
         }
 
-    // x8 on AArch64 / rax on x86-64. Both syscall-number registers are
-    // 64-bit: the RV32-oriented evalConst helper must not be reused here —
-    // truncating 0x1_000000ac to 0xac would falsely prove getpid/exit-style
-    // syscall numbers. This evaluator is deliberately small but exact for
-    // pure bitvector shapes in 64-bit register context; unsupported/impure
-    // shapes simply make the number unknown. Narrow 32-bit writes are
-    // explicit (Extract/ZeroExt) in both lifters, so those nodes carry the
-    // width information needed below.
-    const uint32_t nrReg = isA64 ? 9u : 1u;
+    // x8 on AArch64 / rax on x86-64 / a7 on RISC-V. The evaluator is
+    // deliberately exact rather than reusing the legacy RV32-oriented
+    // evalConst helper: truncating 0x1_000000ac to 0xac would falsely prove
+    // getpid/exit-style syscall numbers on 64-bit targets. It is small but
+    // exact for pure bitvector shapes in register context; unsupported or
+    // impure shapes simply make the number unknown. Narrow 32-bit writes
+    // are explicit (Extract/ZeroExt) in the 64-bit lifters, so those nodes
+    // carry the width information needed below. RV32 constants are already
+    // XLEN-canonical, so the wider evaluator is conservative there.
+    const uint32_t nrReg = isA64 ? 9u : (isX64 ? 1u : rv::A7);
     const std::function<bool(const ExprPtr&,
                              const std::unordered_map<uint32_t, uint64_t>&,
                              uint64_t&, int)> evalNr64 =
@@ -891,10 +898,11 @@ void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
         } else if (stmt.kind == StmtKind::Call ||
                    (isX64 && stmt.kind == StmtKind::Syscall &&
                     stmt.syscallNum == kScX64Syscall)) {
-            // Ordinary calls clobber both caller-saved nr registers. AArch64
-            // svc is different: its nr register x8 is separate from the x0
-            // result and survives the kernel boundary. x64 syscall puts its
-            // result in rax itself, so the nr constant never survives it.
+            // Ordinary calls clobber the caller-saved nr register on every
+            // architecture. AArch64 svc and RISC-V ecall are different:
+            // their nr registers x8/a7 are separate from the x0/a0 result
+            // and survive the kernel boundary. x64 syscall puts its result
+            // in rax itself, so the nr constant never survives it there.
             st.lat = Lat::Top;
             st.value = 0;
         }
@@ -954,9 +962,10 @@ void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
         for (Stmt& stmt : fn.blocks[pos].stmts) {
             if (stmt.kind == StmtKind::Syscall &&
                 stmt.syscallNum == syscallMarker && st.lat == Lat::Const) {
-                stmt.syscallArgCount = isA64
-                    ? a64LinuxSyscallArgCount(static_cast<int64_t>(st.value))
-                    : x64LinuxSyscallArgCount(static_cast<int64_t>(st.value));
+                stmt.syscallArgCount =
+                    isA64 ? a64LinuxSyscallArgCount(static_cast<int64_t>(st.value))
+                          : (isX64 ? x64LinuxSyscallArgCount(static_cast<int64_t>(st.value))
+                                   : rv64LinuxSyscallArgCount(static_cast<int64_t>(st.value)));
             }
             st = xfer(st, stmt);
         }

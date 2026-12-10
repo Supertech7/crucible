@@ -364,9 +364,9 @@ void collectReads(const ExprPtr& expr, std::unordered_set<uint32_t>& reads);
 void collectStmtReads(const Stmt& stmt, std::unordered_set<uint32_t>& reads);
 
 // Kernel/ABI syscall register models. syscallHasAbiEffects distinguishes
-// real register-contract traps (RV ecall/ebreak, x64 SYSCALL, AArch64
-// Linux SVC) from opaque pseudo-instruction markers. The collect helpers
-// append the exact implicit register reads/defs for the matching model.
+// real register-contract kernel boundaries (RV ecall, x64 SYSCALL, AArch64
+// Linux SVC) from opaque pseudo-instruction/trap markers. The collect
+// helpers append the exact implicit register reads/defs for each model.
 bool syscallHasAbiEffects(uint32_t syscallNum,
                           const ArchInfo& arch = rv32Arch());
 void collectSyscallReads(uint32_t syscallNum,
@@ -658,11 +658,16 @@ struct Stmt {
     static Stmt makeSyscall(uint32_t number);
 };
 
+// RISC-V environment instructions. ecall is a real Linux user-space syscall
+// boundary (a7=nr, a0..a5=args, result a0); ebreak is a synchronous trap
+// marker with no ordinary result-register contract.
+constexpr uint32_t kScRvEcall = 0;
+constexpr uint32_t kScRvEbreak = 1;
 // Pseudo syscall numbers carried on StmtKind::Syscall for privileged
 // SYSTEM/MISC-MEM instructions that have no register-level IR semantics
 // (mret/sret/uret/wfi/sfence.vma/fence.i). They reuse the Syscall kind so
 // every pass treats them as opaque side effects; the emitter renders them
-// as comments. 0 = ecall and 1 = ebreak keep their existing meaning.
+// as comments.
 constexpr uint32_t kScMret = 2;
 constexpr uint32_t kScSret = 3;
 constexpr uint32_t kScUret = 4;
@@ -682,9 +687,18 @@ constexpr uint32_t kScA64Syscall = 11;
 
 // Number of x0..x5 input arguments read by a Linux asm-generic/AArch64
 // syscall number, or -1 when the number is unknown/newer than the table.
-// This is ABI metadata for liveness/emission precision; unknown numbers
-// conservatively use the full six-argument kernel register contract.
+// Covers the legacy asm-generic range, kexec_file_load (294), and the
+// common modern numbers 424+ shared with x86-64. This is ABI metadata for
+// liveness/emission precision; unknown numbers conservatively use the full
+// six-argument kernel register contract.
 int a64LinuxSyscallArgCount(int64_t nr);
+
+// Same asm-generic query for LP64 RISC-V. Adds RISC-V's arch-specific
+// riscv_flush_icache syscall (259, three arguments) to the shared table.
+// RV32 deliberately has no width-aware query yet: 64-bit syscall arguments
+// occupy register pairs there, so these C-argument counts are not always
+// machine-register counts.
+int rv64LinuxSyscallArgCount(int64_t nr);
 
 // Same Linux ABI arity query for the x86-64 syscall numbering. Covers the
 // classic contiguous table through 335 and modern common syscalls from

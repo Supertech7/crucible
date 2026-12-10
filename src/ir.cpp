@@ -2071,8 +2071,8 @@ int a64LinuxSyscallArgCount(int64_t nr) {
     // registers the kernel syscall implementation reads). Numbers 244..259
     // are architecturally unused holes; -1 entries preserve the unknown /
     // conservative six-argument fallback. rseq (293) is appended manually:
-    // (addr, len, flags, sig) = 4. Newer syscalls intentionally remain
-    // unknown rather than guessing from their names or register liveness.
+    // (addr, len, flags, sig) = 4. Numbers 295..423 are reserved holes;
+    // 424+ use the modern Linux common numbering shared with x86-64.
     static constexpr int8_t kArity[] = {
          2, 1, 3, 3, 5, 5, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2,
          2, 2, 3, 2, 1, 4, 6, 1, 3, 3, 1, 3, 2, 3, 3, 2,
@@ -2094,8 +2094,21 @@ int a64LinuxSyscallArgCount(int64_t nr) {
          5, 3, 3, 4, 5, 3, 3, 2, 3, 5, 1, 2, 3, 6, 6, 6,
          4, 2, 1, 5, 6, 4
     };
+    if (nr == 294) return 5;  // kexec_file_load
+    if (nr >= 424) {
+        // New syscall numbers are assigned once in the common Linux range
+        // and shared by asm-generic architectures (AArch64/RISC-V) with
+        // x86-64. The prototypes — and therefore input-register counts —
+        // are the same; only the register names differ.
+        return x64LinuxSyscallArgCount(nr);
+    }
     if (nr < 0 || static_cast<uint64_t>(nr) >= sizeof(kArity)) return -1;
     return kArity[nr];
+}
+
+int rv64LinuxSyscallArgCount(int64_t nr) {
+    if (nr == 259) return 3;  // riscv_flush_icache(start, end, flags)
+    return a64LinuxSyscallArgCount(nr);
 }
 
 int x64LinuxSyscallArgCount(int64_t nr) {
@@ -2140,7 +2153,8 @@ int x64LinuxSyscallArgCount(int64_t nr) {
 }
 
 bool syscallHasAbiEffects(uint32_t syscallNum, const ArchInfo& arch) {
-    if (syscallNum <= 1) return true;  // RV ecall/ebreak contract
+    const bool isRv = arch.id == ArchId::RV32 || arch.id == ArchId::RV64;
+    if (isRv && syscallNum == kScRvEcall) return true;
     if (arch.id == ArchId::X64 && syscallNum == kScX64Syscall) return true;
     if (arch.id == ArchId::AARCH64 && syscallNum == kScA64Syscall) return true;
     return false;
@@ -2150,8 +2164,21 @@ void collectSyscallReads(uint32_t syscallNum,
                          std::unordered_set<uint32_t>& reads,
                          const ArchInfo& arch,
                          int argCount) {
-    if (syscallNum <= 1) {
-        for (uint32_t r : arch.conv.intArgRegs) reads.insert(r);
+    const bool isRv = arch.id == ArchId::RV32 || arch.id == ArchId::RV64;
+    if (isRv && syscallNum == kScRvEbreak) {
+        // ebreak is a synchronous trap, not a kernel ABI boundary. It has
+        // no argument or result registers; control-flow termination is on
+        // the lifted terminator rather than in this statement marker.
+        return;
+    }
+    if (isRv && syscallNum == kScRvEcall) {
+        // Linux RISC-V: a7=nr, a0..a5=args, result a0. a6 is part of the
+        // ordinary function-call ABI but is NOT a syscall input register.
+        // A proven nr-specific arity narrows only the a0..a5 prefix.
+        reads.insert(rv::A7);
+        const int count = argCount >= 0 && argCount < 6 ? argCount : 6;
+        for (int i = 0; i < count; ++i)
+            reads.insert(rv::A0 + static_cast<uint32_t>(i));
         return;
     }
     if (arch.id == ArchId::X64 && syscallNum == kScX64Syscall) {
@@ -2179,9 +2206,13 @@ void collectSyscallReads(uint32_t syscallNum,
 void collectSyscallDefs(uint32_t syscallNum,
                         std::unordered_set<uint32_t>& defs,
                         const ArchInfo& arch) {
-    if (syscallNum <= 1) {
-        for (uint32_t r : arch.conv.intArgRegs) defs.insert(r);
-        for (uint32_t r : arch.conv.scratchRegs) defs.insert(r);
+    const bool isRv = arch.id == ArchId::RV32 || arch.id == ArchId::RV64;
+    if (isRv && syscallNum == kScRvEbreak) return;
+    if (isRv && syscallNum == kScRvEcall) {
+        // Linux restores every user register except the a0 result. Unlike
+        // a normal function call, the caller-saved argument/scratch file is
+        // preserved across the kernel boundary.
+        defs.insert(rv::A0);
         return;
     }
     if (arch.id == ArchId::X64 && syscallNum == kScX64Syscall) {

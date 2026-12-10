@@ -133,9 +133,11 @@ struct CallingConv {
     uint32_t fpRegCount = 0;    // architectural FP registers (32; 0 = none)
     bool variadic = false;      // callee may consume a varargs save area
 
-    // Scratch registers clobbered by trap handlers (ecall/ebreak) in
-    // addition to intArgRegs. RV32: t0..t6 — the IR's Syscall def model is
-    // intArgRegs U scratchRegs (a0..a7 + t0..t6). Empty = no extra clobbers.
+    // Architectural scratch/temporary registers exposed for plugins and
+    // arch-description consumers. This is NOT a syscall clobber list:
+    // kernel-boundary register effects are modeled exactly by
+    // collectSyscallDefs in ir.cpp. Empty = no separately classified
+    // scratch registers.
     std::vector<uint32_t> scratchRegs;
 
     bool isScratchReg(uint32_t reg) const {
