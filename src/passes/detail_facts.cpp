@@ -270,7 +270,8 @@ int countStmtRegReads(const Stmt& stmt, uint32_t r, const ArchInfo& arch) {
 bool stmtImplicitRegRead(const Stmt& stmt, uint32_t r, const ArchInfo& arch) {
     if (stmt.kind == StmtKind::Syscall) {
         std::unordered_set<uint32_t> sysReads;
-        collectSyscallReads(stmt.syscallNum, sysReads, arch);
+        collectSyscallReads(stmt.syscallNum, sysReads, arch,
+                                stmt.syscallArgCount);
         return sysReads.count(r) != 0;
     }
     if (stmt.kind != StmtKind::Call) return false;

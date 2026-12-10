@@ -157,6 +157,11 @@ ExprPtr mbaSimplifyExpr(const ExprPtr& e, const ArchInfo& arch = rv32Arch(),
 // no fixpoint.
 void mbaSimplifyFunction(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// Fills Stmt::syscallArgCount for modeled AArch64 Linux syscalls whose
+// syscall-number register x8 is a provable must-constant at the svc site.
+// Unknown numbers/paths leave -1, the conservative all-six-arguments model.
+void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch = rv32Arch());
+
 // Fills Stmt::argCount and Terminator::argCount with a forward CFG fixpoint
 // over argument-register writes (max join at merges, loop backedges included).
 void annotateCallArgs(Function& fn, const ArchInfo& arch = rv32Arch());

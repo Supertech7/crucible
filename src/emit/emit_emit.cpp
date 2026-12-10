@@ -3974,13 +3974,16 @@ public:
         {
             bool hasEcall = false;
             bool hasX64Syscall = false;
-            bool hasA64Syscall = false;
+            int a64SyscallMaxArgs = -2;   // -2: no svc; unknown arity widens to 6
             for (const auto& b : fn_.blocks)
                 for (const auto& s : b.stmts) {
                     if (s.kind != StmtKind::Syscall) continue;
                     if (s.syscallNum <= 1) hasEcall = true;
                     if (s.syscallNum == kScX64Syscall) hasX64Syscall = true;
-                    if (s.syscallNum == kScA64Syscall) hasA64Syscall = true;
+                    if (s.syscallNum == kScA64Syscall) {
+                        const int count = s.syscallArgCount < 0 ? 6 : s.syscallArgCount;
+                        a64SyscallMaxArgs = std::max(a64SyscallMaxArgs, count);
+                    }
                 }
             if (hasEcall) {
                 for (uint32_t i = 0; i < arch_.conv.intArgRegs.size(); ++i) {
@@ -4008,11 +4011,14 @@ public:
                         sig_.locals.push_back(r);
                 }
             }
-            if (hasA64Syscall) {
-                // dc_a64_syscall names x8/x0..x5 directly — declare every
-                // one the function does not otherwise touch.
+            if (a64SyscallMaxArgs >= 0) {
+                // dc_a64_syscall always names x8, plus only the proven live
+                // argument prefix (ignored slots print as zero). Declare the
+                // union required by all syscall sites in the function.
                 static const uint32_t kSyscallArgIds[] = {9, 1, 2, 3, 4, 5, 6};
-                for (uint32_t r : kSyscallArgIds) {
+                for (uint32_t i = 0; i < 7; ++i) {
+                    if (i != 0 && static_cast<int>(i) > a64SyscallMaxArgs) continue;
+                    const uint32_t r = kSyscallArgIds[i];
                     const bool isParam =
                         std::find(sig_.params.begin(), sig_.params.end(), r) !=
                         sig_.params.end();

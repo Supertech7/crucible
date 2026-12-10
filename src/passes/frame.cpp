@@ -513,7 +513,8 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                 } else if (stmt.kind == StmtKind::Syscall) {
                     // Kernel syscalls implicitly read their ABI argument set.
                     std::unordered_set<uint32_t> sysReads;
-                    collectSyscallReads(stmt.syscallNum, sysReads, arch);
+                    collectSyscallReads(stmt.syscallNum, sysReads, arch,
+                                stmt.syscallArgCount);
                     for (uint32_t r : sysReads) {
                         if (r == Ru || r == S) closed = false;
                     }

@@ -112,6 +112,11 @@ static void ssaPropagateSweep(Function& fn, const ArchInfo& arch) {
 
 
 static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
+    // Refine modeled syscall input arity before liveness/DCE. The pass is
+    // recomputed each simplification round because constant/copy rewriting
+    // can expose new x8 constants, while exact syscall reads immediately
+    // release unused argument-setup assignments.
+    annotateSyscallArgCounts(fn, arch);
     propagateEntryConsts(fn, arch);
     mergeIdenticalReturns(fn, arch);
 
@@ -697,6 +702,258 @@ void foldPathConditions(Function& fn, const ArchInfo& arch) {
 }
 
 
+void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
+    if (arch.id != ArchId::AARCH64) return;
+    const size_t n = fn.blocks.size();
+    if (n == 0) return;
+
+    // Re-running the pass must be able to lose a stale proof after IR
+    // rewrites; unknown always means the conservative full ABI contract.
+    bool any = false;
+    for (auto& block : fn.blocks)
+        for (auto& stmt : block.stmts)
+            if (stmt.kind == StmtKind::Syscall &&
+                stmt.syscallNum == kScA64Syscall) {
+                stmt.syscallArgCount = -1;
+                any = true;
+            }
+    if (!any) return;
+
+    // Must-constant forward dataflow for x8 alone. Bottom means no path
+    // fact yet (unreachable), Const(v) means every reaching path has x8=v,
+    // and Top means no single value is proven. Entry starts Top: x8 is a
+    // caller-saved scratch input, not a defined constant. Assignments can
+    // lower Top to Const when their expression is input-independent; joins
+    // of distinct constants rise to Top, so the worklist converges.
+    enum class Lat : uint8_t { Bottom, Const, Top };
+    struct NrState {
+        Lat lat = Lat::Bottom;
+        uint64_t value = 0;
+        bool operator==(const NrState&) const = default;
+    };
+    const NrState bottom{}, top{Lat::Top, 0};
+
+    std::unordered_map<int, int> posOf;
+    for (size_t i = 0; i < n; ++i) posOf[fn.blocks[i].id] = static_cast<int>(i);
+    const int entryPos = posOf.count(fn.entry) ? posOf[fn.entry] : 0;
+    std::vector<std::vector<int>> preds(n);
+    for (size_t i = 0; i < n; ++i)
+        for (int succ : fn.blocks[i].succ) {
+            const auto it = posOf.find(succ);
+            if (it != posOf.end()) preds[static_cast<size_t>(it->second)]
+                .push_back(static_cast<int>(i));
+        }
+
+    constexpr uint32_t x8 = 9;
+
+    // x8 is a 64-bit register: the RV32-oriented evalConst helper must not
+    // be reused here — truncating 0x1_000000ac to 0xac would falsely prove
+    // getpid/exit-style syscall numbers. This evaluator is deliberately
+    // small but exact for pure bitvector shapes in x-register context;
+    // unsupported/impure shapes simply make x8 unknown. W-register narrowing
+    // in the AArch64 lifter is explicit (Extract/ZeroExt), so those nodes
+    // carry the width information needed below.
+    const std::function<bool(const ExprPtr&,
+                             const std::unordered_map<uint32_t, uint64_t>&,
+                             uint64_t&, int)> evalNr64 =
+        [&](const ExprPtr& e, const std::unordered_map<uint32_t, uint64_t>& env,
+            uint64_t& out, int depth) -> bool {
+        if (!e || depth > 24) return false;
+        const auto rec = [&](const ExprPtr& sub, uint64_t& v) {
+            return evalNr64(sub, env, v, depth + 1);
+        };
+        const auto mask = [](unsigned bits) -> uint64_t {
+            return bits >= 64 ? ~0ull : ((1ull << bits) - 1ull);
+        };
+        switch (e->kind) {
+            case Expr::Kind::Imm:
+                out = static_cast<uint64_t>(e->imm);
+                return true;
+            case Expr::Kind::Reg: {
+                const auto it = env.find(e->reg);
+                if (it == env.end()) return false;
+                out = it->second;
+                return true;
+            }
+            case Expr::Kind::ZeroExt: {
+                uint64_t v = 0;
+                if (!rec(e->lhs, v)) return false;
+                unsigned src = e->lhs->bits ? e->lhs->bits : 32;
+                if (src > 64) src = 64;
+                out = v & mask(src);
+                return true;
+            }
+            case Expr::Kind::SignExt: {
+                uint64_t v = 0;
+                if (!rec(e->lhs, v)) return false;
+                unsigned src = e->srcBits ? e->srcBits
+                                          : (e->lhs->bits ? e->lhs->bits : 32);
+                if (src == 0 || src > 64) return false;
+                v &= mask(src);
+                if (src < 64 && (v & (1ull << (src - 1)))) v |= ~mask(src);
+                out = v;
+                return true;
+            }
+            case Expr::Kind::Extract: {
+                uint64_t v = 0;
+                if (!rec(e->lhs, v) || e->bits == 0 || e->bits > 64 ||
+                    e->loBit >= 64 || e->bits > 64 - e->loBit)
+                    return false;
+                out = (v >> e->loBit) & mask(e->bits);
+                return true;
+            }
+            case Expr::Kind::Concat: {
+                uint64_t hi = 0, lo = 0;
+                if (!rec(e->lhs, hi) || !rec(e->rhs, lo)) return false;
+                unsigned loBits = e->concatLoBits ? e->concatLoBits : e->rhs->bits;
+                unsigned hiBits = e->concatHiBits ? e->concatHiBits : e->lhs->bits;
+                if (!loBits || !hiBits || loBits > 64 || hiBits > 64) return false;
+                lo &= mask(loBits);
+                hi &= mask(hiBits);
+                out = loBits >= 64 ? lo : ((hi << loBits) | lo);
+                return true;
+            }
+            case Expr::Kind::Un: {
+                uint64_t v = 0;
+                if (!rec(e->lhs, v)) return false;
+                switch (e->unOp) {
+                    case UnOp::Neg: out = 0ull - v; return true;
+                    case UnOp::BitNot: out = ~v; return true;
+                    case UnOp::LogNot: out = v == 0 ? 1 : 0; return true;
+                    default: return false;
+                }
+            }
+            case Expr::Kind::Bin: {
+                uint64_t a = 0, b = 0;
+                if (!rec(e->lhs, a) || !rec(e->rhs, b)) return false;
+                const uint64_t sh = b & 63;
+                switch (e->binOp) {
+                    case BinOp::Add: out = a + b; return true;
+                    case BinOp::Sub: out = a - b; return true;
+                    case BinOp::Mul: out = a * b; return true;
+                    case BinOp::And: out = a & b; return true;
+                    case BinOp::Or:  out = a | b; return true;
+                    case BinOp::Xor: out = a ^ b; return true;
+                    case BinOp::Shl: out = a << sh; return true;
+                    case BinOp::Shr: out = a >> sh; return true;
+                    case BinOp::Sar:
+                        out = static_cast<uint64_t>(
+                            static_cast<int64_t>(a) >> sh);
+                        return true;
+                    case BinOp::Eq: out = a == b ? 1 : 0; return true;
+                    case BinOp::Ne: out = a != b ? 1 : 0; return true;
+                    case BinOp::Lt:
+                        out = static_cast<int64_t>(a) < static_cast<int64_t>(b) ? 1 : 0;
+                        return true;
+                    case BinOp::Le:
+                        out = static_cast<int64_t>(a) <= static_cast<int64_t>(b) ? 1 : 0;
+                        return true;
+                    case BinOp::Gt:
+                        out = static_cast<int64_t>(a) > static_cast<int64_t>(b) ? 1 : 0;
+                        return true;
+                    case BinOp::Ge:
+                        out = static_cast<int64_t>(a) >= static_cast<int64_t>(b) ? 1 : 0;
+                        return true;
+                    case BinOp::LtU: out = a < b ? 1 : 0; return true;
+                    case BinOp::LeU: out = a <= b ? 1 : 0; return true;
+                    case BinOp::GtU: out = a > b ? 1 : 0; return true;
+                    case BinOp::GeU: out = a >= b ? 1 : 0; return true;
+                    default: return false;
+                }
+            }
+            case Expr::Kind::Select: {
+                uint64_t c = 0;
+                if (!rec(e->lhs, c)) return false;
+                return rec(c != 0 ? e->rhs : e->selElse, out);
+            }
+            default:
+                return false;
+        }
+    };
+
+    const auto xfer = [&](NrState st, const Stmt& stmt) {
+        if (st.lat == Lat::Bottom) return st;
+        if (stmt.kind == StmtKind::Assign && stmt.dst == x8) {
+            std::unordered_map<uint32_t, uint64_t> env;
+            if (st.lat == Lat::Const) env[x8] = st.value;
+            uint64_t v = 0;
+            if (stmt.value && evalNr64(stmt.value, env, v, 0)) {
+                st.lat = Lat::Const;
+                st.value = v;
+            } else {
+                st.lat = Lat::Top;
+                st.value = 0;
+            }
+        } else if (stmt.kind == StmtKind::Call) {
+            // x8 is caller-saved in the ordinary AAPCS kernel-user model.
+            st.lat = Lat::Top;
+            st.value = 0;
+        }
+        // A modeled Linux svc preserves x8. Opaque system markers have no
+        // register-level clobber contract in the IR (their explicit lifter
+        // assignments carry any modeled register writes), so they preserve
+        // this must-constant state as well.
+        return st;
+    };
+    const auto meet = [](const NrState& a, const NrState& b) {
+        if (a.lat == Lat::Bottom) return b;
+        if (b.lat == Lat::Bottom) return a;
+        if (a.lat == Lat::Top || b.lat == Lat::Top) return NrState{Lat::Top, 0};
+        if (a.value == b.value) return a;
+        return NrState{Lat::Top, 0};
+    };
+
+    std::vector<NrState> in(n, bottom), out(n, bottom);
+    in[static_cast<size_t>(entryPos)] = top;
+    std::vector<bool> queued(n, false);
+    std::vector<int> work;
+    work.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        work.push_back(static_cast<int>(i));
+        queued[i] = true;
+    }
+    size_t head = 0;
+    while (head < work.size()) {
+        const int pos = work[head++];
+        queued[static_cast<size_t>(pos)] = false;
+        NrState nin = bottom;
+        if (pos == entryPos) {
+            nin = top;
+        } else {
+            for (int pred : preds[static_cast<size_t>(pos)])
+                nin = meet(nin, out[static_cast<size_t>(pred)]);
+        }
+        in[static_cast<size_t>(pos)] = nin;
+        NrState nout = nin;
+        for (const Stmt& stmt : fn.blocks[static_cast<size_t>(pos)].stmts)
+            nout = xfer(nout, stmt);
+        if (nout == out[static_cast<size_t>(pos)]) continue;
+        out[static_cast<size_t>(pos)] = nout;
+        for (int succ : fn.blocks[static_cast<size_t>(pos)].succ) {
+            const auto it = posOf.find(succ);
+            if (it == posOf.end() || queued[static_cast<size_t>(it->second)]) continue;
+            queued[static_cast<size_t>(it->second)] = true;
+            work.push_back(it->second);
+        }
+    }
+
+    // Annotate each svc with the arity belonging to its proven syscall
+    // number. A number absent from the ABI table stays -1 (full six args),
+    // exactly like an unproven x8.
+    for (size_t pos = 0; pos < n; ++pos) {
+        NrState st = in[pos];
+        if (st.lat == Lat::Bottom) continue;
+        for (Stmt& stmt : fn.blocks[pos].stmts) {
+            if (stmt.kind == StmtKind::Syscall &&
+                stmt.syscallNum == kScA64Syscall && st.lat == Lat::Const) {
+                stmt.syscallArgCount =
+                    a64LinuxSyscallArgCount(static_cast<int64_t>(st.value));
+            }
+            st = xfer(st, stmt);
+        }
+    }
+}
+
 void annotateCallArgs(Function& fn, const ArchInfo& arch) {
     // Forward dataflow over the CFG: the state is the highest argument
     // register index written so far (-1 = none), tracked independently for
@@ -848,9 +1105,10 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
             if (isCallerSaved(r, arch)) set.insert(r);
         }
     };
-    const auto addSyscallReads = [&arch](uint32_t num, std::set<uint32_t>& set) {
+    const auto addSyscallReads = [&arch](const Stmt& stmt, std::set<uint32_t>& set) {
         std::unordered_set<uint32_t> regs;
-        collectSyscallReads(num, regs, arch);
+        collectSyscallReads(stmt.syscallNum, regs, arch,
+                            stmt.syscallArgCount);
         set.insert(regs.begin(), regs.end());
     };
     const auto addSyscallDefs = [&arch](uint32_t num, std::set<uint32_t>& set) {
@@ -888,7 +1146,7 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
                     // collectStmtReadsAll/Defs. Opaque pseudo-syscalls touch
                     // no architectural registers beyond explicit lifter stmts.
                     if (syscallHasAbiEffects(stmt.syscallNum, arch)) {
-                        addSyscallReads(stmt.syscallNum, use[i]);
+                        addSyscallReads(stmt, use[i]);
                         addSyscallDefs(stmt.syscallNum, def[i]);
                     }
                     break;
@@ -978,7 +1236,8 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
                     if (syscallHasAbiEffects(stmt.syscallNum, arch)) {
                         std::unordered_set<uint32_t> sysDefs, sysReads;
                         collectSyscallDefs(stmt.syscallNum, sysDefs, arch);
-                        collectSyscallReads(stmt.syscallNum, sysReads, arch);
+                        collectSyscallReads(stmt.syscallNum, sysReads, arch,
+                                            stmt.syscallArgCount);
                         for (uint32_t r : sysDefs) live.erase(r);
                         // Defs kill, reads revive.
                         for (uint32_t r : sysReads) live.insert(r);

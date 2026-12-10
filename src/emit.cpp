@@ -128,6 +128,7 @@ void detail::prepareCallsWithCache(Function& fn, const ProgramView& elf,
         std::fprintf(stderr, "[prepare] fn=%s stage=%s ms=%.3f\n",
                      fn.name.c_str(), name, ms);
     };
+    stage("annotate-syscall-args", [&] { annotateSyscallArgCounts(fn, arch); });
     stage("annotate-call-args", [&] { annotateCallArgs(fn, arch); });
     const std::vector<uint64_t> before = refineFingerprint(fn);
     CallArityCache::RefineOutcome outcome;

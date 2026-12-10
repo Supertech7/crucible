@@ -253,7 +253,8 @@ void aliasStepStmt(const Stmt& stmt, AliasState& st, const ArchInfo& arch) {
                 // registers; the input argument values escape to the kernel.
                 std::unordered_set<uint32_t> sysDefs, sysReads;
                 collectSyscallDefs(stmt.syscallNum, sysDefs, arch);
-                collectSyscallReads(stmt.syscallNum, sysReads, arch);
+                collectSyscallReads(stmt.syscallNum, sysReads, arch,
+                                stmt.syscallArgCount);
                 for (uint32_t r : sysDefs) st.facts.erase(r);
                 for (uint32_t r : sysReads) aliasNoteEscapeReg(r, st);
             } else {

@@ -1,5 +1,38 @@
 # riscv-decomp — agent knowledge
 
+## aarch64 syscall-number arity refinement (post-9391074, VALIDATED)
+
+Modeled AArch64 Linux syscalls now carry per-site `syscallArgCount`
+metadata. `annotateSyscallArgCounts` runs inside simplification and emit
+preparation, propagating a must-constant x8 value forward through the CFG
+with exact 64-bit evaluation (never the legacy 32-bit evalConst — high
+bits are part of the syscall number). Known nr values use the stable
+asm-generic ABI arity table through rseq/293; newer/unknown numbers keep
+the conservative all-six-argument contract. Exact reads feed SSA,
+liveness, aliasing, frame recovery, type inference, and signatures; the
+`dc_a64_syscall` text prints zero in architecturally ignored slots. This
+is not register-liveness guessing: the kernel ABI table decides how many
+input registers the syscall can depend on. Also fixed the callee-template
+arity scanner to pass the real target ArchInfo rather than implicitly
+using rv32 for every architecture.
+
+Measured on fresh full `algo_static_aarch64_O2`: statements 77019 ->
+76792 (-227), output 5448216 -> 5432617 bytes (-15599), failures 0.
+`__getpid`/`gettid` are now zero-argument wrappers, `_Exit` is exactly
+`void _Exit(int64_t x0)`, and open/read/write/close/mmap family wrappers
+show only their real input prefix. In the output scan 74/139 syscall
+helper invocations have at least one zeroed don't-care slot; all directly
+inspectable constant sites matched their expected arity (futex/mmap=6,
+prctl=5, openat/rt_sigprocmask=4, read/write=3, close/exit/brk=1,
+getpid/gettid=0). Residual limitations: the syscall result x0 is still
+opaque, x8 is still printed as a register rather than a syscall name/nr,
+unknown/nonconstant x8 sites keep all six arguments, memory effects of
+every syscall remain conservatively opaque, and the arity table stops at
+293. FULL REALBENCH VALIDATED: 93/93 binaries, 0 hard failures, 0
+decompiler failures, 93/93 syntax-clean, 93 truth executions; total wall
+436101 ms (noise-dominated). Unit/focused suites pass.
+
+
 ## aarch64 brk trap exits + no-normal-exit signatures (post-72a914d, VALIDATED)
 
 `brk` now keeps its opaque trap side effect but terminates the static CFG:
@@ -25,22 +58,6 @@ failures, 93/93 syntax-clean, 93 truth executions; total wall 486796 ms
 (noise-dominated). Unit/focused suites pass: dc_tests, dc_arm_tests,
 dc_arm_interp_tests, dc_x86_tests, dc_x64_interp_tests, ir-path/switch
 suites.
-
-Next highest-value syscall item: implement nr-constant AArch64 syscall
-argument-count refinement. Current modeled svc output is semantically
-conservative but signature-noisy: `__getpid` still takes x0..x5 and
-`_Exit` takes unused x4/x5 because the ABI contract assumes all six
-arguments when x8 is unknown. Objdump census of the tier-B glibc binary:
-121/123 svc sites have a simple constant x8; dominant numbers are futex
-98 (44), rt_sigprocmask 135 (10), openat/fcntl/prctl/getrandom, plus
-write/read/mmap/brk/exit/etc. Linux asm-generic arity facts are stable
-(getpid/gettid=0, exit=1, read/write=3, openat/rt_sigaction=4, prctl=5,
-mmap/futex=6, rseq=4). Correct design: record a proven per-Stmt
-syscallArgCount (unknown => all six), propagate constant x8 through the
-CFG conservatively, use exact reads in collectSyscallReads, print zeroes
-for ignored helper arguments, and never infer arity from register liveness
-(the machine code cannot distinguish unused arguments from live-in ones).
-
 
 ## aarch64 Linux syscall boundary + canonical syscall effects (post-f3925eb, VALIDATED)
 

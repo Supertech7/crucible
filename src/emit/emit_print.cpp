@@ -1493,9 +1493,16 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 std::string args;
                 for (uint32_t i = 0; i < 7; ++i) {
                     if (i) args += ", ";
+                    // x8 is always the number register. Slots beyond the
+                    // proven syscall arity are architectural don't-cares:
+                    // print zero rather than manufacturing live uses of
+                    // unrelated caller-register garbage.
+                    const bool live = i == 0 || stmt.syscallArgCount < 0 ||
+                                      static_cast<int>(i) <= stmt.syscallArgCount;
+                    const std::string operand =
+                        live ? nameOfReg(kArgIds[i], names, arch) : "0";
                     args += "(" + std::string(wordIntType(arch)) +
-                            ")(intptr_t)(" +
-                            nameOfReg(kArgIds[i], names, arch) + ")";
+                            ")(intptr_t)(" + operand + ")";
                 }
                 return "dc_a64_syscall(" + args + ");";
             }
@@ -1601,7 +1608,8 @@ ArityMemoEntry knownArities(
                 PERF_SCOPE(dc::perf::arityCalc);
                 if (dc::perf::enabled()) dc::perf::arityComputes.fetch_add(1, std::memory_order_relaxed);
                 Function fn = *templ;
-                annotateCallArgs(fn);
+                annotateSyscallArgCounts(fn, arch);
+                annotateCallArgs(fn, arch);
                 // Refine the callee's own call arities before reading its
                 // signature: a pass-through callee never writes its argument
                 // registers, so annotateCallArgs alone reports arity 0 and

@@ -2066,6 +2066,38 @@ void collectStmtReads(const Stmt& stmt, std::unordered_set<uint32_t>& reads) {
     }
 }
 
+int a64LinuxSyscallArgCount(int64_t nr) {
+    // Linux asm-generic syscall ABI arity (the number of x0..x5 input
+    // registers the kernel syscall implementation reads). Numbers 244..259
+    // are architecturally unused holes; -1 entries preserve the unknown /
+    // conservative six-argument fallback. rseq (293) is appended manually:
+    // (addr, len, flags, sig) = 4. Newer syscalls intentionally remain
+    // unknown rather than guessing from their names or register liveness.
+    static constexpr int8_t kArity[] = {
+         2, 1, 3, 3, 5, 5, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2,
+         2, 2, 3, 2, 1, 4, 6, 1, 3, 3, 1, 3, 2, 3, 3, 2,
+         2, 4, 3, 3, 3, 5, 4, 2, 5, 2, 3, 2, 2, 2, 2, 4,
+         3, 1, 1, 1, 2, 3, 5, 3, 4, 1, 0, 2, 4, 3, 3, 3,
+         3, 3, 3, 4, 4, 4, 4, 4, 6, 5, 4, 4, 6, 4, 4, 4,
+         2, 0, 1, 1, 4, 2, 4, 2, 4, 1, 2, 2, 1, 1, 1, 5,
+         1, 1, 6, 2, 3, 2, 2, 3, 4, 3, 2, 3, 2, 1, 4, 1,
+         2, 2, 2, 4, 3, 4, 2, 3, 1, 2, 3, 3, 0, 1, 1, 2,
+         0, 2, 2, 3, 2, 2, 4, 4, 2, 4, 3, 0, 3, 2, 4, 2,
+         1, 2, 1, 3, 3, 3, 3, 1, 1, 1, 2, 1, 1, 0, 2, 2,
+         1, 2, 2, 2, 2, 2, 1, 5, 3, 2, 2, 1, 0, 0, 0, 0,
+         0, 0, 0, 1, 4, 1, 5, 5, 2, 3, 2, 3, 5, 4, 3, 4,
+         4, 3, 3, 3, 3, 1, 3, 4, 3, 2, 3, 3, 3, 3, 6, 6,
+         5, 5, 2, 3, 3, 3, 1, 2, 5, 5, 4, 5, 5, 3, 6, 4,
+         2, 1, 3, 3, 2, 2, 1, 0, 3, 3, 5, 6, 5, 3, 4, 6,
+         4, 5, 4, 5,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1, 4, 4, 2, 5, 5, 3, 2, 1, 2, 4, 6, 6,
+         5, 3, 3, 4, 5, 3, 3, 2, 3, 5, 1, 2, 3, 6, 6, 6,
+         4, 2, 1, 5, 6, 4
+    };
+    if (nr < 0 || static_cast<uint64_t>(nr) >= sizeof(kArity)) return -1;
+    return kArity[nr];
+}
+
 bool syscallHasAbiEffects(uint32_t syscallNum, const ArchInfo& arch) {
     if (syscallNum <= 1) return true;  // RV ecall/ebreak contract
     if (arch.id == ArchId::X64 && syscallNum == kScX64Syscall) return true;
@@ -2075,7 +2107,8 @@ bool syscallHasAbiEffects(uint32_t syscallNum, const ArchInfo& arch) {
 
 void collectSyscallReads(uint32_t syscallNum,
                          std::unordered_set<uint32_t>& reads,
-                         const ArchInfo& arch) {
+                         const ArchInfo& arch,
+                         int argCount) {
     if (syscallNum <= 1) {
         for (uint32_t r : arch.conv.intArgRegs) reads.insert(r);
         return;
@@ -2089,8 +2122,11 @@ void collectSyscallReads(uint32_t syscallNum,
     }
     if (arch.id == ArchId::AARCH64 && syscallNum == kScA64Syscall) {
         // AArch64 Linux: x8=nr, x0..x5=args. x0..x5 are ids 1..6, x8 id 9.
+        // A proven syscall-number-specific arity narrows the input reads;
+        // x0 is still defined as the result independently through defs.
         reads.insert(9);
-        for (uint32_t r = 1; r <= 6; ++r) reads.insert(r);
+        const int count = argCount >= 0 && argCount < 6 ? argCount : 6;
+        for (int i = 0; i < count; ++i) reads.insert(static_cast<uint32_t>(i + 1));
         return;
     }
 }
@@ -2121,7 +2157,8 @@ void collectStmtReadsAll(const Stmt& stmt, std::unordered_set<uint32_t>& reads,
     const CallingConv& conv = arch.conv;
     switch (stmt.kind) {
         case StmtKind::Syscall:
-            collectSyscallReads(stmt.syscallNum, reads, arch);
+            collectSyscallReads(stmt.syscallNum, reads, arch,
+                                stmt.syscallArgCount);
             break;
         case StmtKind::Call: {
             // Slots the args vector does not cover — argCount tail slots

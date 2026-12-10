@@ -371,7 +371,8 @@ bool syscallHasAbiEffects(uint32_t syscallNum,
                           const ArchInfo& arch = rv32Arch());
 void collectSyscallReads(uint32_t syscallNum,
                          std::unordered_set<uint32_t>& reads,
-                         const ArchInfo& arch = rv32Arch());
+                         const ArchInfo& arch = rv32Arch(),
+                         int argCount = -1);
 void collectSyscallDefs(uint32_t syscallNum,
                         std::unordered_set<uint32_t>& defs,
                         const ArchInfo& arch = rv32Arch());
@@ -609,6 +610,13 @@ struct Stmt {
 
     // Syscall
     uint32_t syscallNum = 0;
+    // Kernel-ABI syscalls only: proven number of integer argument registers
+    // the invoked syscall reads (not counting the syscall-number register).
+    // -1 means unknown and keeps the conservative full ABI argument set.
+    // This is semantic metadata derived from the syscall number, never a
+    // guess from register liveness: unused high argument registers contain
+    // arbitrary caller values and are not syscall inputs.
+    int syscallArgCount = -1;
 
     // Call only: the call result is returned directly (`return f(...)`), so
     // the emitter prints a return statement instead of `a0 = f(...)`.
@@ -671,6 +679,12 @@ constexpr uint32_t kScX64Syscall = 10;
 // every other user register across the kernel boundary (unlike a normal
 // AAPCS call), so only x0 is modeled as clobbered.
 constexpr uint32_t kScA64Syscall = 11;
+
+// Number of x0..x5 input arguments read by a Linux asm-generic/AArch64
+// syscall number, or -1 when the number is unknown/newer than the table.
+// This is ABI metadata for liveness/emission precision; unknown numbers
+// conservatively use the full six-argument kernel register contract.
+int a64LinuxSyscallArgCount(int64_t nr);
 
 enum class TermKind {
     Fall,

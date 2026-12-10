@@ -135,7 +135,8 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
                         // without these reads a syscall-only function's
                         // params look dead and its signature collapses.
                         std::unordered_set<uint32_t> sysReads, sysDefs;
-                        collectSyscallReads(stmt.syscallNum, sysReads, arch);
+                        collectSyscallReads(stmt.syscallNum, sysReads, arch,
+                                stmt.syscallArgCount);
                         collectSyscallDefs(stmt.syscallNum, sysDefs, arch);
                         for (uint32_t r : sysReads) noteRead(Expr::makeReg(r));
                         for (uint32_t r : sysDefs) noteWrite(r);

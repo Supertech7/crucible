@@ -15738,6 +15738,141 @@ void testTrapReturnSignature() {
     CHECK(out.find("return a0") == std::string::npos);
 }
 
+void testA64SyscallArity() {
+    using namespace dc;
+
+    // Stable Linux asm-generic ABI facts used by the glibc corpus.
+    CHECK(a64LinuxSyscallArgCount(172) == 0);  // getpid
+    CHECK(a64LinuxSyscallArgCount(94) == 1);   // exit_group
+    CHECK(a64LinuxSyscallArgCount(64) == 3);   // write
+    CHECK(a64LinuxSyscallArgCount(222) == 6);  // mmap
+    CHECK(a64LinuxSyscallArgCount(293) == 4);  // rseq
+    CHECK(a64LinuxSyscallArgCount(9999) == -1);
+
+    // Explicit arity narrows the implicit input reads but never removes the
+    // x8 syscall-number read.
+    Stmt sys = Stmt::makeSyscall(kScA64Syscall);
+    sys.syscallArgCount = 0;
+    std::unordered_set<uint32_t> reads;
+    collectStmtReadsAll(sys, reads, arm64Arch());
+    CHECK(reads.count(9) == 1);
+    CHECK(reads.count(1) == 0);
+    sys.syscallArgCount = 3;
+    reads.clear();
+    collectStmtReadsAll(sys, reads, arm64Arch());
+    CHECK(reads.count(1) == 1 && reads.count(3) == 1);
+    CHECK(reads.count(4) == 0);
+
+    const auto block = [](int id, Addr start) {
+        BasicBlock b;
+        b.id = id;
+        b.start = start;
+        b.end = start + 4;
+        return b;
+    };
+
+    // A dominating constant write to x8 specializes the svc arity. x0 is a
+    // real input to exit_group, while x1..x5 are architectural don't-cares.
+    {
+        Function fn;
+        fn.name = "f_exit";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        fn.blocks.push_back(block(0, 0x1000));
+        BasicBlock& b = fn.blocks[0];
+        b.stmts.push_back(Stmt::makeAssign(9, Expr::makeImm(94)));
+        b.stmts.push_back(Stmt::makeSyscall(kScA64Syscall));
+        b.stmts.push_back(Stmt::makeAssign(1, Expr::makeOpaque()));
+        b.term.kind = TermKind::Return;
+        b.term.trap = true;
+
+        annotateSyscallArgCounts(fn, arm64Arch());
+        CHECK(fn.blocks[0].stmts[1].syscallArgCount == 1);
+
+        ElfFile emptyElf;
+        Function emitFn = fn;
+        const std::string out = emitFunction(
+            emitFn, emptyElf, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, arm64Arch());
+        CHECK(out.find("void f_exit(int64_t x0)") != std::string::npos);
+        CHECK(out.find("dc_a64_syscall(") != std::string::npos);
+        CHECK(out.find("(intptr_t)(x0)") != std::string::npos);
+        CHECK(out.find("(intptr_t)(x1)") == std::string::npos);
+    }
+
+    // Distinct constants on different incoming paths do not prove arity.
+    {
+        Function fn;
+        fn.name = "f_conflict";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        fn.blocks.push_back(block(0, 0x1000));
+        fn.blocks.push_back(block(1, 0x1004));
+        fn.blocks.push_back(block(2, 0x1008));
+        fn.blocks.push_back(block(3, 0x100c));
+        fn.blocks[0].term.kind = TermKind::CondJump;
+        fn.blocks[0].term.cond = Expr::makeImm(1);
+        fn.blocks[0].term.target = 0x1004;
+        fn.blocks[0].term.fallthrough = 0x1008;
+        fn.blocks[0].succ = {1, 2};
+        fn.blocks[1].stmts.push_back(Stmt::makeAssign(9, Expr::makeImm(63)));
+        fn.blocks[2].stmts.push_back(Stmt::makeAssign(9, Expr::makeImm(64)));
+        for (int id : {1, 2}) {
+            fn.blocks[static_cast<size_t>(id)].term.kind = TermKind::Jump;
+            fn.blocks[static_cast<size_t>(id)].term.target = 0x100c;
+            fn.blocks[static_cast<size_t>(id)].succ = {3};
+        }
+        fn.blocks[3].stmts.push_back(Stmt::makeSyscall(kScA64Syscall));
+        fn.blocks[3].term.kind = TermKind::Return;
+        annotateSyscallArgCounts(fn, arm64Arch());
+        CHECK(fn.blocks[3].stmts[0].syscallArgCount == -1);
+    }
+
+    // The same constant reaching a join from every predecessor is retained.
+    {
+        Function fn;
+        fn.name = "f_join";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        fn.blocks.push_back(block(0, 0x1000));
+        fn.blocks.push_back(block(1, 0x1004));
+        fn.blocks.push_back(block(2, 0x1008));
+        fn.blocks.push_back(block(3, 0x100c));
+        fn.blocks[0].stmts.push_back(Stmt::makeAssign(9, Expr::makeImm(64)));
+        fn.blocks[0].term.kind = TermKind::CondJump;
+        fn.blocks[0].term.cond = Expr::makeImm(1);
+        fn.blocks[0].term.target = 0x1004;
+        fn.blocks[0].term.fallthrough = 0x1008;
+        fn.blocks[0].succ = {1, 2};
+        for (int id : {1, 2}) {
+            fn.blocks[static_cast<size_t>(id)].term.kind = TermKind::Jump;
+            fn.blocks[static_cast<size_t>(id)].term.target = 0x100c;
+            fn.blocks[static_cast<size_t>(id)].succ = {3};
+        }
+        fn.blocks[3].stmts.push_back(Stmt::makeSyscall(kScA64Syscall));
+        fn.blocks[3].term.kind = TermKind::Return;
+        annotateSyscallArgCounts(fn, arm64Arch());
+        CHECK(fn.blocks[3].stmts[0].syscallArgCount == 3);
+    }
+
+    // Syscall-number proof is 64-bit: a low32-looking value with nonzero
+    // high bits is a different (unknown) Linux syscall number, never nr 94.
+    {
+        Function fn;
+        fn.name = "f_high_nr";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        fn.blocks.push_back(block(0, 0x1000));
+        fn.blocks[0].stmts.push_back(Stmt::makeAssign(
+            9, Expr::makeImm(static_cast<int64_t>(0x100000000ull + 94))));
+        fn.blocks[0].stmts.push_back(Stmt::makeSyscall(kScA64Syscall));
+        fn.blocks[0].term.kind = TermKind::Return;
+        annotateSyscallArgCounts(fn, arm64Arch());
+        CHECK(fn.blocks[0].stmts[1].syscallArgCount == -1);
+    }
+}
+
 void testSretDetection() {
     // Hidden struct-return pointer: a0 arrives as a pointer argument, is
     // used as a store base, is never clobbered, and the function returns
@@ -22633,6 +22768,7 @@ int main() {
     testDecodeFuzz();
     testExternRelocations();
     testTrapReturnSignature();
+    testA64SyscallArity();
     testSretDetection();
     testIndirectCallTargetSets();
     testTableCallTargets();

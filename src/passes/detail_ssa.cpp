@@ -191,7 +191,8 @@ void countStmtUses(const Stmt& stmt, int block, int stmtIdx, const SsaForm& ssa,
         }
         case StmtKind::Syscall: {
             std::unordered_set<uint32_t> sysReads;
-            collectSyscallReads(stmt.syscallNum, sysReads, arch);
+            collectSyscallReads(stmt.syscallNum, sysReads, arch,
+                                stmt.syscallArgCount);
             for (uint32_t r : sysReads) bumpImplicit(r);
             break;
         }
