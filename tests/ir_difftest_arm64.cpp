@@ -2269,13 +2269,13 @@ IrResult runIr(const IrFuncTab& tab, int fi,
             // Every other marker is an exception/system/trap: the
             // machine stops the run (-3) with state at the marker.
             const uint32_t op =
-                s.syscallNum >= 0x8000
-                    ? (s.syscallNum - 0x8000) >> 16
+                s.syscallNum >= dc::kScA64OpaqueBase
+                    ? (s.syscallNum - dc::kScA64OpaqueBase) >> 16
                     : 0;
             const bool atomicMark =
-                op == static_cast<uint32_t>(dc::arm64::Op::Exclusive) ||
-                op == static_cast<uint32_t>(dc::arm64::Op::Cas) ||
-                op == static_cast<uint32_t>(dc::arm64::Op::Atomic);
+                op == dc::kScA64OpExclusive ||
+                op == dc::kScA64OpCas ||
+                op == dc::kScA64OpAtomic;
             if (atomicMark) return true;
             const auto it = env.find(kX0);
             r.retval = it == env.end() ? 0ull : it->second;
