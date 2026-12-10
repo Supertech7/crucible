@@ -2098,6 +2098,47 @@ int a64LinuxSyscallArgCount(int64_t nr) {
     return kArity[nr];
 }
 
+int x64LinuxSyscallArgCount(int64_t nr) {
+    // Linux x86-64 syscall ABI arity. Numbers 0..335 are the contiguous
+    // classic table; 336..423 are architecture-reserved holes (-1); 424+
+    // are the modern common Linux syscall numbers. As with AArch64, -1 is
+    // an exact "unknown" result and never a license to guess from liveness.
+    static constexpr int8_t kArity[] = {
+         3, 3, 3, 1, 2, 2, 2, 3, 3, 6, 3, 2, 1, 4, 4, 0,
+         3, 4, 4, 3, 3, 2, 1, 5, 0, 5, 3, 3, 3, 3, 3, 3,
+         1, 2, 0, 2, 2, 1, 3, 0, 4, 3, 3, 3, 6, 6, 3, 3,
+         2, 3, 2, 3, 3, 4, 5, 5, 5, 0, 0, 3, 1, 4, 2, 1,
+         3, 3, 4, 1, 2, 4, 5, 3, 3, 2, 1, 1, 2, 2, 3, 2,
+         1, 1, 2, 2, 1, 2, 2, 1, 2, 3, 2, 2, 3, 3, 3, 1,
+         2, 2, 2, 1, 1, 4, 0, 3, 0, 1, 1, 0, 0, 2, 0, 0,
+         0, 2, 2, 2, 2, 3, 3, 3, 3, 1, 1, 1, 1, 2, 2, 2,
+         4, 3, 2, 2, 2, 3, 1, 1, 2, 2, 2, 3, 2, 3, 2, 2,
+         3, 1, 1, 1, 2, 2, 2, 1, 0, 0, 3, 2, 1, 5, 2, 1,
+         2, 1, 0, 1, 2, 5, 2, 2, 1, 4, 2, 2, 1, 3, 2, 3,
+         2, 1, 5, 4, 3, 5, 5, 5, 3, 3, 0, 3, 5, 5, 5, 4,
+         4, 4, 3, 3, 3, 2, 2, 2, 2, 1, 6, 3, 3, 1, 2, 1,
+         5, 3, 3, 1, 3, 1, 4, 4, 5, 3, 1, 0, 4, 4, 3, 4,
+         2, 1, 1, 2, 2, 2, 4, 1, 4, 4, 3, 2, 5, 6, 3, 5,
+         4, 1, 5, 5, 2, 3, 4, 5, 5, 4, 5, 3, 2, 0, 3, 2,
+         4, 4, 3, 4, 5, 3, 4, 3, 4, 5, 3, 4, 3, 3, 6, 5,
+         1, 2, 3, 6, 4, 4, 4, 6, 4, 6, 3, 2, 1, 4, 4, 2,
+         4, 4, 2, 1, 3, 2, 1, 4, 4, 4, 5, 5, 2, 5, 4, 5,
+         3, 2, 1, 4, 2, 3, 6, 6, 5, 3, 3, 4, 5, 3, 3, 2,
+         5, 3, 5, 1, 3, 3, 6, 6, 6, 4, 2, 1, 5, 6, 4, 0,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1, 4, 2, 6, 4, 3, 5, 2, 5,
+         3, 3, 2, 2, 3, 4, 3, 4, 5, 6, 5, 4, 3, 4, 2, 1,
+         2, 5, 4, 4, 4, 3, 4, 6, 4, 4, 4, 4, 4, 3, 3, 6,
+         6, 5, 4, 5, 5, 5, 4
+    };
+    if (nr < 0 || static_cast<uint64_t>(nr) >= sizeof(kArity)) return -1;
+    return kArity[nr];
+}
+
 bool syscallHasAbiEffects(uint32_t syscallNum, const ArchInfo& arch) {
     if (syscallNum <= 1) return true;  // RV ecall/ebreak contract
     if (arch.id == ArchId::X64 && syscallNum == kScX64Syscall) return true;
@@ -2116,8 +2157,12 @@ void collectSyscallReads(uint32_t syscallNum,
     if (arch.id == ArchId::X64 && syscallNum == kScX64Syscall) {
         // x64 Linux: rax=nr, rdi/rsi/rdx/r10/r8/r9=args. Register ids are
         // the fixed IR numbering used by x64_lift.cpp (rax=1, rdx=3,
-        // rsi=7, rdi=8, r8=9, r9=10, r10=11).
-        for (uint32_t r : {1u, 8u, 7u, 3u, 11u, 9u, 10u}) reads.insert(r);
+        // rsi=7, rdi=8, r8=9, r9=10, r10=11). A proven nr-specific arity
+        // narrows only the argument prefix; rax is always the nr input.
+        static constexpr uint32_t kRegs[] = {1u, 8u, 7u, 3u, 11u, 9u, 10u};
+        reads.insert(kRegs[0]);
+        const int count = argCount >= 0 && argCount < 6 ? argCount : 6;
+        for (int i = 0; i < count; ++i) reads.insert(kRegs[i + 1]);
         return;
     }
     if (arch.id == ArchId::AARCH64 && syscallNum == kScA64Syscall) {

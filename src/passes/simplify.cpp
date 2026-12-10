@@ -703,7 +703,10 @@ void foldPathConditions(Function& fn, const ArchInfo& arch) {
 
 
 void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
-    if (arch.id != ArchId::AARCH64) return;
+    const bool isA64 = arch.id == ArchId::AARCH64;
+    const bool isX64 = arch.id == ArchId::X64;
+    if (!isA64 && !isX64) return;
+    const uint32_t syscallMarker = isA64 ? kScA64Syscall : kScX64Syscall;
     const size_t n = fn.blocks.size();
     if (n == 0) return;
 
@@ -713,18 +716,19 @@ void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
     for (auto& block : fn.blocks)
         for (auto& stmt : block.stmts)
             if (stmt.kind == StmtKind::Syscall &&
-                stmt.syscallNum == kScA64Syscall) {
+                stmt.syscallNum == syscallMarker) {
                 stmt.syscallArgCount = -1;
                 any = true;
             }
     if (!any) return;
 
-    // Must-constant forward dataflow for x8 alone. Bottom means no path
-    // fact yet (unreachable), Const(v) means every reaching path has x8=v,
-    // and Top means no single value is proven. Entry starts Top: x8 is a
-    // caller-saved scratch input, not a defined constant. Assignments can
-    // lower Top to Const when their expression is input-independent; joins
-    // of distinct constants rise to Top, so the worklist converges.
+    // Must-constant forward dataflow for the syscall-number register alone.
+    // Bottom means no path fact yet (unreachable), Const(v) means every
+    // reaching path has nr=v, and Top means no single value is proven.
+    // Entry starts Top: the register is caller-saved input state, not a
+    // defined constant. Assignments can lower Top to Const when their
+    // expression is input-independent; joins of distinct constants rise to
+    // Top, so the worklist converges.
     enum class Lat : uint8_t { Bottom, Const, Top };
     struct NrState {
         Lat lat = Lat::Bottom;
@@ -744,15 +748,15 @@ void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
                 .push_back(static_cast<int>(i));
         }
 
-    constexpr uint32_t x8 = 9;
-
-    // x8 is a 64-bit register: the RV32-oriented evalConst helper must not
-    // be reused here — truncating 0x1_000000ac to 0xac would falsely prove
-    // getpid/exit-style syscall numbers. This evaluator is deliberately
-    // small but exact for pure bitvector shapes in x-register context;
-    // unsupported/impure shapes simply make x8 unknown. W-register narrowing
-    // in the AArch64 lifter is explicit (Extract/ZeroExt), so those nodes
-    // carry the width information needed below.
+    // x8 on AArch64 / rax on x86-64. Both syscall-number registers are
+    // 64-bit: the RV32-oriented evalConst helper must not be reused here —
+    // truncating 0x1_000000ac to 0xac would falsely prove getpid/exit-style
+    // syscall numbers. This evaluator is deliberately small but exact for
+    // pure bitvector shapes in 64-bit register context; unsupported/impure
+    // shapes simply make the number unknown. Narrow 32-bit writes are
+    // explicit (Extract/ZeroExt) in both lifters, so those nodes carry the
+    // width information needed below.
+    const uint32_t nrReg = isA64 ? 9u : 1u;
     const std::function<bool(const ExprPtr&,
                              const std::unordered_map<uint32_t, uint64_t>&,
                              uint64_t&, int)> evalNr64 =
@@ -873,9 +877,9 @@ void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
 
     const auto xfer = [&](NrState st, const Stmt& stmt) {
         if (st.lat == Lat::Bottom) return st;
-        if (stmt.kind == StmtKind::Assign && stmt.dst == x8) {
+        if (stmt.kind == StmtKind::Assign && stmt.dst == nrReg) {
             std::unordered_map<uint32_t, uint64_t> env;
-            if (st.lat == Lat::Const) env[x8] = st.value;
+            if (st.lat == Lat::Const) env[nrReg] = st.value;
             uint64_t v = 0;
             if (stmt.value && evalNr64(stmt.value, env, v, 0)) {
                 st.lat = Lat::Const;
@@ -884,15 +888,19 @@ void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
                 st.lat = Lat::Top;
                 st.value = 0;
             }
-        } else if (stmt.kind == StmtKind::Call) {
-            // x8 is caller-saved in the ordinary AAPCS kernel-user model.
+        } else if (stmt.kind == StmtKind::Call ||
+                   (isX64 && stmt.kind == StmtKind::Syscall &&
+                    stmt.syscallNum == kScX64Syscall)) {
+            // Ordinary calls clobber both caller-saved nr registers. AArch64
+            // svc is different: its nr register x8 is separate from the x0
+            // result and survives the kernel boundary. x64 syscall puts its
+            // result in rax itself, so the nr constant never survives it.
             st.lat = Lat::Top;
             st.value = 0;
         }
-        // A modeled Linux svc preserves x8. Opaque system markers have no
-        // register-level clobber contract in the IR (their explicit lifter
-        // assignments carry any modeled register writes), so they preserve
-        // this must-constant state as well.
+        // Opaque system markers have no register-level clobber contract in
+        // the IR (their explicit lifter assignments carry any modeled
+        // register writes), so they preserve this must-constant state.
         return st;
     };
     const auto meet = [](const NrState& a, const NrState& b) {
@@ -937,17 +945,18 @@ void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
         }
     }
 
-    // Annotate each svc with the arity belonging to its proven syscall
-    // number. A number absent from the ABI table stays -1 (full six args),
-    // exactly like an unproven x8.
+    // Annotate each syscall boundary with the arity belonging to its
+    // proven number. A number absent from the ABI table stays -1 (full six
+    // args), exactly like an unproven number register.
     for (size_t pos = 0; pos < n; ++pos) {
         NrState st = in[pos];
         if (st.lat == Lat::Bottom) continue;
         for (Stmt& stmt : fn.blocks[pos].stmts) {
             if (stmt.kind == StmtKind::Syscall &&
-                stmt.syscallNum == kScA64Syscall && st.lat == Lat::Const) {
-                stmt.syscallArgCount =
-                    a64LinuxSyscallArgCount(static_cast<int64_t>(st.value));
+                stmt.syscallNum == syscallMarker && st.lat == Lat::Const) {
+                stmt.syscallArgCount = isA64
+                    ? a64LinuxSyscallArgCount(static_cast<int64_t>(st.value))
+                    : x64LinuxSyscallArgCount(static_cast<int64_t>(st.value));
             }
             st = xfer(st, stmt);
         }

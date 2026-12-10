@@ -15873,6 +15873,78 @@ void testA64SyscallArity() {
     }
 }
 
+void testX64SyscallArity() {
+    using namespace dc;
+
+    CHECK(x64LinuxSyscallArgCount(39) == 0);   // getpid
+    CHECK(x64LinuxSyscallArgCount(231) == 1);  // exit_group
+    CHECK(x64LinuxSyscallArgCount(1) == 3);    // write
+    CHECK(x64LinuxSyscallArgCount(9) == 6);    // mmap
+    CHECK(x64LinuxSyscallArgCount(334) == 4);  // rseq
+    CHECK(x64LinuxSyscallArgCount(423) == -1); // reserved hole
+    CHECK(x64LinuxSyscallArgCount(424) == 4);  // pidfd_send_signal
+
+    Stmt sys = Stmt::makeSyscall(kScX64Syscall);
+    sys.syscallArgCount = 0;
+    std::unordered_set<uint32_t> reads;
+    collectStmtReadsAll(sys, reads, x64Arch());
+    CHECK(reads.count(1) == 1);   // rax nr
+    CHECK(reads.count(8) == 0);   // rdi is not an input to getpid
+    sys.syscallArgCount = 3;
+    reads.clear();
+    collectStmtReadsAll(sys, reads, x64Arch());
+    CHECK(reads.count(8) == 1 && reads.count(7) == 1 && reads.count(3) == 1);
+    CHECK(reads.count(11) == 0);
+
+    // A dominating constant rax specializes the syscall. Since rax is also
+    // the x64 result register, the value is dead as a syscall number after
+    // the boundary; a second syscall without a fresh nr stays conservative.
+    Function fn;
+    fn.name = "f_x64getpid";
+    fn.address = 0x1000;
+    fn.entry = 0;
+    fn.blocks.push_back(BasicBlock{});
+    BasicBlock& b = fn.blocks[0];
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1010;
+    // x64 32-bit mov writes zero-extend into rax; this is the exact shape
+    // the lifter emits for `mov eax, 39`.
+    b.stmts.push_back(Stmt::makeAssign(
+        1, Expr::makeZeroExt(Expr::makeImm(39), 64)));
+    b.stmts.push_back(Stmt::makeSyscall(kScX64Syscall));
+    b.stmts.push_back(Stmt::makeAssign(1, Expr::makeOpaque()));
+    b.stmts.push_back(Stmt::makeSyscall(kScX64Syscall));
+    b.term.kind = TermKind::Return;
+
+    annotateSyscallArgCounts(fn, x64Arch());
+    CHECK(b.stmts[1].syscallArgCount == 0);
+    CHECK(b.stmts[3].syscallArgCount == -1);
+
+    ElfFile emptyElf;
+    Function emitFn;
+    emitFn.name = "f_x64getpid_emit";
+    emitFn.address = 0x1000;
+    emitFn.entry = 0;
+    emitFn.blocks.push_back(BasicBlock{});
+    BasicBlock& eb = emitFn.blocks[0];
+    eb.id = 0;
+    eb.start = 0x1000;
+    eb.end = 0x1008;
+    eb.stmts.push_back(Stmt::makeAssign(
+        1, Expr::makeZeroExt(Expr::makeImm(39), 64)));
+    eb.stmts.push_back(Stmt::makeSyscall(kScX64Syscall));
+    eb.stmts.push_back(Stmt::makeAssign(1, Expr::makeOpaque()));
+    eb.term.kind = TermKind::Return;
+    const std::string out = emitFunction(
+        emitFn, emptyElf, true,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, x64Arch());
+    CHECK(out.find("int64_t f_x64getpid_emit(void)") != std::string::npos);
+    CHECK(out.find("dc_x64_syscall(") != std::string::npos);
+    CHECK(out.find("(intptr_t)(rdi)") == std::string::npos);
+}
+
 void testSretDetection() {
     // Hidden struct-return pointer: a0 arrives as a pointer argument, is
     // used as a store base, is never clobbered, and the function returns
@@ -22769,6 +22841,7 @@ int main() {
     testExternRelocations();
     testTrapReturnSignature();
     testA64SyscallArity();
+    testX64SyscallArity();
     testSretDetection();
     testIndirectCallTargetSets();
     testTableCallTargets();

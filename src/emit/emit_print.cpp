@@ -1479,9 +1479,15 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 std::string args;
                 for (uint32_t i = 0; i < 7; ++i) {
                     if (i) args += ", ";
+                    // rax is always the number register. As on AArch64,
+                    // slots beyond the proven arity are semantic don't-cares
+                    // and print as zero rather than bogus live register uses.
+                    const bool live = i == 0 || stmt.syscallArgCount < 0 ||
+                                      static_cast<int>(i) <= stmt.syscallArgCount;
+                    const std::string operand =
+                        live ? nameOfReg(kArgIds[i], names, arch) : "0";
                     args += "(" + std::string(wordIntType(arch)) +
-                            ")(intptr_t)(" +
-                            nameOfReg(kArgIds[i], names, arch) + ")";
+                            ")(intptr_t)(" + operand + ")";
                 }
                 return "dc_x64_syscall(" + args + ");";
             }

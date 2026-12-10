@@ -686,6 +686,11 @@ constexpr uint32_t kScA64Syscall = 11;
 // conservatively use the full six-argument kernel register contract.
 int a64LinuxSyscallArgCount(int64_t nr);
 
+// Same Linux ABI arity query for the x86-64 syscall numbering. Covers the
+// classic contiguous table through 335 and modern common syscalls from
+// 424 upward; reserved holes/newer numbers return -1.
+int x64LinuxSyscallArgCount(int64_t nr);
+
 enum class TermKind {
     Fall,
     Jump,

@@ -3973,13 +3973,16 @@ public:
         // when otherwise touched; params already count as declared.
         {
             bool hasEcall = false;
-            bool hasX64Syscall = false;
-            int a64SyscallMaxArgs = -2;   // -2: no svc; unknown arity widens to 6
+            int x64SyscallMaxArgs = -2;  // -2: no syscall; unknown arity widens to 6
+            int a64SyscallMaxArgs = -2;  // -2: no svc; unknown arity widens to 6
             for (const auto& b : fn_.blocks)
                 for (const auto& s : b.stmts) {
                     if (s.kind != StmtKind::Syscall) continue;
                     if (s.syscallNum <= 1) hasEcall = true;
-                    if (s.syscallNum == kScX64Syscall) hasX64Syscall = true;
+                    if (s.syscallNum == kScX64Syscall) {
+                        const int count = s.syscallArgCount < 0 ? 6 : s.syscallArgCount;
+                        x64SyscallMaxArgs = std::max(x64SyscallMaxArgs, count);
+                    }
                     if (s.syscallNum == kScA64Syscall) {
                         const int count = s.syscallArgCount < 0 ? 6 : s.syscallArgCount;
                         a64SyscallMaxArgs = std::max(a64SyscallMaxArgs, count);
@@ -3997,11 +4000,14 @@ public:
                         sig_.locals.push_back(r);
                 }
             }
-            if (hasX64Syscall) {
-                // dc_x64_syscall names rax/rdi/rsi/rdx/r10/r8/r9 directly —
-                // declare every one the function does not otherwise touch.
+            if (x64SyscallMaxArgs >= 0) {
+                // dc_x64_syscall always names rax, plus only the proven live
+                // argument prefix (ignored slots print as zero). Declare the
+                // union required by all syscall sites in the function.
                 static const uint32_t kSyscallArgIds[] = {1, 8, 7, 3, 11, 9, 10};
-                for (uint32_t r : kSyscallArgIds) {
+                for (uint32_t i = 0; i < 7; ++i) {
+                    if (i != 0 && static_cast<int>(i) > x64SyscallMaxArgs) continue;
+                    const uint32_t r = kSyscallArgIds[i];
                     const bool isParam =
                         std::find(sig_.params.begin(), sig_.params.end(), r) !=
                         sig_.params.end();

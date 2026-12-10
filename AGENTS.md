@@ -1,5 +1,39 @@
 # riscv-decomp — agent knowledge
 
+## x64 syscall-number arity refinement (post-e09f18f, VALIDATED)
+
+Extended the AArch64 syscall-arity architecture to x86-64. The shared
+`annotateSyscallArgCounts` pass now performs must-constant propagation of
+rax for `kScX64Syscall`, using exact 64-bit evaluation and the stable
+Linux x86-64 syscall ABI arity table (classic contiguous numbers 0..335,
+reserved holes 336..423, common modern syscalls 424..470). Unknown or
+conflicting numbers keep the conservative all-six-argument contract. The
+x64 transfer is deliberately different from AArch64: rax is both syscall
+number and kernel result register, so the constant proof is killed at
+every syscall boundary; AArch64 x8 survives svc. Exact reads feed the
+same SSA/liveness/frame/signature pipeline, and `dc_x64_syscall` prints
+zero in architecturally ignored fixed helper slots rather than bogus
+live register uses. The lifter's exact kernel-clobber model is unchanged:
+reads rax+rdi/rsi/rdx/r10/r8/r9 as required by proven arity, clobbers
+only rax/rcx/r11.
+
+Measured on fresh full `algo_static_x64_O2`: statements 132065 -> 131770
+(-295), output 10393358 -> 10374223 bytes (-19135). Directly inspectable
+constant sites all matched the ABI table (futex/mmap=6, prctl=5,
+rt_sigprocmask/rseq=4, read/write/fcntl=3, arch_prctl/ioctl/etc=2,
+close/brk/exit/exit_group=1, getpid/gettid=0); the residual all-six
+sites are the genuinely dynamic cancellation syscalls or six-argument
+calls. `__getpid` is now `int64_t __getpid(void)`, `_Exit` exactly
+`void _Exit(int64_t rdi)`, close takes only rdi, and read/write take
+exactly rdi/rsi/rdx. FULL REALBENCH VALIDATED: 93/93 binaries, 0 hard
+failures, 0 decompiler failures, 93/93 syntax-clean, 93 truth
+executions; total wall 410165 ms (noise-dominated). dc_tests,
+dc_x86_tests, dc_x64_interp_tests, dc_arm_tests, dc_arm_interp_tests,
+ir-path/switch suites pass. Residual limitations: x64 `_Exit` still
+prints a retry loop because hlt is not yet a trap terminator; syscall
+results and memory effects remain opaque; dynamic cancellation syscall
+numbers correctly stay conservative.
+
 ## aarch64 syscall-number arity refinement (post-9391074, VALIDATED)
 
 Modeled AArch64 Linux syscalls now carry per-site `syscallArgCount`
