@@ -151,28 +151,37 @@ static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
     // recovery pattern-matches explicit `sp = sp +/- const` adjusts.
     for (auto& block : fn.blocks) {
         auto& stmts = block.stmts;
-        for (size_t i = 0; i + 1 < stmts.size();) {
-            const Stmt& a = stmts[i];
-            const Stmt& b = stmts[i + 1];
-            if (a.kind == StmtKind::Assign && b.kind == StmtKind::Assign &&
-                a.dst == b.dst && a.dst != arch.conv.zeroReg && a.dst != arch.conv.stackPointer &&
-                a.value && b.value && exprReadsReg(b.value, a.dst)) {
-                int reads = 0;
-                ExprPtr merged = substRegReads(b.value, a.dst, a.value, reads);
-                // substRegReads deliberately caps its recursion. Reject a
-                // partial substitution: erasing `a` when some of b's reads
-                // were not rewritten would make those stale reads observe
-                // the post-merge version and silently drop chain steps.
-                if (reads > 0 && reads == countRegReads(b.value, a.dst, arch) &&
-                    withinInlineExprBudget(merged) &&
-                    (reads == 1 || isPure(a.value))) {
-                    stmts[i + 1].value = merged;
-                    stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i));
-                    continue;  // re-check the merged stmt against its successor
+        // Compacts in place (kept prefix [0, kept), next unread stmt at
+        // `next`) so a long run of merges stays linear in the block size.
+        size_t kept = 0;
+        for (size_t next = 0; next < stmts.size(); ++next) {
+            if (kept > 0) {
+                const Stmt& a = stmts[kept - 1];
+                const Stmt& b = stmts[next];
+                if (a.kind == StmtKind::Assign && b.kind == StmtKind::Assign &&
+                    a.dst == b.dst && a.dst != arch.conv.zeroReg && a.dst != arch.conv.stackPointer &&
+                    a.value && b.value && exprReadsReg(b.value, a.dst)) {
+                    int reads = 0;
+                    ExprPtr merged = substRegReads(b.value, a.dst, a.value, reads);
+                    // substRegReads deliberately caps its recursion. Reject a
+                    // partial substitution: erasing `a` when some of b's reads
+                    // were not rewritten would make those stale reads observe
+                    // the post-merge version and silently drop chain steps.
+                    if (reads > 0 && reads == countRegReads(b.value, a.dst, arch) &&
+                        withinInlineExprBudget(merged) &&
+                        (reads == 1 || isPure(a.value))) {
+                        // The merged stmt replaces `a` and is re-checked
+                        // against its successor on the next iteration.
+                        stmts[next].value = merged;
+                        stmts[kept - 1] = std::move(stmts[next]);
+                        continue;
+                    }
                 }
             }
-            ++i;
+            if (kept != next) stmts[kept] = std::move(stmts[next]);
+            ++kept;
         }
+        stmts.resize(kept);
     }
 
     // Intra-block redundant load elimination: `d = *A; ...; e = *A` reuses d.
