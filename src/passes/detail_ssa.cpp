@@ -259,31 +259,31 @@ ExprPtr substituteSsa(const ExprPtr& expr, int block, int stmtIdx, const SsaForm
         }
         case Expr::Kind::Bin: {
             ExprPtr out = Expr::makeBin(expr->binOp,
-                                        substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
-                                        substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
+                                        substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
+                                        substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch));
             return withinInlineExprBudget(out) ? out : expr;
         }
         case Expr::Kind::Un: {
-            ExprPtr out = remakeUn(expr, substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
+            ExprPtr out = remakeUn(expr, substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch));
             return withinInlineExprBudget(out) ? out : expr;
         }
         case Expr::Kind::Load: {
-            ExprPtr out = Expr::makeLoad(substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
+            ExprPtr out = Expr::makeLoad(substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
                                          expr->width, expr->signExt, expr->fpSize);
             return withinInlineExprBudget(out) ? out : expr;
         }
         case Expr::Kind::Select: {
             ExprPtr out = Expr::makeSelect(
-                substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
-                substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
-                substituteSsa(expr->selElse, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
+                substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
+                substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
+                substituteSsa(expr->selElse, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch));
             return withinInlineExprBudget(out) ? out : expr;
         }
         case Expr::Kind::Fma: {
             ExprPtr out = Expr::makeFma(expr->fmaOp, expr->width,
-                substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
-                substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
-                substituteSsa(expr->selElse, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
+                substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
+                substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
+                substituteSsa(expr->selElse, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch));
             return withinInlineExprBudget(out) ? out : expr;
         }
         default:

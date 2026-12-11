@@ -750,6 +750,13 @@ public:
     // Public probe for DAG-memoization candidate filtering (the classifier
     // itself lives in the private section).
     bool exprIsFpValued(const ExprPtr& e) const { return exprFpValued(e); }
+    // The per-kind printers recurse through print(); keeping them out of
+    // line stops their large frames from being merged back into it.
+#if defined(_MSC_VER)
+#define DC_EMIT_NOINLINE __declspec(noinline)
+#else
+#define DC_EMIT_NOINLINE __attribute__((noinline))
+#endif
     struct PrintedExpr {
         std::string text;
         int precedence = 100;
@@ -936,7 +943,7 @@ public:
         return text;
     }
 
-    PrintedExpr printImmKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printImmKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             result.text = valueObjectText(expr->imm);
@@ -947,7 +954,7 @@ public:
         return result;
     }
 
-    PrintedExpr printRegKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printRegKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             result.text = expr->reg == arch_.conv.zeroReg ? "0" : regText(expr->reg);
@@ -956,7 +963,7 @@ public:
         return result;
     }
 
-    PrintedExpr printSsaKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printSsaKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             result.text = "v" + std::to_string(expr->ssa);
@@ -965,7 +972,7 @@ public:
         return result;
     }
 
-    PrintedExpr printOpaqueKind(const ExprPtr&) const {
+    DC_EMIT_NOINLINE PrintedExpr printOpaqueKind(const ExprPtr&) const {
         PrintedExpr result;
         do {
             result.text = "0 /* unknown */";
@@ -974,7 +981,7 @@ public:
         return result;
     }
 
-    PrintedExpr printFImmKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printFImmKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             result.text = fpImmText(expr->imm, expr->width);
@@ -983,7 +990,7 @@ public:
         return result;
     }
 
-    PrintedExpr printFmaKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printFmaKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             const char* fn = expr->width == 4 ? "fmaf" : "fma";
@@ -1002,7 +1009,7 @@ public:
         return result;
     }
 
-    PrintedExpr printLoadKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printLoadKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             if (expr->width == 16 && !expr->fpSize) {
@@ -1110,7 +1117,7 @@ public:
         return result;
     }
 
-    PrintedExpr printUnKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printUnKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             // Zicsr CSR access: reads and store-target markers print as
@@ -1238,7 +1245,7 @@ public:
         return result;
     }
 
-    PrintedExpr printBinKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printBinKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             const BinOp op = expr->binOp;
@@ -1676,7 +1683,7 @@ public:
         return result;
     }
 
-    PrintedExpr printExtractKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printExtractKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             const unsigned wb = expr->bits;
@@ -1814,7 +1821,7 @@ public:
         return result;
     }
 
-    PrintedExpr printConcatKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printConcatKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             const unsigned whi = concatHiPrintWidth(expr);
@@ -2138,7 +2145,7 @@ public:
         return result;
     }
 
-    PrintedExpr printZeroExtKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printZeroExtKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             // A provably <=32-bit source zero-extended to 64 bits
@@ -2161,7 +2168,7 @@ public:
         return result;
     }
 
-    PrintedExpr printSignExtKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printSignExtKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             // Sign extension is a signed widening conversion. The node
@@ -2218,7 +2225,7 @@ public:
         return result;
     }
 
-    PrintedExpr printIntrinsicKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printIntrinsicKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             std::string t = "__dc_intrinsic_" +
@@ -2242,7 +2249,7 @@ public:
         return result;
     }
 
-    PrintedExpr printFlagKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printFlagKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             result.text = std::string("__dc_flag_") +
@@ -2254,7 +2261,7 @@ public:
         return result;
     }
 
-    PrintedExpr printSelectKind(const ExprPtr& expr) const {
+    DC_EMIT_NOINLINE PrintedExpr printSelectKind(const ExprPtr& expr) const {
         PrintedExpr result;
         do {
             // Exhaustive byte-select chains (pshufb-style variable byte
