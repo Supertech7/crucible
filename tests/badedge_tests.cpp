@@ -933,6 +933,60 @@ std::string emitDefaultEntryMergeSwitch() {
     return dc::emitFunction(fn, elf).text;
 }
 
+// ---------------------------------------------------------------------------
+// Fixture 14: inverted guard whose guarded region leaves through a goto to
+// code that was already emitted.
+//
+//   b0: if (a0 > 0) goto b2 else b1
+//   b1: t0 = 1; return                 // emitted first, inside `if (!c)`
+//   b2: if (a1 > 0) goto b4 else b3
+//   b3: t1 = 2; goto b1                // exits to the already-emitted b1
+//   b4: t2 = 3; return
+//
+// b2's fall-through region {b3} reaches the consumed b1. That exit is an
+// ordinary `goto L_<b1>` inside the guard body, so b2 must print as
+// `if (!(a1 > 0)) { t1 = 2; goto L_...; }` followed by b4, not as
+// `if (a1 > 0) goto L_<b4>;` with a flat fall-through.
+// ---------------------------------------------------------------------------
+std::string emitGuardExitToEmitted() {
+    ElfFile elf;
+    Function fn;
+    fn.name = "guard_exit";
+    fn.address = 0x5000;
+    fn.entry = 0;
+
+    auto b0 = blk(0, 0x5000, 0x5004);
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = gt0(dc::rv::A0);
+    b0.term.target = 0x5008;
+    b0.term.fallthrough = 0x5004;
+    b0.succ = {2, 1};
+
+    auto b1 = blk(1, 0x5004, 0x5008);
+    b1.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(1)));
+    b1.term.kind = TermKind::Return;
+
+    auto b2 = blk(2, 0x5008, 0x500c);
+    b2.term.kind = TermKind::CondJump;
+    b2.term.cond = gt0(dc::rv::A1);
+    b2.term.target = 0x5010;
+    b2.term.fallthrough = 0x500c;
+    b2.succ = {4, 3};
+
+    auto b3 = blk(3, 0x500c, 0x5010);
+    b3.stmts.push_back(Stmt::makeAssign(dc::rv::T1, imm(2)));
+    b3.term.kind = TermKind::Jump;
+    b3.term.target = 0x5004;
+    b3.succ = {1};
+
+    auto b4 = blk(4, 0x5010, 0x5014);
+    b4.stmts.push_back(Stmt::makeAssign(dc::rv::T2, imm(3)));
+    b4.term.kind = TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3, b4};
+    return dc::emitFunction(fn, elf).text;
+}
+
 int countImmAssigns(const Function& fn, uint32_t r, int64_t v) {
     int count = 0;
     for (const auto& b : fn.blocks)
@@ -1159,6 +1213,17 @@ int main() {
     dc::duplicateThreadedTails(demCfg);
     CHECK(countImmAssigns(demCfg, dc::rv::T4, 5) == 3);
     CHECK(countImmAssigns(demCfg, dc::rv::T5, 6) == 1);
+
+    // Fixture 14: a guarded region may leave through a goto to code that
+    // was already emitted; only that one backward goto remains.
+    const std::string gex = emitGuardExitToEmitted();
+    std::fprintf(stderr, "=== guard exit to emitted ===\n%s\n", gex.c_str());
+    CHECK(countOccur(gex, "goto L_") == 1);
+    CHECK(gex.find("goto L_5004;") != std::string::npos);
+    CHECK(gex.find("goto L_5010") == std::string::npos);
+    CHECK(countOccur(gex, "t0 = 1;") == 1);
+    CHECK(countOccur(gex, "t1 = 2;") == 1);
+    CHECK(countOccur(gex, "t2 = 3;") == 1);
 
     if (failures == 0) std::printf("dc_badedge_tests: all checks passed\n");
     return failures == 0 ? 0 : 1;

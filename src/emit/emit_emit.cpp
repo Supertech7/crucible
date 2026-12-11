@@ -2589,7 +2589,11 @@ private:
         return gotoTargetText(S);
     }
 
-    Region reach(int start, int J, const std::set<int>& stop, int cur) {
+    // consumedIsExit: blocks already emitted bound the region instead of
+    // invalidating it. Only for callers that probe transactionally and
+    // accept the region leaving through `goto L_<addr>` to earlier code.
+    Region reach(int start, int J, const std::set<int>& stop, int cur,
+                 bool consumedIsExit = false) {
         ScopedTimer timer(reachMs_);
         ++reachCalls_;
         Region r;
@@ -2607,6 +2611,10 @@ private:
             stack.pop_back();
             if (x == J || r.set.count(x) ||
                 (lexits && lexits->count(x))) {
+                continue;
+            }
+            if (consumedIsExit && x >= 0 && x < n && x != start &&
+                consumed_[x] && x != cur && !stop.count(x)) {
                 continue;
             }
             if (x < 0 || x >= n || consumed_[x] || x == cur || stop.count(x)) {
@@ -3328,7 +3336,9 @@ private:
         // is the authoritative continuation, so the transform commits only
         // when every F path ends at T or terminates on its own. A cheap
         // reach() pre-filter keeps the probe off regions that cannot
-        // possibly qualify (consumed blocks, outer stops, oversize cones).
+        // possibly qualify (outer stops, oversize cones). Already-emitted
+        // blocks do not disqualify it: the region leaves to them through an
+        // ordinary `goto L_<addr>` inside the guard body.
         //
         // T must be ordinary continuation code, not an edge the goto form
         // would have reinterpreted: clauseOwner_ blocks redirect to a
@@ -3344,7 +3354,7 @@ private:
             !loopMachineryEdge(cur, T) &&
             specBudget_ > 0 && specDepth_ < kMaxSpecDepth) {
             constexpr size_t kMaxIfGotoRegion = 32;
-            const Region freach = reach(F, T, stop, cur);
+            const Region freach = reach(F, T, stop, cur, true);
             if (freach.valid && !freach.set.empty() &&
                 freach.set.size() <= kMaxIfGotoRegion) {
                 ++ifGotoAttempts_;
