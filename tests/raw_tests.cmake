@@ -44,3 +44,14 @@ add_test(NAME raw_deep_chain
 set_tests_properties(raw_deep_chain PROPERTIES
     PASS_REGULAR_EXPRESSION "deep-chain regression checks passed"
     TIMEOUT 30)
+
+# One 80,000-instruction block: per-block passes must stay linear in the
+# statement count. The same-register assignment merge used to erase from the
+# middle of the block per merge, which took minutes at this size; linear
+# passes finish in a few seconds.
+add_test(NAME raw_long_block
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_deep_chain.py"
+            --decomp $<TARGET_FILE:riscv-decomp> --count 80000)
+set_tests_properties(raw_long_block PROPERTIES
+    PASS_REGULAR_EXPRESSION "deep-chain regression checks passed"
+    TIMEOUT 60)
