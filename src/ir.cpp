@@ -905,6 +905,8 @@ void Expr::copyFrom(const Expr& o) noexcept {
     srcBits = o.srcBits;
     countBits = o.countBits;
     loBit = o.loBit;
+    depth = o.depth;
+    expandedCost = o.expandedCost;
     auxOp = o.auxOp;
     args = o.args;
     pureCache.store(o.pureCache.load(std::memory_order_relaxed),
@@ -912,6 +914,21 @@ void Expr::copyFrom(const Expr& o) noexcept {
 }
 
 ExprPtr Expr::intern(Expr e) {
+    uint32_t maxChildDepth = 0;
+    uint64_t expanded = 1;
+    const auto noteChild = [&maxChildDepth, &expanded](const ExprPtr& child) {
+        if (!child) return;
+        maxChildDepth = std::max(maxChildDepth, static_cast<uint32_t>(child->depth));
+        expanded += child->expandedCost;
+    };
+    noteChild(e.lhs);
+    noteChild(e.rhs);
+    noteChild(e.selElse);
+    for (const ExprPtr& arg : e.args) noteChild(arg);
+    e.depth = maxChildDepth >= 0xffff ? 0xffff
+                                      : static_cast<uint16_t>(maxChildDepth + 1);
+    e.expandedCost = expanded >= 0xffff ? 0xffff
+                                        : static_cast<uint16_t>(expanded);
     // A copied-then-mutated node can carry a stale pureCache from its
     // source; the cache is only valid for the exact field values it was
     // computed on. intern() always (re)computes lazily, so reset it.

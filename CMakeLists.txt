@@ -1963,6 +1963,27 @@ if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
         TIMEOUT 900)
 endif()
 
+# Batch-isolated smoke campaign for CI: several short child processes with
+# separate working directories, so one crashing mutant cannot take down the
+# whole run and the wrapper can preserve the exact repro artifact. The long
+# in-process corpus smokes below remain available for local campaigns.
+if(Python3_Interpreter_FOUND)
+    add_test(NAME dc_fuzz_batches
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_fuzz_batches.py
+                --fuzz $<TARGET_FILE:dc_fuzz>
+                --batches 4 --iterations 100 --seed 7 --max-len 65536
+                --corpus-dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
+    set_tests_properties(dc_fuzz_batches PROPERTIES
+        TIMEOUT 600
+        ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=30000")
+    if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+        set_tests_properties(dc_fuzz_batches PROPERTIES
+            TIMEOUT 1200
+            ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=120000")
+    endif()
+endif()
+
 # --retypes-out round-trip + --diff BSim report CLI checks. Hand-encodes a
 # .retypes archive in-test (no fixture file needed), verifies export ->
 # re-import fidelity and self/stripped diff matches. Needs both the

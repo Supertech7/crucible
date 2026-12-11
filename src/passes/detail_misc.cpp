@@ -199,6 +199,7 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
         if (!readsOk(s.value)) return false;
         Stmt moved = s;
         moved.value = substRegEnv(s.value, env, arch);
+        if (!withinInlineExprBudget(moved.value)) return false;
         if (s.dst == arch.conv.retReg && !keepA0) {
             const uint32_t t = allocTmp();
             if (t == arch.conv.zeroReg) return false;
@@ -215,8 +216,9 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
     if (b.term.retVal) {
         if (!readsOk(b.term.retVal)) return false;
         if (keepA0) {
-            Stmt retAssign = Stmt::makeAssign(
-                arch.conv.retReg, substRegEnv(b.term.retVal, env, arch));
+            const ExprPtr retValue = substRegEnv(b.term.retVal, env, arch);
+            if (!withinInlineExprBudget(retValue)) return false;
+            Stmt retAssign = Stmt::makeAssign(arch.conv.retReg, retValue);
             // Materializes the callee's return value at the call/branch
             // instruction that produced the terminator.
             retAssign.insnAddr = b.term.insnAddr;

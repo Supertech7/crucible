@@ -362,6 +362,11 @@ ExprPtr substRegEnvTaintedRec(
     } else {
         out = e;
     }
+    // Over-budget composed environments are facts the analysis cannot afford
+    // to represent. Taint them out (nullptr = unknown), just like a clobbered
+    // or memory-invalidated value; callers already treat that as the
+    // conservative answer.
+    if (!withinInlineExprBudget(out)) out = nullptr;
     memo.emplace(e.get(), out);
     return out;
 }
@@ -430,6 +435,7 @@ bool evalLeafExpr(const Function& callee, const std::vector<ExprPtr>& args,
             return false;
         }
         env[s.dst] = substRegEnv(s.value, env, arch);
+        if (!withinInlineExprBudget(env[s.dst])) return false;
         dsts.insert(s.dst);
     }
     if (b.term.retVal) {
@@ -439,7 +445,7 @@ bool evalLeafExpr(const Function& callee, const std::vector<ExprPtr>& args,
         if (it == env.end()) return false;
         out = it->second;
     }
-    return out != nullptr;
+    return out != nullptr && withinInlineExprBudget(out);
 }
 
 // Negates a branch condition for path-condition accumulation: comparisons
@@ -522,6 +528,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
     std::vector<Frame> stack;
     stack.push_back({entry, seed, nullptr});
     std::vector<std::pair<ExprPtr, ExprPtr>> rets;  // (pathCond, value)
+    bool pcDepthBad = false;
     int steps = 0;
     while (!stack.empty()) {
         if (++steps > 512 || rets.size() > 32) return false;
@@ -532,7 +539,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
         bool bad = false;
         for (const Stmt& s : b.stmts) {
             ExprPtr v = substRegEnv(s.value, env, arch);
-            if (!v || exprCost(v) > 96) { bad = true; break; }
+            if (!v || exprCost(v) > 96 || !withinInlineExprBudget(v)) { bad = true; break; }
             env[s.dst] = v;
             dsts.insert(s.dst);
         }
@@ -541,9 +548,14 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
             stack.push_back({succBi, env, pc});
         };
         const auto withCond = [&](const ExprPtr& lit) {
-            if (!f.pc) return lit;
+            if (!f.pc) {
+                if (!withinInlineExprBudget(lit)) pcDepthBad = true;
+                return lit;
+            }
             if (!lit) return f.pc;
-            return Expr::makeBin(BinOp::And, f.pc, lit);
+            ExprPtr merged = Expr::makeBin(BinOp::And, f.pc, lit);
+            if (!withinInlineExprBudget(merged)) pcDepthBad = true;
+            return merged;
         };
         switch (b.term.kind) {
             case TermKind::Return: {
@@ -555,7 +567,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
                     if (it == env.end()) return false;
                     v = it->second;
                 }
-                if (!v || exprCost(v) > 400) return false;
+                if (!v || exprCost(v) > 400 || !withinInlineExprBudget(v)) return false;
                 rets.push_back({f.pc, v});
                 break;
             }
@@ -583,7 +595,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
                 // substitution as stmt values and retVal — a raw callee
                 // `a1` here would leak into the caller as a phantom read.
                 ExprPtr cond = substRegEnv(b.term.cond, env, arch);
-                if (!cond || exprCost(cond) > 96) return false;
+                if (!cond || exprCost(cond) > 96 || !withinInlineExprBudget(cond)) return false;
                 // Constant conditions arrive as Imm (makeBin folds at
                 // construction) and prune to the taken edge.
                 if (cond->kind == Expr::Kind::Imm) {
@@ -591,8 +603,11 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
                 } else if (tit->second == fit->second) {
                     emit(tit->second, f.pc);
                 } else {
-                    emit(tit->second, withCond(cond));
-                    emit(fit->second, withCond(negatePathCond(cond, arch)));
+                    const ExprPtr takenPc = withCond(cond);
+                    const ExprPtr elsePc = withCond(negatePathCond(cond, arch));
+                    if (pcDepthBad) return false;
+                    emit(tit->second, takenPc);
+                    emit(fit->second, elsePc);
                 }
                 break;
             }
@@ -606,7 +621,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
     for (int i = static_cast<int>(rets.size()) - 2; i >= 0; --i) {
         result = Expr::makeSelect(rets[i].first ? rets[i].first : Expr::makeImm(1),
                                   rets[i].second, result);
-        if (exprCost(result) > 600) return false;
+        if (exprCost(result) > 600 || !withinInlineExprBudget(result)) return false;
     }
     out = result;
     return out != nullptr;

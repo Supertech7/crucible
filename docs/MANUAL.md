@@ -121,6 +121,8 @@ This section is the complete reference for `riscv-decomp.exe` flags. Flags may u
 | `--sleigh-variant NAME` | SLEIGH variant name. |
 | `--arch-id NAME` / `--plugin DLL` | Plugin backend: decodes/lifts ISAs provided by plugin DLLs (C ABI v1; bounded lift ops). `--arch-id` names the plugin architecture. Container formats cannot select plugin archs. |
 
+Raw-architecture pitfall: `--arch` is consumed only by the generic image loader. `riscv-decomp --raw 0x1000 --arch rv64 blob.bin` therefore still uses the legacy RV32IMC/RVC path. The RV64 flat-input form is `riscv-decomp --image --raw 0x1000 --arch rv64 blob.bin`.
+
 ### 3.2 Decompile selection
 
 | Flag | Description |

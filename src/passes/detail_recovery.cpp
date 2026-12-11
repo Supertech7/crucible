@@ -361,7 +361,12 @@ bool classifyTableTarget(const ExprPtr& target, TableDispatch& td, const ArchInf
         if (load->kind != Expr::Kind::Load ||
             !entryWidthOk(load->width, load->fpSize))
             return false;
-        td.signEntries = signEntries;
+        // Bare sign-extending loads carry the same fact in Load::signExt:
+        // RV64 lw (and AArch64 ldrsw) sign-extend 32-bit PIC entries to
+        // the architectural word without any explicit SignExt wrapper.
+        // readTableWord is zero-extending, so missing this bit sends every
+        // backward branch target to the zero-extended high-memory wrap.
+        td.signEntries = signEntries || load->signExt;
         td.entryBytes = load->width;
         if (!matchTableAddr(load->lhs, td.base, td.idx, td.entryBytes, arch))
             return false;

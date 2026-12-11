@@ -222,6 +222,7 @@ ExprPtr substituteSsa(const ExprPtr& expr, int block, int stmtIdx, const SsaForm
             if (v.block != block || v.stmt < 0 || v.isPhi || v.stmt >= stmtIdx || !v.value)
                 return expr;
             const ExprPtr sub = substituteSsa(v.value, block, v.stmt, ssa, useCounts, memBarriers, depth + 1, arch);
+            if (!withinInlineExprBudget(sub)) return expr;
             if (exprReadsReg(sub, r)) return expr;
             if (!isPure(sub)) {
                 // Impure values (contain loads) inline only when the version
@@ -256,25 +257,35 @@ ExprPtr substituteSsa(const ExprPtr& expr, int block, int stmtIdx, const SsaForm
             }
             return sub;
         }
-        case Expr::Kind::Bin:
-            return Expr::makeBin(expr->binOp,
-                                 substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
-                                 substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
-        case Expr::Kind::Un:
-            return remakeUn(expr, substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
-        case Expr::Kind::Load:
-            return Expr::makeLoad(substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
-                                  expr->width, expr->signExt, expr->fpSize);
-        case Expr::Kind::Select:
-            return Expr::makeSelect(
+        case Expr::Kind::Bin: {
+            ExprPtr out = Expr::makeBin(expr->binOp,
+                                        substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
+                                        substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
+            return withinInlineExprBudget(out) ? out : expr;
+        }
+        case Expr::Kind::Un: {
+            ExprPtr out = remakeUn(expr, substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
+            return withinInlineExprBudget(out) ? out : expr;
+        }
+        case Expr::Kind::Load: {
+            ExprPtr out = Expr::makeLoad(substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
+                                         expr->width, expr->signExt, expr->fpSize);
+            return withinInlineExprBudget(out) ? out : expr;
+        }
+        case Expr::Kind::Select: {
+            ExprPtr out = Expr::makeSelect(
                 substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
                 substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
                 substituteSsa(expr->selElse, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
-        case Expr::Kind::Fma:
-            return Expr::makeFma(expr->fmaOp, expr->width,
+            return withinInlineExprBudget(out) ? out : expr;
+        }
+        case Expr::Kind::Fma: {
+            ExprPtr out = Expr::makeFma(expr->fmaOp, expr->width,
                 substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
                 substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1),
                 substituteSsa(expr->selElse, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1));
+            return withinInlineExprBudget(out) ? out : expr;
+        }
         default:
             return expr;
     }
@@ -404,36 +415,50 @@ ExprPtr forwardLoadsWithFacts(const ExprPtr& e, const std::vector<MemFact>& fact
         // and int/FP bit patterns are not interchangeable (see
         // applyStoreFact). The address expression still forwards below.
         if (!e->fpSize) {
+            ExprPtr forwarded;
             auto [lroot, loff] = addrBaseOffset(e->lhs);
             for (auto it = facts.rbegin(); it != facts.rend(); ++it) {
                 if (!sameExpr(it->addr, lroot)) continue;
                 const int64_t rel = loff - it->offset;
-                if (rel >= 0 && rel + e->width <= it->width)
-                    return extractStoredBytes(it->value, rel, e->width, e->signExt);
+                if (rel >= 0 && rel + e->width <= it->width) {
+                    forwarded = extractStoredBytes(it->value, rel, e->width, e->signExt);
+                    break;
+                }
             }
-            if (ExprPtr combined = concatFactsForLoad(lroot, loff, e->width, facts))
-                return extendLoadedValue(combined, e->width, e->signExt);
+            if (!forwarded) {
+                if (ExprPtr combined = concatFactsForLoad(lroot, loff, e->width, facts))
+                    forwarded = extendLoadedValue(combined, e->width, e->signExt);
+            }
+            // Forwarding is optional, so reject a fact that would breach the
+            // inline depth/node budget. Without this, store -> load ->
+            // wrapper -> store chains can amplify depth linearly or expanded
+            // DAG size exponentially one step per round.
+            if (forwarded && withinInlineExprBudget(forwarded))
+                return forwarded;
         }
     }
+    const auto bounded = [](const ExprPtr& out, const ExprPtr& fallback) {
+        return withinInlineExprBudget(out) ? out : fallback;
+    };
     switch (e->kind) {
         case Expr::Kind::Bin:
-            return Expr::makeBin(e->binOp, forwardLoadsWithFacts(e->lhs, facts, depth + 1),
-                                 forwardLoadsWithFacts(e->rhs, facts, depth + 1));
+            return bounded(Expr::makeBin(e->binOp, forwardLoadsWithFacts(e->lhs, facts, depth + 1),
+                                         forwardLoadsWithFacts(e->rhs, facts, depth + 1)), e);
         case Expr::Kind::Un:
-            return remakeUn(e, forwardLoadsWithFacts(e->lhs, facts, depth + 1));
+            return bounded(remakeUn(e, forwardLoadsWithFacts(e->lhs, facts, depth + 1)), e);
         case Expr::Kind::Load:
-            return Expr::makeLoad(forwardLoadsWithFacts(e->lhs, facts, depth + 1),
-                                  e->width, e->signExt, e->fpSize);
+            return bounded(Expr::makeLoad(forwardLoadsWithFacts(e->lhs, facts, depth + 1),
+                                          e->width, e->signExt, e->fpSize), e);
         case Expr::Kind::Select:
-            return Expr::makeSelect(
+            return bounded(Expr::makeSelect(
                 forwardLoadsWithFacts(e->lhs, facts, depth + 1),
                 forwardLoadsWithFacts(e->rhs, facts, depth + 1),
-                forwardLoadsWithFacts(e->selElse, facts, depth + 1));
+                forwardLoadsWithFacts(e->selElse, facts, depth + 1)), e);
         case Expr::Kind::Fma:
-            return Expr::makeFma(e->fmaOp, e->width,
+            return bounded(Expr::makeFma(e->fmaOp, e->width,
                 forwardLoadsWithFacts(e->lhs, facts, depth + 1),
                 forwardLoadsWithFacts(e->rhs, facts, depth + 1),
-                forwardLoadsWithFacts(e->selElse, facts, depth + 1));
+                forwardLoadsWithFacts(e->selElse, facts, depth + 1)), e);
         default:
             return e;
     }

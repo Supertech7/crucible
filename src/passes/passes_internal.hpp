@@ -23,6 +23,19 @@
 namespace dc {
 namespace detail {
 
+// Maximum structural height an inlining/substitution pass may compose, and
+// maximum expanded-tree node count. Deep or wide input expressions may still
+// exist, but passes must leave them as named temporaries instead of
+// recursively expanding them further. The node bound counts shared DAG nodes
+// once per expansion site, matching printer/consumer cost.
+inline constexpr uint32_t kMaxInlineExprDepth = 24;
+inline constexpr uint32_t kMaxInlineExprNodes = 4096;
+
+inline bool withinInlineExprBudget(const ExprPtr& e) {
+    return exprDepth(e) <= kMaxInlineExprDepth &&
+           exprExpandedCost(e) <= kMaxInlineExprNodes;
+}
+
 int exprCost(const ExprPtr& e, int depth = 0, const ArchInfo& arch = rv32Arch());
 
 void countVersionUses(const ExprPtr& e, int block, int stmtIdx, const SsaForm& ssa,
@@ -155,6 +168,9 @@ void replaceStmtRegRead(Stmt& stmt, uint32_t r, const ExprPtr& repl, const ArchI
 
 void replaceTermRegRead(Terminator& term, uint32_t r, const ExprPtr& repl, const ArchInfo& arch = rv32Arch());
 
+bool stmtWithinInlineExprBudget(const Stmt& stmt);
+bool termWithinInlineExprBudget(const Terminator& term);
+
 int countTermRegReads(const Terminator& term, uint32_t r, const ArchInfo& arch = rv32Arch());
 
 std::vector<std::set<uint32_t>> liveOutSets(const Function& fn, const ArchInfo& arch );
@@ -239,7 +255,8 @@ struct TableDispatch {
     ExprPtr idx;               // raw table index expression
     uint32_t entryBytes = 4;   // bytes per table entry (4 or word size)
     // Entries are SIGN-extended offsets (the x86-64 movslq PIC-table
-    // idiom): readTableWord zero-extends, so consumers must sign-extend
+    // idiom, or a bare sign-extending load such as RV64 lw/AArch64 ldrsw):
+    // readTableWord zero-extends, so consumers must sign-extend
     // entryBytes-wide slots before the anchor add — negative offsets
     // (backward jumps) are common and zero-extension would wrap them
     // past the top of memory.

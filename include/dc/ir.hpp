@@ -81,20 +81,10 @@ enum class UnOp {
     // Narrow results that are fp16/bf16 have no FImm width, so the
     // constant folder only folds the ops whose result is fp32/fp64.
     FCvtSH, FCvtHS, FCvtSB, FCvtBS, FCvtTO,
-    // 64-bit raw bit-reinterpret moves between the integer and FP
-    // register files (no numeric conversion):
-    //   FMvDX: int64 bits -> double bit pattern  (fmv.d.x); operand is an
-    //          integer value, result is FP-valued (double).
-    //   FMvXD: double bit pattern -> int64 bits  (fmv.x.d); operand is an
-    //          FP value, result is INTEGER-valued (the raw 64-bit
-    //          pattern). Needed by MIPS32 dmfc1/dmtc1/mfhc1/mthc1.
-    // FMvXD is deliberately NOT covered by isFpUnOp: that classifier
-    // feeds exprFpResult/exprFpValued, which must report its result as
-    // integer-valued (the int-result members of the FP range — FClass,
-    // FMvXW, FCvtW* — are excluded explicitly there, but detail_ssa's
-    // copy cannot be extended for a tail-appended op, so FMvXD stays
-    // outside the range entirely; every consumer then treats it as an
-    // ordinary integer unop, which is exactly its result type).
+    // 64-bit raw bit-reinterpret move int64 bits -> double bit pattern
+    // (fmv.d.x; no numeric conversion): operand is an integer value,
+    // result is FP-valued (double). The inverse FMvXD is documented at
+    // the enum tail.
     FMvDX,
     // FP-domain round-to-integral ops (double precision only; operand
     // and result are both double-VALUED — the integral result stays in
@@ -207,6 +197,16 @@ struct Expr {
                             // rewrites may remove width-carrying operands.
                             // 0 = legacy/unspecified (arch/evaluator width).
     uint16_t loBit = 0;   // Extract: bit index of the slice's low end
+    // Structural tree height (leaf = 1), maintained once by intern() so
+    // inlining passes can bound the expressions they compose in O(1).
+    // Saturates at 0xffff; derived from the child pointers, so it is not
+    // part of structural equality.
+    uint16_t depth = 1;
+    // Expanded-tree node count (leaf = 1): every use of a shared child is
+    // counted at that use, matching printer/naive-consumer cost. Like depth,
+    // intern() maintains it in O(1), it saturates at 0xffff, and it is not
+    // part of structural equality.
+    uint16_t expandedCost = 1;
     uint32_t auxOp = 0;   // Intrinsic: intrinsic id; Flag: FlagOp value
     // Intrinsic: argument list. Declared last so the hot scalar fields
     // stay at their offsets; vector-of-shared_ptr is cheap to copy.
@@ -329,6 +329,15 @@ inline ExprPtr remakeConcat(const ExprPtr& e, ExprPtr hi, ExprPtr lo) {
 }
 
 bool isPure(const ExprPtr& expr);
+inline uint32_t exprDepth(const ExprPtr& expr) {
+    return expr ? expr->depth : 0;
+}
+// Number of nodes in the fully expanded expression tree, counting each use
+// of a shared hash-consed subgraph separately because printers and most
+// recursive consumers expand it each time. Saturated at 0xffff.
+inline uint32_t exprExpandedCost(const ExprPtr& expr) {
+    return expr ? expr->expandedCost : 0;
+}
 bool exprReadsReg(const ExprPtr& expr, uint32_t reg);
 bool sameExpr(const ExprPtr& a, const ExprPtr& b);
 

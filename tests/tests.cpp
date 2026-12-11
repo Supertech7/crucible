@@ -35,6 +35,10 @@ ScalarObjectMap scalarObjectTypes(const std::vector<Function>& functions,
                                   const ProgramView& elf,
                                   const ObjectAccessWidths* preFold,
                                   const ArchInfo& arch);
+bool evalLeafExpr(const Function& callee, const std::vector<ExprPtr>& args,
+                  ExprPtr& out, std::set<uint32_t>& dsts, const ArchInfo& arch);
+bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
+                    ExprPtr& out, std::set<uint32_t>& dsts, const ArchInfo& arch);
 }
 
 // Per-feature unit test suites (owned by their workstreams).
@@ -11664,6 +11668,355 @@ void testRedundantLoadElim() {
         simplifyFunction(fn);
         CHECK(countLoads(fn.blocks[1].term.cond, countLoads) == 0);
         CHECK(totalLoads(fn) == 2);
+    }
+    {
+        // Self-referential load addresses are never redundant facts:
+        // after `t1 = *(t1 + 48)`, the same syntactic address in a later
+        // load denotes a different memory location. An intervening write
+        // to an unrelated register must not matter; both loads survive.
+        const auto selfLoad = [] {
+            return Expr::makeLoad(
+                Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T1),
+                              Expr::makeImm(48)),
+                1, true);
+        };
+        Function fn = oneBlock(
+            {Stmt::makeAssign(rv::T1, selfLoad()),
+             Stmt::makeAssign(rv::A1,
+                 Expr::makeBin(BinOp::Add, Expr::makeReg(rv::A1),
+                               Expr::makeImm(1))),
+             Stmt::makeAssign(rv::T1, selfLoad())},
+            Expr::makeReg(rv::T1));
+        simplifyFunction(fn);
+        CHECK(totalLoads(fn) == 2);
+    }
+}
+
+void testExprDepthBudget() {
+    using namespace dc;
+
+    ExprPtr deep = Expr::makeReg(rv::T1);
+    for (int i = 0; i < 40; ++i) {
+        deep = Expr::makeLoad(
+            Expr::makeBin(BinOp::Add, deep, Expr::makeImm(48)), 1, true);
+    }
+    CHECK(exprDepth(deep) == 81);
+    CHECK(formatExpr(deep).find("*(int8_t") != std::string::npos);
+
+    // Hash-consed DAG nodes are shared, but printing and naive recursive
+    // consumers expand every use. Expanded cost must therefore count a
+    // shared child once per use rather than once per unique object.
+    ExprPtr dag = Expr::makeReg(rv::T1);
+    for (int i = 0; i < 11; ++i)
+        dag = Expr::makeBin(BinOp::Mul, dag, dag);
+    CHECK(exprDepth(dag) == 12);
+    CHECK(exprExpandedCost(dag) == 4095);
+    dag = Expr::makeBin(BinOp::Mul, dag, dag);
+    CHECK(exprDepth(dag) == 13);
+    CHECK(exprExpandedCost(dag) == 8191);
+
+    // Single-block symbolic leaf folding uses the node budget as well:
+    // x0=x*x DAG expansion is still cheap at 2^12-1 nodes but is rejected
+    // before 2^13-1, even though both are far below the depth cap.
+    const auto doublingLeaf = [](int assigns) {
+        Function fn;
+        fn.name = "leaf";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1000 + static_cast<Addr>(assigns) * 4 + 4;
+        uint32_t prev = rv::A0;
+        for (int i = 0; i < assigns; ++i) {
+            const uint32_t dst = 0x3000 + static_cast<uint32_t>(i);
+            b.stmts.push_back(Stmt::makeAssign(
+                dst, Expr::makeBin(BinOp::Mul, Expr::makeReg(prev),
+                                   Expr::makeReg(prev))));
+            prev = dst;
+        }
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(prev);
+        fn.blocks = {b};
+        return fn;
+    };
+    {
+        Function leaf = doublingLeaf(11);
+        ExprPtr out;
+        std::set<uint32_t> dsts;
+        CHECK(detail::evalLeafExpr(leaf, {Expr::makeReg(rv::A0)}, out, dsts,
+                                   rv32Arch()));
+        CHECK(out && exprExpandedCost(out) == 4095);
+    }
+    {
+        Function leaf = doublingLeaf(12);
+        ExprPtr out;
+        std::set<uint32_t> dsts;
+        CHECK(!detail::evalLeafExpr(leaf, {Expr::makeReg(rv::A0)}, out, dsts,
+                                    rv32Arch()));
+    }
+
+    const auto maxFunctionDepth = [](const Function& fn) {
+        uint32_t maxDepth = 0;
+        const auto note = [&maxDepth](const ExprPtr& e) {
+            maxDepth = std::max(maxDepth, exprDepth(e));
+        };
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) {
+                note(s.value);
+                note(s.addr);
+                note(s.mask);
+                note(s.callee);
+                note(s.cond);
+                for (const auto& a : s.args) note(a);
+            }
+            note(b.term.cond);
+            note(b.term.targetExpr);
+            note(b.term.retVal);
+            note(b.term.switchIndex);
+            for (const auto& a : b.term.tailArgs) note(a);
+        }
+        return maxDepth;
+    };
+    const auto countLoadOccurrences = [](const ExprPtr& e, auto&& self) -> uint32_t {
+        if (!e) return 0;
+        uint32_t n = e->kind == Expr::Kind::Load ? 1u : 0u;
+        n += self(e->lhs, self);
+        n += self(e->rhs, self);
+        n += self(e->selElse, self);
+        for (const auto& arg : e->args) n += self(arg, self);
+        return n;
+    };
+    const auto totalLoadOccurrences = [&](const Function& fn) {
+        uint32_t n = 0;
+        for (const auto& b : fn.blocks) {
+            for (const auto& s : b.stmts) {
+                n += countLoadOccurrences(s.value, countLoadOccurrences);
+                n += countLoadOccurrences(s.addr, countLoadOccurrences);
+                n += countLoadOccurrences(s.mask, countLoadOccurrences);
+                n += countLoadOccurrences(s.callee, countLoadOccurrences);
+                n += countLoadOccurrences(s.cond, countLoadOccurrences);
+                for (const auto& a : s.args)
+                    n += countLoadOccurrences(a, countLoadOccurrences);
+            }
+            n += countLoadOccurrences(b.term.cond, countLoadOccurrences);
+            n += countLoadOccurrences(b.term.targetExpr, countLoadOccurrences);
+            n += countLoadOccurrences(b.term.retVal, countLoadOccurrences);
+            n += countLoadOccurrences(b.term.switchIndex, countLoadOccurrences);
+            for (const auto& a : b.term.tailArgs)
+                n += countLoadOccurrences(a, countLoadOccurrences);
+        }
+        return n;
+    };
+    const auto makeChainFn = [](int count) {
+        Function fn;
+        fn.name = "f";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1000 + static_cast<Addr>(count) * 4 + 4;
+        for (int i = 0; i < count; ++i) {
+            b.stmts.push_back(Stmt::makeAssign(
+                rv::T1,
+                Expr::makeLoad(
+                    Expr::makeBin(BinOp::Add, Expr::makeReg(rv::T1),
+                                  Expr::makeImm(48)),
+                    1, true)));
+        }
+        b.stmts.push_back(Stmt::makeAssign(rv::A0, Expr::makeReg(rv::T1)));
+        b.term.kind = TermKind::Return;
+        fn.blocks = {b};
+        return fn;
+    };
+
+    Function deepFn = makeChainFn(20);
+    simplifyFunction(deepFn);
+    CHECK(maxFunctionDepth(deepFn) <= 24);
+    CHECK(totalLoadOccurrences(deepFn) == 20);
+
+    Function shallowFn = makeChainFn(4);
+    simplifyFunction(shallowFn);
+    CHECK(maxFunctionDepth(shallowFn) > 3);
+    CHECK(totalLoadOccurrences(shallowFn) == 4);
+
+    // Store-to-load forwarding must obey the same composition budget. Each
+    // store in this chain forwards the previous fact and adds one Mul wrapper;
+    // without a depth check the fact value grows by one level per store and
+    // can re-enter the amplification path the assignment-chain cap closed.
+    Function storeFn;
+    storeFn.name = "f";
+    storeFn.address = 0x1000;
+    storeFn.entry = 0;
+    BasicBlock sb;
+    sb.id = 0;
+    sb.start = 0x1000;
+    sb.end = 0x1100;
+    sb.stmts.push_back(Stmt::makeStore(Expr::makeImm(0x2000),
+                                       Expr::makeReg(rv::A0), 4));
+    for (int i = 0; i < 32; ++i) {
+        const uint32_t prev = 0x2000 + static_cast<uint32_t>(i) * 4;
+        const uint32_t cur = prev + 4;
+        sb.stmts.push_back(Stmt::makeStore(
+            Expr::makeImm(cur),
+            Expr::makeBin(BinOp::Mul,
+                          Expr::makeLoad(Expr::makeImm(prev), 4, true),
+                          Expr::makeReg(rv::A1)),
+            4));
+    }
+    sb.term.kind = TermKind::Return;
+    storeFn.blocks = {sb};
+    simplifyFunction(storeFn);
+    size_t storeCount = 0;
+    for (const auto& s : storeFn.blocks[0].stmts)
+        if (s.kind == StmtKind::Store) ++storeCount;
+    CHECK(storeCount == 33);
+    CHECK(maxFunctionDepth(storeFn) <= 24);
+
+    // Duplicated forwarding sites amplify DAG expansion much faster than
+    // depth: each step's fact is inserted twice, so node cost doubles while
+    // depth only increases by one. The node budget must stop that chain even
+    // though it remains well below the depth cap.
+    Function dagStoreFn;
+    dagStoreFn.name = "f";
+    dagStoreFn.address = 0x1000;
+    dagStoreFn.entry = 0;
+    BasicBlock dsb;
+    dsb.id = 0;
+    dsb.start = 0x1000;
+    dsb.end = 0x1100;
+    dsb.stmts.push_back(Stmt::makeStore(Expr::makeImm(0x2000),
+                                        Expr::makeReg(rv::A0), 4));
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t prev = 0x2000 + static_cast<uint32_t>(i) * 4;
+        const uint32_t cur = prev + 4;
+        const ExprPtr load = Expr::makeLoad(Expr::makeImm(prev), 4, true);
+        dsb.stmts.push_back(Stmt::makeStore(
+            Expr::makeImm(cur), Expr::makeBin(BinOp::Mul, load, load), 4));
+    }
+    dsb.term.kind = TermKind::Return;
+    dagStoreFn.blocks = {dsb};
+    simplifyFunction(dagStoreFn);
+    size_t dagStoreCount = 0;
+    uint32_t maxStoreCost = 0;
+    for (const auto& s : dagStoreFn.blocks[0].stmts) {
+        if (s.kind != StmtKind::Store) continue;
+        ++dagStoreCount;
+        maxStoreCost = std::max(maxStoreCost, exprExpandedCost(s.value));
+    }
+    CHECK(dagStoreCount == 17);
+    CHECK(maxStoreCost <= 4096);
+
+    // Multi-block leaf evaluation also composes path conditions. A short
+    // chain folds normally; a long chain of otherwise shallow guards must
+    // fail the optional fold rather than return a deep And/Select tree.
+    const auto makePcChain = [](int conds) {
+        Function fn;
+        fn.name = "pc";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        const Addr trueRet = 0x1000 + static_cast<Addr>(conds) * 4;
+        const Addr falseRet = trueRet + 4;
+        std::vector<BasicBlock> blocks;
+        for (int i = 0; i < conds; ++i) {
+            BasicBlock b;
+            b.id = i;
+            b.start = 0x1000 + static_cast<Addr>(i) * 4;
+            b.end = b.start + 4;
+            b.term.kind = TermKind::CondJump;
+            b.term.cond = Expr::makeReg(rv::A2);
+            b.term.target = i + 1 < conds ? b.start + 4 : trueRet;
+            b.term.fallthrough = falseRet;
+            blocks.push_back(b);
+        }
+        BasicBlock tb;
+        tb.id = conds;
+        tb.start = trueRet;
+        tb.end = trueRet + 4;
+        tb.term.kind = TermKind::Return;
+        tb.term.retVal = Expr::makeImm(1);
+        BasicBlock fb;
+        fb.id = conds + 1;
+        fb.start = falseRet;
+        fb.end = falseRet + 4;
+        fb.term.kind = TermKind::Return;
+        fb.term.retVal = Expr::makeImm(0);
+        blocks.push_back(tb);
+        blocks.push_back(fb);
+        fn.blocks = std::move(blocks);
+        return fn;
+    };
+    {
+        Function shallowPc = makePcChain(4);
+        ExprPtr out;
+        std::set<uint32_t> dsts;
+        CHECK(detail::evalLeafExprMB(shallowPc, {}, out, dsts, rv32Arch()));
+        CHECK(out && exprDepth(out) <= 24);
+    }
+    {
+        Function deepPc = makePcChain(30);
+        ExprPtr out;
+        std::set<uint32_t> dsts;
+        CHECK(!detail::evalLeafExprMB(deepPc, {}, out, dsts, rv32Arch()));
+    }
+
+    // Callee-result insertion is checked at the host use site as well: a
+    // depth-12 callee expression is still allowed at exact budget depth,
+    // but not when the host spine would carry it to depth 25.
+    const auto nestMul = [](ExprPtr base, uint32_t reg, int wrappers) {
+        for (int i = 0; i < wrappers; ++i)
+            base = Expr::makeBin(BinOp::Mul, base, Expr::makeReg(reg));
+        return base;
+    };
+    const auto deepLeafCallee = [&] {
+        Function fn;
+        fn.name = "leaf";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        BasicBlock b;
+        b.id = 0;
+        b.start = 0x1000;
+        b.end = 0x1004;
+        b.term.kind = TermKind::Return;
+        b.term.retVal = nestMul(Expr::makeReg(rv::A0), rv::A1, 11);
+        fn.blocks = {b};
+        return fn;
+    };
+    const auto callerWithHostDepth = [&](int wrappers) {
+        Function fn;
+        fn.name = "caller";
+        fn.address = 0x2000;
+        fn.entry = 0;
+        BasicBlock b;
+        b.id = 0;
+        b.start = 0x2000;
+        b.end = 0x2010;
+        Stmt call = Stmt::makeCall(Expr::makeImm(0x1000),
+                                   {Expr::makeReg(rv::A0)});
+        call.resultUsed = true;
+        b.stmts.push_back(std::move(call));
+        b.stmts.push_back(Stmt::makeAssign(
+            rv::A3, nestMul(Expr::makeReg(rv::A0), rv::A2, wrappers)));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(rv::A3);
+        fn.blocks = {b};
+        return fn;
+    };
+    const auto hasCall = [](const Function& fn) {
+        for (const auto& s : fn.blocks[0].stmts)
+            if (s.kind == StmtKind::Call) return true;
+        return false;
+    };
+    {
+        std::vector<Function> fns{deepLeafCallee(), callerWithHostDepth(12)};
+        foldConstCalls(fns);
+        CHECK(!hasCall(fns[1]));
+    }
+    {
+        std::vector<Function> fns{deepLeafCallee(), callerWithHostDepth(13)};
+        foldConstCalls(fns);
+        CHECK(hasCall(fns[1]));
     }
 }
 
@@ -23392,6 +23745,7 @@ int main() {
     testStructurerElseIfOutsidePred();
     testStructurerElseIfStmtPrefix();
     testRedundantLoadElim();
+    testExprDepthBudget();
     testCoalescePseudoRegs();
     testAnnotateCallArgsIdempotent();
     testMergeIdenticalReturns();

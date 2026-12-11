@@ -89,7 +89,12 @@ void eliminateRedundantLoads(Function& fn, const ArchInfo& arch) {
                 case StmtKind::Assign:
                     killForWrite(stmt.dst);
                     if (stmt.value && stmt.dst != arch.conv.zeroReg &&
-                        stmt.value->kind == Expr::Kind::Load) {
+                        stmt.value->kind == Expr::Kind::Load &&
+                        !exprReadsReg(stmt.value->lhs, stmt.dst)) {
+                        // A self-referential address (`r = *(r + off)`)
+                        // cannot become a fact: the write changes what the
+                        // same syntactic address denotes, so a later load
+                        // must re-evaluate instead of reusing r.
                         LoadFact f;
                         f.addr = stmt.value->lhs;
                         f.width = stmt.value->width;
@@ -499,6 +504,26 @@ std::vector<std::set<uint32_t>> liveOutSets(const Function& fn, const ArchInfo& 
     return liveOut;
 }
 
+bool stmtWithinInlineExprBudget(const Stmt& stmt) {
+    const auto ok = [](const ExprPtr& e) { return withinInlineExprBudget(e); };
+    if (!ok(stmt.value) || !ok(stmt.addr) || !ok(stmt.mask) ||
+        !ok(stmt.callee) || !ok(stmt.cond))
+        return false;
+    for (const ExprPtr& arg : stmt.args)
+        if (!ok(arg)) return false;
+    return true;
+}
+
+bool termWithinInlineExprBudget(const Terminator& term) {
+    const auto ok = [](const ExprPtr& e) { return withinInlineExprBudget(e); };
+    if (!ok(term.cond) || !ok(term.targetExpr) || !ok(term.retVal) ||
+        !ok(term.switchIndex))
+        return false;
+    for (const ExprPtr& arg : term.tailArgs)
+        if (!ok(arg)) return false;
+    return true;
+}
+
 // Post-fixpoint self-referential inlining. `r = E` where E reads r can fold
 // into a later same-block use only outside the SSA fixpoint: the Reg(r)
 // reads left inside E mean the pre-definition value, which is exactly what
@@ -591,9 +616,15 @@ void inlineSelfRefAssigns(Function& fn, const ArchInfo& arch) {
                 for (const auto& a : block.term.tailArgs)
                     explicitReads += countRegReads(a, r, arch);
                 if (explicitReads == 0) continue;
-                replaceTermRegRead(block.term, r, sub, arch);
+                Terminator candidate = block.term;
+                replaceTermRegRead(candidate, r, sub, arch);
+                if (!termWithinInlineExprBudget(candidate)) continue;
+                block.term = std::move(candidate);
             } else {
-                replaceStmtRegRead(stmts[j], r, sub, arch);
+                Stmt candidate = stmts[j];
+                replaceStmtRegRead(candidate, r, sub, arch);
+                if (!stmtWithinInlineExprBudget(candidate)) continue;
+                stmts[j] = std::move(candidate);
             }
             stmts.erase(stmts.begin() + static_cast<long>(i));
             --i;  // rescan the same slot: chains like a=f(a, arch); a=g(a) collapse

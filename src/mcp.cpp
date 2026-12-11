@@ -3703,9 +3703,13 @@ Json toolsList() {
 
     tools.arr.push_back(makeTool(
         "decompile",
-        "Decompile an RV32IMC/RVC ELF function (or all with \"all\": true) "
-        "to pseudo-C. Optional dump_ir/dump_cfg/dump_disasm, with_callees "
-        "recursive export, depth limit, no_structure.",
+        "Decompile a function (or all with \"all\": true) to pseudo-C "
+        "through the MCP target surface: RV32IMC/RVC ELF input, or RV32 "
+        "raw input when the server was started with --raw. The MCP tool "
+        "argv does not expose --image/--arch, so multi-arch ELF64/PE/"
+        "Mach-O input currently requires the standalone CLI. "
+        "Optional dump_ir/dump_cfg/dump_disasm, with_callees recursive "
+        "export, depth limit, no_structure.",
         toolSchema({{"path", pathProp}, {"function", funcProp},
                     {"all", boolProp("decompile every function")},
                     {"with_callees", boolProp("include direct callees")},

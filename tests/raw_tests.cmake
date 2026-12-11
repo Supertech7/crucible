@@ -34,3 +34,13 @@ set_tests_properties(raw_decompile PROPERTIES
     FIXTURES_REQUIRED raw_bin
     PASS_REGULAR_EXPRESSION "sub_1018"
     FAIL_REGULAR_EXPRESSION "error")
+
+# Deep self-referential load chains must stay within the expression-depth
+# budget instead of exhausting the printer stack (MSVC hits the 1 MiB stack
+# reserve at roughly 20 chained loads without the budget/hardening).
+add_test(NAME raw_deep_chain
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_deep_chain.py"
+            --decomp $<TARGET_FILE:riscv-decomp>)
+set_tests_properties(raw_deep_chain PROPERTIES
+    PASS_REGULAR_EXPRESSION "deep-chain regression checks passed"
+    TIMEOUT 30)

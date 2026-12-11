@@ -88,6 +88,8 @@ multi-function binary prints the function list.
 | `--arch-id N` | With `--image --raw`: select a plugin-registered arch id (`7`–`15`; mutually exclusive with `--arch`). Requires the backend to be loaded via `--plugin` — e.g. `riscv-decomp --image --raw 0x8000 --plugin cpu.dll --arch-id 7 blob.bin`. |
 | `--raw ADDR` | Treat the input as a flat binary/firmware blob loaded at `ADDR` (`0x`-hex or decimal). The whole file becomes one executable section; entry defaults to `ADDR`. Stripped-style discovery supplies `sub_<hex>` names — all other modes work. With `--image`, `--arch` selects the decode/lift backend. |
 
+Raw-architecture pitfall: `--arch` is consumed only by the generic image loader. `riscv-decomp --raw 0x1000 --arch rv64 blob.bin` therefore still uses the legacy RV32IMC/RVC path. The RV64 flat-input form is `riscv-decomp --image --raw 0x1000 --arch rv64 blob.bin`.
+
 **Loader format matrix** (`BinaryImage::load`, i.e. `--image` and the
 `--diff` fallback chain):
 

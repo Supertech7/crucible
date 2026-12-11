@@ -457,6 +457,28 @@ void foldConstCalls(std::vector<Function>& fns, const ArchInfo& arch) {
                         }
                         if (redef) continue;
                     }
+                    // Folding is optional, so do not let insertion of the
+                    // callee expression amplify a host use site beyond the
+                    // composition budget. Check clones first: the rewrite is
+                    // all-or-nothing because a partial a0 substitution would
+                    // erase the call while leaving some reads unstitchable.
+                    bool depthOk = true;
+                    for (int j : readStmts) {
+                        Stmt candidate = block.stmts[j];
+                        replaceStmtRegRead(candidate, arch.conv.retReg, folded, arch);
+                        if (!stmtWithinInlineExprBudget(candidate)) {
+                            depthOk = false;
+                            break;
+                        }
+                    }
+                    if (depthOk && !implicitRet && termReads > 0) {
+                        Terminator candidate = block.term;
+                        replaceTermRegRead(candidate, arch.conv.retReg, folded, arch);
+                        if (!termWithinInlineExprBudget(candidate))
+                            depthOk = false;
+                    }
+                    if (!depthOk) continue;
+
                     for (int j : readStmts) replaceStmtRegRead(block.stmts[j], arch.conv.retReg, folded, arch);
                     if (implicitRet) {
                         block.term.retVal = folded;

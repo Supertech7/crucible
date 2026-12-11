@@ -750,6 +750,11 @@ public:
     // Public probe for DAG-memoization candidate filtering (the classifier
     // itself lives in the private section).
     bool exprIsFpValued(const ExprPtr& e) const { return exprFpValued(e); }
+    struct PrintedExpr {
+        std::string text;
+        int precedence = 100;
+    };
+
     std::string print(const ExprPtr& expr, int parentPrecedence = 0,
                       bool valuePos = true) const {
         if (!expr) return "0";
@@ -822,694 +827,58 @@ public:
         int precedence = 100;
         std::string text;
         switch (expr->kind) {
-            case Expr::Kind::Imm:
-                text = valueObjectText(expr->imm);
-                if (text.empty()) text = stringLiteralText(expr->imm);
-                if (text.empty()) text = immText(expr->imm);
+            case Expr::Kind::Imm: {
+                PrintedExpr printed = printImmKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
-            case Expr::Kind::Reg:
-                text = expr->reg == arch_.conv.zeroReg ? "0" : regText(expr->reg);
+            }
+            case Expr::Kind::Reg: {
+                PrintedExpr printed = printRegKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
-            case Expr::Kind::Ssa:
-                text = "v" + std::to_string(expr->ssa);
+            }
+            case Expr::Kind::Ssa: {
+                PrintedExpr printed = printSsaKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
-            case Expr::Kind::Opaque:
-                text = "0 /* unknown */";
+            }
+            case Expr::Kind::Opaque: {
+                PrintedExpr printed = printOpaqueKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
-            case Expr::Kind::FImm:
-                text = fpImmText(expr->imm, expr->width);
+            }
+            case Expr::Kind::FImm: {
+                PrintedExpr printed = printFImmKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
+            }
             case Expr::Kind::Fma: {
-                const char* fn = expr->width == 4 ? "fmaf" : "fma";
-                const std::string a = print(expr->lhs, 0);
-                const std::string b = print(expr->rhs, 0);
-                const std::string c = print(expr->selElse, 0);
-                switch (expr->fmaOp) {
-                    case 0: text = fn + std::string("(") + a + ", " + b + ", " + c + ")"; break;
-                    case 1: text = fn + std::string("(") + a + ", " + b + ", -(" + c + "))"; break;
-                    case 2: text = fn + std::string("(-") + a + ", " + b + ", " + c + ")"; break;
-                    default: text = std::string("-(") + fn + "(" + a + ", " + b + ", " + c + "))"; break;
-                }
-                precedence = 100;
+                PrintedExpr printed = printFmaKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
             }
             case Expr::Kind::Load: {
-                if (expr->width == 16 && !expr->fpSize) {
-                    text = "dc_load128((uintptr_t)(" + print(expr->lhs, 0) + "))";
-                    precedence = 100;
-                    break;
-                }
-                if (expr->fpSize) {
-                    // FP-typed load: flw/fld read a float/double value.
-                    // A recovered aggregate's float/double member prints
-                    // as `->f_<off>`; anything else keeps the raw cast.
-                    const std::string ft = expr->fpSize == 4 ? "float" : "double";
-                    if (const std::string sf = structFieldAccess(
-                            expr->lhs, expr->width, false, false,
-                            ft.c_str());
-                        !sf.empty()) {
-                        text = sf;
-                        break;
-                    }
-                    const std::string addr =
-                        expr->lhs && expr->lhs->kind == Expr::Kind::Imm
-                            ? immText(expr->lhs->imm)
-                            : print(expr->lhs, 0);
-                    text = "*(" + ft + " *)(intptr_t)(" + addr + ")";
-                    break;
-                }
-                const std::string lt = loadType(expr->width, expr->signExt);
-                if (expr->lhs && expr->lhs->kind == Expr::Kind::Imm) {
-                    const Addr a = static_cast<Addr>(expr->lhs->imm);
-                    if (const ScalarObject* so = scalarObject(a, expr->width)) {
-                        text = so->name;
-                        break;
-                    }
-                    // A word load from a slot an applied relocation tied to
-                    // an undefined symbol yields that symbol's address:
-                    // print `&name`/`name` plus the reloc addend instead of
-                    // dereferencing the (zero) relocated contents.
-                    if (elf_ && expr->width ==
-                                     static_cast<uint32_t>(arch_.addrBits / 8)) {
-                        int32_t xadd = 0;
-                        if (const ElfExternal* ext = elf_->externAt(a, &xadd)) {
-                            std::string t = ext->function
-                                ? "(intptr_t)(" + sanitizeName(ext->name) + ")"
-                                : "(intptr_t)(&" + sanitizeName(ext->name) + ")";
-                            if (xadd > 0) {
-                                t += " + " + std::to_string(xadd);
-                            } else if (xadd < 0) {
-                                t += " - " +
-                                     std::to_string(-static_cast<int64_t>(xadd));
-                            }
-                            text = t;
-                            break;
-                        }
-                    }
-                    if (const std::string oa = objectAddrText(expr->lhs->imm); !oa.empty()) {
-                        text = "*(" + lt + " *)(" + oa + ")";
-                        break;
-                    }
-                }
-                if (const std::string sn = frameSlotName(expr->lhs, expr->width);
-                    !sn.empty()) {
-                    text = sn;
-                    break;
-                }
-                if (const std::string mn = frameSlotMemberName(expr->lhs, expr->width);
-                    !mn.empty()) {
-                    text = mn;
-                    break;
-                }
-                if (const std::string sf =
-                        structFieldAccess(expr->lhs, expr->width, expr->signExt, false);
-                    !sf.empty()) {
-                    text = sf;
-                    break;
-                }
-                // A whole-address load through a pointer-typed register drops
-                // the intptr_t cast and reads as a normal dereference.
-                if (expr->lhs && expr->lhs->kind == Expr::Kind::Reg &&
-                    isPtrType(typeName(types_, expr->lhs->reg, arch_))) {
-                    const std::string addr = regText(expr->lhs->reg);
-                    const std::string bt = typeName(types_, expr->lhs->reg, arch_);
-                    text = lt == ptrPointee(bt) ? "*" + addr
-                                                : "*(" + lt + " *)(" + addr + ")";
-                } else if (const std::string id =
-                               (lt == "int32_t" || lt == "uint8_t" ||
-                                lt == "uint16_t" || lt == "int64_t" ||
-                                lt == "uint64_t")
-                                   ? indexedDeref(expr->lhs, expr->width)
-                                   : "";
-                           !id.empty()) {
-                    text = id;
-                } else if (const std::string ba = printByteAddr(expr->lhs); !ba.empty()) {
-                    text = "*(" + lt + " *)(" + ba + ")";
-                } else {
-                    // An Imm address operand keeps numeric form — a string
-                    // literal would claim lvalue/string semantics it lacks.
-                    const std::string addr =
-                        expr->lhs && expr->lhs->kind == Expr::Kind::Imm
-                            ? immText(expr->lhs->imm)
-                            : print(expr->lhs, 0);
-                    text = "*(" + lt + " *)(intptr_t)(" + addr + ")";
-                }
+                PrintedExpr printed = printLoadKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
             }
             case Expr::Kind::Un: {
-                // Zicsr CSR access: reads and store-target markers print as
-                // `csr_<name>` lvalues (unknown numbers keep csr_0xNNN).
-                if (expr->unOp == UnOp::CsrRead || expr->unOp == UnOp::CsrAddr) {
-                    text = csrLvalue(csrIndex(expr));
-                    precedence = 100;
-                    break;
-                }
-                // RV32F/D unary ops: sqrt, conversions, raw moves, fclass.
-                if (expr->unOp >= UnOp::FSqrtS) {
-                    const std::string arg = print(expr->lhs, 0);
-                    switch (expr->unOp) {
-                        case UnOp::FSqrtS: text = "sqrtf((float)(" + arg + "))"; break;
-                        case UnOp::FSqrtD: text = "sqrt(" + arg + ")"; break;
-                        case UnOp::FMvXW: text = "dc_f2u32((float)(" + arg + "))"; break;
-                        case UnOp::FMvWX: text = "dc_u32f((uint32_t)(" + arg + "))"; break;
-                        case UnOp::FClassS: text = "dc_fclass_s((float)(" + arg + "))"; break;
-                        case UnOp::FClassD: text = "dc_fclass_d(" + arg + ")"; break;
-                        case UnOp::FCvtWS: case UnOp::FCvtWD:
-                            text = fpCvtToIntText(arg, false); break;
-                        case UnOp::FCvtWUS: case UnOp::FCvtWUD:
-                            text = fpCvtToIntText(arg, true); break;
-                        case UnOp::FCvtSW: case UnOp::FCvtDW:
-                            text = "((" + std::string(expr->unOp == UnOp::FCvtSW
-                                     ? "float" : "double") + ")(int32_t)(" +
-                                   arg + "))";
-                            break;
-                        case UnOp::FCvtSWU: case UnOp::FCvtDWU:
-                            text = "((" + std::string(expr->unOp == UnOp::FCvtSWU
-                                     ? "float" : "double") + ")(uint32_t)(" +
-                                   arg + "))";
-                            break;
-                        case UnOp::FCvtSD: text = "((float)(" + arg + "))"; break;
-                        case UnOp::FCvtDS: text = "(" + arg + ")"; break;
-                        // fp16/bf16 <-> fp32 and round-to-odd narrows: the
-                        // operand is a raw bit pattern (vector lane), so the
-                        // helpers take/return bit patterns, not floats.
-                        case UnOp::FCvtSH:
-                            text = "dc_f16_to_f32_bits((uint32_t)(" + arg + "))";
-                            break;
-                        case UnOp::FCvtHS:
-                            text = "dc_f32_to_f16_bits((uint32_t)(" + arg + "))";
-                            break;
-                        case UnOp::FCvtSB:
-                            text = "dc_bf16_to_f32_bits((uint32_t)(" + arg + "))";
-                            break;
-                        case UnOp::FCvtBS:
-                            text = "dc_f32_to_bf16_bits((uint32_t)(" + arg + "))";
-                            break;
-                        case UnOp::FCvtTO:
-                            text = "dc_f64_to_f32_rto_bits((uint64_t)(" + arg + "))";
-                            break;
-                        // 64-bit int -> double bit reinterpret (fmv.d.x):
-                        // dc_u64d is emitted whenever any FP code exists.
-                        case UnOp::FMvDX:
-                            text = "dc_u64d((uint64_t)(" + arg + "))";
-                            break;
-                        // 64-bit double bits -> int64 (fmv.x.d): the
-                        // INVERSE of FMvDX. Prints self-contained — no
-                        // dc_* helper exists for this direction and the
-                        // helper table lives in emit_emit.cpp — so it
-                        // uses a union pun (the same idiom dc_u64d
-                        // implements, inverted).
-                        case UnOp::FMvXD:
-                            text = fpBitsText(arg);
-                            break;
-                        // FP-domain round-to-integral (double -> double):
-                        // the result stays a double value in the FPR.
-                        case UnOp::FTruncD: text = "trunc(" + arg + ")"; break;
-                        case UnOp::FCeilD:  text = "ceil(" + arg + ")"; break;
-                        case UnOp::FFloorD: text = "floor(" + arg + ")"; break;
-                        case UnOp::FRoundD: text = "nearbyint(" + arg + ")"; break;
-                        default: text = arg; break;
-                    }
-                    precedence = 100;
-                    break;
-                }
-                // Bitmanip unary ops print as GCC builtins. Count
-                // operations are width-sensitive: ctz/clz/popcount of zero
-                // and clz's leading-zero count differ between 16/32/64-bit
-                // machine operands. The IR carries the domain width
-                // explicitly because emission-prep rewrites can remove the
-                // width-carrying Extract that originally showed it.
-                if (isCountUnOp(expr->unOp) || expr->unOp == UnOp::Rev8) {
-                    const std::string arg = print(expr->lhs, 0);
-                    if (isCountUnOp(expr->unOp)) {
-                        text = countOpText(expr->unOp, arg,
-                                           countDomainWidth(expr));
-                    } else if (wordBits(arch_) == 64) {
-                        text = "__builtin_bswap64((unsigned long long)(" + arg +
-                               "))";
-                    } else {
-                        text = "__builtin_bswap32((unsigned int)(" + arg + "))";
-                    }
-                    precedence = 100;
-                    break;
-                }
-                if (expr->unOp == UnOp::BitNot && exprPrintsPtr(expr->lhs)) {
-                    text = "~" + castUnsignedWord(expr->lhs, 90);
-                    precedence = 90;
-                    break;
-                }
-                if (expr->unOp == UnOp::BitNot && bitwiseFpTree(expr)) {
-                    // XMM bitwise instructions operate on raw vector bits even
-                    // though scalar xmm locals are declared double for FP use.
-                    // Reinterpret through the bit pattern and bitcast the
-                    // result back to double so assignment/extraction stays valid C.
-                    text = "dc_u64d((uint64_t)(~" +
-                           bitPatternText(expr->lhs) + "))";
-                    precedence = 100;
-                    break;
-                }
-                const char* op = "?";
-                switch (expr->unOp) {
-                    case UnOp::Neg: op = "-"; break;
-                    case UnOp::LogNot: op = "!"; break;
-                    case UnOp::BitNot: op = "~"; break;
-                    default: break;
-                }
-                text = std::string(op) + print(expr->lhs, 90);
-                precedence = 90;
+                PrintedExpr printed = printUnKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
             }
             case Expr::Kind::Bin: {
-                const BinOp op = expr->binOp;
-                // EVEX vpcmpb mask-computation or-chains compress to the
-                // lane-compare helper: the lifter's per-lane bit assembly
-                // is exact but enormous (~200 chars per lane).
-                if (op == BinOp::Or) {
-                    ExprPtr vva, vvb, vkm;
-                    if (matchVpcmpbMask128(expr, vva, vvb, vkm)) {
-                        text = "dc_vpcmpb8x128_msk(" + vectorWideText(vva) +
-                               ", " + vectorWideText(vvb) + ", (uint64_t)(" +
-                               print(vkm, 0) + "))";
-                        precedence = 100;
-                        break;
-                    }
-                    // pmovmskb sign-bit gather: the lifter assembles the
-                    // scalar mask bit by bit (~60 chars per lane in the
-                    // arithmetic print), the helper is the exact gather.
-                    ExprPtr mmb, mmh;
-                    int mmLanes = 0, mmHiMode = 0;
-                    if (matchMovmskb128(expr, mmb, mmh, mmLanes,
-                                        mmHiMode)) {
-                        if (mmLanes == 16) {
-                            const std::string mmt = vectorWideText(mmb);
-                            if (!mmt.empty()) {
-                                text = "dc_pmovmskb8x128(" + mmt + ")";
-                                precedence = 100;
-                                break;
-                            }
-                        } else if (mmLanes == 32) {
-                            // Unified form slices the wide base into its
-                            // halves; the companion form reads each half
-                            // container directly.
-                            const std::string loT =
-                                mmHiMode == 1
-                                    ? laneVectorText(mmb, 0)
-                                    : vectorWideText(mmb);
-                            const std::string hiT =
-                                mmHiMode == 1
-                                    ? laneVectorText(mmb, 128)
-                                    : vectorWideText(mmh);
-                            if (!loT.empty() && !hiT.empty()) {
-                                text = "dc_pmovmskb8x256(" + loT + ", " +
-                                       hiT + ")";
-                                precedence = 100;
-                                break;
-                            }
-                        }
-                    }
-                    // vpcmp-style compare-mask gathers: bit i is the
-                    // byte-lane compare result (string/memchr scans).
-                    {
-                        ExprPtr gaLo, gaHi, gbLo, gbHi, gkm;
-                        int gLanes = 0, gOp = -1, gImmB = -1;
-                        int gHmA = 0, gHmB = 0;
-                        if (matchCmpGatherG(expr, gLanes, gaLo, gaHi, gbLo,
-                                            gbHi, gOp, gkm, gImmB, gHmA,
-                                            gHmB)) {
-                            const bool wide = (gLanes == 32);
-                            const std::string kmT =
-                                gkm ? print(gkm, 100)
-                                    : (wide ? "0xffffffffull" : "0xffffull");
-                            std::string text2;
-                            if (wide) {
-                                const std::string aloT =
-                                    gHmA == 1 ? laneVectorText(gaLo, 0)
-                                              : vectorWideText(gaLo);
-                                const std::string ahiT =
-                                    gHmA == 1 ? laneVectorText(gaLo, 128)
-                                              : vectorWideText(gaHi);
-                                std::string bloT, bhiT;
-                                if (gImmB >= 0) {
-                                    bloT = splatLaneConstantText(
-                                        static_cast<uint64_t>(gImmB), 8);
-                                    bhiT = bloT;
-                                } else {
-                                    bloT = gHmB == 1
-                                               ? laneVectorText(gbLo, 0)
-                                               : vectorWideText(gbLo);
-                                    bhiT = gHmB == 1
-                                               ? laneVectorText(gbLo, 128)
-                                               : vectorWideText(gbHi);
-                                }
-                                if (!aloT.empty() && !ahiT.empty() &&
-                                    !bloT.empty() && !bhiT.empty()) {
-                                    text2 = "dc_cmpmaskg8x256(" + aloT +
-                                            ", " + ahiT + ", " + bloT +
-                                            ", " + bhiT + ", " +
-                                            std::to_string(gOp) + ", " +
-                                            kmT + ")";
-                                }
-                            } else {
-                                const std::string aT = vectorWideText(gaLo);
-                                std::string bT;
-                                if (gImmB >= 0)
-                                    bT = splatLaneConstantText(
-                                        static_cast<uint64_t>(gImmB), 8);
-                                else
-                                    bT = vectorWideText(gbLo);
-                                if (!aT.empty() && !bT.empty()) {
-                                    text2 = "dc_cmpmaskg8x128(" + aT +
-                                            ", " + bT + ", " +
-                                            std::to_string(gOp) + ", " +
-                                            kmT + ")";
-                                }
-                            }
-                            if (!text2.empty()) {
-                                text = text2;
-                                precedence = 100;
-                                break;
-                            }
-                        }
-                    }
-                    ExprPtr caLo, caHi, cbLo, cbHi;
-                    int cmOp = -1, cmImmB = -1, cmHmA = 0, cmHmB = 0;
-                    if (matchCmpMask8x256(expr, caLo, caHi, cbLo, cbHi,
-                                          cmOp, cmImmB, cmHmA, cmHmB)) {
-                        const std::string aloT =
-                            cmHmA == 1 ? laneVectorText(caLo, 0)
-                                       : vectorWideText(caLo);
-                        const std::string ahiT =
-                            cmHmA == 1 ? laneVectorText(caLo, 128)
-                                       : vectorWideText(caHi);
-                        std::string bloT, bhiT;
-                        if (cmImmB >= 0) {
-                            bloT = splatLaneConstantText(
-                                static_cast<uint64_t>(cmImmB), 8);
-                            bhiT = bloT;
-                        } else {
-                            bloT = cmHmB == 1
-                                       ? laneVectorText(cbLo, 0)
-                                       : vectorWideText(cbLo);
-                            bhiT = cmHmB == 1
-                                       ? laneVectorText(cbLo, 128)
-                                       : vectorWideText(cbHi);
-                        }
-                        if (!aloT.empty() && !ahiT.empty() &&
-                            !bloT.empty() && !bhiT.empty()) {
-                            text = "dc_cmpmask8x256(" + aloT + ", " +
-                                   ahiT + ", " + bloT + ", " + bhiT +
-                                   ", " + std::to_string(cmOp) + ")";
-                            precedence = 100;
-                            break;
-                        }
-                    }
-                }
-                // Bitfield extract on a recovered aggregate word: prints as
-                // the synthesized bitfield member (atomic, never parens).
-                if (const std::string bf = bitfieldExtractText(expr);
-                    !bf.empty()) {
-                    text = bf;
-                    precedence = 100;
-                    break;
-                }
-                // RV32F/D binary ops: arithmetic, min/max, sign injection,
-                // and comparisons (which yield an integer 0/1).
-                if (isFpBinOp(op)) {
-                    const bool single = isFpSingle(op);
-                    // Operands print at atomic precedence: a bare Select
-                    // (precedence ~20) would otherwise be swallowed by the
-                    // surrounding operator — `(a + c ? x : y)` parses as
-                    // `(a + c) ? x : y`. The (float)(...) cast already
-                    // parenthesizes single-precision operands, but doubles
-                    // go in bare, so 100 is required for both.
-                    const std::string a = print(expr->lhs, 100);
-                    const std::string b = print(expr->rhs, 100);
-                    if (isFpCompare(op)) {
-                        const char* sym = op == BinOp::FEqS || op == BinOp::FEqD ? "=="
-                            : op == BinOp::FLtS || op == BinOp::FLtD ? "<" : "<=";
-                        const std::string ae = single ? "(float)(" + a + ")" : a;
-                        const std::string be = single ? "(float)(" + b + ")" : b;
-                        text = "(" + ae + " " + sym + " " + be + ")";
-                    } else if (op == BinOp::FMinS || op == BinOp::FMinD ||
-                               op == BinOp::FMaxS || op == BinOp::FMaxD) {
-                        const std::string fn =
-                            (op == BinOp::FMinS ? "fminf" : op == BinOp::FMinD ? "fmin"
-                             : op == BinOp::FMaxS ? "fmaxf" : "fmax");
-                        text = fn + "(" + (single ? "(float)(" + a + "),(float)(" + b + ")"
-                                                  : a + "," + b) + ")";
-                    } else if (op == BinOp::FSGnjS || op == BinOp::FSGnjD ||
-                               op == BinOp::FSGnjnS || op == BinOp::FSGnjnD ||
-                               op == BinOp::FSGnjxS || op == BinOp::FSGnjxD) {
-                        const std::string fn = single ? "copysignf" : "copysign";
-                        std::string signSrc;
-                        if (op == BinOp::FSGnjS || op == BinOp::FSGnjD)
-                            signSrc = b;
-                        else if (op == BinOp::FSGnjnS || op == BinOp::FSGnjnD)
-                            signSrc = "-(" + b + ")";
-                        else {
-                            // fsgnjx: result sign = sign(a) XOR sign(b).
-                            // copysign(±1, x) extracts exactly the sign bit —
-                            // correct for NaN/inf operands where a*b would
-                            // produce a NaN whose sign is not the XOR — and
-                            // the product is always ±1, never NaN.
-                            const std::string one = single ? "1.0f" : "1.0";
-                            const std::string aw =
-                                single ? "(float)(" + a + ")" : a;
-                            const std::string bw =
-                                single ? "(float)(" + b + ")" : b;
-                            signSrc = fn + "(" + one + ",(" + aw + "))*" +
-                                      fn + "(" + one + ",(" + bw + "))";
-                        }
-                        text = fn + "((" + (single ? "(float)(" + a + ")" : a) + "),(" +
-                               signSrc + "))";
-                    } else {
-                        // FAdd/FSub/FMul/FDiv/FNeg per precision.
-                        const char* sym = op == BinOp::FAddS || op == BinOp::FAddD ? "+"
-                            : op == BinOp::FSubS || op == BinOp::FSubD ? "-"
-                            : op == BinOp::FMulS || op == BinOp::FMulD ? "*" : "/";
-                        const std::string ae = single ? "(float)(" + a + ")" : a;
-                        const std::string be = single ? "(float)(" + b + ")" : b;
-                        text = "(" + ae + " " + sym + " " + be + ")";
-                    }
-                    precedence = 100;
-                    break;
-                }
-                const char* symbol = binOpSymbol(op);
-
-                if ((op == BinOp::And || op == BinOp::Or || op == BinOp::Xor) &&
-                    bitwiseFpTree(expr)) {
-                    // Logical SIMD instructions are integer bit operations on
-                    // architectural vector registers. Because the C model uses
-                    // double-typed xmm locals for scalar FP, spell the whole
-                    // bitwise tree in uint64_t bit space and bitcast the result
-                    // back to double; a direct `xmm0 & xmm1` is ill-formed C.
-                    text = "dc_u64d((uint64_t)(" +
-                           bitPatternText(expr->lhs) + " " + symbol + " " +
-                           bitPatternText(expr->rhs) + "))";
-                    precedence = 100;
-                    break;
-                }
-
-                if ((op == BinOp::And || op == BinOp::Or || op == BinOp::Xor) &&
-                    (exprPrintsPtr(expr->lhs) || exprPrintsPtr(expr->rhs))) {
-                    // Bitwise machine ops sometimes share a register version
-                    // that type recovery also uses as a pointer base. The
-                    // operation itself is integer bit manipulation, so both
-                    // sides must be reinterpreted as word bits rather than
-                    // forming ill-formed pointer arithmetic.
-                    text = "(" + castUnsignedWord(expr->lhs, 80) + " " +
-                           symbol + " " + castUnsignedWord(expr->rhs, 81) + ")";
-                    precedence = 100;
-                    break;
-                }
-
-                if (isUnsignedComparison(op)) {
-                    text = "(" + castUnsignedWord(expr->lhs, 50) + " " + symbol + " " +
-                           castUnsignedWord(expr->rhs, 50) + ")";
-                    precedence = 100;
-                    break;
-                }
-                // Signed/equality comparison with exactly one pointer-typed
-                // operand: `p < 5` / `p == q` mixes pointer and integer,
-                // which C forbids. The machine compares word-width
-                // patterns, so reinterpret the pointer side as the signed
-                // word type (signed semantics match slt/sle/seq on the
-                // raw bits). `p == 0` stays a plain null-pointer comparison.
-                if (op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt ||
-                    op == BinOp::Ge || op == BinOp::Eq || op == BinOp::Ne) {
-                    const bool lp = exprPrintsPtr(expr->lhs);
-                    const bool rp = exprPrintsPtr(expr->rhs);
-                    if (lp != rp) {
-                        const ExprPtr& pexpr = lp ? expr->lhs : expr->rhs;
-                        const ExprPtr& iexpr = lp ? expr->rhs : expr->lhs;
-                        const bool nullCmp =
-                            (op == BinOp::Eq || op == BinOp::Ne) &&
-                            iexpr->kind == Expr::Kind::Imm && iexpr->imm == 0;
-                        if (!nullCmp) {
-                            const std::string ptxt =
-                                "(" + std::string(signedWordT()) + ")(" +
-                                print(pexpr, 0) + ")";
-                            const std::string itxt = castSignedWord(iexpr, 50);
-                            text = lp ? "(" + ptxt + " " + symbol + " " + itxt + ")"
-                                      : "(" + itxt + " " + symbol + " " + ptxt + ")";
-                            precedence = 100;
-                            break;
-                        }
-                    }
-                }
-                if (op == BinOp::DivU || op == BinOp::RemU) {
-                    text = "(" + castUnsignedWord(expr->lhs, 80) + " " + symbol + " " +
-                           castUnsignedWord(expr->rhs, 81) + ")";
-                    precedence = 100;
-                    break;
-                }
-                if (op == BinOp::MulH || op == BinOp::MulHU || op == BinOp::MulHSU) {
-                    // High word of a 64-bit product, spelled out with explicit
-                    // operand signedness so the C semantics match RV32M.
-                    const bool lSign = op != BinOp::MulHU;
-                    const bool rSign = op == BinOp::MulH;
-                    text = std::string("(int32_t)((") + mulOperand(expr->lhs, lSign) + " * " +
-                           mulOperand(expr->rhs, rSign) + ") >> 32)";
-                    precedence = 100;
-                    break;
-                }
-                if (op == BinOp::Clmul || op == BinOp::ClmulH ||
-                    op == BinOp::ClmulR) {
-                    // Zbc carry-less multiply has no C operator; the
-                    // dc_clmul* helpers (emitted when used) compute the
-                    // selected window of the 64-bit GF(2) product.
-                    const char* fn = op == BinOp::Clmul ? "dc_clmul"
-                                    : op == BinOp::ClmulH ? "dc_clmulh"
-                                                          : "dc_clmulr";
-                    text = std::string(fn) + "(" + print(expr->lhs, 0) + "," +
-                           print(expr->rhs, 0) + ")";
-                    precedence = 100;
-                    break;
-                }
-                if (op == BinOp::Shr) {
-                    text = "(" + castUnsignedWord(expr->lhs, 71) + " >> " + print(expr->rhs, 90) + ")";
-                    precedence = 100;
-                    break;
-                }
-                if (op == BinOp::Sar) {
-                    text = "(" + castSignedWord(expr->lhs, 71) + " >> " + print(expr->rhs, 90) + ")";
-                    precedence = 100;
-                    break;
-                }
-                if (op == BinOp::Shl) {
-                    // C binds shifts looser than +/-/*, so `a + b << c` reads
-                    // ambiguously even though it parses as `(a + b) << c`;
-                    // parenthesize any composite operand for clarity.
-                    text = print(expr->lhs, 71) + " << " + print(expr->rhs, 71);
-                    precedence = 60;
-                    break;
-                }
-
-                const int p = precedenceOf(op);
-                const int childPrecedence = p + 1;
-                // Pointer +/- integer is byte arithmetic on the machine; C
-                // scales the integer operand by the pointee element size, so
-                // spell it through intptr_t and keep the pointer type on the
-                // result. Self-arithmetic (`p += k`) on a wide pointer never
-                // reaches here — inference demotes those registers to scalar —
-                // but derived defs (`q = p + k`) keep the operand's pointer
-                // type, so the cast is required for correctness.
-                if (op == BinOp::Add || op == BinOp::Sub) {
-                    const bool lp = exprPrintsPtr(expr->lhs);
-                    const bool rp = exprPrintsPtr(expr->rhs);
-                    // `int - ptr` has no pointer-result form and `i - p` is
-                    // not valid C — spell it as integer subtraction through
-                    // intptr_t (same shape as the ptr-ptr case below).
-                    if (op == BinOp::Sub && rp && !lp) {
-                        text = "((intptr_t)" + print(expr->lhs, 100) +
-                               " - (intptr_t)" + print(expr->rhs, 100) + ")";
-                        precedence = 100;
-                        break;
-                    }
-                    if (lp != rp && (op == BinOp::Add || lp)) {
-                        const ExprPtr& pexpr = lp ? expr->lhs : expr->rhs;
-                        const ExprPtr& iexpr = lp ? expr->rhs : expr->lhs;
-                        // Byte pointers scale by 1 — plain `p + k` is already
-                        // faithful; only wider element types need intptr_t.
-                        // The pointer operand may be composite (`(p + i) + k`
-                        // on an int32_t* base) — exprPtrType finds its type
-                        // through the Add/Sub/Select chain, and the printed
-                        // operand is already pointer-typed so (intptr_t)
-                        // recovers the raw address.
-                        const std::string pt = exprPtrType(pexpr, types_, 0, arch_);
-                        if (ptrElemSize(pt) > 1) {
-                            std::string sym = op == BinOp::Sub ? "-" : "+";
-                            std::string itext;
-                            if (iexpr->kind == Expr::Kind::Imm) {
-                                if (op == BinOp::Add && iexpr->imm < 0) {
-                                    sym = "-";
-                                    itext = immText(-iexpr->imm);
-                                } else {
-                                    itext = immText(iexpr->imm);
-                                }
-                            } else {
-                                itext = "(intptr_t)" + print(iexpr, 100);
-                            }
-                            text = "(" + pt + ")((intptr_t)" +
-                                   print(pexpr, 100) + " " + sym + " " +
-                                   itext + ")";
-                            precedence = 100;
-                            break;
-                        }
-                    }
-                }
-                if (op == BinOp::Add && expr->rhs->kind == Expr::Kind::Imm && expr->rhs->imm < 0) {
-                    text = print(expr->lhs, p) + " - " + immText(-expr->rhs->imm);
-                    precedence = p;
-                    break;
-                }
-                // Pointer + pointer is not valid C — the machine add is
-                // integer arithmetic (e.g. `end = p + q` on two pointer-
-                // typed registers). Spell it through intptr_t as an integer
-                // result; pointer difference likewise yields an integer,
-                // not a pointer. Operands may be composite pointer
-                // expressions, so test exprPrintsPtr rather than Reg kind.
-                if ((op == BinOp::Add || op == BinOp::Sub) &&
-                    exprPrintsPtr(expr->lhs) && exprPrintsPtr(expr->rhs)) {
-                    if (op == BinOp::Add) {
-                        text = "((intptr_t)" + print(expr->lhs, 100) +
-                               " + (intptr_t)" + print(expr->rhs, 100) + ")";
-                        precedence = 100;
-                    } else {
-                        // Byte-pointer difference: `a - b` on two uint8_t*
-                        // yields ptrdiff_t in elements == the machine's byte
-                        // count, so the intptr_t casts are redundant. Wider
-                        // element types would scale by element size — wrong.
-                        const std::string lt = exprPtrType(expr->lhs, types_, 0, arch_);
-                        const std::string rt = exprPtrType(expr->rhs, types_, 0, arch_);
-                        if (lt == kBytePtrType && rt == kBytePtrType) {
-                            text = print(expr->lhs, p) + " - " +
-                                   print(expr->rhs, childPrecedence);
-                            precedence = p;
-                        } else {
-                            text = "((intptr_t)" + print(expr->lhs, 100) + " - (intptr_t)" +
-                                   print(expr->rhs, 100) + ")";
-                            precedence = 100;
-                        }
-                    }
-                    break;
-                }
-                // Signed comparisons and division: an unsigned-typed
-                // subexpression (e.g. an inlined DivU/Shr result) would flip
-                // C semantics — `0xFFFFFFFFu < 5` is false where the machine's
-                // slt says -1 < 5. Pin both operands to the signed word
-                // type; the cast elides itself when the operand is provably
-                // signed.
-                if (op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt ||
-                    op == BinOp::Ge || op == BinOp::Mul || op == BinOp::Div ||
-                    op == BinOp::Rem) {
-                    text = castSignedWord(expr->lhs, p) + " " + symbol + " " +
-                           castSignedWord(expr->rhs, childPrecedence);
-                    precedence = p;
-                    break;
-                }
-                text = print(expr->lhs, p) + " " + symbol + " " + print(expr->rhs, childPrecedence);
-                precedence = p;
+                PrintedExpr printed = printBinKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
             }
             // IR v2 kinds: Extract/Concat print real C when the bit
@@ -1520,606 +889,45 @@ public:
             // the same union pun UnOp::FMvXD prints — a numeric cast
             // would silently convert the double VALUE.
             case Expr::Kind::Extract: {
-                const unsigned wb = expr->bits;
-                // Width-exactness rule shared by every slice print below:
-                // the final cast truncates to uintTypeForWidth(wb) bits, so
-                // when that width IS the slice width (8/16/32/64) the mask
-                // keeps exactly the bits the cast would keep anyway — drop
-                // it. A zero shift is identity — drop it. And when no shift
-                // remains the container conversion is redundant too:
-                // conversion through any unsigned integer width preserves
-                // low bits exactly, so `(uint8_t)((uint64_t)x >> 0) & 0xff`
-                // collapses to `(uint8_t)(x)` — the idiomatic C form.
-                // Non-exact widths (bitfield slices) keep their mask.
-                const bool exactW =
-                    wb == 8 || wb == 16 || wb == 32 || wb == 64;
-                // Slices of provably-zero windows fold to the zero constant:
-                // the vector-zero idiom (vpxor-self) threads Concat(0,0)
-                // trees through memcmp/strlen byte compares, and printing
-                // them through the concat/extract macros is both unreadable
-                // and lossy.
-                if (provablyZeroWindow(expr->lhs, expr->loBit, wb)) {
-                    text = "0";
-                    precedence = 100;
-                    break;
-                }
-                // Proven-wide sources must slice structurally regardless of
-                // where the window lands: the container paths below print
-                // the source through sliceOperandText, which degrades wide
-                // concat trees to the truncating 64-bit __dc_concat macro —
-                // bits [127:64] of the real value silently read as zero.
-                // printWideSlice navigates the source structure instead; a
-                // failure keeps the historical fallback exactly as before.
-                if (wb != 0 && wb <= 128 && exprWidth(expr->lhs) > 128) {
-                    if (const std::string ws =
-                            printWideSlice(expr->lhs, expr->loBit, wb);
-                        !ws.empty()) {
-                        const std::string rt =
-                            wb <= 64 ? std::string(uintTypeForWidth(wb))
-                                     : "unsigned __int128";
-                        text = "(" + rt + ")(" + ws + ")";
-                        precedence = 100;
-                        break;
-                    }
-                }
-                if (wb != 0 && wb <= 64 && expr->loBit + wb <= 64) {
-                    if (expr->loBit == 0) {
-                        if (exactW) {
-                            text = "(" + std::string(uintTypeForWidth(wb)) + ")(" +
-                                   sliceOperandText(expr->lhs) + ")";
-                        } else {
-                            text = "(" + std::string(uintTypeForWidth(wb)) + ")((" +
-                                   sliceOperandText(expr->lhs) + ") & 0x" +
-                                   hexDigits((1ull << wb) - 1) + "ull)";
-                        }
-                    } else {
-                        std::string t = "((uint64_t)(" + sliceOperandText(expr->lhs) +
-                                        ") >> " + std::to_string(expr->loBit) + ")";
-                        if (wb < 64 && !exactW)
-                            t += " & 0x" + hexDigits((1ull << wb) - 1) + "ull";
-                        text = "(" + std::string(uintTypeForWidth(wb)) + ")(" + t + ")";
-                    }
-                } else if (wb != 0 && wb <= 128 && expr->loBit + wb <= 128) {
-                    // 128-bit vector slices use GCC's unsigned __int128 in
-                    // emitted pseudocode. The source is coerced through the
-                    // bit-container rules (vector registers include their
-                    // high companion halves).
-                    const bool vectorBase =
-                        expr->lhs && expr->lhs->kind == Expr::Kind::Reg &&
-                        vector128Reg(expr->lhs->reg);
-                    if (vectorBase && expr->loBit >= 64 && wb <= 64 &&
-                        !extXmmPseudo(expr->lhs->reg)) {
-                        // High-half lanes come directly from the companion
-                        // uint64_t local; expanding the whole 128-bit vector
-                        // for every byte lane is exact but needlessly enormous.
-                        const unsigned hiLo = expr->loBit - 64;
-                        if (hiLo == 0 && exactW) {
-                            text = "(" + std::string(uintTypeForWidth(wb)) + ")(" +
-                                   vectorHighName(expr->lhs->reg) + ")";
-                        } else if (hiLo == 0) {
-                            text = "(" + std::string(uintTypeForWidth(wb)) + ")((" +
-                                   vectorHighName(expr->lhs->reg) + ") & 0x" +
-                                   hexDigits((1ull << wb) - 1) + "ull)";
-                        } else {
-                            std::string t = "((uint64_t)(" +
-                                            vectorHighName(expr->lhs->reg) + ") >> " +
-                                            std::to_string(hiLo) + ")";
-                            if (wb < 64 && !exactW)
-                                t += " & 0x" + hexDigits((1ull << wb) - 1) + "ull";
-                            text = "(" + std::string(uintTypeForWidth(wb)) + ")(" + t + ")";
-                        }
-                    } else {
-                        std::string src = sliceOperandText(expr->lhs);
-                        if (vectorBase) src = vectorReg128Text(expr->lhs->reg);
-                        const std::string rt = wb <= 64 ? std::string(uintTypeForWidth(wb))
-                                                        : "unsigned __int128";
-                        const bool exact128 = exactW || wb == 128;
-                        if (expr->loBit == 0 && exactW) {
-                            // Low-end slice of a 128-bit container: the cast
-                            // chain collapses exactly like the 64-bit path.
-                            text = "(" + rt + ")(" + src + ")";
-                        } else {
-                            std::string t = "(((unsigned __int128)(" + src + "))";
-                            if (expr->loBit != 0)
-                                t += " >> " + std::to_string(expr->loBit);
-                            t += ")";
-                            if (wb < 128 && !exact128)
-                                t += " & " + u128MaskText(wb);
-                            text = "(" + rt + ")(" + t + ")";
-                        }
-                    }
-                } else {
-                    // Slice of a wide (>128-bit) base: navigate the value
-                    // structurally instead of truncating through the 64-bit
-                    // __dc_extract macro. Only wide bases route here — a
-                    // narrow base would re-enter this exact fallback.
-                    if (wb != 0 && wb <= 128 && exprWidth(expr->lhs) > 128) {
-                        if (const std::string ws =
-                                printWideSlice(expr->lhs, expr->loBit, wb);
-                            !ws.empty()) {
-                            const std::string rt =
-                                wb <= 64 ? std::string(uintTypeForWidth(wb))
-                                         : "unsigned __int128";
-                            text = "(" + rt + ")(" + ws + ")";
-                            precedence = 100;
-                            break;
-                        }
-                    }
-                    text = "__dc_extract(" + print(expr->lhs, 0) + ", " +
-                           std::to_string(expr->loBit) + ", " +
-                           std::to_string(expr->bits) + ")";
-                }
-                precedence = 100;
+                PrintedExpr printed = printExtractKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
             }
             case Expr::Kind::Concat: {
-                const unsigned whi = concatHiPrintWidth(expr);
-                const unsigned wlo = concatLoPrintWidth(expr);
-                // whi/wlo > 0 is implied by the <=64 sum check below only
-                // when both are nonzero; unknown widths keep the
-                // placeholder (same honesty rule as ZeroExt).
-                if (whi != 0 && wlo != 0 && whi + wlo == 128) {
-                    {
-                        ExprPtr va, vb;
-                        unsigned eqBits = 0;
-                        std::vector<std::pair<ExprPtr, unsigned>> eqLeaves;
-                        unsigned eqTotal = 0;
-                        int eqLaneOffA = 0, eqLaneOffB = 0;
-                        int eqImmA = -1, eqImmB = -1;
-                        if (flattenConcatLeaves(expr, eqLeaves, eqTotal) &&
-                            eqTotal == 128 &&
-                            matchPackedEq128(expr, eqLeaves, va, vb, eqBits,
-                                             eqLaneOffA, eqLaneOffB,
-                                             eqImmA, eqImmB)) {
-                            // The helper reads each operand slice
-                            // [off, off+128) independently; positions
-                            // proven uniform per operand. A splat-constant
-                            // side prints as the replicated lane constant.
-                            const std::string eqta =
-                                eqImmA >= 0
-                                    ? splatLaneConstantText(
-                                          static_cast<uint64_t>(eqImmA),
-                                          eqBits)
-                                    : laneVectorText(va, eqLaneOffA);
-                            const std::string eqtb =
-                                eqImmB >= 0
-                                    ? splatLaneConstantText(
-                                          static_cast<uint64_t>(eqImmB),
-                                          eqBits)
-                                    : laneVectorText(vb, eqLaneOffB);
-                            if (!eqta.empty() && !eqtb.empty()) {
-                                text = "dc_pcmpeq" + std::to_string(eqBits) +
-                                       "x128(" + eqta + ", " + eqtb + ")";
-                                precedence = 100;
-                                break;
-                            }
-                        }
-                        int gtLaneOffA = 0, gtLaneOffB = 0;
-                        if (matchPackedGt128(eqLeaves, va, vb, eqBits,
-                                             gtLaneOffA, gtLaneOffB)) {
-                            const std::string gta =
-                                laneVectorText(va, gtLaneOffA);
-                            const std::string gtb =
-                                laneVectorText(vb, gtLaneOffB);
-                            if (!gta.empty() && !gtb.empty()) {
-                                text = "dc_pcmpgt" + std::to_string(eqBits) +
-                                       "x128(" + gta + ", " + gtb + ")";
-                                precedence = 100;
-                                break;
-                            }
-                        }
-                        int mmKind = -1;
-                        int mmLaneOffA = 0, mmLaneOffB = 0;
-                        if (matchPackedMinMax128(eqLeaves, va, vb, eqBits,
-                                                 mmKind, mmLaneOffA,
-                                                 mmLaneOffB)) {
-                            const std::string mma =
-                                laneVectorText(va, mmLaneOffA);
-                            const std::string mmb =
-                                laneVectorText(vb, mmLaneOffB);
-                            if (!mma.empty() && !mmb.empty()) {
-                                static const char* kMmNames[4] = {
-                                    "dc_pminu", "dc_pmins", "dc_pmaxu",
-                                    "dc_pmaxs"};
-                                text = std::string(kMmNames[mmKind]) +
-                                       std::to_string(eqBits) + "x128(" +
-                                       mma + ", " + mmb + ")";
-                                precedence = 100;
-                                break;
-                            }
-                        }
-                        {
-                            ExprPtr kv, mvb;
-                            int bitOff = 0, kmOffA = 0, kmOffB = 0;
-                            bool zeroing = false;
-                            if (matchKmerge128(eqLeaves, va, vb, kv, eqBits,
-                                               bitOff, kmOffA, kmOffB,
-                                               zeroing)) {
-                                const std::string ka =
-                                    laneVectorText(va, kmOffA);
-                                std::string kt =
-                                    "(uint64_t)(" + print(kv, 0) + ")";
-                                if (bitOff)
-                                    kt = "(" + kt + " >> " +
-                                         std::to_string(bitOff) + ")";
-                                if (!ka.empty()) {
-                                    if (zeroing) {
-                                        text = "dc_kzero" +
-                                               std::to_string(eqBits) +
-                                               "x128(" + ka + ", " + kt +
-                                               ")";
-                                    } else {
-                                        const std::string kb =
-                                            laneVectorText(vb, kmOffB);
-                                        if (kb.empty()) goto kmerge_done;
-                                        text = "dc_kmerge" +
-                                               std::to_string(eqBits) +
-                                               "x128(" + ka + ", " + kb +
-                                               ", " + kt + ")";
-                                    }
-                                    precedence = 100;
-                                    break;
-                                }
-                            }
-                        kmerge_done:;
-                        }
-                        {
-                            int bbOffA = 0, bbOffB = 0, bbOffM = 0;
-                            ExprPtr mvb;
-                            if (matchByteBlend128(eqLeaves, va, vb, mvb,
-                                                  eqBits, bbOffA, bbOffB,
-                                                  bbOffM)) {
-                                const std::string ba =
-                                    laneVectorText(va, bbOffA);
-                                const std::string bb =
-                                    laneVectorText(vb, bbOffB);
-                                const std::string bm =
-                                    laneVectorText(mvb, bbOffM);
-                                if (!ba.empty() && !bb.empty() &&
-                                    !bm.empty()) {
-                                    text = "dc_bblend" +
-                                           std::to_string(eqBits) +
-                                           "x128(" + ba + ", " + bb +
-                                           ", " + bm + ")";
-                                    precedence = 100;
-                                    break;
-                                }
-                            }
-                        }
-                        BinOp asOp = BinOp::Add;
-                        int asLaneOffA = 0, asLaneOffB = 0;
-                        if (matchPackedAddSub128(eqLeaves, va, vb, eqBits,
-                                                 asOp, asLaneOffA,
-                                                 asLaneOffB)) {
-                            const std::string ata =
-                                laneVectorText(va, asLaneOffA);
-                            const std::string atb =
-                                laneVectorText(vb, asLaneOffB);
-                            if (!ata.empty() && !atb.empty()) {
-                                text = asOp == BinOp::Add ? "dc_padd"
-                                                          : "dc_psub";
-                                text += std::to_string(eqBits) + "x128(" +
-                                        ata + ", " + atb + ")";
-                                precedence = 100;
-                                break;
-                            }
-                        }
-                        {
-                            ExprPtr vsh;
-                            unsigned shW = 0;
-                            uint64_t shImm = 0;
-                            BinOp shOp = BinOp::Shr;
-                            int shOff = 0;
-                            if (matchPackedShift128(eqLeaves, vsh, shW,
-                                                    shOp, shImm, shOff)) {
-                                const std::string st =
-                                    laneVectorText(vsh, shOff);
-                                if (!st.empty()) {
-                                    text = "dc_ps";
-                                    text += shOp == BinOp::Shl
-                                                ? "ll"
-                                                : (shOp == BinOp::Sar ? "ra"
-                                                                      : "rl");
-                                    text += std::to_string(shW) + "x128(" +
-                                            st + ", " +
-                                            std::to_string(shImm) + ")";
-                                    precedence = 100;
-                                    break;
-                                }
-                            }
-                        }
-                        {
-                            ExprPtr wma, wmb;
-                            bool wsigned = false;
-                            int woffA = 0, woffB = 0;
-                            if (matchWideningMul128(eqLeaves, wma, wmb,
-                                                    wsigned, woffA,
-                                                    woffB)) {
-                                const std::string wa =
-                                    laneVectorText(wma, woffA);
-                                const std::string wb =
-                                    laneVectorText(wmb, woffB);
-                                if (!wa.empty() && !wb.empty()) {
-                                    text = wsigned ? "dc_pmuldq32x128("
-                                                   : "dc_pmuludq32x128(";
-                                    text += wa + ", " + wb + ")";
-                                    precedence = 100;
-                                    break;
-                                }
-                            }
-                        }
-                        {
-                            ExprPtr vma, vmb;
-                            unsigned mw = 0;
-                            int moffA = 0, moffB = 0;
-                            if (matchPackedMul128(eqLeaves, vma, vmb, mw,
-                                                  moffA, moffB)) {
-                                const std::string ma =
-                                    laneVectorText(vma, moffA);
-                                const std::string mb =
-                                    laneVectorText(vmb, moffB);
-                                if (!ma.empty() && !mb.empty()) {
-                                    text = "dc_pmull" +
-                                           std::to_string(mw) + "x128(" +
-                                           ma + ", " + mb + ")";
-                                    precedence = 100;
-                                    break;
-                                }
-                            }
-                        }
-                        {
-                            ExprPtr vtab, vctr;
-                            if (matchPshufb128(eqLeaves, vtab, vctr)) {
-                                text = "dc_pshufb8x128(" +
-                                       vectorWideText(vtab) + ", " +
-                                       vectorWideText(vctr) + ")";
-                                precedence = 100;
-                                break;
-                            }
-                        }
-                        {
-                            ExprPtr vpma, vpmb;
-                            uint64_t vpmLo = 0, vpmHi = 0;
-                            unsigned vpmW = 0;
-                            if (matchPermt2b128(eqLeaves, vpma, vpmb,
-                                                vpmLo, vpmHi, vpmW)) {
-                                const std::string ta =
-                                    laneVectorText(vpma, 0);
-                                const std::string tb =
-                                    vpmb ? laneVectorText(vpmb, 0) : ta;
-                                if (!ta.empty() && !tb.empty()) {
-                                    char ibuf[96];
-                                    snprintf(
-                                        ibuf, sizeof(ibuf),
-                                        "(((unsigned __int128)0x%llxull << "
-                                        "64) | 0x%llxull)",
-                                        (unsigned long long)vpmHi,
-                                        (unsigned long long)vpmLo);
-                                    text = "dc_vpermt2w" +
-                                           std::to_string(vpmW) + "x128(" +
-                                           ta + ", " + tb + ", " + ibuf +
-                                           ")";
-                                    precedence = 100;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    ExprPtr splat;
-                    unsigned laneBits = 0;
-                    const auto [symSplat, symBits] = repeatedSplatBase(expr);
-                    if (symSplat && (symBits == 8 || symBits == 16 ||
-                                     symBits == 32 || symBits == 64)) {
-                        splat = symSplat;
-                        laneBits = symBits;
-                    } else {
-                        std::vector<std::pair<ExprPtr, unsigned>> leaves;
-                        unsigned total = 0;
-                        if (flattenConcatLeaves(expr, leaves, total) &&
-                            total == 128 && !leaves.empty()) {
-                            const unsigned w = leaves.front().second;
-                            if ((w == 8 || w == 16 || w == 32 || w == 64) &&
-                                w * leaves.size() == 128) {
-                                bool same = true;
-                                for (size_t i = 1; i < leaves.size(); ++i) {
-                                    if (leaves[i].second != w ||
-                                        !sameExpr(leaves[i].first, leaves.front().first)) {
-                                        same = false;
-                                        break;
-                                    }
-                                }
-                                if (same) {
-                                    splat = leaves.front().first;
-                                    laneBits = w;
-                                }
-                            }
-                        }
-                    }
-                    if (splat) {
-                        text = "dc_splat" + std::to_string(laneBits) + "(" +
-                               sliceOperandText(splat) + ")";
-                        precedence = 100;
-                        break;
-                    }
-                }
-                if (whi != 0 && wlo != 0 && whi + wlo > 64 &&
-                    whi + wlo <= 128) {
-                    const std::string hiT =
-                        "(((unsigned __int128)(" +
-                        concatOperandSliceText(expr->lhs, whi) +
-                        ")) & " + u128MaskText(whi) + ")";
-                    const std::string loT =
-                        "(((unsigned __int128)(" +
-                        concatOperandSliceText(expr->rhs, wlo) +
-                        ")) & " + u128MaskText(wlo) + ")";
-                    text = "((" + hiT + " << " + std::to_string(wlo) + ") | " +
-                           loT + ")";
-                } else if (concatUsesPlaceholder(expr)) {
-                    appendConcatPlaceholder(expr, text);
-                } else {
-                    const std::string hiT =
-                        "((uint64_t)(" +
-                        concatOperandSliceText(expr->lhs, whi) +
-                        ") & 0x" + hexDigits((1ull << whi) - 1) + "ull)";
-                    const std::string loT =
-                        "((uint64_t)(" +
-                        concatOperandSliceText(expr->rhs, wlo) +
-                        ") & 0x" + hexDigits((1ull << wlo) - 1) + "ull)";
-                    text = "(" + hiT + " << " + std::to_string(wlo) + " | " +
-                           loT + ")";
-                }
-                precedence = 100;
+                PrintedExpr printed = printConcatKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
             }
-            case Expr::Kind::ZeroExt:
-                // A provably <=32-bit source zero-extended to 64 bits
-                // prints as a real C cast chain (the sleigh FMV_DX path
-                // needs this for FPSCR->FPR: a signed 32-bit register
-                // must not sign-extend into the double's high word).
-                // Wider or unknown-width sources keep the placeholder.
-                if (expr->bits == 64 && expr->lhs &&
-                    expr->lhs->bits != 0 && expr->lhs->bits <= 32) {
-                    text = "(uint64_t)(" +
-                           std::string(uintTypeForWidth(expr->lhs->bits)) +
-                           ")(" + print(expr->lhs, 0) + ")";
-                } else {
-                    text = "__dc_zext(" + print(expr->lhs, 0) + ", " +
-                           std::to_string(expr->bits) + ")";
-                }
-                precedence = 100;
+            case Expr::Kind::ZeroExt: {
+                PrintedExpr printed = printZeroExtKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
+            }
             case Expr::Kind::SignExt: {
-                // Sign extension is a signed widening conversion. The node
-                // carries its source width explicitly: range rewrites are
-                // allowed to remove width-carrying Extract children, so the
-                // operand's current `bits` metadata is not a reliable sign
-                // position. Standard widths print as C cast chains; exact
-                // non-standard widths print the shift idiom. The placeholder
-                // is kept only when the source width is genuinely unknown.
-                const unsigned sw = signExtSourceWidth(expr);
-                const bool standardTarget =
-                    expr->bits == 8 || expr->bits == 16 || expr->bits == 32 ||
-                    expr->bits == 64;
-                if (expr->lhs && (sw == 8 || sw == 16 || sw == 32) &&
-                    expr->bits > sw && standardTarget) {
-                    text = "(" + std::string(intTypeForWidth(expr->bits)) + ")(" +
-                           std::string(intTypeForWidth(sw)) + ")(" +
-                           print(expr->lhs, 0) + ")";
-                } else if (expr->lhs && sw == expr->bits && standardTarget) {
-                    // Identity-width SignExt is a pure signedness
-                    // reinterpretation of the same container.
-                    text = "(" + std::string(intTypeForWidth(expr->bits)) + ")(" +
-                           print(expr->lhs, 0) + ")";
-                } else if (expr->lhs && sw != 0 && sw < expr->bits &&
-                           standardTarget) {
-                    // Exact non-standard source width (lane/bitfield slices):
-                    // shift the sign bit to the container top and arithmetically
-                    // shift it back down. Bits above the source width are
-                    // discarded by the left shift, exactly as the IR node
-                    // specifies.
-                    const std::string sh = std::to_string(expr->bits - sw);
-                    const std::string it = std::string(intTypeForWidth(expr->bits));
-                    const std::string ut = std::string(uintTypeForWidth(expr->bits));
-                    text = "((" + it + ")((" + ut + ")(" + print(expr->lhs, 0) +
-                           ") << " + sh + ") >> " + sh + ")";
-                } else if ((expr->bits == 64 || expr->bits == 32) &&
-                           expr->lhs && lowBitsWidthOf(expr->lhs) > 0 &&
-                           lowBitsWidthOf(expr->lhs) < expr->bits) {
-                    // Legacy nodes without srcBits: recover the intended width
-                    // when the operand is structurally zero above it.
-                    const std::string sh =
-                        std::to_string(expr->bits - lowBitsWidthOf(expr->lhs));
-                    const std::string it = std::string(intTypeForWidth(expr->bits));
-                    const std::string ut = std::string(uintTypeForWidth(expr->bits));
-                    text = "((" + it + ")((" + ut + ")(" + print(expr->lhs, 0) +
-                           ") << " + sh + ") >> " + sh + ")";
-                } else {
-                    text = "__dc_sext(" + print(expr->lhs, 0) + ", " +
-                           std::to_string(expr->bits) + ")";
-                }
-                precedence = 100;
+                PrintedExpr printed = printSignExtKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
             }
             case Expr::Kind::Intrinsic: {
-                std::string t = "__dc_intrinsic_" +
-                                std::to_string(expr->auxOp) + "(";
-                for (size_t i = 0; i < expr->args.size(); ++i) {
-                    if (i != 0) t += ", ";
-                    // pcmpistri vector operands are 128-bit values: plain
-                    // print() scalarizes wide memory/concat shapes to 64
-                    // bits and would silently zero the high lanes — route
-                    // through the wide-container coercion instead.
-                    if (expr->auxOp == 21 && i < 2) {
-                        t += vectorWideText(expr->args[i]);
-                    } else {
-                        t += print(expr->args[i], 0);
-                    }
-                }
-                text = t + ")";
-                precedence = 100;
+                PrintedExpr printed = printIntrinsicKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
             }
-            case Expr::Kind::Flag:
-                text = std::string("__dc_flag_") +
-                       flagOpName(static_cast<FlagOp>(expr->auxOp)) + "(" +
-                       print(expr->lhs, 0) + ", " + print(expr->rhs, 0) + ")";
-                precedence = 100;
+            case Expr::Kind::Flag: {
+                PrintedExpr printed = printFlagKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
+            }
             case Expr::Kind::Select: {
-                // Exhaustive byte-select chains (pshufb-style variable byte
-                // extraction) print as one shift instead of a 16-deep ternary
-                // nest — see tryByteSelectChain.
-                if (const std::string chain = tryByteSelectChain(expr); !chain.empty()) {
-                    text = chain;
-                    precedence = 100;
-                    break;
-                }
-                // C's `?:` sits below `||`; arms print one notch tighter so a
-                // nested select parenthesizes for readability (it would
-                // associate correctly either way).
-                const bool tp0 = exprPrintsPtr(expr->rhs);
-                const bool ep0 = exprPrintsPtr(expr->selElse);
-                std::string tt = print(expr->rhs, 21);
-                std::string te = print(expr->selElse, 21);
-                // A recovered string address is pointer-valued in C even
-                // though its IR leaf is an integer immediate. When the other
-                // arm is scalar, keep the machine-word select in integer
-                // space; otherwise the string arm participates as a pointer.
-                const bool tstr = !tt.empty() && tt.front() == '"';
-                const bool estr = !te.empty() && te.front() == '"';
-                bool tstrInt = false, estrInt = false;
-                if (tstr) {
-                    if (ep0) {
-                        tt = "(void *)(intptr_t)(" + tt + ")";
-                    } else {
-                        tt = "(intptr_t)(" + tt + ")";
-                        tstrInt = true;
-                    }
-                }
-                if (estr) {
-                    if (tp0) {
-                        te = "(void *)(intptr_t)(" + te + ")";
-                    } else {
-                        te = "(intptr_t)(" + te + ")";
-                        estrInt = true;
-                    }
-                }
-                bool tp = tp0 || (tstr && !tstrInt);
-                bool ep = ep0 || (estr && !estrInt);
-                // `cond ? ptr : int` is a C constraint violation (only a
-                // null-pointer-constant integer arm is allowed). Route a
-                // non-zero integer arm through void* so the select is
-                // pointer-typed; a literal 0 arm is already valid.
-                if (tp != ep) {
-                    auto fixArm = [](const ExprPtr& e, std::string& s) {
-                        if (e->kind == Expr::Kind::Imm && e->imm == 0) return;
-                        s = "(void *)(intptr_t)(" + s + ")";
-                    };
-                    if (tp) fixArm(expr->selElse, te);
-                    else fixArm(expr->rhs, tt);
-                }
-                text = print(expr->lhs, 21) + " ? " + tt + " : " + te;
-                precedence = 20;
+                PrintedExpr printed = printSelectKind(expr);
+                text = std::move(printed.text);
+                precedence = printed.precedence;
                 break;
             }
         }
@@ -2127,6 +935,1387 @@ public:
         if (precedence < parentPrecedence) return "(" + text + ")";
         return text;
     }
+
+    PrintedExpr printImmKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            result.text = valueObjectText(expr->imm);
+            if (result.text.empty()) result.text = stringLiteralText(expr->imm);
+            if (result.text.empty()) result.text = immText(expr->imm);
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printRegKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            result.text = expr->reg == arch_.conv.zeroReg ? "0" : regText(expr->reg);
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printSsaKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            result.text = "v" + std::to_string(expr->ssa);
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printOpaqueKind(const ExprPtr&) const {
+        PrintedExpr result;
+        do {
+            result.text = "0 /* unknown */";
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printFImmKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            result.text = fpImmText(expr->imm, expr->width);
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printFmaKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            const char* fn = expr->width == 4 ? "fmaf" : "fma";
+            const std::string a = print(expr->lhs, 0);
+            const std::string b = print(expr->rhs, 0);
+            const std::string c = print(expr->selElse, 0);
+            switch (expr->fmaOp) {
+                case 0: result.text = fn + std::string("(") + a + ", " + b + ", " + c + ")"; break;
+                case 1: result.text = fn + std::string("(") + a + ", " + b + ", -(" + c + "))"; break;
+                case 2: result.text = fn + std::string("(-") + a + ", " + b + ", " + c + ")"; break;
+                default: result.text = std::string("-(") + fn + "(" + a + ", " + b + ", " + c + "))"; break;
+            }
+            result.precedence = 100;
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printLoadKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            if (expr->width == 16 && !expr->fpSize) {
+                result.text = "dc_load128((uintptr_t)(" + print(expr->lhs, 0) + "))";
+                result.precedence = 100;
+                break;
+            }
+            if (expr->fpSize) {
+                // FP-typed load: flw/fld read a float/double value.
+                // A recovered aggregate's float/double member prints
+                // as `->f_<off>`; anything else keeps the raw cast.
+                const std::string ft = expr->fpSize == 4 ? "float" : "double";
+                if (const std::string sf = structFieldAccess(
+                        expr->lhs, expr->width, false, false,
+                        ft.c_str());
+                    !sf.empty()) {
+                    result.text = sf;
+                    break;
+                }
+                const std::string addr =
+                    expr->lhs && expr->lhs->kind == Expr::Kind::Imm
+                        ? immText(expr->lhs->imm)
+                        : print(expr->lhs, 0);
+                result.text = "*(" + ft + " *)(intptr_t)(" + addr + ")";
+                break;
+            }
+            const std::string lt = loadType(expr->width, expr->signExt);
+            if (expr->lhs && expr->lhs->kind == Expr::Kind::Imm) {
+                const Addr a = static_cast<Addr>(expr->lhs->imm);
+                if (const ScalarObject* so = scalarObject(a, expr->width)) {
+                    result.text = so->name;
+                    break;
+                }
+                // A word load from a slot an applied relocation tied to
+                // an undefined symbol yields that symbol's address:
+                // print `&name`/`name` plus the reloc addend instead of
+                // dereferencing the (zero) relocated contents.
+                if (elf_ && expr->width ==
+                                 static_cast<uint32_t>(arch_.addrBits / 8)) {
+                    int32_t xadd = 0;
+                    if (const ElfExternal* ext = elf_->externAt(a, &xadd)) {
+                        std::string t = ext->function
+                            ? "(intptr_t)(" + sanitizeName(ext->name) + ")"
+                            : "(intptr_t)(&" + sanitizeName(ext->name) + ")";
+                        if (xadd > 0) {
+                            t += " + " + std::to_string(xadd);
+                        } else if (xadd < 0) {
+                            t += " - " +
+                                 std::to_string(-static_cast<int64_t>(xadd));
+                        }
+                        result.text = t;
+                        break;
+                    }
+                }
+                if (const std::string oa = objectAddrText(expr->lhs->imm); !oa.empty()) {
+                    result.text = "*(" + lt + " *)(" + oa + ")";
+                    break;
+                }
+            }
+            if (const std::string sn = frameSlotName(expr->lhs, expr->width);
+                !sn.empty()) {
+                result.text = sn;
+                break;
+            }
+            if (const std::string mn = frameSlotMemberName(expr->lhs, expr->width);
+                !mn.empty()) {
+                result.text = mn;
+                break;
+            }
+            if (const std::string sf =
+                    structFieldAccess(expr->lhs, expr->width, expr->signExt, false);
+                !sf.empty()) {
+                result.text = sf;
+                break;
+            }
+            // A whole-address load through a pointer-typed register drops
+            // the intptr_t cast and reads as a normal dereference.
+            if (expr->lhs && expr->lhs->kind == Expr::Kind::Reg &&
+                isPtrType(typeName(types_, expr->lhs->reg, arch_))) {
+                const std::string addr = regText(expr->lhs->reg);
+                const std::string bt = typeName(types_, expr->lhs->reg, arch_);
+                result.text = lt == ptrPointee(bt) ? "*" + addr
+                                            : "*(" + lt + " *)(" + addr + ")";
+            } else if (const std::string id =
+                           (lt == "int32_t" || lt == "uint8_t" ||
+                            lt == "uint16_t" || lt == "int64_t" ||
+                            lt == "uint64_t")
+                               ? indexedDeref(expr->lhs, expr->width)
+                               : "";
+                       !id.empty()) {
+                result.text = id;
+            } else if (const std::string ba = printByteAddr(expr->lhs); !ba.empty()) {
+                result.text = "*(" + lt + " *)(" + ba + ")";
+            } else {
+                // An Imm address operand keeps numeric form — a string
+                // literal would claim lvalue/string semantics it lacks.
+                const std::string addr =
+                    expr->lhs && expr->lhs->kind == Expr::Kind::Imm
+                        ? immText(expr->lhs->imm)
+                        : print(expr->lhs, 0);
+                result.text = "*(" + lt + " *)(intptr_t)(" + addr + ")";
+            }
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printUnKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            // Zicsr CSR access: reads and store-target markers print as
+            // `csr_<name>` lvalues (unknown numbers keep csr_0xNNN).
+            if (expr->unOp == UnOp::CsrRead || expr->unOp == UnOp::CsrAddr) {
+                result.text = csrLvalue(csrIndex(expr));
+                result.precedence = 100;
+                break;
+            }
+            // RV32F/D unary ops: sqrt, conversions, raw moves, fclass.
+            if (expr->unOp >= UnOp::FSqrtS) {
+                const std::string arg = print(expr->lhs, 0);
+                switch (expr->unOp) {
+                    case UnOp::FSqrtS: result.text = "sqrtf((float)(" + arg + "))"; break;
+                    case UnOp::FSqrtD: result.text = "sqrt(" + arg + ")"; break;
+                    case UnOp::FMvXW: result.text = "dc_f2u32((float)(" + arg + "))"; break;
+                    case UnOp::FMvWX: result.text = "dc_u32f((uint32_t)(" + arg + "))"; break;
+                    case UnOp::FClassS: result.text = "dc_fclass_s((float)(" + arg + "))"; break;
+                    case UnOp::FClassD: result.text = "dc_fclass_d(" + arg + ")"; break;
+                    case UnOp::FCvtWS: case UnOp::FCvtWD:
+                        result.text = fpCvtToIntText(arg, false); break;
+                    case UnOp::FCvtWUS: case UnOp::FCvtWUD:
+                        result.text = fpCvtToIntText(arg, true); break;
+                    case UnOp::FCvtSW: case UnOp::FCvtDW:
+                        result.text = "((" + std::string(expr->unOp == UnOp::FCvtSW
+                                 ? "float" : "double") + ")(int32_t)(" +
+                               arg + "))";
+                        break;
+                    case UnOp::FCvtSWU: case UnOp::FCvtDWU:
+                        result.text = "((" + std::string(expr->unOp == UnOp::FCvtSWU
+                                 ? "float" : "double") + ")(uint32_t)(" +
+                               arg + "))";
+                        break;
+                    case UnOp::FCvtSD: result.text = "((float)(" + arg + "))"; break;
+                    case UnOp::FCvtDS: result.text = "(" + arg + ")"; break;
+                    // fp16/bf16 <-> fp32 and round-to-odd narrows: the
+                    // operand is a raw bit pattern (vector lane), so the
+                    // helpers take/return bit patterns, not floats.
+                    case UnOp::FCvtSH:
+                        result.text = "dc_f16_to_f32_bits((uint32_t)(" + arg + "))";
+                        break;
+                    case UnOp::FCvtHS:
+                        result.text = "dc_f32_to_f16_bits((uint32_t)(" + arg + "))";
+                        break;
+                    case UnOp::FCvtSB:
+                        result.text = "dc_bf16_to_f32_bits((uint32_t)(" + arg + "))";
+                        break;
+                    case UnOp::FCvtBS:
+                        result.text = "dc_f32_to_bf16_bits((uint32_t)(" + arg + "))";
+                        break;
+                    case UnOp::FCvtTO:
+                        result.text = "dc_f64_to_f32_rto_bits((uint64_t)(" + arg + "))";
+                        break;
+                    // 64-bit int -> double bit reinterpret (fmv.d.x):
+                    // dc_u64d is emitted whenever any FP code exists.
+                    case UnOp::FMvDX:
+                        result.text = "dc_u64d((uint64_t)(" + arg + "))";
+                        break;
+                    // 64-bit double bits -> int64 (fmv.x.d): the
+                    // INVERSE of FMvDX. Prints self-contained — no
+                    // dc_* helper exists for this direction and the
+                    // helper table lives in emit_emit.cpp — so it
+                    // uses a union pun (the same idiom dc_u64d
+                    // implements, inverted).
+                    case UnOp::FMvXD:
+                        result.text = fpBitsText(arg);
+                        break;
+                    // FP-domain round-to-integral (double -> double):
+                    // the result stays a double value in the FPR.
+                    case UnOp::FTruncD: result.text = "trunc(" + arg + ")"; break;
+                    case UnOp::FCeilD:  result.text = "ceil(" + arg + ")"; break;
+                    case UnOp::FFloorD: result.text = "floor(" + arg + ")"; break;
+                    case UnOp::FRoundD: result.text = "nearbyint(" + arg + ")"; break;
+                    default: result.text = arg; break;
+                }
+                result.precedence = 100;
+                break;
+            }
+            // Bitmanip unary ops print as GCC builtins. Count
+            // operations are width-sensitive: ctz/clz/popcount of zero
+            // and clz's leading-zero count differ between 16/32/64-bit
+            // machine operands. The IR carries the domain width
+            // explicitly because emission-prep rewrites can remove the
+            // width-carrying Extract that originally showed it.
+            if (isCountUnOp(expr->unOp) || expr->unOp == UnOp::Rev8) {
+                const std::string arg = print(expr->lhs, 0);
+                if (isCountUnOp(expr->unOp)) {
+                    result.text = countOpText(expr->unOp, arg,
+                                       countDomainWidth(expr));
+                } else if (wordBits(arch_) == 64) {
+                    result.text = "__builtin_bswap64((unsigned long long)(" + arg +
+                           "))";
+                } else {
+                    result.text = "__builtin_bswap32((unsigned int)(" + arg + "))";
+                }
+                result.precedence = 100;
+                break;
+            }
+            if (expr->unOp == UnOp::BitNot && exprPrintsPtr(expr->lhs)) {
+                result.text = "~" + castUnsignedWord(expr->lhs, 90);
+                result.precedence = 90;
+                break;
+            }
+            if (expr->unOp == UnOp::BitNot && bitwiseFpTree(expr)) {
+                // XMM bitwise instructions operate on raw vector bits even
+                // though scalar xmm locals are declared double for FP use.
+                // Reinterpret through the bit pattern and bitcast the
+                // result back to double so assignment/extraction stays valid C.
+                result.text = "dc_u64d((uint64_t)(~" +
+                       bitPatternText(expr->lhs) + "))";
+                result.precedence = 100;
+                break;
+            }
+            const char* op = "?";
+            switch (expr->unOp) {
+                case UnOp::Neg: op = "-"; break;
+                case UnOp::LogNot: op = "!"; break;
+                case UnOp::BitNot: op = "~"; break;
+                default: break;
+            }
+            result.text = std::string(op) + print(expr->lhs, 90);
+            result.precedence = 90;
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printBinKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            const BinOp op = expr->binOp;
+            // EVEX vpcmpb mask-computation or-chains compress to the
+            // lane-compare helper: the lifter's per-lane bit assembly
+            // is exact but enormous (~200 chars per lane).
+            if (op == BinOp::Or) {
+                ExprPtr vva, vvb, vkm;
+                if (matchVpcmpbMask128(expr, vva, vvb, vkm)) {
+                    result.text = "dc_vpcmpb8x128_msk(" + vectorWideText(vva) +
+                           ", " + vectorWideText(vvb) + ", (uint64_t)(" +
+                           print(vkm, 0) + "))";
+                    result.precedence = 100;
+                    break;
+                }
+                // pmovmskb sign-bit gather: the lifter assembles the
+                // scalar mask bit by bit (~60 chars per lane in the
+                // arithmetic print), the helper is the exact gather.
+                ExprPtr mmb, mmh;
+                int mmLanes = 0, mmHiMode = 0;
+                if (matchMovmskb128(expr, mmb, mmh, mmLanes,
+                                    mmHiMode)) {
+                    if (mmLanes == 16) {
+                        const std::string mmt = vectorWideText(mmb);
+                        if (!mmt.empty()) {
+                            result.text = "dc_pmovmskb8x128(" + mmt + ")";
+                            result.precedence = 100;
+                            break;
+                        }
+                    } else if (mmLanes == 32) {
+                        // Unified form slices the wide base into its
+                        // halves; the companion form reads each half
+                        // container directly.
+                        const std::string loT =
+                            mmHiMode == 1
+                                ? laneVectorText(mmb, 0)
+                                : vectorWideText(mmb);
+                        const std::string hiT =
+                            mmHiMode == 1
+                                ? laneVectorText(mmb, 128)
+                                : vectorWideText(mmh);
+                        if (!loT.empty() && !hiT.empty()) {
+                            result.text = "dc_pmovmskb8x256(" + loT + ", " +
+                                   hiT + ")";
+                            result.precedence = 100;
+                            break;
+                        }
+                    }
+                }
+                // vpcmp-style compare-mask gathers: bit i is the
+                // byte-lane compare result (string/memchr scans).
+                {
+                    ExprPtr gaLo, gaHi, gbLo, gbHi, gkm;
+                    int gLanes = 0, gOp = -1, gImmB = -1;
+                    int gHmA = 0, gHmB = 0;
+                    if (matchCmpGatherG(expr, gLanes, gaLo, gaHi, gbLo,
+                                        gbHi, gOp, gkm, gImmB, gHmA,
+                                        gHmB)) {
+                        const bool wide = (gLanes == 32);
+                        const std::string kmT =
+                            gkm ? print(gkm, 100)
+                                : (wide ? "0xffffffffull" : "0xffffull");
+                        std::string text2;
+                        if (wide) {
+                            const std::string aloT =
+                                gHmA == 1 ? laneVectorText(gaLo, 0)
+                                          : vectorWideText(gaLo);
+                            const std::string ahiT =
+                                gHmA == 1 ? laneVectorText(gaLo, 128)
+                                          : vectorWideText(gaHi);
+                            std::string bloT, bhiT;
+                            if (gImmB >= 0) {
+                                bloT = splatLaneConstantText(
+                                    static_cast<uint64_t>(gImmB), 8);
+                                bhiT = bloT;
+                            } else {
+                                bloT = gHmB == 1
+                                           ? laneVectorText(gbLo, 0)
+                                           : vectorWideText(gbLo);
+                                bhiT = gHmB == 1
+                                           ? laneVectorText(gbLo, 128)
+                                           : vectorWideText(gbHi);
+                            }
+                            if (!aloT.empty() && !ahiT.empty() &&
+                                !bloT.empty() && !bhiT.empty()) {
+                                text2 = "dc_cmpmaskg8x256(" + aloT +
+                                        ", " + ahiT + ", " + bloT +
+                                        ", " + bhiT + ", " +
+                                        std::to_string(gOp) + ", " +
+                                        kmT + ")";
+                            }
+                        } else {
+                            const std::string aT = vectorWideText(gaLo);
+                            std::string bT;
+                            if (gImmB >= 0)
+                                bT = splatLaneConstantText(
+                                    static_cast<uint64_t>(gImmB), 8);
+                            else
+                                bT = vectorWideText(gbLo);
+                            if (!aT.empty() && !bT.empty()) {
+                                text2 = "dc_cmpmaskg8x128(" + aT +
+                                        ", " + bT + ", " +
+                                        std::to_string(gOp) + ", " +
+                                        kmT + ")";
+                            }
+                        }
+                        if (!text2.empty()) {
+                            result.text = text2;
+                            result.precedence = 100;
+                            break;
+                        }
+                    }
+                }
+                ExprPtr caLo, caHi, cbLo, cbHi;
+                int cmOp = -1, cmImmB = -1, cmHmA = 0, cmHmB = 0;
+                if (matchCmpMask8x256(expr, caLo, caHi, cbLo, cbHi,
+                                      cmOp, cmImmB, cmHmA, cmHmB)) {
+                    const std::string aloT =
+                        cmHmA == 1 ? laneVectorText(caLo, 0)
+                                   : vectorWideText(caLo);
+                    const std::string ahiT =
+                        cmHmA == 1 ? laneVectorText(caLo, 128)
+                                   : vectorWideText(caHi);
+                    std::string bloT, bhiT;
+                    if (cmImmB >= 0) {
+                        bloT = splatLaneConstantText(
+                            static_cast<uint64_t>(cmImmB), 8);
+                        bhiT = bloT;
+                    } else {
+                        bloT = cmHmB == 1
+                                   ? laneVectorText(cbLo, 0)
+                                   : vectorWideText(cbLo);
+                        bhiT = cmHmB == 1
+                                   ? laneVectorText(cbLo, 128)
+                                   : vectorWideText(cbHi);
+                    }
+                    if (!aloT.empty() && !ahiT.empty() &&
+                        !bloT.empty() && !bhiT.empty()) {
+                        result.text = "dc_cmpmask8x256(" + aloT + ", " +
+                               ahiT + ", " + bloT + ", " + bhiT +
+                               ", " + std::to_string(cmOp) + ")";
+                        result.precedence = 100;
+                        break;
+                    }
+                }
+            }
+            // Bitfield extract on a recovered aggregate word: prints as
+            // the synthesized bitfield member (atomic, never parens).
+            if (const std::string bf = bitfieldExtractText(expr);
+                !bf.empty()) {
+                result.text = bf;
+                result.precedence = 100;
+                break;
+            }
+            // RV32F/D binary ops: arithmetic, min/max, sign injection,
+            // and comparisons (which yield an integer 0/1).
+            if (isFpBinOp(op)) {
+                const bool single = isFpSingle(op);
+                // Operands print at atomic precedence: a bare Select
+                // (precedence ~20) would otherwise be swallowed by the
+                // surrounding operator — `(a + c ? x : y)` parses as
+                // `(a + c) ? x : y`. The (float)(...) cast already
+                // parenthesizes single-precision operands, but doubles
+                // go in bare, so 100 is required for both.
+                const std::string a = print(expr->lhs, 100);
+                const std::string b = print(expr->rhs, 100);
+                if (isFpCompare(op)) {
+                    const char* sym = op == BinOp::FEqS || op == BinOp::FEqD ? "=="
+                        : op == BinOp::FLtS || op == BinOp::FLtD ? "<" : "<=";
+                    const std::string ae = single ? "(float)(" + a + ")" : a;
+                    const std::string be = single ? "(float)(" + b + ")" : b;
+                    result.text = "(" + ae + " " + sym + " " + be + ")";
+                } else if (op == BinOp::FMinS || op == BinOp::FMinD ||
+                           op == BinOp::FMaxS || op == BinOp::FMaxD) {
+                    const std::string fn =
+                        (op == BinOp::FMinS ? "fminf" : op == BinOp::FMinD ? "fmin"
+                         : op == BinOp::FMaxS ? "fmaxf" : "fmax");
+                    result.text = fn + "(" + (single ? "(float)(" + a + "),(float)(" + b + ")"
+                                              : a + "," + b) + ")";
+                } else if (op == BinOp::FSGnjS || op == BinOp::FSGnjD ||
+                           op == BinOp::FSGnjnS || op == BinOp::FSGnjnD ||
+                           op == BinOp::FSGnjxS || op == BinOp::FSGnjxD) {
+                    const std::string fn = single ? "copysignf" : "copysign";
+                    std::string signSrc;
+                    if (op == BinOp::FSGnjS || op == BinOp::FSGnjD)
+                        signSrc = b;
+                    else if (op == BinOp::FSGnjnS || op == BinOp::FSGnjnD)
+                        signSrc = "-(" + b + ")";
+                    else {
+                        // fsgnjx: result sign = sign(a) XOR sign(b).
+                        // copysign(±1, x) extracts exactly the sign bit —
+                        // correct for NaN/inf operands where a*b would
+                        // produce a NaN whose sign is not the XOR — and
+                        // the product is always ±1, never NaN.
+                        const std::string one = single ? "1.0f" : "1.0";
+                        const std::string aw =
+                            single ? "(float)(" + a + ")" : a;
+                        const std::string bw =
+                            single ? "(float)(" + b + ")" : b;
+                        signSrc = fn + "(" + one + ",(" + aw + "))*" +
+                                  fn + "(" + one + ",(" + bw + "))";
+                    }
+                    result.text = fn + "((" + (single ? "(float)(" + a + ")" : a) + "),(" +
+                           signSrc + "))";
+                } else {
+                    // FAdd/FSub/FMul/FDiv/FNeg per precision.
+                    const char* sym = op == BinOp::FAddS || op == BinOp::FAddD ? "+"
+                        : op == BinOp::FSubS || op == BinOp::FSubD ? "-"
+                        : op == BinOp::FMulS || op == BinOp::FMulD ? "*" : "/";
+                    const std::string ae = single ? "(float)(" + a + ")" : a;
+                    const std::string be = single ? "(float)(" + b + ")" : b;
+                    result.text = "(" + ae + " " + sym + " " + be + ")";
+                }
+                result.precedence = 100;
+                break;
+            }
+            const char* symbol = binOpSymbol(op);
+
+            if ((op == BinOp::And || op == BinOp::Or || op == BinOp::Xor) &&
+                bitwiseFpTree(expr)) {
+                // Logical SIMD instructions are integer bit operations on
+                // architectural vector registers. Because the C model uses
+                // double-typed xmm locals for scalar FP, spell the whole
+                // bitwise tree in uint64_t bit space and bitcast the result
+                // back to double; a direct `xmm0 & xmm1` is ill-formed C.
+                result.text = "dc_u64d((uint64_t)(" +
+                       bitPatternText(expr->lhs) + " " + symbol + " " +
+                       bitPatternText(expr->rhs) + "))";
+                result.precedence = 100;
+                break;
+            }
+
+            if ((op == BinOp::And || op == BinOp::Or || op == BinOp::Xor) &&
+                (exprPrintsPtr(expr->lhs) || exprPrintsPtr(expr->rhs))) {
+                // Bitwise machine ops sometimes share a register version
+                // that type recovery also uses as a pointer base. The
+                // operation itself is integer bit manipulation, so both
+                // sides must be reinterpreted as word bits rather than
+                // forming ill-formed pointer arithmetic.
+                result.text = "(" + castUnsignedWord(expr->lhs, 80) + " " +
+                       symbol + " " + castUnsignedWord(expr->rhs, 81) + ")";
+                result.precedence = 100;
+                break;
+            }
+
+            if (isUnsignedComparison(op)) {
+                result.text = "(" + castUnsignedWord(expr->lhs, 50) + " " + symbol + " " +
+                       castUnsignedWord(expr->rhs, 50) + ")";
+                result.precedence = 100;
+                break;
+            }
+            // Signed/equality comparison with exactly one pointer-typed
+            // operand: `p < 5` / `p == q` mixes pointer and integer,
+            // which C forbids. The machine compares word-width
+            // patterns, so reinterpret the pointer side as the signed
+            // word type (signed semantics match slt/sle/seq on the
+            // raw bits). `p == 0` stays a plain null-pointer comparison.
+            if (op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt ||
+                op == BinOp::Ge || op == BinOp::Eq || op == BinOp::Ne) {
+                const bool lp = exprPrintsPtr(expr->lhs);
+                const bool rp = exprPrintsPtr(expr->rhs);
+                if (lp != rp) {
+                    const ExprPtr& pexpr = lp ? expr->lhs : expr->rhs;
+                    const ExprPtr& iexpr = lp ? expr->rhs : expr->lhs;
+                    const bool nullCmp =
+                        (op == BinOp::Eq || op == BinOp::Ne) &&
+                        iexpr->kind == Expr::Kind::Imm && iexpr->imm == 0;
+                    if (!nullCmp) {
+                        const std::string ptxt =
+                            "(" + std::string(signedWordT()) + ")(" +
+                            print(pexpr, 0) + ")";
+                        const std::string itxt = castSignedWord(iexpr, 50);
+                        result.text = lp ? "(" + ptxt + " " + symbol + " " + itxt + ")"
+                                  : "(" + itxt + " " + symbol + " " + ptxt + ")";
+                        result.precedence = 100;
+                        break;
+                    }
+                }
+            }
+            if (op == BinOp::DivU || op == BinOp::RemU) {
+                result.text = "(" + castUnsignedWord(expr->lhs, 80) + " " + symbol + " " +
+                       castUnsignedWord(expr->rhs, 81) + ")";
+                result.precedence = 100;
+                break;
+            }
+            if (op == BinOp::MulH || op == BinOp::MulHU || op == BinOp::MulHSU) {
+                // High word of a 64-bit product, spelled out with explicit
+                // operand signedness so the C semantics match RV32M.
+                const bool lSign = op != BinOp::MulHU;
+                const bool rSign = op == BinOp::MulH;
+                result.text = std::string("(int32_t)((") + mulOperand(expr->lhs, lSign) + " * " +
+                       mulOperand(expr->rhs, rSign) + ") >> 32)";
+                result.precedence = 100;
+                break;
+            }
+            if (op == BinOp::Clmul || op == BinOp::ClmulH ||
+                op == BinOp::ClmulR) {
+                // Zbc carry-less multiply has no C operator; the
+                // dc_clmul* helpers (emitted when used) compute the
+                // selected window of the 64-bit GF(2) product.
+                const char* fn = op == BinOp::Clmul ? "dc_clmul"
+                                : op == BinOp::ClmulH ? "dc_clmulh"
+                                                      : "dc_clmulr";
+                result.text = std::string(fn) + "(" + print(expr->lhs, 0) + "," +
+                       print(expr->rhs, 0) + ")";
+                result.precedence = 100;
+                break;
+            }
+            if (op == BinOp::Shr) {
+                result.text = "(" + castUnsignedWord(expr->lhs, 71) + " >> " + print(expr->rhs, 90) + ")";
+                result.precedence = 100;
+                break;
+            }
+            if (op == BinOp::Sar) {
+                result.text = "(" + castSignedWord(expr->lhs, 71) + " >> " + print(expr->rhs, 90) + ")";
+                result.precedence = 100;
+                break;
+            }
+            if (op == BinOp::Shl) {
+                // C binds shifts looser than +/-/*, so `a + b << c` reads
+                // ambiguously even though it parses as `(a + b) << c`;
+                // parenthesize any composite operand for clarity.
+                result.text = print(expr->lhs, 71) + " << " + print(expr->rhs, 71);
+                result.precedence = 60;
+                break;
+            }
+
+            const int p = precedenceOf(op);
+            const int childPrecedence = p + 1;
+            // Pointer +/- integer is byte arithmetic on the machine; C
+            // scales the integer operand by the pointee element size, so
+            // spell it through intptr_t and keep the pointer type on the
+            // result. Self-arithmetic (`p += k`) on a wide pointer never
+            // reaches here — inference demotes those registers to scalar —
+            // but derived defs (`q = p + k`) keep the operand's pointer
+            // type, so the cast is required for correctness.
+            if (op == BinOp::Add || op == BinOp::Sub) {
+                const bool lp = exprPrintsPtr(expr->lhs);
+                const bool rp = exprPrintsPtr(expr->rhs);
+                // `int - ptr` has no pointer-result form and `i - p` is
+                // not valid C — spell it as integer subtraction through
+                // intptr_t (same shape as the ptr-ptr case below).
+                if (op == BinOp::Sub && rp && !lp) {
+                    result.text = "((intptr_t)" + print(expr->lhs, 100) +
+                           " - (intptr_t)" + print(expr->rhs, 100) + ")";
+                    result.precedence = 100;
+                    break;
+                }
+                if (lp != rp && (op == BinOp::Add || lp)) {
+                    const ExprPtr& pexpr = lp ? expr->lhs : expr->rhs;
+                    const ExprPtr& iexpr = lp ? expr->rhs : expr->lhs;
+                    // Byte pointers scale by 1 — plain `p + k` is already
+                    // faithful; only wider element types need intptr_t.
+                    // The pointer operand may be composite (`(p + i) + k`
+                    // on an int32_t* base) — exprPtrType finds its type
+                    // through the Add/Sub/Select chain, and the printed
+                    // operand is already pointer-typed so (intptr_t)
+                    // recovers the raw address.
+                    const std::string pt = exprPtrType(pexpr, types_, 0, arch_);
+                    if (ptrElemSize(pt) > 1) {
+                        std::string sym = op == BinOp::Sub ? "-" : "+";
+                        std::string itext;
+                        if (iexpr->kind == Expr::Kind::Imm) {
+                            if (op == BinOp::Add && iexpr->imm < 0) {
+                                sym = "-";
+                                itext = immText(-iexpr->imm);
+                            } else {
+                                itext = immText(iexpr->imm);
+                            }
+                        } else {
+                            itext = "(intptr_t)" + print(iexpr, 100);
+                        }
+                        result.text = "(" + pt + ")((intptr_t)" +
+                               print(pexpr, 100) + " " + sym + " " +
+                               itext + ")";
+                        result.precedence = 100;
+                        break;
+                    }
+                }
+            }
+            if (op == BinOp::Add && expr->rhs->kind == Expr::Kind::Imm && expr->rhs->imm < 0) {
+                result.text = print(expr->lhs, p) + " - " + immText(-expr->rhs->imm);
+                result.precedence = p;
+                break;
+            }
+            // Pointer + pointer is not valid C — the machine add is
+            // integer arithmetic (e.g. `end = p + q` on two pointer-
+            // typed registers). Spell it through intptr_t as an integer
+            // result; pointer difference likewise yields an integer,
+            // not a pointer. Operands may be composite pointer
+            // expressions, so test exprPrintsPtr rather than Reg kind.
+            if ((op == BinOp::Add || op == BinOp::Sub) &&
+                exprPrintsPtr(expr->lhs) && exprPrintsPtr(expr->rhs)) {
+                if (op == BinOp::Add) {
+                    result.text = "((intptr_t)" + print(expr->lhs, 100) +
+                           " + (intptr_t)" + print(expr->rhs, 100) + ")";
+                    result.precedence = 100;
+                } else {
+                    // Byte-pointer difference: `a - b` on two uint8_t*
+                    // yields ptrdiff_t in elements == the machine's byte
+                    // count, so the intptr_t casts are redundant. Wider
+                    // element types would scale by element size — wrong.
+                    const std::string lt = exprPtrType(expr->lhs, types_, 0, arch_);
+                    const std::string rt = exprPtrType(expr->rhs, types_, 0, arch_);
+                    if (lt == kBytePtrType && rt == kBytePtrType) {
+                        result.text = print(expr->lhs, p) + " - " +
+                               print(expr->rhs, childPrecedence);
+                        result.precedence = p;
+                    } else {
+                        result.text = "((intptr_t)" + print(expr->lhs, 100) + " - (intptr_t)" +
+                               print(expr->rhs, 100) + ")";
+                        result.precedence = 100;
+                    }
+                }
+                break;
+            }
+            // Signed comparisons and division: an unsigned-typed
+            // subexpression (e.g. an inlined DivU/Shr result) would flip
+            // C semantics — `0xFFFFFFFFu < 5` is false where the machine's
+            // slt says -1 < 5. Pin both operands to the signed word
+            // type; the cast elides itself when the operand is provably
+            // signed.
+            if (op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt ||
+                op == BinOp::Ge || op == BinOp::Mul || op == BinOp::Div ||
+                op == BinOp::Rem) {
+                result.text = castSignedWord(expr->lhs, p) + " " + symbol + " " +
+                       castSignedWord(expr->rhs, childPrecedence);
+                result.precedence = p;
+                break;
+            }
+            result.text = print(expr->lhs, p) + " " + symbol + " " + print(expr->rhs, childPrecedence);
+            result.precedence = p;
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printExtractKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            const unsigned wb = expr->bits;
+            // Width-exactness rule shared by every slice print below:
+            // the final cast truncates to uintTypeForWidth(wb) bits, so
+            // when that width IS the slice width (8/16/32/64) the mask
+            // keeps exactly the bits the cast would keep anyway — drop
+            // it. A zero shift is identity — drop it. And when no shift
+            // remains the container conversion is redundant too:
+            // conversion through any unsigned integer width preserves
+            // low bits exactly, so `(uint8_t)((uint64_t)x >> 0) & 0xff`
+            // collapses to `(uint8_t)(x)` — the idiomatic C form.
+            // Non-exact widths (bitfield slices) keep their mask.
+            const bool exactW =
+                wb == 8 || wb == 16 || wb == 32 || wb == 64;
+            // Slices of provably-zero windows fold to the zero constant:
+            // the vector-zero idiom (vpxor-self) threads Concat(0,0)
+            // trees through memcmp/strlen byte compares, and printing
+            // them through the concat/extract macros is both unreadable
+            // and lossy.
+            if (provablyZeroWindow(expr->lhs, expr->loBit, wb)) {
+                result.text = "0";
+                result.precedence = 100;
+                break;
+            }
+            // Proven-wide sources must slice structurally regardless of
+            // where the window lands: the container paths below print
+            // the source through sliceOperandText, which degrades wide
+            // concat trees to the truncating 64-bit __dc_concat macro —
+            // bits [127:64] of the real value silently read as zero.
+            // printWideSlice navigates the source structure instead; a
+            // failure keeps the historical fallback exactly as before.
+            if (wb != 0 && wb <= 128 && exprWidth(expr->lhs) > 128) {
+                if (const std::string ws =
+                        printWideSlice(expr->lhs, expr->loBit, wb);
+                    !ws.empty()) {
+                    const std::string rt =
+                        wb <= 64 ? std::string(uintTypeForWidth(wb))
+                                 : "unsigned __int128";
+                    result.text = "(" + rt + ")(" + ws + ")";
+                    result.precedence = 100;
+                    break;
+                }
+            }
+            if (wb != 0 && wb <= 64 && expr->loBit + wb <= 64) {
+                if (expr->loBit == 0) {
+                    if (exactW) {
+                        result.text = "(" + std::string(uintTypeForWidth(wb)) + ")(" +
+                               sliceOperandText(expr->lhs) + ")";
+                    } else {
+                        result.text = "(" + std::string(uintTypeForWidth(wb)) + ")((" +
+                               sliceOperandText(expr->lhs) + ") & 0x" +
+                               hexDigits((1ull << wb) - 1) + "ull)";
+                    }
+                } else {
+                    std::string t = "((uint64_t)(" + sliceOperandText(expr->lhs) +
+                                    ") >> " + std::to_string(expr->loBit) + ")";
+                    if (wb < 64 && !exactW)
+                        t += " & 0x" + hexDigits((1ull << wb) - 1) + "ull";
+                    result.text = "(" + std::string(uintTypeForWidth(wb)) + ")(" + t + ")";
+                }
+            } else if (wb != 0 && wb <= 128 && expr->loBit + wb <= 128) {
+                // 128-bit vector slices use GCC's unsigned __int128 in
+                // emitted pseudocode. The source is coerced through the
+                // bit-container rules (vector registers include their
+                // high companion halves).
+                const bool vectorBase =
+                    expr->lhs && expr->lhs->kind == Expr::Kind::Reg &&
+                    vector128Reg(expr->lhs->reg);
+                if (vectorBase && expr->loBit >= 64 && wb <= 64 &&
+                    !extXmmPseudo(expr->lhs->reg)) {
+                    // High-half lanes come directly from the companion
+                    // uint64_t local; expanding the whole 128-bit vector
+                    // for every byte lane is exact but needlessly enormous.
+                    const unsigned hiLo = expr->loBit - 64;
+                    if (hiLo == 0 && exactW) {
+                        result.text = "(" + std::string(uintTypeForWidth(wb)) + ")(" +
+                               vectorHighName(expr->lhs->reg) + ")";
+                    } else if (hiLo == 0) {
+                        result.text = "(" + std::string(uintTypeForWidth(wb)) + ")((" +
+                               vectorHighName(expr->lhs->reg) + ") & 0x" +
+                               hexDigits((1ull << wb) - 1) + "ull)";
+                    } else {
+                        std::string t = "((uint64_t)(" +
+                                        vectorHighName(expr->lhs->reg) + ") >> " +
+                                        std::to_string(hiLo) + ")";
+                        if (wb < 64 && !exactW)
+                            t += " & 0x" + hexDigits((1ull << wb) - 1) + "ull";
+                        result.text = "(" + std::string(uintTypeForWidth(wb)) + ")(" + t + ")";
+                    }
+                } else {
+                    std::string src = sliceOperandText(expr->lhs);
+                    if (vectorBase) src = vectorReg128Text(expr->lhs->reg);
+                    const std::string rt = wb <= 64 ? std::string(uintTypeForWidth(wb))
+                                                    : "unsigned __int128";
+                    const bool exact128 = exactW || wb == 128;
+                    if (expr->loBit == 0 && exactW) {
+                        // Low-end slice of a 128-bit container: the cast
+                        // chain collapses exactly like the 64-bit path.
+                        result.text = "(" + rt + ")(" + src + ")";
+                    } else {
+                        std::string t = "(((unsigned __int128)(" + src + "))";
+                        if (expr->loBit != 0)
+                            t += " >> " + std::to_string(expr->loBit);
+                        t += ")";
+                        if (wb < 128 && !exact128)
+                            t += " & " + u128MaskText(wb);
+                        result.text = "(" + rt + ")(" + t + ")";
+                    }
+                }
+            } else {
+                // Slice of a wide (>128-bit) base: navigate the value
+                // structurally instead of truncating through the 64-bit
+                // __dc_extract macro. Only wide bases route here — a
+                // narrow base would re-enter this exact fallback.
+                if (wb != 0 && wb <= 128 && exprWidth(expr->lhs) > 128) {
+                    if (const std::string ws =
+                            printWideSlice(expr->lhs, expr->loBit, wb);
+                        !ws.empty()) {
+                        const std::string rt =
+                            wb <= 64 ? std::string(uintTypeForWidth(wb))
+                                     : "unsigned __int128";
+                        result.text = "(" + rt + ")(" + ws + ")";
+                        result.precedence = 100;
+                        break;
+                    }
+                }
+                result.text = "__dc_extract(" + print(expr->lhs, 0) + ", " +
+                       std::to_string(expr->loBit) + ", " +
+                       std::to_string(expr->bits) + ")";
+            }
+            result.precedence = 100;
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printConcatKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            const unsigned whi = concatHiPrintWidth(expr);
+            const unsigned wlo = concatLoPrintWidth(expr);
+            // whi/wlo > 0 is implied by the <=64 sum check below only
+            // when both are nonzero; unknown widths keep the
+            // placeholder (same honesty rule as ZeroExt).
+            if (whi != 0 && wlo != 0 && whi + wlo == 128) {
+                {
+                    ExprPtr va, vb;
+                    unsigned eqBits = 0;
+                    std::vector<std::pair<ExprPtr, unsigned>> eqLeaves;
+                    unsigned eqTotal = 0;
+                    int eqLaneOffA = 0, eqLaneOffB = 0;
+                    int eqImmA = -1, eqImmB = -1;
+                    if (flattenConcatLeaves(expr, eqLeaves, eqTotal) &&
+                        eqTotal == 128 &&
+                        matchPackedEq128(expr, eqLeaves, va, vb, eqBits,
+                                         eqLaneOffA, eqLaneOffB,
+                                         eqImmA, eqImmB)) {
+                        // The helper reads each operand slice
+                        // [off, off+128) independently; positions
+                        // proven uniform per operand. A splat-constant
+                        // side prints as the replicated lane constant.
+                        const std::string eqta =
+                            eqImmA >= 0
+                                ? splatLaneConstantText(
+                                      static_cast<uint64_t>(eqImmA),
+                                      eqBits)
+                                : laneVectorText(va, eqLaneOffA);
+                        const std::string eqtb =
+                            eqImmB >= 0
+                                ? splatLaneConstantText(
+                                      static_cast<uint64_t>(eqImmB),
+                                      eqBits)
+                                : laneVectorText(vb, eqLaneOffB);
+                        if (!eqta.empty() && !eqtb.empty()) {
+                            result.text = "dc_pcmpeq" + std::to_string(eqBits) +
+                                   "x128(" + eqta + ", " + eqtb + ")";
+                            result.precedence = 100;
+                            break;
+                        }
+                    }
+                    int gtLaneOffA = 0, gtLaneOffB = 0;
+                    if (matchPackedGt128(eqLeaves, va, vb, eqBits,
+                                         gtLaneOffA, gtLaneOffB)) {
+                        const std::string gta =
+                            laneVectorText(va, gtLaneOffA);
+                        const std::string gtb =
+                            laneVectorText(vb, gtLaneOffB);
+                        if (!gta.empty() && !gtb.empty()) {
+                            result.text = "dc_pcmpgt" + std::to_string(eqBits) +
+                                   "x128(" + gta + ", " + gtb + ")";
+                            result.precedence = 100;
+                            break;
+                        }
+                    }
+                    int mmKind = -1;
+                    int mmLaneOffA = 0, mmLaneOffB = 0;
+                    if (matchPackedMinMax128(eqLeaves, va, vb, eqBits,
+                                             mmKind, mmLaneOffA,
+                                             mmLaneOffB)) {
+                        const std::string mma =
+                            laneVectorText(va, mmLaneOffA);
+                        const std::string mmb =
+                            laneVectorText(vb, mmLaneOffB);
+                        if (!mma.empty() && !mmb.empty()) {
+                            static const char* kMmNames[4] = {
+                                "dc_pminu", "dc_pmins", "dc_pmaxu",
+                                "dc_pmaxs"};
+                            result.text = std::string(kMmNames[mmKind]) +
+                                   std::to_string(eqBits) + "x128(" +
+                                   mma + ", " + mmb + ")";
+                            result.precedence = 100;
+                            break;
+                        }
+                    }
+                    {
+                        ExprPtr kv, mvb;
+                        int bitOff = 0, kmOffA = 0, kmOffB = 0;
+                        bool zeroing = false;
+                        if (matchKmerge128(eqLeaves, va, vb, kv, eqBits,
+                                           bitOff, kmOffA, kmOffB,
+                                           zeroing)) {
+                            const std::string ka =
+                                laneVectorText(va, kmOffA);
+                            std::string kt =
+                                "(uint64_t)(" + print(kv, 0) + ")";
+                            if (bitOff)
+                                kt = "(" + kt + " >> " +
+                                     std::to_string(bitOff) + ")";
+                            if (!ka.empty()) {
+                                if (zeroing) {
+                                    result.text = "dc_kzero" +
+                                           std::to_string(eqBits) +
+                                           "x128(" + ka + ", " + kt +
+                                           ")";
+                                } else {
+                                    const std::string kb =
+                                        laneVectorText(vb, kmOffB);
+                                    if (kb.empty()) goto kmerge_done;
+                                    result.text = "dc_kmerge" +
+                                           std::to_string(eqBits) +
+                                           "x128(" + ka + ", " + kb +
+                                           ", " + kt + ")";
+                                }
+                                result.precedence = 100;
+                                break;
+                            }
+                        }
+                    kmerge_done:;
+                    }
+                    {
+                        int bbOffA = 0, bbOffB = 0, bbOffM = 0;
+                        ExprPtr mvb;
+                        if (matchByteBlend128(eqLeaves, va, vb, mvb,
+                                              eqBits, bbOffA, bbOffB,
+                                              bbOffM)) {
+                            const std::string ba =
+                                laneVectorText(va, bbOffA);
+                            const std::string bb =
+                                laneVectorText(vb, bbOffB);
+                            const std::string bm =
+                                laneVectorText(mvb, bbOffM);
+                            if (!ba.empty() && !bb.empty() &&
+                                !bm.empty()) {
+                                result.text = "dc_bblend" +
+                                       std::to_string(eqBits) +
+                                       "x128(" + ba + ", " + bb +
+                                       ", " + bm + ")";
+                                result.precedence = 100;
+                                break;
+                            }
+                        }
+                    }
+                    BinOp asOp = BinOp::Add;
+                    int asLaneOffA = 0, asLaneOffB = 0;
+                    if (matchPackedAddSub128(eqLeaves, va, vb, eqBits,
+                                             asOp, asLaneOffA,
+                                             asLaneOffB)) {
+                        const std::string ata =
+                            laneVectorText(va, asLaneOffA);
+                        const std::string atb =
+                            laneVectorText(vb, asLaneOffB);
+                        if (!ata.empty() && !atb.empty()) {
+                            result.text = asOp == BinOp::Add ? "dc_padd"
+                                                      : "dc_psub";
+                            result.text += std::to_string(eqBits) + "x128(" +
+                                    ata + ", " + atb + ")";
+                            result.precedence = 100;
+                            break;
+                        }
+                    }
+                    {
+                        ExprPtr vsh;
+                        unsigned shW = 0;
+                        uint64_t shImm = 0;
+                        BinOp shOp = BinOp::Shr;
+                        int shOff = 0;
+                        if (matchPackedShift128(eqLeaves, vsh, shW,
+                                                shOp, shImm, shOff)) {
+                            const std::string st =
+                                laneVectorText(vsh, shOff);
+                            if (!st.empty()) {
+                                result.text = "dc_ps";
+                                result.text += shOp == BinOp::Shl
+                                            ? "ll"
+                                            : (shOp == BinOp::Sar ? "ra"
+                                                                  : "rl");
+                                result.text += std::to_string(shW) + "x128(" +
+                                        st + ", " +
+                                        std::to_string(shImm) + ")";
+                                result.precedence = 100;
+                                break;
+                            }
+                        }
+                    }
+                    {
+                        ExprPtr wma, wmb;
+                        bool wsigned = false;
+                        int woffA = 0, woffB = 0;
+                        if (matchWideningMul128(eqLeaves, wma, wmb,
+                                                wsigned, woffA,
+                                                woffB)) {
+                            const std::string wa =
+                                laneVectorText(wma, woffA);
+                            const std::string wb =
+                                laneVectorText(wmb, woffB);
+                            if (!wa.empty() && !wb.empty()) {
+                                result.text = wsigned ? "dc_pmuldq32x128("
+                                               : "dc_pmuludq32x128(";
+                                result.text += wa + ", " + wb + ")";
+                                result.precedence = 100;
+                                break;
+                            }
+                        }
+                    }
+                    {
+                        ExprPtr vma, vmb;
+                        unsigned mw = 0;
+                        int moffA = 0, moffB = 0;
+                        if (matchPackedMul128(eqLeaves, vma, vmb, mw,
+                                              moffA, moffB)) {
+                            const std::string ma =
+                                laneVectorText(vma, moffA);
+                            const std::string mb =
+                                laneVectorText(vmb, moffB);
+                            if (!ma.empty() && !mb.empty()) {
+                                result.text = "dc_pmull" +
+                                       std::to_string(mw) + "x128(" +
+                                       ma + ", " + mb + ")";
+                                result.precedence = 100;
+                                break;
+                            }
+                        }
+                    }
+                    {
+                        ExprPtr vtab, vctr;
+                        if (matchPshufb128(eqLeaves, vtab, vctr)) {
+                            result.text = "dc_pshufb8x128(" +
+                                   vectorWideText(vtab) + ", " +
+                                   vectorWideText(vctr) + ")";
+                            result.precedence = 100;
+                            break;
+                        }
+                    }
+                    {
+                        ExprPtr vpma, vpmb;
+                        uint64_t vpmLo = 0, vpmHi = 0;
+                        unsigned vpmW = 0;
+                        if (matchPermt2b128(eqLeaves, vpma, vpmb,
+                                            vpmLo, vpmHi, vpmW)) {
+                            const std::string ta =
+                                laneVectorText(vpma, 0);
+                            const std::string tb =
+                                vpmb ? laneVectorText(vpmb, 0) : ta;
+                            if (!ta.empty() && !tb.empty()) {
+                                char ibuf[96];
+                                snprintf(
+                                    ibuf, sizeof(ibuf),
+                                    "(((unsigned __int128)0x%llxull << "
+                                    "64) | 0x%llxull)",
+                                    (unsigned long long)vpmHi,
+                                    (unsigned long long)vpmLo);
+                                result.text = "dc_vpermt2w" +
+                                       std::to_string(vpmW) + "x128(" +
+                                       ta + ", " + tb + ", " + ibuf +
+                                       ")";
+                                result.precedence = 100;
+                                break;
+                            }
+                        }
+                    }
+                }
+                ExprPtr splat;
+                unsigned laneBits = 0;
+                const auto [symSplat, symBits] = repeatedSplatBase(expr);
+                if (symSplat && (symBits == 8 || symBits == 16 ||
+                                 symBits == 32 || symBits == 64)) {
+                    splat = symSplat;
+                    laneBits = symBits;
+                } else {
+                    std::vector<std::pair<ExprPtr, unsigned>> leaves;
+                    unsigned total = 0;
+                    if (flattenConcatLeaves(expr, leaves, total) &&
+                        total == 128 && !leaves.empty()) {
+                        const unsigned w = leaves.front().second;
+                        if ((w == 8 || w == 16 || w == 32 || w == 64) &&
+                            w * leaves.size() == 128) {
+                            bool same = true;
+                            for (size_t i = 1; i < leaves.size(); ++i) {
+                                if (leaves[i].second != w ||
+                                    !sameExpr(leaves[i].first, leaves.front().first)) {
+                                    same = false;
+                                    break;
+                                }
+                            }
+                            if (same) {
+                                splat = leaves.front().first;
+                                laneBits = w;
+                            }
+                        }
+                    }
+                }
+                if (splat) {
+                    result.text = "dc_splat" + std::to_string(laneBits) + "(" +
+                           sliceOperandText(splat) + ")";
+                    result.precedence = 100;
+                    break;
+                }
+            }
+            if (whi != 0 && wlo != 0 && whi + wlo > 64 &&
+                whi + wlo <= 128) {
+                const std::string hiT =
+                    "(((unsigned __int128)(" +
+                    concatOperandSliceText(expr->lhs, whi) +
+                    ")) & " + u128MaskText(whi) + ")";
+                const std::string loT =
+                    "(((unsigned __int128)(" +
+                    concatOperandSliceText(expr->rhs, wlo) +
+                    ")) & " + u128MaskText(wlo) + ")";
+                result.text = "((" + hiT + " << " + std::to_string(wlo) + ") | " +
+                       loT + ")";
+            } else if (concatUsesPlaceholder(expr)) {
+                appendConcatPlaceholder(expr, result.text);
+            } else {
+                const std::string hiT =
+                    "((uint64_t)(" +
+                    concatOperandSliceText(expr->lhs, whi) +
+                    ") & 0x" + hexDigits((1ull << whi) - 1) + "ull)";
+                const std::string loT =
+                    "((uint64_t)(" +
+                    concatOperandSliceText(expr->rhs, wlo) +
+                    ") & 0x" + hexDigits((1ull << wlo) - 1) + "ull)";
+                result.text = "(" + hiT + " << " + std::to_string(wlo) + " | " +
+                       loT + ")";
+            }
+            result.precedence = 100;
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printZeroExtKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            // A provably <=32-bit source zero-extended to 64 bits
+            // prints as a real C cast chain (the sleigh FMV_DX path
+            // needs this for FPSCR->FPR: a signed 32-bit register
+            // must not sign-extend into the double's high word).
+            // Wider or unknown-width sources keep the placeholder.
+            if (expr->bits == 64 && expr->lhs &&
+                expr->lhs->bits != 0 && expr->lhs->bits <= 32) {
+                result.text = "(uint64_t)(" +
+                       std::string(uintTypeForWidth(expr->lhs->bits)) +
+                       ")(" + print(expr->lhs, 0) + ")";
+            } else {
+                result.text = "__dc_zext(" + print(expr->lhs, 0) + ", " +
+                       std::to_string(expr->bits) + ")";
+            }
+            result.precedence = 100;
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printSignExtKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            // Sign extension is a signed widening conversion. The node
+            // carries its source width explicitly: range rewrites are
+            // allowed to remove width-carrying Extract children, so the
+            // operand's current `bits` metadata is not a reliable sign
+            // position. Standard widths print as C cast chains; exact
+            // non-standard widths print the shift idiom. The placeholder
+            // is kept only when the source width is genuinely unknown.
+            const unsigned sw = signExtSourceWidth(expr);
+            const bool standardTarget =
+                expr->bits == 8 || expr->bits == 16 || expr->bits == 32 ||
+                expr->bits == 64;
+            if (expr->lhs && (sw == 8 || sw == 16 || sw == 32) &&
+                expr->bits > sw && standardTarget) {
+                result.text = "(" + std::string(intTypeForWidth(expr->bits)) + ")(" +
+                       std::string(intTypeForWidth(sw)) + ")(" +
+                       print(expr->lhs, 0) + ")";
+            } else if (expr->lhs && sw == expr->bits && standardTarget) {
+                // Identity-width SignExt is a pure signedness
+                // reinterpretation of the same container.
+                result.text = "(" + std::string(intTypeForWidth(expr->bits)) + ")(" +
+                       print(expr->lhs, 0) + ")";
+            } else if (expr->lhs && sw != 0 && sw < expr->bits &&
+                       standardTarget) {
+                // Exact non-standard source width (lane/bitfield slices):
+                // shift the sign bit to the container top and arithmetically
+                // shift it back down. Bits above the source width are
+                // discarded by the left shift, exactly as the IR node
+                // specifies.
+                const std::string sh = std::to_string(expr->bits - sw);
+                const std::string it = std::string(intTypeForWidth(expr->bits));
+                const std::string ut = std::string(uintTypeForWidth(expr->bits));
+                result.text = "((" + it + ")((" + ut + ")(" + print(expr->lhs, 0) +
+                       ") << " + sh + ") >> " + sh + ")";
+            } else if ((expr->bits == 64 || expr->bits == 32) &&
+                       expr->lhs && lowBitsWidthOf(expr->lhs) > 0 &&
+                       lowBitsWidthOf(expr->lhs) < expr->bits) {
+                // Legacy nodes without srcBits: recover the intended width
+                // when the operand is structurally zero above it.
+                const std::string sh =
+                    std::to_string(expr->bits - lowBitsWidthOf(expr->lhs));
+                const std::string it = std::string(intTypeForWidth(expr->bits));
+                const std::string ut = std::string(uintTypeForWidth(expr->bits));
+                result.text = "((" + it + ")((" + ut + ")(" + print(expr->lhs, 0) +
+                       ") << " + sh + ") >> " + sh + ")";
+            } else {
+                result.text = "__dc_sext(" + print(expr->lhs, 0) + ", " +
+                       std::to_string(expr->bits) + ")";
+            }
+            result.precedence = 100;
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printIntrinsicKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            std::string t = "__dc_intrinsic_" +
+                            std::to_string(expr->auxOp) + "(";
+            for (size_t i = 0; i < expr->args.size(); ++i) {
+                if (i != 0) t += ", ";
+                // pcmpistri vector operands are 128-bit values: plain
+                // print() scalarizes wide memory/concat shapes to 64
+                // bits and would silently zero the high lanes — route
+                // through the wide-container coercion instead.
+                if (expr->auxOp == 21 && i < 2) {
+                    t += vectorWideText(expr->args[i]);
+                } else {
+                    t += print(expr->args[i], 0);
+                }
+            }
+            result.text = t + ")";
+            result.precedence = 100;
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printFlagKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            result.text = std::string("__dc_flag_") +
+                   flagOpName(static_cast<FlagOp>(expr->auxOp)) + "(" +
+                   print(expr->lhs, 0) + ", " + print(expr->rhs, 0) + ")";
+            result.precedence = 100;
+            break;
+        } while (false);
+        return result;
+    }
+
+    PrintedExpr printSelectKind(const ExprPtr& expr) const {
+        PrintedExpr result;
+        do {
+            // Exhaustive byte-select chains (pshufb-style variable byte
+            // extraction) print as one shift instead of a 16-deep ternary
+            // nest — see tryByteSelectChain.
+            if (const std::string chain = tryByteSelectChain(expr); !chain.empty()) {
+                result.text = chain;
+                result.precedence = 100;
+                break;
+            }
+            // C's `?:` sits below `||`; arms print one notch tighter so a
+            // nested select parenthesizes for readability (it would
+            // associate correctly either way).
+            const bool tp0 = exprPrintsPtr(expr->rhs);
+            const bool ep0 = exprPrintsPtr(expr->selElse);
+            std::string tt = print(expr->rhs, 21);
+            std::string te = print(expr->selElse, 21);
+            // A recovered string address is pointer-valued in C even
+            // though its IR leaf is an integer immediate. When the other
+            // arm is scalar, keep the machine-word select in integer
+            // space; otherwise the string arm participates as a pointer.
+            const bool tstr = !tt.empty() && tt.front() == '"';
+            const bool estr = !te.empty() && te.front() == '"';
+            bool tstrInt = false, estrInt = false;
+            if (tstr) {
+                if (ep0) {
+                    tt = "(void *)(intptr_t)(" + tt + ")";
+                } else {
+                    tt = "(intptr_t)(" + tt + ")";
+                    tstrInt = true;
+                }
+            }
+            if (estr) {
+                if (tp0) {
+                    te = "(void *)(intptr_t)(" + te + ")";
+                } else {
+                    te = "(intptr_t)(" + te + ")";
+                    estrInt = true;
+                }
+            }
+            bool tp = tp0 || (tstr && !tstrInt);
+            bool ep = ep0 || (estr && !estrInt);
+            // `cond ? ptr : int` is a C constraint violation (only a
+            // null-pointer-constant integer arm is allowed). Route a
+            // non-zero integer arm through void* so the select is
+            // pointer-typed; a literal 0 arm is already valid.
+            if (tp != ep) {
+                auto fixArm = [](const ExprPtr& e, std::string& s) {
+                    if (e->kind == Expr::Kind::Imm && e->imm == 0) return;
+                    s = "(void *)(intptr_t)(" + s + ")";
+                };
+                if (tp) fixArm(expr->selElse, te);
+                else fixArm(expr->rhs, tt);
+            }
+            result.text = print(expr->lhs, 21) + " ? " + tt + " : " + te;
+            result.precedence = 20;
+            break;
+        } while (false);
+        return result;
+    }
+
 
     // Renders `e` as arithmetic on a pointer-typed base when it is a
     // pointer register plus constant or scaled-index offsets; returns ""

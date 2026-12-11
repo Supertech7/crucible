@@ -1,5 +1,50 @@
 # riscv-decomp — agent knowledge
 
+## Deep load-chain stack overflow remediation (uncommitted, VALIDATED)
+
+The P0 recursive-print stack overflow is fixed in two cooperating layers; do
+not treat either layer as sufficient by itself:
+
+1. `Expr` carries cached structural height (`depth`, leaf = 1), computed once
+   in `Expr::intern`. `detail::kMaxInlineExprDepth` is 24 and is a composition
+   budget for optimization-pass output, not a sanitizer for input expressions.
+   `substituteSsa`, adjacent same-destination assignment composition,
+   post-fixpoint self-reference inlining, tainted register environments,
+   store-to-load forwarding, multi-block leaf path conditions, leaf-call host
+   insertion, and leaf/inline evaluators reject or taint out compositions
+   above that budget. `substRegEnv` itself must remain exact because
+   inline-body construction uses it as a mandatory correctness
+   transformation; optional consumers are responsible for depth-bailing.
+2. `ExprPrinter::print` is split into per-kind helpers. MSVC Release frame
+   measurements after the split were print dispatcher 184 bytes, `Bin` 1168,
+   `Concat` 912, `SignExt` 672, `Load` 592, `Extract` 528 (down from about
+   24.7 KiB for the monolithic frame). Printing is still recursive, so the
+   depth budget remains load-bearing.
+
+Correctness pitfall fixed in the same batch: redundant-load elimination must
+never record `r = *(r + off)` as a reusable fact. Immediately after the write,
+the same syntactic address denotes a different memory location; an intervening
+write to an unrelated register does not make reuse safe. The unit regression
+in `testRedundantLoadElim` pins both loads surviving.
+
+Raw-architecture pitfall: `--arch` is honored only with `--image`. The correct
+RV64 flat repro form is `riscv-decomp --image --raw 0x1000 --arch rv64 blob`;
+`riscv-decomp --raw 0x1000 --arch rv64 blob` remains on the legacy RV32IMC/RVC
+path.
+
+Validation after the final pass edits: full MSVC Release all-target build;
+`dc_tests`, `dc_x86_tests`, `dc_arm_tests`, `dc_ir_path_emu_tests`,
+`dc_ir_path_switch_tests`, `dc_switch_ranges_tests`, `dc_x64_interp_tests`,
+and `dc_arm_interp_tests` all pass; `raw_deep_chain` passes; exact
+`FUZZ_FEED=../fuzz_orig.bin` repro exits 0; the original in-process
+`dc_fuzz_smoke_corpus` now passes (184.54 s); `dc_fuzz_batches` passes; the
+CI-selected fast subset is 275/275 in 212.43 s after that full all-target
+build; realbench is 93/93 binaries, 9792 functions, 0 hard failures,
+0 decompiler-reported failures, 93/93 syntax-clean, 93 truth rows (ctest
+wall 471.91 s). The same worktree also contains the unrelated RV64/AArch64
+sign-extending PIC-table recovery fix, so corpus switch-count/size movement
+cannot be attributed to the depth batch.
+
 ## Concat lane-width recovery + arm64 IR-difftest opaque markers (VALIDATED)
 
 The residual degraded `__dc_concat` class is closed corpus-wide: the

@@ -1,6 +1,8 @@
 # dc_fuzz — mutation fuzz harness for untrusted-input parsers
 
-Implements BUILD_PLAN §411 ("parser crashes are P0 defects"). Dependency-free:
+Coverage is broad but deliberately not exhaustive; the exclusion list at the
+end of the coverage section is part of the contract. Implements BUILD_PLAN
+§411 ("parser crashes are P0 defects"). Dependency-free:
 plain MSVC build, seeded RNG, no libFuzzer/clang required. Any parser crash
 (SEGV, abort, OOM-kill) is a P0 defect — the mutant that triggered it is left
 in `fuzz-current.bin` in the working directory, and the last `iter=` stderr
@@ -86,11 +88,14 @@ Only hard crashes matter.
 3. To shrink: re-run `--iterations K --seed S` for increasing K, or feed
    `fuzz-current.bin` back as a corpus file.
 
-For batch isolation in CI, run many short invocations
-(`--iterations 5000 --seed $RANDOM`) under separate working directories so a
-crash cannot take down the whole campaign.
+For batch isolation in CI, use `ctest -R dc_fuzz_batches`. The wrapper runs
+several short invocations under separate working directories so a crash
+cannot take down the whole campaign, and preserves the crashing
+`fuzz-current.bin` plus child logs under `fuzz-batch-artifacts/`.
 
 ## Smoke test
 
 `ctest -R dc_fuzz_smoke` runs `--iterations 200 --seed 1` (synthetic corpus
-only) — a regression tripwire, not a campaign.
+only) — a regression tripwire, not a campaign. `dc_fuzz_smoke_corpus` and
+`dc_fuzz_smoke_corpus_deep` are longer in-process corpus campaigns and are
+intentionally outside the fast CI selection.

@@ -412,7 +412,8 @@ void testFoldTwoArmSwitches() {
 
 // PIC/offset jump table: `anchor + *(base + idx*4)` where the table entries
 // are offsets relative to an auipc anchor rather than absolute addresses.
-dc::Function makeSwitchFnOffsetTable() {
+dc::Function makeSwitchFnOffsetTable(dc::Addr anchor = 0x1200,
+                                     bool loadSignExt = true) {
     using namespace dc;
     Function fn = makeSwitchFn();
     fn.name = "swpic";
@@ -424,10 +425,10 @@ dc::Function makeSwitchFnOffsetTable() {
         BinOp::Add,
         Expr::makeBin(BinOp::Shl, Expr::makeReg(rv::A0), Expr::makeImm(2)),
         Expr::makeImm(0x2000));
-    ExprPtr load = Expr::makeLoad(addr, 4, true);
+    ExprPtr load = Expr::makeLoad(addr, 4, loadSignExt);
     dispatch.stmts.clear();
     dispatch.stmts.push_back(Stmt::makeAssign(
-        rv::T4, Expr::makeBin(BinOp::Add, Expr::makeImm(0x1200), load)));
+        rv::T4, Expr::makeBin(BinOp::Add, Expr::makeImm(anchor), load)));
     dispatch.term.targetExpr = Expr::makeReg(rv::T4);
     return fn;
 }
@@ -452,6 +453,33 @@ void testSwitchOffsetTableRecovery() {
     CHECK(fn2.blocks[1].term.isSwitch);
     CHECK(fn2.blocks[1].term.switchCases.size() == 2);
     CHECK(fn2.blocks[1].term.switchDefault == 0x1286);
+}
+
+// RV64 lw/AArch64 ldrsw PIC tables use a bare sign-extending 32-bit load:
+// there is no x64-style SignExt wrapper in the target expression. The load
+// metadata must still make table slots sign-extended before the anchor add;
+// backward offsets are negative and zero-extension lands above the 4GiB
+// wrap instead of on the case blocks.
+void testSwitchSignExtendingOffsetLoadRecovery() {
+    const std::vector<uint32_t> words = {
+        0xffffff66, 0xffffff6e, 0xffffff76, 0xffffff7e};
+    auto elf = makeTableElf(0x2000, words);
+    auto fn = makeSwitchFnOffsetTable(0x1300, true);
+    dc::recoverSwitches(fn, elf, dc::rv64Arch());
+    const auto& t = fn.blocks[1].term;
+    CHECK(t.isSwitch);
+    CHECK(t.switchCases.size() == 4);
+    if (t.switchCases.size() == 4) {
+        CHECK(t.switchCases[0].first == 0 && t.switchCases[0].second == 0x1266);
+        CHECK(t.switchCases[3].first == 3 && t.switchCases[3].second == 0x127e);
+    }
+    CHECK(t.switchDefault == 0x1286);
+
+    // Negative control: a zero-extending load really would target the
+    // high-memory wrap, so the same table must not validate as this switch.
+    auto zeroFn = makeSwitchFnOffsetTable(0x1300, false);
+    dc::recoverSwitches(zeroFn, elf, dc::rv64Arch());
+    CHECK(!zeroFn.blocks[1].term.isSwitch);
 }
 
 // Two-guard range proof: `a0 <s 5 -> D` then `a0 >=s 9 -> D` jointly prove
@@ -954,6 +982,7 @@ int runSwitchTests() {
     testAffineSwitchAborts();
     testFoldTwoArmSwitches();
     testSwitchOffsetTableRecovery();
+    testSwitchSignExtendingOffsetLoadRecovery();
     testSwitchGuardChainRecovery();
     testSwitchGuardChainAborts();
     testSwitchMaskRecovery();

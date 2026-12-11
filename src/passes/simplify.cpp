@@ -159,7 +159,13 @@ static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
                 a.value && b.value && exprReadsReg(b.value, a.dst)) {
                 int reads = 0;
                 ExprPtr merged = substRegReads(b.value, a.dst, a.value, reads);
-                if (reads > 0 && (reads == 1 || isPure(a.value))) {
+                // substRegReads deliberately caps its recursion. Reject a
+                // partial substitution: erasing `a` when some of b's reads
+                // were not rewritten would make those stale reads observe
+                // the post-merge version and silently drop chain steps.
+                if (reads > 0 && reads == countRegReads(b.value, a.dst, arch) &&
+                    withinInlineExprBudget(merged) &&
+                    (reads == 1 || isPure(a.value))) {
                     stmts[i + 1].value = merged;
                     stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i));
                     continue;  // re-check the merged stmt against its successor
@@ -1371,7 +1377,8 @@ void foldGuardedElseReturn(Function& fn, const ArchInfo& arch) {
                         // only if the result is itself closed — env entries
                         // must denote values valid at every use point.
                         ExprPtr sub = substRegEnv(s.value, out, arch);
-                        if (closedExpr(sub)) out[s.dst] = std::move(sub);
+                        if (withinInlineExprBudget(sub) && closedExpr(sub))
+                            out[s.dst] = std::move(sub);
                         else out.erase(s.dst);
                     } else if (s.kind != StmtKind::Assign) {
                         // Store/Call/Syscall don't write registers; closed
