@@ -656,7 +656,8 @@ struct Stmt {
                           uint32_t fpSize = 0);
     // RV32A atomic RMW (width is always 4 on RV32). `value` is the rs2
     // operand — nullptr for lr.w, which has no rs2.
-    static Stmt makeAtomicStore(ExprPtr addr, ExprPtr value, AtomicOp op);
+    static Stmt makeAtomicStore(ExprPtr addr, ExprPtr value, AtomicOp op,
+                                uint32_t width = 4);
     // Per-lane predicated store (see the `mask` field comment).
     // `maskElemBytes` is the lane stride in bytes; it must be a nonzero
     // divisor of `width` (pass `width` itself for a single-lane

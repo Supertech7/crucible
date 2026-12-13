@@ -625,22 +625,31 @@ const BranchForm kBranches[] = {
     {"bge", 5}, {"bltu", 6}, {"bgeu", 7},
 };
 
-// RV64A .w-width atomics (opcode 0x2F, funct3 == 2). f5 = funct7 >> 2;
-// funct7 = f5 << 2 | aq << 1 | rl. lr.w has no rs2 operand (the field is
-// reserved-zero); every other form takes rd, rs2, mem.
+// RV64A atomics (opcode 0x2F): funct3 == 2 selects the .w width, 3 the
+// .d width. f5 = funct7 >> 2; funct7 = f5 << 2 | aq << 1 | rl. lr forms
+// have no rs2 operand (the field is reserved-zero); every other form
+// takes rd, rs2, mem.
 struct AtomicForm {
-    const char* name;  // includes the ".w" suffix
+    const char* name;  // includes the ".w"/".d" suffix
     uint32_t f5;
     bool hasRs2;
+    uint32_t funct3;
 };
 const AtomicForm kAtomics[] = {
-    {"lr.w", 0x02, false},
-    {"sc.w", 0x03, true},
-    {"amoadd.w", 0x00, true}, {"amoswap.w", 0x01, true},
-    {"amoxor.w", 0x04, true}, {"amoor.w", 0x08, true},
-    {"amoand.w", 0x0c, true}, {"amomin.w", 0x10, true},
-    {"amomax.w", 0x14, true}, {"amominu.w", 0x18, true},
-    {"amomaxu.w", 0x1c, true},
+    {"lr.w", 0x02, false, 2},
+    {"sc.w", 0x03, true, 2},
+    {"amoadd.w", 0x00, true, 2}, {"amoswap.w", 0x01, true, 2},
+    {"amoxor.w", 0x04, true, 2}, {"amoor.w", 0x08, true, 2},
+    {"amoand.w", 0x0c, true, 2}, {"amomin.w", 0x10, true, 2},
+    {"amomax.w", 0x14, true, 2}, {"amominu.w", 0x18, true, 2},
+    {"amomaxu.w", 0x1c, true, 2},
+    {"lr.d", 0x02, false, 3},
+    {"sc.d", 0x03, true, 3},
+    {"amoadd.d", 0x00, true, 3}, {"amoswap.d", 0x01, true, 3},
+    {"amoxor.d", 0x04, true, 3}, {"amoor.d", 0x08, true, 3},
+    {"amoand.d", 0x0c, true, 3}, {"amomin.d", 0x10, true, 3},
+    {"amomax.d", 0x14, true, 3}, {"amominu.d", 0x18, true, 3},
+    {"amomaxu.d", 0x1c, true, 3},
 };
 
 // ---------------------------------------------------------------------------
@@ -1102,7 +1111,20 @@ Result<std::vector<uint8_t>> assembleParsed(const ParsedInsn& pi, Addr pc,
         return one(encI(f.imm12, *rs1, f.funct3, *rd, 0x13));
     }
 
-    // ---- OP-IMM-32 (0x1b): addiw/W-shifts + Zba slli.uw -------------------------
+    // ---- OP-IMM-32 (0x1b): addiw/W-shifts + Zba slli.uw + Zbb word unary --
+    // clzw/ctzw/cpopw share the OP-IMM encodings of clz/ctz/cpop but sit in
+    // the OP-IMM-32 major opcode.
+    if (m == "clzw" || m == "ctzw" || m == "cpopw") {
+        if (auto r = wantOps(pi, 2, lineCtx); !r)
+            return Result<std::vector<uint8_t>>::failure(r.error);
+        auto rd = operandReg(pi, 0, lineCtx);
+        if (!rd) return Result<std::vector<uint8_t>>::failure(rd.error);
+        auto rs1 = operandReg(pi, 1, lineCtx);
+        if (!rs1) return Result<std::vector<uint8_t>>::failure(rs1.error);
+        const uint32_t imm12 =
+            m == "clzw" ? 0x600 : m == "ctzw" ? 0x601 : 0x602;
+        return one(encI(imm12, *rs1, 1, *rd, 0x1b));
+    }
     if (m == "addiw") {
         if (auto r = wantOps(pi, 3, lineCtx); !r)
             return Result<std::vector<uint8_t>>::failure(r.error);
@@ -1223,10 +1245,10 @@ Result<std::vector<uint8_t>> assembleParsed(const ParsedInsn& pi, Addr pc,
             return Result<std::vector<uint8_t>>::failure(
                 std::string(lineCtx) +
                 ": RV64A atomics take a bare (rs1) address");
-        // funct7 = f5 << 2 | aq << 1 | rl; rs2 field is zero for lr.w.
+        // funct7 = f5 << 2 | aq << 1 | rl; rs2 field is zero for lr.
         const uint32_t funct7 = (f.f5 << 2) | (aq << 1) | rl;
         return one((funct7 << 25) | (rs2 << 20) | (mem->base << 15) |
-                   (2u << 12) | (*rd << 7) | 0x2fu);
+                   (f.funct3 << 12) | (*rd << 7) | 0x2fu);
     }
 
     // ---- Zicsr ----
@@ -1703,7 +1725,7 @@ Result<std::vector<uint8_t>> assembleParsed(const ParsedInsn& pi, Addr pc,
                                          0x9002u));  // c.add: bit12=1
     }
 
-    // Unknown / unsupported mnemonic (includes FP forms, .d atomics,
+    // Unknown / unsupported mnemonic (includes FP forms,
     // XLEN-dependent bitmanip, c.jal).
     return Result<std::vector<uint8_t>>::failure(
         std::string(lineCtx) + ": unsupported mnemonic '" + m + "'");

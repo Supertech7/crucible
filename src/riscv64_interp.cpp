@@ -494,7 +494,7 @@ bool Rv64Emu::evalExpr(const ExprPtr& e, uint64_t& out, int depth) {
 
 void Rv64Emu::clearReservationOnWrite(uint64_t addr, uint64_t size) {
     if (reservationAddr_ != kNoReservation &&
-        addr < reservationAddr_ + 4 &&
+        addr < reservationAddr_ + reservationWidth_ &&
         addr + size > reservationAddr_)
         reservationAddr_ = kNoReservation;
 }
@@ -502,15 +502,19 @@ void Rv64Emu::clearReservationOnWrite(uint64_t addr, uint64_t size) {
 int Rv64Emu::execAtomicStore(const Stmt& s, uint64_t addr,
                              uint64_t operand) {
     const uint32_t f5op = static_cast<uint32_t>(s.atomicOp);
+    // s.width is the atomic cell width: 4 for the .w forms, 8 for .d.
+    const uint32_t w = s.width == 8 ? 8 : 4;
+    const uint64_t amask = w - 1;
+    const uint64_t vmask = w == 8 ? ~0ull : 0xffffffffull;
     if (f5op == static_cast<uint32_t>(AtomicOp::Sc)) {
         // Spec: SC invalidates the reservation regardless of outcome.
-        // A failing sc.w performs NO memory access — the address may be
+        // A failing sc performs NO memory access — the address may be
         // misaligned/unmapped and still report rd=1, so the
         // alignment/memory checks below only run on success.
         const bool had = reservationAddr_ == addr;
         reservationAddr_ = kNoReservation;
         if (had) {
-            if ((addr & 3) || !write(addr, 4, operand & 0xFFFFFFFFull)) {
+            if ((addr & amask) || !write(addr, w, operand & vmask)) {
                 lastFault_ = Rv64FaultKind::Data;
                 return -1;
             }
@@ -523,33 +527,38 @@ int Rv64Emu::execAtomicStore(const Stmt& s, uint64_t addr,
         }
         return 0;
     }
-    // RV64A .w atomics: the lifter hardwires width 4. Misaligned AMOs
-    // trap on real implementations — fault here to match.
-    if (addr & 3) {
+    // Misaligned LR/AMOs trap on real implementations — fault here to
+    // match.
+    if (addr & amask) {
         lastFault_ = Rv64FaultKind::Data;
         return -1;
     }
     if (f5op == static_cast<uint32_t>(AtomicOp::Lr)) {
         uint64_t v;
-        if (!read(addr, 4, v)) {
+        if (!read(addr, w, v)) {
             lastFault_ = Rv64FaultKind::Data;
             return -1;
         }
         reservationAddr_ = addr;
+        reservationWidth_ = w;
         return 0;
     }
-    // AMOs: read old word, compute, write back; rd already holds the
-    // sign-extended old value via the sibling Assign(Load).
+    // AMOs: read old cell, compute, write back; rd already holds the
+    // (sign-extended for .w) old value via the sibling Assign(Load).
     uint64_t old;
-    if (!read(addr, 4, old)) {
+    if (!read(addr, w, old)) {
         lastFault_ = Rv64FaultKind::Data;
         return -1;
     }
-    const uint32_t o = static_cast<uint32_t>(old);
-    const uint32_t b = static_cast<uint32_t>(operand);
-    const int32_t so = static_cast<int32_t>(o);
-    const int32_t sb = static_cast<int32_t>(b);
-    uint32_t nw;
+    const uint64_t o = old & vmask;
+    const uint64_t b = operand & vmask;
+    // Signed views for min/max: width-8 cells reinterpret directly,
+    // width-4 cells sign-extend the low word first.
+    const int64_t so = w == 8 ? static_cast<int64_t>(o)
+                              : static_cast<int64_t>(static_cast<int32_t>(o));
+    const int64_t sb = w == 8 ? static_cast<int64_t>(b)
+                              : static_cast<int64_t>(static_cast<int32_t>(b));
+    uint64_t nw;
     switch (f5op) {
         case static_cast<uint32_t>(AtomicOp::Add): nw = o + b; break;
         case static_cast<uint32_t>(AtomicOp::Swap): nw = b; break;
@@ -568,11 +577,11 @@ int Rv64Emu::execAtomicStore(const Stmt& s, uint64_t addr,
             lastFault_ = Rv64FaultKind::Unsupported;
             return -1;
     }
-    if (!write(addr, 4, nw)) {
+    if (!write(addr, w, nw & vmask)) {
         lastFault_ = Rv64FaultKind::Data;
         return -1;
     }
-    clearReservationOnWrite(addr, 4);
+    clearReservationOnWrite(addr, w);
     return 0;
 }
 
@@ -593,7 +602,7 @@ int Rv64Emu::execInsn(const DecodedInsn& d) {
             s.atomicOp != AtomicOp::Sc) {
             uint64_t aaddr;
             if (!evalExpr(s.addr, aaddr)) return -1;
-            if (aaddr & 3) {
+            if (aaddr & (s.width == 8 ? 7 : 3)) {
                 lastFault_ = Rv64FaultKind::Data;
                 return -1;
             }

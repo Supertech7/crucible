@@ -2610,12 +2610,13 @@ Stmt Stmt::makeStore(ExprPtr addr, ExprPtr value, uint32_t width,
     return s;
 }
 
-Stmt Stmt::makeAtomicStore(ExprPtr addr, ExprPtr value, AtomicOp op) {
+Stmt Stmt::makeAtomicStore(ExprPtr addr, ExprPtr value, AtomicOp op,
+                           uint32_t width) {
     Stmt s;
     s.kind = StmtKind::Store;
     s.addr = std::move(addr);
     s.value = std::move(value);
-    s.width = 4;
+    s.width = width;
     s.atomic = true;
     s.atomicOp = op;
     return s;

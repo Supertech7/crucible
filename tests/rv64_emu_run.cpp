@@ -177,6 +177,7 @@ struct Machine {
     uint64_t pc = 0;
     uint64_t steps = 0;
     uint64_t reservationAddr = kNoReservation;
+    uint32_t reservationWidth = 4;  // cell width of the reserving lr
     int pendingOpaque = -1;   // dst reg of an Assign(Opaque) awaiting its
                               // paired sc.w atomic store (-1 = none)
     bool jumped = false;      // a Call stmt already set pc for this insn
@@ -398,10 +399,11 @@ struct Interp {
     }
 
     // Interval-intersection reservation invalidation (mirrors
-    // src/interp.cpp: any store touching [res, res+4) clears it).
+    // src/riscv64_interp.cpp: any store touching the reserved cell
+    // clears it).
     void clearReservationOnWrite(uint64_t addr, uint64_t size) {
         if (m->reservationAddr != kNoReservation &&
-            addr < m->reservationAddr + 4 &&
+            addr < m->reservationAddr + m->reservationWidth &&
             addr + size > m->reservationAddr)
             m->reservationAddr = kNoReservation;
     }
@@ -410,6 +412,10 @@ struct Interp {
     int execAtomicStore(const dc::Stmt& s, uint64_t addr,
                         uint64_t& operand) {
         const uint32_t f5op = static_cast<uint32_t>(s.atomicOp);
+        // s.width is the atomic cell width: 4 for the .w forms, 8 for .d.
+        const uint32_t w = s.width == 8 ? 8 : 4;
+        const uint64_t amask = w - 1;
+        const uint64_t vmask = w == 8 ? ~0ull : 0xffffffffull;
         if (f5op == static_cast<uint32_t>(dc::AtomicOp::Sc)) {
             // Spec: SC invalidates the reservation regardless of outcome.
             // A failing sc.w performs NO memory access — Unicorn returns
@@ -418,8 +424,8 @@ struct Interp {
             const bool had = m->reservationAddr == addr;
             m->reservationAddr = kNoReservation;
             if (had) {
-                if ((addr & 3) ||
-                    !mem->write(addr, 4, operand & 0xFFFFFFFFull))
+                if ((addr & amask) ||
+                    !mem->write(addr, w, operand & vmask))
                     return -1;
             }
             // rd gets 0 on success / 1 on failure via the paired
@@ -431,25 +437,29 @@ struct Interp {
             }
             return 0;
         }
-        // RV64A .w atomics: the lifter hardwires width 4. Misaligned AMOs
-        // trap on real implementations AND on Unicorn (UC_ERR_EXCEPTION)
-        // — fault here to match.
-        if (addr & 3) return -1;
+        // Misaligned LR/AMOs trap on real implementations AND on Unicorn
+        // (UC_ERR_EXCEPTION) — fault here to match.
+        if (addr & amask) return -1;
         if (f5op == static_cast<uint32_t>(dc::AtomicOp::Lr)) {
             uint64_t v;
-            if (!mem->read(addr, 4, v)) return -1;
+            if (!mem->read(addr, w, v)) return -1;
             m->reservationAddr = addr;
+            m->reservationWidth = w;
             return 0;
         }
-        // AMOs: read old word, compute, write back; rd already holds the
-        // sign-extended old value via the sibling Assign(Load).
+        // AMOs: read old cell, compute, write back; rd already holds the
+        // (sign-extended for .w) old value via the sibling Assign(Load).
         uint64_t old;
-        if (!mem->read(addr, 4, old)) return -1;
-        const uint32_t o = static_cast<uint32_t>(old);
-        const uint32_t b = static_cast<uint32_t>(operand);
-        const int32_t so = static_cast<int32_t>(o);
-        const int32_t sb = static_cast<int32_t>(b);
-        uint32_t nw;
+        if (!mem->read(addr, w, old)) return -1;
+        const uint64_t o = old & vmask;
+        const uint64_t b = operand & vmask;
+        // Signed views for min/max: width-8 cells reinterpret directly,
+        // width-4 cells sign-extend the low word first.
+        const int64_t so = w == 8 ? static_cast<int64_t>(o)
+                                  : static_cast<int64_t>(static_cast<int32_t>(o));
+        const int64_t sb = w == 8 ? static_cast<int64_t>(b)
+                                  : static_cast<int64_t>(static_cast<int32_t>(b));
+        uint64_t nw;
         switch (f5op) {
             case static_cast<uint32_t>(dc::AtomicOp::Add): nw = o + b; break;
             case static_cast<uint32_t>(dc::AtomicOp::Swap): nw = b; break;
@@ -466,8 +476,8 @@ struct Interp {
                 nw = o < b ? b : o; break;
             default: return -1;
         }
-        if (!mem->write(addr, 4, nw)) return -1;
-        clearReservationOnWrite(addr, 4);
+        if (!mem->write(addr, w, nw & vmask)) return -1;
+        clearReservationOnWrite(addr, w);
         return 0;
     }
 
@@ -492,7 +502,7 @@ struct Interp {
                 s.atomicOp != dc::AtomicOp::Sc) {
                 uint64_t aaddr;
                 if (!evalExpr(s.addr, aaddr)) return -1;
-                if (aaddr & 3) return -1;
+                if (aaddr & (s.width == 8 ? 7 : 3)) return -1;
             }
         }
         // jalr rd, imm(rs1) lifts to Assign(rd, link) + IndirectJump

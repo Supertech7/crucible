@@ -139,6 +139,9 @@ const char* insnName(InsnId id) {
         case InsnId::Clz: return "clz";
         case InsnId::Ctz: return "ctz";
         case InsnId::CPop: return "cpop";
+        case InsnId::ClzW: return "clzw";
+        case InsnId::CtzW: return "ctzw";
+        case InsnId::CPopW: return "cpopw";
         case InsnId::Max: return "max";
         case InsnId::Maxu: return "maxu";
         case InsnId::Min: return "min";

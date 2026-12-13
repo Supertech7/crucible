@@ -32,8 +32,8 @@
 //     cpop and the MulH-family BinOps carry no width tag — their
 //     semantics are arch-width-dependent by design (same assumption as
 //     the shared BinOp nodes).
-//   * Rejected-at-decode encodings (FP, .d atomics, XLEN-dependent
-//     bitmanip) never reach this function; the default arm is empty.
+//   * Rejected-at-decode encodings (FP, XLEN-dependent bitmanip) never
+//     reach this function; the default arm is empty.
 
 #include "dc/riscv.hpp"
 
@@ -355,6 +355,18 @@ LiftedInsn liftInsnRv64(const Insn& insn) {
         case InsnId::CPop:
             assign(insn.rd, Expr::makeUn(UnOp::CPop, reg(insn.rs1), 64));
             break;
+        case InsnId::ClzW:
+            // Zbb word forms count in the low 32 bits of rs1; the count
+            // (0..32) zero-extends into XLEN, which is exactly what the
+            // width-32 count op produces.
+            assign(insn.rd, Expr::makeUn(UnOp::Clz, reg(insn.rs1), 32));
+            break;
+        case InsnId::CtzW:
+            assign(insn.rd, Expr::makeUn(UnOp::Ctz, reg(insn.rs1), 32));
+            break;
+        case InsnId::CPopW:
+            assign(insn.rd, Expr::makeUn(UnOp::CPop, reg(insn.rs1), 32));
+            break;
         case InsnId::Max:
             assign(insn.rd, Expr::makeSelect(
                 Expr::makeBin(BinOp::Gt, reg(insn.rs1), reg(insn.rs2)),
@@ -501,6 +513,9 @@ LiftedInsn liftInsnRv64(const Insn& insn) {
         // rejected at decode) ----
         case InsnId::Atomic: {
             const uint32_t f5 = insn.funct7 >> 2;
+            // funct3 == 3 selects the .d forms (width-8 cell); funct3 == 2
+            // the .w forms (width-4 cell, sign-extended result).
+            const uint32_t cellWidth = insn.funct3 == 3 ? 8 : 4;
             const ExprPtr aexpr = addr(insn.rs1, 0);
             AtomicOp op = AtomicOp::Lr;
             bool hasRs2 = true;
@@ -522,20 +537,21 @@ LiftedInsn liftInsnRv64(const Insn& insn) {
             if (op == AtomicOp::Sc) {
                 result = Expr::makeOpaque();
             } else {
-                // .w atomics return the sign-extended 32-bit word.
-                result = Expr::makeLoad(aexpr, 4, true);
+                // .w atomics return the sign-extended 32-bit word; .d
+                // atomics the full width-8 cell.
+                result = Expr::makeLoad(aexpr, cellWidth, cellWidth == 4);
             }
             const ExprPtr operand = hasRs2 ? reg(insn.rs2) : nullptr;
             if (insn.rd != rv::X0 &&
                 (insn.rd == insn.rs1 || insn.rd == insn.rs2)) {
                 out.stmts.push_back(Stmt::makeAssign(kCsrTmp, std::move(result)));
-                out.stmts.push_back(Stmt::makeAtomicStore(aexpr, operand, op));
+                out.stmts.push_back(Stmt::makeAtomicStore(aexpr, operand, op, cellWidth));
                 out.stmts.push_back(
                     Stmt::makeAssign(insn.rd, Expr::makeReg(kCsrTmp)));
             } else {
                 if (insn.rd != rv::X0)
                     out.stmts.push_back(Stmt::makeAssign(insn.rd, std::move(result)));
-                out.stmts.push_back(Stmt::makeAtomicStore(aexpr, operand, op));
+                out.stmts.push_back(Stmt::makeAtomicStore(aexpr, operand, op, cellWidth));
             }
             break;
         }

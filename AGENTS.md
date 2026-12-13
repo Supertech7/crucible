@@ -1,5 +1,81 @@
 # riscv-decomp — agent knowledge
 
+## RV64A .d atomics + Zbb word-form count ops (VALIDATED)
+
+Small scalar mop-up closing the two deliberate-opaque RV64 classes. Both
+were decode-level `InsnId::Unsupported` traps that kept CFG discovery
+alive but dropped all semantics; both are now modeled exactly.
+
+**RV64A .d atomics (the dominant scalar class — 34 sites in one static
+glibc binary, ~78 corpus-wide with clzw).** The IR atomic store now
+carries its cell width: `Stmt::makeAtomicStore` takes a width parameter
+defaulting to 4, so RV32/RV64 .w callers are unchanged. Decode maps
+funct3 == 3 under opcode 0x2f to the same `InsnId::Atomic` as funct3 == 2
+(lr.d keeps the rs2-reserved-zero check). The lifter reads the width back
+out of funct3: `.w` results stay sign-extended width-4 loads, `.d`
+results are width-8 loads, and the atomic store gets width 4 or 8.
+Width-aware consumers:
+
+- `Rv64Emu::execAtomicStore` — alignment masks, memory access widths,
+  min/max signedness (int32 for .w, int64 for .d), and value masking all
+  key off `s.width`; the reservation tracks its cell width in the new
+  `reservationWidth_` member so overlapping-write invalidation covers
+  exactly the reserved cell. SC semantics preserved: invalidates the
+  reservation regardless of outcome, failing SC performs no access.
+- `tests/rv64_emu_run.cpp` (the Unicorn differential replica) mirrors
+  the same width parameterization — the two implementations must not
+  drift.
+- The emitter prints width-correct helper calls: `dc_lr_d/dc_sc_d/
+  dc_amo_*d` operating on `uint64_t*`, with `.d` mnemonics in comments.
+  The width-8 helpers join the prelude demand block only when a width-8
+  atomic exists (`anyAtomicD` scan flag); `dc_resv` is now
+  `void* volatile` so both cell widths share it.
+- The assembler encodes the `.d` forms (funct3 field added to the
+  kAtomics table); `rv64_exec_difftest.py` now generates `.d` forms in
+  the random mix — Unicorn executes them natively as oracle.
+
+Validation: targeted decode/lift/asm tests pass; hand-built positive
+controls prove exact lr.d width-8 load, amoadd.d RMW, sc.d success AND
+failure reservation semantics, and the signedness-sensitive
+amomin/amomaxu/amominu/amomax chain byte-identical against Unicorn 2.1.4
+(register file + memory hash both match); 400-case random differential
+with `.d` in the mix — 0 divergences; fast ctest suite 276/276;
+ir_difftest_rv64 300/300; FULL REALBENCH VALIDATED: 93/93 binaries, 0
+hard failures, 93/93 syntax-clean, 93 truth executions. Corpus census
+delta: RV64 scalar `/* unsupported instruction */` 78 -> **0** (zero
+remaining scalar gaps — the 6,277-vector-site RVV frontier is a separate
+feature arc); 69 dc_*.d helper calls in corpus output; gcc builds clean.
+CAS loops print recognizably:
+
+    a3 = *(uint64_t *)(intptr_t)(a4);
+    dc_lr_d((uint64_t *)(intptr_t)(a4)); /* lr.d */
+    if (a3 != a5) break;
+    a2 = 0 /* unknown */;
+    dc_sc_d((uint64_t *)(intptr_t)(a4), s1); /* sc.d */
+
+**Zbb word forms clzw/ctzw/cpopw** (5 sites in one corpus binary, inside
+malloc): OP-IMM-32 space, decode as new `InsnId::ClzW/CtzW/CPopW`, lift
+as width-32 count ops (`makeUn(op, reg, 32)` — countBits carries the
+domain width; emitter/interpreters were already width-exact). insn.imm
+keeps the raw imm12 selector, same convention as the OP-IMM row.
+
+KNOWN FOLLOW-ON (pre-existing, shared with .w): the sc result register
+prints as `0 /* unknown */` because the lifter pairs Assign(rd, Opaque)
+with the atomic store for the interpreter's benefit; the emitted helper
+already returns the exact success flag, so fusing `rd = dc_sc_*(...)`
+at print time would recover precision in every CAS loop. Not a mop-up
+regression — an emitter enhancement candidate.
+
+AArch64 residue verdict: the only scalar unsupported class is FEAT_MOPS
+copy/set (9 straight-line cpyp/cpym/cpye + setp/setm/sete sites in one
+binary). Per-step progress is implementation-defined BY THE ARCHITECTURE,
+so single-instruction exact modeling is impossible in principle; the
+useful model is sequence-level memcpy/memset expansion (the glibc
+pattern is the straight-line triple + ret), which is feature work, not
+mop-up. Everything else in the AArch64 residue is SVE/SME vector
+territory. RV64 ebreaks are legitimate trap terminals, correctly
+rendered.
+
 ## Switch-inside-loop arm inlining (VALIDATED)
 
 The switch-inside-loop veto analysis (see the superseded "veto evidence"

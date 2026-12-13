@@ -2699,7 +2699,7 @@ endif()
 
 # ===========================================================================
 # RV64 execution differential test: tests/rv64_exec_difftest.py generates
-# random RV64IMAC programs (Zba/Zbb/Zbs/Zicond, FP, .d atomics, Zicsr and
+# random RV64IMAC programs (Zba/Zbb/Zbs/Zicond, FP, Zicsr and
 # privileged SYSTEM forms excluded — Unicorn RISCV64 lacks the first four
 # groups, verified empirically), runs them under BOTH Unicorn Engine
 # (UC_ARCH_RISCV/UC_MODE_RISCV64 — the external semantic oracle) and an

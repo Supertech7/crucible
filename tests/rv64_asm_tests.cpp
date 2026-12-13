@@ -1,7 +1,7 @@
 // RV64 assembler unit tests (dc_arch): every emitted word is decoded
 // back through decodeInsnRv64 and checked field-for-field, li expansion
 // is verified by simulating the emitted sequence, and the rejection
-// paths (FP, .d atomics, XLEN bitmanip, reserved compressed slots,
+// paths (FP, XLEN bitmanip, reserved compressed slots,
 // out-of-range immediates) must fail cleanly. Built as its own
 // executable (dc_rv64_asm_tests) like dc_arch_tests.
 //
@@ -318,6 +318,22 @@ int main() {
     checkInsn("clz a0, a1", 0x1128, InsnId::Clz, 10, 11, 0, 0x600, 4);
     checkInsn("ctz a0, a1", 0x112c, InsnId::Ctz, 10, 11, 1, 0x601, 4);
     checkInsn("cpop a0, a1", 0x1130, InsnId::CPop, 10, 11, 2, 0x602, 4);
+    // Zbb word forms: same imm selector space under OP-IMM-32 (0x1b),
+    // and insn.imm keeps the raw selector like the OP-IMM row does.
+    checkInsn("clzw a0, a1", 0x1128, InsnId::ClzW, 10, 11, 0, 0x600, 4);
+    checkInsn("ctzw a0, a1", 0x112c, InsnId::CtzW, 10, 11, 1, 0x601, 4);
+    checkInsn("cpopw a0, a1", 0x1130, InsnId::CPopW, 10, 11, 2, 0x602, 4);
+    {
+        // Round-trip field pin: clzw must land in opcode 0x1b, not 0x13.
+        auto b = dc::assembleInsnRv64("clzw a0, a1", 0x1128);
+        CHECK(b.ok);
+        if (b.ok) {
+            Insn in;
+            CHECK(dc::decodeInsnRv64(0x1128, loadWord(*b), in).ok);
+            CHECK((loadWord(*b) & 0x7f) == 0x1b);
+            CHECK(in.id == InsnId::ClzW);
+        }
+    }
     checkInsn("sext.b a0, a1", 0x1134, InsnId::SextB, 10, 11, 4, 0x604, 4);
     checkInsn("sext.h a0, a1", 0x1138, InsnId::SextH, 10, 11, 5, 0x605, 4);
     checkInsn("orc.b a0, a1", 0x113c, InsnId::Orcb, 10, 11, 7, 0x287, 4);
@@ -424,9 +440,44 @@ int main() {
             CHECK(in.id == InsnId::Atomic);
         }
     }
-    checkAsmError("amoadd.d a0, a1, (a2)", 0x11b0);  // .d atomics unsupported
-    checkAsmError("lr.d a0, (a1)", 0x11b0);
+    // .d atomics: same encoding space with funct3 == 3.
+    checkInsn("amoadd.d a0, a1, (a2)", 0x11b0, InsnId::Atomic, 10, 12, 11,
+              0, 4);
+    {
+        auto b = dc::assembleInsnRv64("amoadd.d a0, a1, (a2)", 0x11b0);
+        CHECK(b.ok);
+        if (b.ok) {
+            Insn in;
+            CHECK(dc::decodeInsnRv64(0x11b0, loadWord(*b), in).ok);
+            CHECK(in.funct3 == 3);
+            CHECK(in.funct7 == 0);
+        }
+    }
+    {
+        auto b = dc::assembleInsnRv64("lr.d a0, (a1)", 0x11b0);
+        CHECK(b.ok);
+        if (b.ok) {
+            Insn in;
+            CHECK(dc::decodeInsnRv64(0x11b0, loadWord(*b), in).ok);
+            CHECK(in.funct3 == 3);
+            CHECK(in.funct7 == 8);  // f5=2, aq=rl=0
+            CHECK(in.rs2 == 0);
+            CHECK(in.id == InsnId::Atomic);
+        }
+    }
+    {
+        // sc.d round-trips through the width-8 atomic path.
+        auto b = dc::assembleInsnRv64("sc.d.aq a0, a1, (a2)", 0x11b0);
+        CHECK(b.ok);
+        if (b.ok) {
+            Insn in;
+            CHECK(dc::decodeInsnRv64(0x11b0, loadWord(*b), in).ok);
+            CHECK(in.funct3 == 3);
+            CHECK(in.funct7 == 0x0e);  // f5=3, aq=1
+        }
+    }
     checkAsmError("amoadd.w a0, a1, 4(a2)", 0x11b0);  // AMOs have no offset
+    checkAsmError("amoadd.d a0, a1, 4(a2)", 0x11b0);  // same for .d forms
 
     // ---------------- Zicsr / system -----------------------------------
     checkInsn("csrrw a0, mstatus, a1", 0x11b4, InsnId::Csr, 10, 11, 0,

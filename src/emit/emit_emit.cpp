@@ -6047,6 +6047,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     };
     bool anyFp = false;
     bool anyAtomic = false;
+    bool anyAtomicD = false;
     bool anySyscall = false;
     bool anyX64Syscall = false;
     bool anyA64Syscall = false;
@@ -6068,7 +6069,10 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         for (const auto& b : fn.blocks) {
             if (anyFp && anyAtomic && anySyscall && anyClmul) break;
             for (const auto& st : b.stmts) {
-                if (st.kind == StmtKind::Store && st.atomic) anyAtomic = true;
+                if (st.kind == StmtKind::Store && st.atomic) {
+                    anyAtomic = true;
+                    if (st.width == 8) anyAtomicD = true;
+                }
                 if (st.kind == StmtKind::Syscall &&
                     st.syscallNum == kScRvEcall)
                     anySyscall = true;
@@ -6196,16 +6200,17 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
                "return s|((uint32_t)eF<<23)|(uint32_t)(kp&0x7fffffull);}\n\n";
     }
 
-    // RV32A helpers, emitted only when some function uses atomics.
-    // Single-hart reservation model (mirrors the interpreter): lr.w records
-    // the reserved address, sc.w succeeds iff it still matches and clears
+    // RVA helpers, emitted only when some function uses atomics — the
+    // width-8 dc_*_d variants only when some atomic cell is width 8.
+    // Single-hart reservation model (mirrors the interpreter): lr records
+    // the reserved address, sc succeeds iff it still matches and clears
     // the reservation unconditionally (spec: the reservation is consumed
-    // by any sc.w regardless of outcome). Limitation: plain emitted stores
+    // by any sc regardless of outcome). Limitation: plain emitted stores
     // (`*p = v`) and the AMO helpers write through raw pointers and do not
-    // invalidate dc_resv — only lr.w/sc.w manage the reservation word.
+    // invalidate dc_resv — only lr/sc manage the reservation word.
     // aq/rl ordering bits have no single-hart effect and are not modeled.
     if (anyAtomic) {
-        out += "static volatile uint32_t* dc_resv;\n";
+        out += "static void* volatile dc_resv;\n";
         out += "static inline uint32_t dc_lr_w(uint32_t* p){dc_resv=p;return *p;}\n";
         out += "static inline uint32_t dc_sc_w(uint32_t* p,uint32_t v){"
                "uint32_t ok=(dc_resv==p)?0:1;dc_resv=0;"
@@ -6218,7 +6223,24 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         out += "static inline uint32_t dc_amo_minw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=(int32_t)o<(int32_t)v?o:v;return o;}\n";
         out += "static inline uint32_t dc_amo_maxw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=(int32_t)o>(int32_t)v?o:v;return o;}\n";
         out += "static inline uint32_t dc_amo_minuw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=o<v?o:v;return o;}\n";
-        out += "static inline uint32_t dc_amo_maxuw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=o>v?o:v;return o;}\n\n";
+        out += "static inline uint32_t dc_amo_maxuw(uint32_t* p,uint32_t v){uint32_t o=*p;*p=o>v?o:v;return o;}\n";
+        if (anyAtomicD) {
+            // RV64A .d forms: same single-hart model over width-8 cells.
+            out += "static inline uint64_t dc_lr_d(uint64_t* p){dc_resv=p;return *p;}\n";
+            out += "static inline uint64_t dc_sc_d(uint64_t* p,uint64_t v){"
+                   "uint64_t ok=(dc_resv==p)?0:1;dc_resv=0;"
+                   "if(!ok)*p=v;return ok;}\n";
+            out += "static inline uint64_t dc_amo_swapd(uint64_t* p,uint64_t v){uint64_t o=*p;*p=v;return o;}\n";
+            out += "static inline uint64_t dc_amo_addd(uint64_t* p,uint64_t v){uint64_t o=*p;*p=o+v;return o;}\n";
+            out += "static inline uint64_t dc_amo_xord(uint64_t* p,uint64_t v){uint64_t o=*p;*p=o^v;return o;}\n";
+            out += "static inline uint64_t dc_amo_andd(uint64_t* p,uint64_t v){uint64_t o=*p;*p=o&v;return o;}\n";
+            out += "static inline uint64_t dc_amo_ord(uint64_t* p,uint64_t v){uint64_t o=*p;*p=o|v;return o;}\n";
+            out += "static inline uint64_t dc_amo_mind(uint64_t* p,uint64_t v){uint64_t o=*p;*p=(int64_t)o<(int64_t)v?o:v;return o;}\n";
+            out += "static inline uint64_t dc_amo_maxd(uint64_t* p,uint64_t v){uint64_t o=*p;*p=(int64_t)o>(int64_t)v?o:v;return o;}\n";
+            out += "static inline uint64_t dc_amo_minud(uint64_t* p,uint64_t v){uint64_t o=*p;*p=o<v?o:v;return o;}\n";
+            out += "static inline uint64_t dc_amo_maxud(uint64_t* p,uint64_t v){uint64_t o=*p;*p=o>v?o:v;return o;}\n";
+        }
+        out += "\n";
     }
 
     // Zbc carry-less multiply helpers, emitted only when some function uses

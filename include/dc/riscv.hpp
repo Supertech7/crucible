@@ -19,8 +19,10 @@ enum class InsnId {
     Addi, Slti, Sltiu, Xori, Ori, Andi, Slli, Srli, Srai,
     Add, Sub, Sll, Slt, Sltu, Xor, Srl, Sra, Or, And,
     Mul, Mulh, Mulhsu, Mulhu, Div, Divu, Rem, Remu,
-    // Zbb basic bitmanipulation
+    // Zbb basic bitmanipulation. ClzW/CtzW/CPopW are the RV64-only word
+    // forms (OP-IMM-32 space): they count in the low 32 bits of rs1.
     Andn, Orn, Xnor, Clz, Ctz, CPop, Max, Maxu, Min, Minu,
+    ClzW, CtzW, CPopW,
     SextB, SextH, ZextH, Rol, Ror, Rori, Orcb, Rev8,
     // Zba address generation
     Sh1Add, Sh2Add, Sh3Add, AddUw, SlliUw, Sh1AddUw, Sh2AddUw, Sh3AddUw,
@@ -46,8 +48,9 @@ enum class InsnId {
     FpArith, FpFma,
     // RV32A atomics (opcode 0x2F, funct3 == 2 = .w). Like FpArith, one id
     // covers the whole space: lr.w/sc.w and all nine amo*.w operations are
-    // distinguished by funct5 (funct7 >> 2) in disasmText/liftInsn. .d
-    // encodings (funct3 == 3) are RV64-only and currently use Unsupported.
+    // distinguished by funct5 (funct7 >> 2) in disasmText/liftInsn. On
+    // RV64 the .d encodings (funct3 == 3) share this id; the cell width
+    // is recovered from funct3 at lift time.
     Atomic,
     Fence, Ecall, Ebreak,
     // Privileged SYSTEM (opcode 0x73, funct3 == 0) and MISC-MEM

@@ -719,39 +719,42 @@ std::string ptrArithIntDstRhs(const ExprPtr& value, const std::string& rhs,
 }
 
 
-// RV32A atomic operation names: architectural mnemonic for comments and
+// RVA atomic operation names: architectural mnemonic for comments and
 // the emitted dc_* helper name. Pseudocode only — the helpers implement
-// the single-hart reservation model documented in emitProgram.
-const char* atomicOpName(AtomicOp op) {
+// the single-hart reservation model documented in emitProgram. width is
+// the atomic cell width (4 = .w forms, 8 = RV64 .d forms).
+const char* atomicOpName(AtomicOp op, uint32_t width) {
+    const bool d = width == 8;
     switch (op) {
-        case AtomicOp::Lr: return "lr.w";
-        case AtomicOp::Sc: return "sc.w";
-        case AtomicOp::Swap: return "amoswap.w";
-        case AtomicOp::Add: return "amoadd.w";
-        case AtomicOp::Xor: return "amoxor.w";
-        case AtomicOp::And: return "amoand.w";
-        case AtomicOp::Or: return "amoor.w";
-        case AtomicOp::Min: return "amomin.w";
-        case AtomicOp::Max: return "amomax.w";
-        case AtomicOp::MinU: return "amominu.w";
-        case AtomicOp::MaxU: return "amomaxu.w";
+        case AtomicOp::Lr: return d ? "lr.d" : "lr.w";
+        case AtomicOp::Sc: return d ? "sc.d" : "sc.w";
+        case AtomicOp::Swap: return d ? "amoswap.d" : "amoswap.w";
+        case AtomicOp::Add: return d ? "amoadd.d" : "amoadd.w";
+        case AtomicOp::Xor: return d ? "amoxor.d" : "amoxor.w";
+        case AtomicOp::And: return d ? "amoand.d" : "amoand.w";
+        case AtomicOp::Or: return d ? "amoor.d" : "amoor.w";
+        case AtomicOp::Min: return d ? "amomin.d" : "amomin.w";
+        case AtomicOp::Max: return d ? "amomax.d" : "amomax.w";
+        case AtomicOp::MinU: return d ? "amominu.d" : "amominu.w";
+        case AtomicOp::MaxU: return d ? "amomaxu.d" : "amomaxu.w";
     }
     return "amo";
 }
 
-const char* atomicHelperName(AtomicOp op) {
+const char* atomicHelperName(AtomicOp op, uint32_t width) {
+    const bool d = width == 8;
     switch (op) {
-        case AtomicOp::Lr: return "dc_lr_w";
-        case AtomicOp::Sc: return "dc_sc_w";
-        case AtomicOp::Swap: return "dc_amo_swapw";
-        case AtomicOp::Add: return "dc_amo_addw";
-        case AtomicOp::Xor: return "dc_amo_xorw";
-        case AtomicOp::And: return "dc_amo_andw";
-        case AtomicOp::Or: return "dc_amo_orw";
-        case AtomicOp::Min: return "dc_amo_minw";
-        case AtomicOp::Max: return "dc_amo_maxw";
-        case AtomicOp::MinU: return "dc_amo_minuw";
-        case AtomicOp::MaxU: return "dc_amo_maxuw";
+        case AtomicOp::Lr: return d ? "dc_lr_d" : "dc_lr_w";
+        case AtomicOp::Sc: return d ? "dc_sc_d" : "dc_sc_w";
+        case AtomicOp::Swap: return d ? "dc_amo_swapd" : "dc_amo_swapw";
+        case AtomicOp::Add: return d ? "dc_amo_addd" : "dc_amo_addw";
+        case AtomicOp::Xor: return d ? "dc_amo_xord" : "dc_amo_xorw";
+        case AtomicOp::And: return d ? "dc_amo_andd" : "dc_amo_andw";
+        case AtomicOp::Or: return d ? "dc_amo_ord" : "dc_amo_orw";
+        case AtomicOp::Min: return d ? "dc_amo_mind" : "dc_amo_minw";
+        case AtomicOp::Max: return d ? "dc_amo_maxd" : "dc_amo_maxw";
+        case AtomicOp::MinU: return d ? "dc_amo_minud" : "dc_amo_minuw";
+        case AtomicOp::MaxU: return d ? "dc_amo_maxud" : "dc_amo_maxuw";
     }
     return "dc_amo";
 }
@@ -1203,11 +1206,14 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                     stmt.addr && stmt.addr->kind == Expr::Kind::Imm
                         ? immText(stmt.addr->imm)
                         : printer.print(stmt.addr, 0);
-                std::string call = std::string(atomicHelperName(stmt.atomicOp)) +
-                    "((uint32_t *)(intptr_t)(" + saddr + ")";
+                const char* cellType =
+                    stmt.width == 8 ? "uint64_t" : "uint32_t";
+                std::string call =
+                    std::string(atomicHelperName(stmt.atomicOp, stmt.width)) +
+                    "((" + cellType + " *)(intptr_t)(" + saddr + ")";
                 if (stmt.atomicOp != AtomicOp::Lr)
                     call += ", " + printer.print(stmt.value, 0);
-                return call + "); /* " + atomicOpName(stmt.atomicOp) + " */";
+                return call + "); /* " + atomicOpName(stmt.atomicOp, stmt.width) + " */";
             }
             // Per-lane predicated store (x86-64 AVX-512 {k} stores and
             // scatter lanes): lane i writes only when bit i of `mask` is

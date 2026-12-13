@@ -330,8 +330,9 @@ private:
     uint64_t scratch_ = 0;         // kRv64CsrTmp staging slot
     uint64_t csr_[4096] = {};      // Zicsr CSR file (see file header)
     uint64_t reservationAddr_ = ~0ull;  // LR reservation (kNoReservation)
+    uint32_t reservationWidth_ = 4;  // cell width of the reserving LR
     int pendingOpaque_ = -1;       // dst reg of an Assign(Opaque) awaiting
-                                   // its paired sc.w atomic store (-1 none)
+                                   // its paired sc atomic store (-1 none)
     bool jumped_ = false;          // a Call stmt already set pc_ this insn
     Addr pc_ = 0;
     Addr haltPc_ = kRv64HaltPc;

@@ -24,8 +24,8 @@ UC_MODE_RISCV64 and the dc_arch RV64 decoder):
     bseti, czero.eqz, sh1add, add.uw, slli.uw all fault), so they cannot
     be in the shared subset even though the dc_arch lifter supports them.
   * F/D/Q floating point — rejected by the dc_arch RV64 decoder.
-  * RV64A .d-width atomics — rejected by the dc_arch decoder (IR atomic
-    Store is hardwired to width 4). Only .w forms are emitted.
+  * RV64A atomics are emitted at both widths (.w funct3==2, .d
+    funct3==3); the IR atomic Store carries the cell width.
   * Zicsr (csrrw/s/c + imm forms) — needs a CSR file neither side models
     identically here; excluded.
   * SYSTEM funct3==0 privileged forms (mret/sret/uret/wfi/sfence.vma) —
@@ -34,9 +34,10 @@ UC_MODE_RISCV64 and the dc_arch RV64 decoder):
     Unicorn raises UC_ERR_EXCEPTION (FAULT) while the IR lift is a Syscall
     marker; excluded.
   * fence / fence.i — included (both engines nop them).
-  * Misaligned AMOs — Unicorn traps (UC_ERR_EXCEPTION); the C++ runner
-  * faults on addr&3 != 0 for atomic ops to match. Regular misaligned
-    loads/stores are allowed on both sides (QEMU emulates them).
+  * Misaligned LR/AMOs — Unicorn traps (UC_ERR_EXCEPTION); the C++
+    runner faults on addr misaligned to the cell width (4 for .w, 8 for
+    .d) to match. Regular misaligned loads/stores are allowed on both
+    sides (QEMU emulates them).
 
 RV64C compressed forms are emitted with the RV64 quadrant map (c.ld/c.sd
 replace the RV32 c.flw/c.fsw slots, c.addiw replaces c.jal, c.subw/
@@ -508,13 +509,15 @@ def gen_w64(rng):
         imm = rng.getrandbits(20) << 12
         op = 0x37 if rng.random() < 0.6 else 0x17
         return ('w', U(imm, rr(rng), op))
-    if kind < 0.82:  # RV64A .w atomics (opcode 0x2F, funct3=2)
-        # funct5 -> op; lr.w requires rs2 field == 0.
+    if kind < 0.82:  # RV64A atomics (opcode 0x2F): funct3=2 is the .w
+        # width, 3 the .d width — emitted roughly half and half.
+        # funct5 -> op; lr requires rs2 field == 0.
         f5 = rng.choice([0x02, 0x03, 0x00, 0x01, 0x04, 0x08, 0x0c,
                          0x10, 0x14, 0x18, 0x1c])
         aqrl = rng.randrange(4)  # aq/rl ordering hints — both nop single-hart
         rs2 = 0 if f5 == 0x02 else rr(rng)
-        return ('w', R((f5 << 2) | aqrl, 2, rs2, rr(rng), rr(rng), 0x2F))
+        f3 = 2 if rng.random() < 0.5 else 3
+        return ('w', R((f5 << 2) | aqrl, f3, rs2, rr(rng), rr(rng), 0x2F))
     if kind < 0.86:  # fence / fence.i only (SYSTEM/CSR excluded — see doc)
         sub = rng.random()
         if sub < 0.3:

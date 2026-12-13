@@ -444,12 +444,91 @@ int main() {
         CHECK(!be64.decode(fsh, 0x8044).ok);
         const uint8_t flq[4] = {0x07, 0xc5, 0x05, 0x00};
         CHECK(!be64.decode(flq, 0x8048).ok);
-        // amoadd.d a0, a1, a2: valid RV64A .d atomics decode as explicit
-        // opaque Unsupported instructions rather than terminating the CFG.
+        // amoadd.d a0, a1, a2: valid RV64A .d atomics decode as real
+        // Atomic instructions (funct3 == 3 selects the width-8 cell).
         const uint8_t b4[4] = {0x2f, 0xb5, 0xc5, 0x00};
         auto d4 = be64.decode(b4, 0x804c);
         CHECK(d4.ok);
-        if (d4.ok) CHECK(d4->insn.id == InsnId::Unsupported);
+        if (d4.ok) {
+            CHECK(d4->insn.id == InsnId::Atomic);
+            CHECK(d4->insn.funct3 == 3);
+            // Lift shape: a width-8 non-sign-extending load result
+            // assignment followed by a width-8 atomic store.
+            const dc::LiftedInsn l = be64.lift(d4->insn);
+            bool sawLoad8 = false, sawStore8 = false;
+            for (const dc::Stmt& s : l.stmts) {
+                if (s.kind == dc::StmtKind::Assign && s.value &&
+                    s.value->kind == dc::Expr::Kind::Load &&
+                    s.value->width == 8 && !s.value->signExt)
+                    sawLoad8 = true;
+                if (s.kind == dc::StmtKind::Store && s.atomic &&
+                    s.width == 8 && s.atomicOp == dc::AtomicOp::Add)
+                    sawStore8 = true;
+            }
+            CHECK(sawLoad8);
+            CHECK(sawStore8);
+        }
+        // lr.d/sc.d encodings decode too (lr.d requires rs2 == 0).
+        {
+            // lr.d a0, (a1) = 0x1005B52F.
+            const uint8_t lrd[4] = {0x2f, 0xb5, 0x05, 0x10};
+            auto dl = be64.decode(lrd, 0x8050);
+            CHECK(dl.ok);
+            if (dl.ok) {
+                CHECK(dl->insn.id == InsnId::Atomic);
+                CHECK(dl->insn.funct3 == 3);
+                CHECK(dl->insn.funct7 == 0x08);
+            }
+            // lr.d with nonzero rs2 remains reserved — decode rejects.
+            const uint8_t lrbad[4] = {0x2f, 0xb5, 0x55, 0x10};
+            auto dbad = be64.decode(lrbad, 0x8054);
+            CHECK(!dbad.ok);
+        }
+        // Zbb word forms clzw/ctzw/cpopw: OP-IMM-32 space, count width 32.
+        {
+            const struct {
+                uint8_t b[4];
+                InsnId id;
+                dc::UnOp un;
+            } forms[3] = {
+                {{0x1b, 0x95, 0x05, 0x60}, InsnId::ClzW, dc::UnOp::Clz},
+                {{0x1b, 0x95, 0x15, 0x60}, InsnId::CtzW, dc::UnOp::Ctz},
+                {{0x1b, 0x95, 0x25, 0x60}, InsnId::CPopW, dc::UnOp::CPop},
+            };
+            for (const auto& f : forms) {
+                auto dw = be64.decode(f.b, 0x8058);
+                CHECK(dw.ok);
+                if (!dw.ok) continue;
+                CHECK(dw->insn.id == f.id);
+                const dc::LiftedInsn l = be64.lift(dw->insn);
+                bool sawCount32 = false;
+                for (const dc::Stmt& s : l.stmts) {
+                    if (s.kind == dc::StmtKind::Assign && s.value &&
+                        s.value->kind == dc::Expr::Kind::Un &&
+                        s.value->unOp == f.un &&
+                        dc::countOpWidth(s.value) == 32)
+                        sawCount32 = true;
+                }
+                CHECK(sawCount32);
+            }
+            // The XLEN forms keep width 64 (no narrowing regression).
+            const uint8_t clz64[4] = {0x13, 0x95, 0x05, 0x60};
+            auto dc64 = be64.decode(clz64, 0x805c);
+            CHECK(dc64.ok);
+            if (dc64.ok) {
+                CHECK(dc64->insn.id == InsnId::Clz);
+                const dc::LiftedInsn l = be64.lift(dc64->insn);
+                bool sawCount64 = false;
+                for (const dc::Stmt& s : l.stmts) {
+                    if (s.kind == dc::StmtKind::Assign && s.value &&
+                        s.value->kind == dc::Expr::Kind::Un &&
+                        s.value->unOp == dc::UnOp::Clz &&
+                        dc::countOpWidth(s.value) == 64)
+                        sawCount64 = true;
+                }
+                CHECK(sawCount64);
+            }
+        }
         // clmul a0, a1, a2: op=0x33 f7=0x05 f3=1 -> Zbc rejection
         const uint8_t b5[4] = {0x33, 0x95, 0xc5, 0x0a};
         CHECK(!be64.decode(b5, 0x8050).ok);

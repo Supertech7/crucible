@@ -5710,8 +5710,8 @@ std::string ptrArithIntDstRhs(const ExprPtr& value, const std::string& rhs,
 // RV32A atomic operation names: architectural mnemonic for comments and
 // the emitted dc_* helper name. Pseudocode only — the helpers implement
 // the single-hart reservation model documented in emitProgram.
-const char* atomicOpName(AtomicOp op);
-const char* atomicHelperName(AtomicOp op);
+const char* atomicOpName(AtomicOp op, uint32_t width = 4);
+const char* atomicHelperName(AtomicOp op, uint32_t width = 4);
 std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* types = nullptr,
                      CalleeTypes* calleeTypes = nullptr, const StructMap* structs = nullptr,
                      const ScalarObjectMap* scalarObjs = nullptr,

@@ -5,9 +5,9 @@
 //
 // Supported extensions:
 //   RV64I, RV64M, Zicsr (csrrw/s/c + imm forms, sfence.vma, fence.i,
-//   ecall/ebreak/mret/sret/uret/wfi), RV64A .w-width atomics only
-//   (lr.w/sc.w/amo*.w — the IR atomic Store is hardwired to width 4, so
-//   .d encodings are rejected), Zba (shNadd, add.uw, shNadd.uw,
+//   ecall/ebreak/mret/sret/uret/wfi), RV64A atomics at both widths
+//   (lr/sc/amo*.w funct3 == 2 and lr/sc/amo*.d funct3 == 3 — the IR
+//   atomic Store carries the cell width), Zba (shNadd, add.uw, shNadd.uw,
 //   slli.uw), Zbb (andn/orn/xnor/clz/ctz/cpop/max/min/sext.b/sext.h/
 //   zext.h/rol/ror/rori/orc.b/rev8), Zbs (bclr/bext/binv/bset +
 //   immediate forms), Zicond (czero.eqz/nez).
@@ -17,7 +17,6 @@
 //   * Compressed FP slots (c.fld/c.fsd/c.fldsp/c.fsdsp and the RV32-only
 //     c.flw*/c.fsw* positions, which on RV64 are c.ld*/c.sd*), quad FP,
 //     half FP, and RV64 long/unsigned-long FP conversions.
-//   * RV64A .d-width atomics (funct3 == 3 under opcode 0x2F).
 //   * Zbkb pack/packh/zip/unzip/brev8, Zbc clmul/clmulr/clmulh, and the
 //     Zbkx/Zbp xperm.n/b/h crossbar permutations: their semantics are
 //     XLEN-dependent and the shared IR nodes (BinOp::Clmul*, Pack paths,
@@ -103,24 +102,26 @@ bool fpFmaOkRv64(uint32_t opcode, uint32_t funct7, uint32_t funct3) {
     }
 }
 
-// Disassembly text for RV64A .w atomics (the only atomic width this
-// backend decodes). Identical layout to the RV32 helper in riscv.cpp.
+// Disassembly text for RV64A atomics at both widths: funct3 == 2 is the
+// .w form, funct3 == 3 the .d form. Identical layout to the RV32 helper
+// in riscv.cpp.
 std::string atomicDisasmName(const Insn& insn) {
     std::ostringstream out;
     const uint32_t f5 = insn.funct7 >> 2;
+    const bool d = insn.funct3 == 3;
     const char* base = nullptr;
     switch (f5) {
-        case 0x02: base = "lr.w"; break;
-        case 0x03: base = "sc.w"; break;
-        case 0x00: base = "amoadd.w"; break;
-        case 0x01: base = "amoswap.w"; break;
-        case 0x04: base = "amoxor.w"; break;
-        case 0x08: base = "amoor.w"; break;
-        case 0x0c: base = "amoand.w"; break;
-        case 0x10: base = "amomin.w"; break;
-        case 0x14: base = "amomax.w"; break;
-        case 0x18: base = "amominu.w"; break;
-        case 0x1c: base = "amomaxu.w"; break;
+        case 0x02: base = d ? "lr.d" : "lr.w"; break;
+        case 0x03: base = d ? "sc.d" : "sc.w"; break;
+        case 0x00: base = d ? "amoadd.d" : "amoadd.w"; break;
+        case 0x01: base = d ? "amoswap.d" : "amoswap.w"; break;
+        case 0x04: base = d ? "amoxor.d" : "amoxor.w"; break;
+        case 0x08: base = d ? "amoor.d" : "amoor.w"; break;
+        case 0x0c: base = d ? "amoand.d" : "amoand.w"; break;
+        case 0x10: base = d ? "amomin.d" : "amomin.w"; break;
+        case 0x14: base = d ? "amomax.d" : "amomax.w"; break;
+        case 0x18: base = d ? "amominu.d" : "amominu.w"; break;
+        case 0x1c: base = d ? "amomaxu.d" : "amomaxu.w"; break;
         default: break;
     }
     if (!base) {
@@ -660,8 +661,16 @@ Result<void> decodeInsnRv64(Addr pc, uint32_t word, Insn& out) {
                     return Result<void>::success();
                 }
                 if (out.funct7 == 0x30 && shamt <= 2) {
-                    // Zbb clzw/ctzw/cpopw (shamt selects 0/1/2).
-                    out.id = InsnId::Unsupported;
+                    // Zbb clzw/ctzw/cpopw (shamt selects 0/1/2). imm keeps
+                    // the raw imm12 selector, same convention as the OP-IMM
+                    // clz/ctz/cpop row.
+                    switch (shamt) {
+                        case 0: out.id = InsnId::ClzW; break;
+                        case 1: out.id = InsnId::CtzW; break;
+                        case 2: out.id = InsnId::CPopW; break;
+                        default: break;
+                    }
+                    out.imm = immI;
                     return Result<void>::success();
                 }
                 if (funct6 == 0x02) {  // slli.uw (Zba)
@@ -810,15 +819,15 @@ Result<void> decodeInsnRv64(Addr pc, uint32_t word, Insn& out) {
             break;
         }
         case 0x2f: {
-            // RV64A atomics. .w forms are modeled exactly; valid .d forms
-            // currently fall back to an opaque unsupported instruction so
-            // they do not terminate the surrounding scalar CFG.
+            // RV64A atomics. Both widths are modeled exactly: funct3 == 2
+            // is the .w form (width-4 cell, sign-extended result) and
+            // funct3 == 3 the .d form (width-8 cell).
             if (out.funct3 == 3) {
                 const uint32_t df5 = out.funct7 >> 2;
                 if ((df5 == 0x02 && out.rs2 == 0) || df5 == 0x03 || df5 == 0x00 ||
                     df5 == 0x01 || df5 == 0x04 || df5 == 0x08 || df5 == 0x0c ||
                     df5 == 0x10 || df5 == 0x14 || df5 == 0x18 || df5 == 0x1c) {
-                    out.id = InsnId::Unsupported;
+                    out.id = InsnId::Atomic;
                     return Result<void>::success();
                 }
                 break;
@@ -975,6 +984,9 @@ std::string disasmTextRv64(const Insn& insn) {
         case InsnId::Clz:
         case InsnId::Ctz:
         case InsnId::CPop:
+        case InsnId::ClzW:
+        case InsnId::CtzW:
+        case InsnId::CPopW:
         case InsnId::SextB:
         case InsnId::SextH:
         case InsnId::ZextH:
