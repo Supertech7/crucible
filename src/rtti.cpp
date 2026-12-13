@@ -696,7 +696,11 @@ RttiInventory scanRtti(const BinaryImage& img,
         // Pass A: _ZTS — ensure a name record exists at sym.value.
         for (const ImageSymbol& sym : img.symbols) {
             if (sym.name.rfind("_ZTS", 0) != 0) continue;
-            std::string_view body = sym.name.substr(4);
+            // View into sym.name itself — NOT sym.name.substr(4), whose
+            // temporary std::string dies at the semicolon and leaves the
+            // view dangling (SSO bytes may read back correct in release
+            // builds, which made this look deterministic for a long time).
+            std::string_view body = std::string_view(sym.name).substr(4);
             if (body.empty() || body.size() + 8 > 4000) continue;
             if (nameByAddr.count(sym.value)) continue;
             std::string t = demangleItaniumType(body);
