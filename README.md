@@ -150,5 +150,6 @@ input paths).
 
 ## License
 
-[Apache-2.0](LICENSE). Vendored components retain their own licenses:
-z3 (MIT), Zydis (MIT), SQLite (public domain).
+Copyright 2026 Supertech7. Licensed under [Apache-2.0](LICENSE).
+Vendored components retain their own licenses: z3 (MIT), Zydis (MIT),
+SQLite (public domain).
