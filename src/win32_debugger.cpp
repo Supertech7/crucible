@@ -2326,7 +2326,7 @@ void Win32DebuggerBackend::Impl::buildPdataTables() {
     for (BOOL okm = Module32FirstW(snap, &me); okm;
          okm = Module32NextW(snap, &me)) {
         auto m = std::make_unique<Win32PdataMod>();
-        m->base = reinterpret_cast<uint64_t>(
+        m->base = static_cast<uint64_t>(
             reinterpret_cast<uintptr_t>(me.modBaseAddr));
         m->size = me.modBaseSize;
         // Module display name (UTF-8) for frame reporting.
