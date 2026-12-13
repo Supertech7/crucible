@@ -39,6 +39,8 @@
 
 #include "dc/arch.hpp"
 
+#include <limits>
+
 namespace dc {
 namespace {
 
