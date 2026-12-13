@@ -2461,7 +2461,10 @@ private:
                     // the taken edge is dynamic; control continues on the
                     // static fall-through edge.
                     line("if (" + printer.print(tidyCond(term.cond), 0) +
-                         ") goto *((void *)(intptr_t)(" +
+                         ") goto *((void *)" +
+                         (printer.printsPtrConvertible(term.targetExpr)
+                              ? "("
+                              : "(intptr_t)(") +
                          printer.print(term.targetExpr, 0) +
                          "));  /* conditional indirect */",
                          term.insnAddr);
@@ -2484,8 +2487,13 @@ private:
                     }
                     return advance(F, stop, term.insnAddr);
                 }
-                line("goto *((void *)(intptr_t)(" + printer.print(term.targetExpr, 0) +
-                     "));  /* indirect */", term.insnAddr);
+                line("goto *((void *)" +
+                         std::string(
+                             printer.printsPtrConvertible(term.targetExpr)
+                                 ? "("
+                                 : "(intptr_t)(") +
+                         printer.print(term.targetExpr, 0) +
+                         "));  /* indirect */", term.insnAddr);
                 return -1;
             }
             case TermKind::Fall: {
@@ -4626,7 +4634,12 @@ public:
                         continue;
                     base = printer.print(r.baseExpr, 0);
                     if (base.empty()) continue;
-                    base = "(intptr_t)(" + base + ")" +
+                    // Byte arithmetic: the intptr_t hop is load-bearing
+                    // for pointer-typed or wide-container bases, a
+                    // textual no-op for scalar integers.
+                    const bool scalarBase =
+                        printer.scalarIntText(r.baseExpr, base);
+                    base = (scalarBase ? "(" : "(intptr_t)(") + base + ")" +
                            (r.baseOffset != 0 ? " + " + immText(r.baseOffset)
                                               : "");
                 } else {
@@ -5418,7 +5431,10 @@ private:
                     auto fIt = blockAt_.find(block.term.fallthrough);
                     std::string out =
                         "  if (" + printer.print(block.term.cond, 0) +
-                        ") goto *((void *)(intptr_t)(" +
+                        ") goto *((void *)" +
+                        (printer.printsPtrConvertible(block.term.targetExpr)
+                             ? "("
+                             : "(intptr_t)(") +
                         printer.print(block.term.targetExpr, 0) +
                         "));  /* conditional indirect */\n";
                     if (fIt != blockAt_.end()) {
@@ -5453,7 +5469,13 @@ private:
                     out += "  }\n";
                     return out;
                 }
-                return "  goto *((void *)(intptr_t)(" + printer.print(block.term.targetExpr, 0) + "));  /* indirect */\n";
+                return "  goto *((void *)" +
+                       std::string(
+                           printer.printsPtrConvertible(block.term.targetExpr)
+                               ? "("
+                               : "(intptr_t)(") +
+                       printer.print(block.term.targetExpr, 0) +
+                       "));  /* indirect */\n";
             }
             case TermKind::CondJump: {
                 auto trueIt = blockAt_.find(block.term.target);

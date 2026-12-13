@@ -1,5 +1,67 @@
 # riscv-decomp — agent knowledge
 
+## T1 print-level conversion-noise reduction (type lattice arc, VALIDATED)
+
+Corpus census across 93 realbench outputs counted 432,908 textual `intptr_t`
+cast sites and classified them: the dominant volume was not failed type
+inference but redundant print-level conversion hops. Integer→pointer
+conversion on every target compiler IS the intptr_t conversion followed by
+reinterpretation, so `(T *)(intptr_t)(x)` carries a textual no-op whenever
+`x` already prints as a scalar integer; pointer-typed operands cast
+pointer-to-pointer directly. T1 removes the redundant hop emitter-side only
+— no inference changes, representation-identical machine semantics.
+
+Gate predicates on `ExprPrinter` (emit_internal.hpp):
+
+- `printsPtrConvertible(e)`: recursive — false only when a wide-container
+  leaf can reach the printed text. 128-bit lane containers print as
+  `unsigned __int128` and gcc REJECTS integer128→pointer conversions, so
+  the truncating hop is load-bearing there (real corpus case:
+  `((struct S_rbp *)(intptr_t)(xmm0))->f_0` in x64 glibc). Width-0/unknown
+  concat shapes conservatively count as convertible.
+- `scalarIntText(e, text)`: additionally text-aware for print-time
+  substitutions the expression shape cannot foresee — string literals print
+  `"..."` (char *) and frame-slot addresses print `&name`, both pointer
+  values in C. Required wherever the operand feeds an integer-parameter
+  helper (dc_load128/store128) or byte arithmetic (masked lane stores,
+  const-init memcpy compression) rather than a pointer cast.
+
+Gated emission sites: memory load/store fallbacks (via `ptrDerefText`),
+FP load/store fallbacks, struct-field access and bitfield casts (wide
+bases keep the hop via `vector128Reg`/typeName checks), atomic helper cell
+casts, indirect-call targets, all four computed-goto emission sites,
+compound-assign immediate steps, masked lane-store byte arithmetic,
+const-init memcpy compression, dc_load128/dc_store128 address casts.
+Deliberately untouched: reconcileReturn/reconcileCallReturn/pointer-scalar
+assignment reconciliation (real domain crossings, low volume, deliberate
+idioms), select/string coercions, scalar/array-object address casts
+(pointer→integer is a genuine conversion), string-literal casts.
+
+Pitfalls pinned by validation: (1) "not pointer-typed" is NOT "scalar
+integer" — vector register bases in struct access need the hop or gcc
+hard-errors; (2) the expr-shape gate alone misses string/frame-slot print
+substitutions — `dc_load128((" glibc: .bss"))` passes a char* to a
+uintptr_t parameter; (3) in typed fixtures vector-copy bases are usually
+pointer-typed, so the dc_load128/store128 elision legitimately retains the
+cast there — tests.cpp wide-copy pins were correctly reverted after an
+initial mis-update.
+
+Measured impact: corpus-wide across all 93 realbench outputs `intptr_t`
+sites 432,908 → 41,068 (-90.5%); per-arch x64 15,436 / aarch64 15,320 /
+rv64 10,100 / rv32 212 survivors. Static-glibc probes: math_static_rv64_O2
+41,314 → 3,290 (-92.0%); math_static_x64_O2 61,398 → 4,927 (-92.0%).
+Survivors are the legitimate classes: reconcile double-hops, string-literal
+integer conversions, object-address casts — all real domain crossings
+requiring T2/T3 inference work, not print noise.
+
+Validation: full MSVC build; `ctest -LE slow` 288/288 including
+`real_binary_benchmark` — realbench 93/93 binaries, 9,792 functions, 0 hard
+failures, 0 decompile-reported failures, 93/93 gcc syntax-clean, 93 truth
+rows. Pin updates were intent-preserving representation changes: syscall
+arity pins (`(int64_t)(x0)` not `(intptr_t)(x0)`), computed-goto cast form,
+mips/ppc sleigh byte-load/indirect pins, stripped-tests canonicalization
+lambdas, one bitfield FP-fallback pin.
+
 ## RV64A .d atomics + Zbb word-form count ops (VALIDATED)
 
 Small scalar mop-up closing the two deliberate-opaque RV64 classes. Both

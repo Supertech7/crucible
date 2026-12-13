@@ -517,8 +517,16 @@ std::string callText(const ProgramView& elf, const ExprPtr& callee, int argCount
         for (int i = 0; i < fpc; ++i) {
             params += ", double";
         }
+        // The target value is a machine integer in the common case and
+        // an object-pointer otherwise; integer→function-pointer and
+        // object-pointer→function-pointer conversions both reinterpret
+        // the same bits directly on flat targets, so the intptr_t hop
+        // is a textual no-op in either chain — except for wide-container
+        // operands, where the truncating hop is load-bearing.
         name = "((" + std::string(wordIntType(arch)) + " (*)(" + params +
-               "))(intptr_t)(" + printer.print(callee, 0) + "))";
+               "))" +
+               (printer.printsPtrConvertible(callee) ? "(" : "(intptr_t)(") +
+               printer.print(callee, 0) + "))";
     }
     int count = std::clamp(argCount, 0, 8);
     // The emitted direct callee's prototype is authoritative. prepareCalls
@@ -849,13 +857,20 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 // like `p += (q + 4)`, not just bare pointer registers.
                 // Composite steps need parens: `(intptr_t)a + b` would cast
                 // only the first operand and leave `int * ptr`-style mixes.
-                if (isPtrType(typeName(types, stmt.dst, arch)) &&
-                    !printer.exprPrintsInt(stmt.value->rhs)) {
+                // Immediate steps are always integer steps: the literal
+                // needs no intptr_t wrap in either C arithmetic domain.
+                // (exprPrintsInt deliberately classifies literals as
+                // non-word on wide archs for signedness-sensitive
+                // composition; that distinction is irrelevant here.)
+                const bool stepNonInt =
+                    !printer.exprPrintsInt(stmt.value->rhs) &&
+                    stmt.value->rhs->kind != Expr::Kind::Imm;
+                if (isPtrType(typeName(types, stmt.dst, arch)) && stepNonInt) {
                     rhsText = stmt.value->rhs->kind == Expr::Kind::Reg
                                   ? "(intptr_t)" + rhsText
                                   : "(intptr_t)(" + rhsText + ")";
                 } else if (!isPtrType(typeName(types, stmt.dst, arch)) &&
-                           !printer.exprPrintsInt(stmt.value->rhs)) {
+                           stepNonInt) {
                     // Scalar dst += pointer-typed step is invalid C; the
                     // machine add is raw 32-bit arithmetic, so spell the
                     // step through intptr_t (mirrors ptrArithIntDstRhs).
@@ -1210,7 +1225,10 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                     stmt.width == 8 ? "uint64_t" : "uint32_t";
                 std::string call =
                     std::string(atomicHelperName(stmt.atomicOp, stmt.width)) +
-                    "((" + cellType + " *)(intptr_t)(" + saddr + ")";
+                    "((" + cellType + " *)" +
+                    (printer.printsPtrConvertible(stmt.addr) ? "("
+                                                             : "(intptr_t)(") +
+                    saddr + ")";
                 if (stmt.atomicOp != AtomicOp::Lr)
                     call += ", " + printer.print(stmt.value, 0);
                 return call + "); /* " + atomicOpName(stmt.atomicOp, stmt.width) + " */";
@@ -1236,11 +1254,20 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                         : printer.print(stmt.addr, 0);
                 const std::string mtxt = printer.print(stmt.mask, 0);
                 std::string out;
+                // Byte arithmetic inside the pointer cast: the intptr_t
+                // hop is load-bearing for a pointer-typed base (the byte
+                // count must not scale by the pointee) and for a wide
+                // container base (truncation), but is a textual no-op
+                // for scalar integer bases.
+                const bool scalarBase =
+                    printer.scalarIntText(stmt.addr, saddr);
+                const std::string arithBase =
+                    scalarBase ? "(" + saddr + ")" : "(intptr_t)(" + saddr + ")";
                 for (uint64_t i = 0; i < lanes; ++i) {
                     if (i != 0) out += "\n";
                     out += "if (((" + mtxt + ") >> " + std::to_string(i) +
                            ") & 1) *(" + loadType(eb, false) + " *)" +
-                           "((intptr_t)(" + saddr + ") + " +
+                           "(" + arithBase + " + " +
                            std::to_string(i * static_cast<uint64_t>(eb)) +
                            ") = ";
                     // A multi-lane value is wider than each destination
@@ -1273,9 +1300,17 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
             };
             // Exact 128-bit vector memory store. Keeping this as one helper
             // preserves the full bit-container value instead of truncating
-            // the access to the widest scalar C integer type.
+            // the access to the widest scalar C integer type. The
+            // (uintptr_t) address cast is load-bearing only for
+            // pointer-typed operands — scalar integers convert implicitly.
+            const std::string store128AddrT = printer.print(stmt.addr, 0);
+            const std::string store128AddrCast =
+                printer.scalarIntText(stmt.addr, store128AddrT)
+                    ? std::string()
+                    : std::string("(uintptr_t)");
             if (stmt.width == 16) {
-                return "dc_store128((uintptr_t)(" + printer.print(stmt.addr, 0) +
+                return "dc_store128(" + store128AddrCast + "(" +
+                       store128AddrT +
                        "), " + printer.vectorWideText(stmt.value) + ");";
             }
             // Wide vector stores (256/512-bit AVX/RVV): decompose into exact
@@ -1297,7 +1332,7 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                         break;
                     }
                     if (c) out += " ";
-                    out += "dc_store128((uintptr_t)(" + addrT + ")";
+                    out += "dc_store128(" + store128AddrCast + "(" + addrT + ")";
                     if (c) out += " + " + std::to_string(c * 16);
                     out += ", " + slice + ");";
                 }
@@ -1321,8 +1356,12 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                     !sf.empty()) {
                     return sf + " = " + printer.print(stmt.value, 0) + ";";
                 }
-                return "*(" + ft + " *)(intptr_t)(" + printer.print(stmt.addr, 0) +
-                       ") = " + printer.print(stmt.value, 0) + ";";
+                const std::string faddr =
+                    stmt.addr && stmt.addr->kind == Expr::Kind::Imm
+                        ? immText(stmt.addr->imm)
+                        : printer.print(stmt.addr, 0);
+                return printer.ptrDerefText(ft, stmt.addr, faddr) +
+                       " = " + printer.print(stmt.value, 0) + ";";
             }
             // Bitfield read-modify-write store: prints as a bitfield member
             // assignment (`s->f_b3_5 = v & 7;`).
@@ -1386,9 +1425,11 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 stmt.addr && stmt.addr->kind == Expr::Kind::Imm
                     ? immText(stmt.addr->imm)
                     : printer.print(stmt.addr, 0);
-            return "*(" + loadType(stmt.width, true) + " *)" +
-                   (ptrAddr ? "(" : "(intptr_t)(") + saddr + ") = " +
-                   integerStoreRhs() + ";";
+            // The intptr_t hop survives only where it is load-bearing
+            // (wide-container operands) — see printsPtrConvertible.
+            return printer.ptrDerefText(loadType(stmt.width, true), stmt.addr,
+                                        saddr) +
+                   " = " + integerStoreRhs() + ";";
         }
         case StmtKind::Call: {
             const std::string text =
@@ -1532,10 +1573,21 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                     // and print as zero rather than bogus live register uses.
                     const bool live = i == 0 || stmt.syscallArgCount < 0 ||
                                       static_cast<int>(i) <= stmt.syscallArgCount;
+                    if (!live) {
+                        args += "0";
+                        continue;
+                    }
                     const std::string operand =
-                        live ? nameOfReg(kArgIds[i], names, arch) : "0";
-                    args += "(" + std::string(wordIntType(arch)) +
-                            ")(intptr_t)(" + operand + ")";
+                        nameOfReg(kArgIds[i], names, arch);
+                    // Scalar-integer operands cast straight to the word
+                    // type — the intptr_t hop is a textual no-op in the
+                    // integer→integer conversion chain. Only pointer-typed
+                    // operands need it for the pointer→integer half.
+                    args += isPtrType(typeName(types, kArgIds[i], arch))
+                                ? "(" + std::string(wordIntType(arch)) +
+                                      ")(intptr_t)(" + operand + ")"
+                                : "(" + std::string(wordIntType(arch)) +
+                                      ")(" + operand + ")";
                 }
                 return "dc_x64_syscall(" + args + ");";
             }
@@ -1553,10 +1605,20 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                     // unrelated caller-register garbage.
                     const bool live = i == 0 || stmt.syscallArgCount < 0 ||
                                       static_cast<int>(i) <= stmt.syscallArgCount;
+                    if (!live) {
+                        args += "0";
+                        continue;
+                    }
                     const std::string operand =
-                        live ? nameOfReg(kArgIds[i], names, arch) : "0";
-                    args += "(" + std::string(wordIntType(arch)) +
-                            ")(intptr_t)(" + operand + ")";
+                        nameOfReg(kArgIds[i], names, arch);
+                    // Same intptr_t-hop elision as x64: scalar operands
+                    // cast directly; only pointer-typed operands need the
+                    // hop for the pointer→integer conversion half.
+                    args += isPtrType(typeName(types, kArgIds[i], arch))
+                                ? "(" + std::string(wordIntType(arch)) +
+                                      ")(intptr_t)(" + operand + ")"
+                                : "(" + std::string(wordIntType(arch)) +
+                                      ")(" + operand + ")";
                 }
                 return "dc_a64_syscall(" + args + ");";
             }
@@ -1581,10 +1643,20 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                     // as zero rather than bogus live register uses.
                     const bool live = i == 0 || stmt.syscallArgCount < 0 ||
                                       static_cast<int>(i) <= stmt.syscallArgCount;
+                    if (!live) {
+                        args += "0";
+                        continue;
+                    }
                     const std::string operand =
-                        live ? nameOfReg(kArgIds[i], names, arch) : "0";
-                    args += "(" + std::string(wordIntType(arch)) +
-                            ")(intptr_t)(" + operand + ")";
+                        nameOfReg(kArgIds[i], names, arch);
+                    // Same intptr_t-hop elision as x64/a64: scalar
+                    // operands cast directly; only pointer-typed operands
+                    // need the hop for the pointer→integer conversion.
+                    args += isPtrType(typeName(types, kArgIds[i], arch))
+                                ? "(" + std::string(wordIntType(arch)) +
+                                      ")(intptr_t)(" + operand + ")"
+                                : "(" + std::string(wordIntType(arch)) +
+                                      ")(" + operand + ")";
                 }
                 return "dc_ecall(" + args + ");";
             }

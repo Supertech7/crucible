@@ -1111,11 +1111,10 @@ void testProgramStructDedup() {
     CHECK(prog.find("struct __attribute__((packed)) S_a1 {") ==
           std::string::npos);
     // Both bodies reference the canonical tag through their own base reg
-    // (pointer-typed bases cast directly, scalar bases via intptr_t).
-    CHECK(prog.find("(struct S_a0 *)(a0)") != std::string::npos ||
-          prog.find("(struct S_a0 *)(intptr_t)(a0)") != std::string::npos);
-    CHECK(prog.find("(struct S_a0 *)(a1)") != std::string::npos ||
-          prog.find("(struct S_a0 *)(intptr_t)(a1)") != std::string::npos);
+    // (scalar and pointer-typed bases both cast hop-free since the
+    // intptr_t-hop elision batch).
+    CHECK(prog.find("(struct S_a0 *)(a0)") != std::string::npos);
+    CHECK(prog.find("(struct S_a0 *)(a1)") != std::string::npos);
     // The second function's original tag is gone entirely.
     CHECK(prog.find("S_a1") == std::string::npos);
     // The shared decl precedes the first function body (the prototype
@@ -1178,7 +1177,7 @@ void testStructInferenceV2() {
         CHECK(out.find("->f_0") == std::string::npos);
         CHECK(out.find("f_0;") == std::string::npos);
         CHECK(out.find("->f_4") != std::string::npos);
-        CHECK(out.find("*(float *)(intptr_t)") != std::string::npos);
+        CHECK(out.find("*(float *)(") != std::string::npos);
     }
     {   // 64-bit integer accesses become int64_t members on RV64 (the
         // width-8 field was previously dropped, losing the struct).

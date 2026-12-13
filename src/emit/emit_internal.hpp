@@ -1013,7 +1013,11 @@ public:
         PrintedExpr result;
         do {
             if (expr->width == 16 && !expr->fpSize) {
-                result.text = "dc_load128((uintptr_t)(" + print(expr->lhs, 0) + "))";
+                const std::string aT = print(expr->lhs, 0);
+                const bool scalarA = scalarIntText(expr->lhs, aT);
+                result.text = "dc_load128(" +
+                              std::string(scalarA ? "(" : "(uintptr_t)(") +
+                              aT + "))";
                 result.precedence = 100;
                 break;
             }
@@ -1033,7 +1037,7 @@ public:
                     expr->lhs && expr->lhs->kind == Expr::Kind::Imm
                         ? immText(expr->lhs->imm)
                         : print(expr->lhs, 0);
-                result.text = "*(" + ft + " *)(intptr_t)(" + addr + ")";
+                result.text = ptrDerefText(ft, expr->lhs, addr);
                 break;
             }
             const std::string lt = loadType(expr->width, expr->signExt);
@@ -1106,11 +1110,13 @@ public:
             } else {
                 // An Imm address operand keeps numeric form — a string
                 // literal would claim lvalue/string semantics it lacks.
+                // The intptr_t hop appears only where it is load-bearing
+                // (wide-container operands) — see printsPtrConvertible.
                 const std::string addr =
                     expr->lhs && expr->lhs->kind == Expr::Kind::Imm
                         ? immText(expr->lhs->imm)
                         : print(expr->lhs, 0);
-                result.text = "*(" + lt + " *)(intptr_t)(" + addr + ")";
+                result.text = ptrDerefText(lt, expr->lhs, addr);
             }
             break;
         } while (false);
@@ -2471,11 +2477,17 @@ public:
             } else if (!isStore && f.ctype != loadType(width, signExt)) {
                 return "";
             }
-            const std::string bt = typeName(types_, base, arch_);
+            // Scalar-integer bases cast integer→pointer directly — the
+            // intptr_t hop is a textual no-op in that conversion chain —
+            // and pointer-typed bases cast pointer-to-pointer. Wide-
+            // container bases (unsigned __int128 prints) cannot convert
+            // directly at all — the truncating hop is load-bearing there.
+            const std::string bt2 = typeName(types_, base, arch_);
+            const bool baseWide =
+                vector128Reg(base) || bt2 == "unsigned __int128";
             const std::string casted =
-                isPtrType(bt)
-                    ? "(struct " + sd.name + " *)(" + regText(base) + ")"
-                    : "(struct " + sd.name + " *)(intptr_t)(" + regText(base) + ")";
+                "(struct " + sd.name + " *)" +
+                (baseWide ? "(intptr_t)(" : "(") + regText(base) + ")";
             // Parenthesize the cast: `->` binds tighter than a C cast, so
             // `(struct S *)(p)->f` would parse as `(struct S *)((p)->f)`.
             const std::string fname =
@@ -2538,12 +2550,25 @@ public:
                 continue;
             for (const auto& m : g.members) {
                 if (m.lo != lo || m.hi != hi) continue;
+                const std::string bt = typeName(types_, base, arch_);
+                const bool basePtr = isPtrType(bt);
                 std::string casted;
+                // Wide-container bases (vector registers printing as
+                // unsigned __int128) cannot convert to a pointer type
+                // directly — the truncating intptr_t hop stays
+                // load-bearing for them in either shape below.
+                const bool baseWide = vector128Reg(base) ||
+                    bt == "unsigned __int128";
                 if (sd.isFrame) {
                     // No register base to cast: spell the struct address
-                    // as `reg +/- frameAnchor` bytes via intptr_t.
+                    // as `reg +/- frameAnchor` bytes. The intptr_t hop is
+                    // load-bearing for a pointer-typed base (byte
+                    // arithmetic must not scale by the pointee) and for a
+                    // wide base; scalar bases already do integer
+                    // arithmetic.
                     std::string baseExpr =
-                        "(intptr_t)(" + regText(base) + ")";
+                        (basePtr || baseWide) ? "(intptr_t)(" + regText(base) + ")"
+                                              : "(" + regText(base) + ")";
                     if (sd.frameAnchor != 0)
                         baseExpr += sd.frameAnchor > 0
                                         ? " + " +
@@ -2552,13 +2577,9 @@ public:
                                               std::to_string(-sd.frameAnchor);
                     casted = "(struct " + sd.name + " *)(" + baseExpr + ")";
                 } else {
-                    const std::string bt = typeName(types_, base, arch_);
-                    casted =
-                        isPtrType(bt)
-                            ? "(struct " + sd.name + " *)(" +
-                                  regText(base) + ")"
-                            : "(struct " + sd.name +
-                              " *)(intptr_t)(" + regText(base) + ")";
+                    casted = "(struct " + sd.name + " *)" +
+                             (baseWide ? "(intptr_t)(" : "(") +
+                             regText(base) + ")";
                 }
                 return "(" + casted + ")->" + m.name;
             }
@@ -2901,6 +2922,65 @@ public:
         // pseudos outside the architectural fp register file but play the
         // same 128-bit container role.
         return arch_.id == ArchId::X64 && reg >= 0x688 && reg < 0x698;
+    }
+
+    // True when the printed form of `e` can convert directly to a pointer
+    // type without an intptr_t hop. Scalar integers convert through the
+    // integer→pointer rule — which on every target compiler IS the
+    // intptr_t conversion followed by reinterpretation, so the hop is a
+    // textual no-op — and pointer-typed text casts pointer-to-pointer.
+    // 128-bit lane containers print as `unsigned __int128` and gcc
+    // rejects integer128→pointer conversions outright, so the explicit
+    // truncating hop remains load-bearing whenever a wide leaf can reach
+    // the printed text.
+    bool printsPtrConvertible(const ExprPtr& e, int depth = 0) const {
+        if (!e || depth > 24) return true;
+        switch (e->kind) {
+            case Expr::Kind::Imm:
+                return true;
+            case Expr::Kind::Reg:
+            case Expr::Kind::Load:
+            case Expr::Kind::Extract:
+            case Expr::Kind::Concat: {
+                const unsigned w = exprWidth(e);
+                return w == 0 || w <= 64;
+            }
+            case Expr::Kind::Bin:
+                return printsPtrConvertible(e->lhs, depth + 1) &&
+                       printsPtrConvertible(e->rhs, depth + 1);
+            case Expr::Kind::Un:
+                return printsPtrConvertible(e->lhs, depth + 1);
+            case Expr::Kind::Select:
+                return printsPtrConvertible(e->rhs, depth + 1) &&
+                       printsPtrConvertible(e->selElse, depth + 1);
+            case Expr::Kind::Fma:
+                return printsPtrConvertible(e->lhs, depth + 1) &&
+                       printsPtrConvertible(e->rhs, depth + 1) &&
+                       printsPtrConvertible(e->selElse, depth + 1);
+            default:
+                return true;
+        }
+    }
+
+    // True when the printed operand text is a scalar integer value in C —
+    // the additional check beyond printsPtrConvertible/exprPrintsPtr for
+    // print-time substitutions the expression shape cannot foresee: string
+    // literals print `"..."` (char *), frame-slot addresses print `&name`,
+    // and both are pointer values in C. Gates integer-cast elision where
+    // the operand feeds an integer-parameter helper or byte arithmetic.
+    bool scalarIntText(const ExprPtr& e, const std::string& text) const {
+        if (!printsPtrConvertible(e) || exprPrintsPtr(e)) return false;
+        if (text.empty()) return false;
+        return text.front() != '"' && text.front() != '&';
+    }
+
+    // `*(T *)(addr)` memory dereference text: the intptr_t hop is emitted
+    // only when the operand needs it (see printsPtrConvertible).
+    std::string ptrDerefText(const std::string& ctype, const ExprPtr& addr,
+                             const std::string& addrText) const {
+        return "*(" + ctype + " *)" +
+               (printsPtrConvertible(addr) ? "(" : "(intptr_t)(") + addrText +
+               ")";
     }
 
     std::string vectorHighName(uint32_t reg) const {
@@ -3396,7 +3476,9 @@ std::string printWideSlice(const ExprPtr& e, unsigned loBit,
                 if (loBit % 8 != 0) return "";
                 const unsigned byteOff = loBit / 8;
                 const std::string addrT = print(e->lhs, 0);
-                std::string inner = "(uintptr_t)(" + addrT + ")";
+                const bool scalarA = scalarIntText(e->lhs, addrT);
+                std::string inner =
+                    (scalarA ? "(" : "(uintptr_t)(") + addrT + ")";
                 if (byteOff) inner += " + " + std::to_string(byteOff);
                 const std::string base = "dc_load128(" + inner + ")";
                 if (bits == 128) return base;

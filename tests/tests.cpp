@@ -7327,7 +7327,7 @@ void testCondIndirectJump() {
 
     dc::ElfFile emptyElf;
     const std::string out = dc::emitFunction(fn, emptyElf);
-    CHECK(out.find("goto *((void *)(intptr_t)") != std::string::npos);
+    CHECK(out.find("goto *((void *)(") != std::string::npos);
     CHECK(out.find("if (") != std::string::npos);
     CHECK(out.find("return") != std::string::npos);
 }
@@ -16295,8 +16295,8 @@ void testA64SyscallArity() {
             nullptr, nullptr, nullptr, arm64Arch());
         CHECK(out.find("void f_exit(int64_t x0)") != std::string::npos);
         CHECK(out.find("dc_a64_syscall(") != std::string::npos);
-        CHECK(out.find("(intptr_t)(x0)") != std::string::npos);
-        CHECK(out.find("(intptr_t)(x1)") == std::string::npos);
+        CHECK(out.find("(int64_t)(x0)") != std::string::npos);
+        CHECK(out.find("(x1)") == std::string::npos);
     }
 
     // Distinct constants on different incoming paths do not prove arity.
@@ -16678,8 +16678,8 @@ void testRvSyscallArity() {
         const size_t end = out.find('\n', scPos);
         const std::string line = out.substr(
             scPos, end == std::string::npos ? end : end - scPos);
-        CHECK(line.find("(intptr_t)(a7)") != std::string::npos);
-        CHECK(line.find("(intptr_t)(a0)") == std::string::npos);
+        CHECK(line.find("(int64_t)(a7)") != std::string::npos);
+        CHECK(line.find("(a0)") == std::string::npos);
     }
 
     // exit_group is arity one: a0 remains a real parameter, a1+ do not,
@@ -16703,8 +16703,8 @@ void testRvSyscallArity() {
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, rv64Arch());
     CHECK(xout.find("void f_rvexit_emit(int64_t a0)") != std::string::npos);
-    CHECK(xout.find("(intptr_t)(a0)") != std::string::npos);
-    CHECK(xout.find("(intptr_t)(a1)") == std::string::npos);
+    CHECK(xout.find("(int64_t)(a0)") != std::string::npos);
+    CHECK(xout.find("(a1)") == std::string::npos);
     CHECK(xout.find("__builtin_trap()") != std::string::npos);
     CHECK(xout.find("return a0") == std::string::npos);
 }

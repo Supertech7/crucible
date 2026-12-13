@@ -1086,7 +1086,7 @@ def main() -> int:
         check(d.returncode == 0,
               f"fnbc --all failed: {d.stderr.decode()}")
         out = d.stdout.decode()
-        check("goto *((void *)(intptr_t)(" in out,
+        check("goto *((void *)(ctr))" in out,
               "fnbc: bcctr did not produce a conditional indirect "
               "branch:\n" + out)
         check("ctr" in out,

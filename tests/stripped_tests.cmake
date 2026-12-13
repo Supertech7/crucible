@@ -72,11 +72,11 @@ for name in sorted(names, key=len, reverse=True):
 for name, addr, size in sorted(objects, key=lambda t: -len(t[0])):
     sym_out = re.sub(
         r'\*\((\w+) \*\)\(\(char \*\)&%s \+ (0x[0-9a-f]+|\d+)\)' % re.escape(name),
-        lambda m: '*(%s *)(intptr_t)(0x%x)' % (m.group(1), addr + int(m.group(2), 0)),
+        lambda m: '*(%s *)(0x%x)' % (m.group(1), addr + int(m.group(2), 0)),
         sym_out)
     sym_out = re.sub(
         r'\*\((\w+) \*\)\(&%s\)' % re.escape(name),
-        lambda m: '*(%s *)(intptr_t)(0x%x)' % (m.group(1), addr),
+        lambda m: '*(%s *)(0x%x)' % (m.group(1), addr),
         sym_out)
     sym_out = re.sub(r'(?m)^(?:uint8_t|char) %s\[.*\n' % re.escape(name), '', sym_out)
     # Typed-array objects (`int32_t name[N] = {...};`): aligned accesses
@@ -88,12 +88,12 @@ for name, addr, size in sorted(objects, key=lambda t: -len(t[0])):
             r'(?m)^u?int(?:16|32)_t %s\[\d+\][^\n]*\n' % re.escape(name), '', sym_out)
         sym_out = re.sub(
             r'\*\((\w+) \*\)\(%s \+ (\d+)\)' % re.escape(name),
-            lambda m: '*(%s *)(intptr_t)(0x%x)' % (
+            lambda m: '*(%s *)(0x%x)' % (
                 m.group(1), addr + int(m.group(2)) * elemw),
             sym_out)
         sym_out = re.sub(
             r'\*\((\w+) \*\)\(%s\)' % re.escape(name),
-            lambda m: '*(%s *)(intptr_t)(0x%x)' % (m.group(1), addr),
+            lambda m: '*(%s *)(0x%x)' % (m.group(1), addr),
             sym_out)
         sym_out = re.sub(
             r'\(intptr_t\)\(%s(?: \+ (\d+))?\)' % re.escape(name),
@@ -106,12 +106,12 @@ for name, addr, size in sorted(objects, key=lambda t: -len(t[0])):
         # Canonicalize every element address's deref cast on both sides.
         for i in range(int(tam.group(2))):
             ea = addr + i * elemw
-            pat = r'\*\(u?int(?:8|16|32)_t \*\)\(intptr_t\)\(0x%x\)' % ea
-            rep = '*(int%d_t *)(intptr_t)(0x%x)' % (elemw * 8, ea)
+            pat = r'\*\(u?int(?:8|16|32)_t \*\)\(0x%x\)' % ea
+            rep = '*(int%d_t *)(0x%x)' % (elemw * 8, ea)
             sym_out = re.sub(pat, rep, sym_out)
             str_out = re.sub(pat, rep, str_out)
     # Scalar-collapsed objects (`int32_t name = v;`): the stripped ELF has no
-    # symbol, so references print as raw `*(type *)(intptr_t)(0xADDR)` derefs.
+    # symbol, so references print as raw `*(type *)(0xADDR)` derefs.
     scalar_ty = {1: 'int8_t', 2: 'int16_t', 4: 'int32_t'}.get(size)
     if scalar_ty:
         decl = re.compile(
@@ -121,7 +121,7 @@ for name, addr, size in sorted(objects, key=lambda t: -len(t[0])):
             sym_out = decl.sub('', sym_out)
             sym_out = re.sub(
                 r'\b%s\b' % re.escape(name),
-                '*(%s *)(intptr_t)(0x%x)' % (m.group(1), addr), sym_out)
+                '*(%s *)(0x%x)' % (m.group(1), addr), sym_out)
 # Defined-string globals (`char str_<hexaddr>[]`) are emitted from section
 # bytes alone: the stripped ELF discovers strings inside what the symbolized
 # ELF covers with named objects (e.g. msg -> str_2020), so canonicalize the

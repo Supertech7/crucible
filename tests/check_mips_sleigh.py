@@ -606,9 +606,9 @@ def main() -> int:
               "fny: wsbh missing:\n" + out)
         check("(a0 & 0xffff) << 8" in out, "fny: ext missing:\n" + out)
         check("-0xffff01" in out, "fny: ins missing:\n" + out)
-        check("*(uint8_t *)(intptr_t)(a0)" in out,
+        check("*(uint8_t *)(a0)" in out,
               "fny: lb/lbu byte load missing:\n" + out)
-        check("*(uint16_t *)(intptr_t)(a0)" in out,
+        check("*(uint16_t *)(a0)" in out,
               "fny: lh half load missing:\n" + out)
         check("<< 24) >> 24" in out,
               "fny: lb sign-extension missing:\n" + out)
@@ -670,7 +670,7 @@ def main() -> int:
         check("sub_10000" in out, "fnfp: function missing:\n" + out)
         check("double f2 = (*(float *)" in out and "a0 + 4" in out,
               "fnfp: lwc1 f2,4(a0) missing:\n" + out)
-        check("*(float *)(intptr_t)((int32_t *)((intptr_t)a0 + 8))"
+        check("*(float *)((int32_t *)((intptr_t)a0 + 8))"
               in out,
               "fnfp: add.s/mul.s -> swc1 chain missing:\n" + out)
         check("dc_u32f" in out,
