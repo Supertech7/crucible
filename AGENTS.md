@@ -1,5 +1,25 @@
 # riscv-decomp — agent knowledge
 
+## string_view-of-temporary dangling pitfall (post-532587e, permanent)
+
+Never bind a `std::string_view` to the result of `std::string::substr` (or
+any other temporary `std::string`): the temporary dies at the end of the
+full expression and the view dangles. The killer property is that the bug
+looks deterministic — the temporary's small-string-optimization bytes often
+survive on the stack through shallow release-build calls, so the code passes
+tests for months, then fails only for a different compiler version,
+optimization level, or call-site stack depth. This exact bug in scanRtti's
+`_ZTS` pass (`std::string_view body = sym.name.substr(4)`) produced a
+pass-locally/fail-in-CI split on `dc_demangle_tests` that survived two
+rounds of "impossible" instrumentation (correct symbols, correct demangler,
+zero output) before a `/RTC1` debug build reproduced it locally. Audit
+pattern when touching string_view-heavy code: `string_view x = <expr>.substr(`
+is only safe when `<expr>` is itself a string_view or an lvalue that
+outlives x. Validation trick worth remembering: MSVC `/RTC1 /Od /MDd`
+builds reuse stack aggressively enough to expose dangling-view reads that
+release builds hide — a cheap local UB detector when CI disagrees with
+local release results.
+
 ## libz3 binaries are NOT in git (post-slim, permanent)
 
 The repository history was rewritten on 2026-12-13 to strip the vendored
