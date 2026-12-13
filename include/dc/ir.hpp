@@ -544,7 +544,7 @@ struct VcallTarget {
     bool proven = false;
 };
 
-// RV32A atomic operation selector, meaningful only on Store statements with
+// RVA atomic operation selector, meaningful only on Store statements with
 // `atomic == true`. LR/SC form the reservation pair; the rest are AMOs that
 // return the pre-access memory word. Width is always 4 (.w) on RV32 — .d
 // encodings are RV64-only and never reach the IR.
@@ -573,12 +573,12 @@ struct Stmt {
     ExprPtr addr;
     uint32_t width = 4;
     uint32_t fpSize = 0;  // 4 (fsw) / 8 (fsd): value is an FP reg/FImm
-    // Store only: RV32A atomic RMW marker (lr.w/sc.w/amo*.w). `value` is the
-    // rs2 operand (nullptr for lr.w); the destination register lives on the
-    // sibling Assign the lifter emits next to this statement, so atomic
-    // stores define no registers of their own. Atomic stores observe and
-    // (except lr.w) write memory: they are never eliminated, forwarded, or
-    // CSE'd as ordinary loads/stores.
+    // Store only: RVA atomic RMW marker (lr/sc/amo* at either width).
+    // `value` is the rs2 operand (nullptr for lr); the destination
+    // register lives on the sibling Assign the lifter emits next to this
+    // statement, so atomic stores define no registers of their own.
+    // Atomic stores observe and (except lr) write memory: they are never
+    // eliminated, forwarded, or CSE'd as ordinary loads/stores.
     bool atomic = false;
     AtomicOp atomicOp = AtomicOp::Lr;
     // Store only: per-lane writemask predicate (AVX-512 {k} masked stores
@@ -654,8 +654,9 @@ struct Stmt {
     static Stmt makeAssign(uint32_t dst, ExprPtr value);
     static Stmt makeStore(ExprPtr addr, ExprPtr value, uint32_t width,
                           uint32_t fpSize = 0);
-    // RV32A atomic RMW (width is always 4 on RV32). `value` is the rs2
-    // operand — nullptr for lr.w, which has no rs2.
+    // RVA atomic RMW. `width` is the atomic cell width: 4 for the .w
+    // forms (the only width on RV32), 8 for RV64 .d forms. `value` is
+    // the rs2 operand — nullptr for lr, which has no rs2.
     static Stmt makeAtomicStore(ExprPtr addr, ExprPtr value, AtomicOp op,
                                 uint32_t width = 4);
     // Per-lane predicated store (see the `mask` field comment).

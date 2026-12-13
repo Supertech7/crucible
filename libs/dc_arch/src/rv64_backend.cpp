@@ -6,9 +6,9 @@
 // src/riscv_asm.cpp).
 //
 // Supported ISA (see rv64_decode.cpp header for the full list):
-// RV64I/M/A(.w)/C/Zicsr + Zba/Zbb/Zbs/Zicond subsets. F/D/Q, .d atomics,
-// and XLEN-dependent bitmanip (Zbkb/Zbc/Zbkx/Zbp) are rejected at decode
-// (and refused by the assembler).
+// RV64I/M/A(both widths)/C/Zicsr + Zba/Zbb/Zbs/Zicond subsets. F/D/Q
+// and XLEN-dependent bitmanip (Zbkb/Zbc/Zbkx/Zbp) are rejected at
+// decode; the assembler refuses what the decoder rejects.
 
 #include "dc/arch_backend.hpp"
 #include "dc/rv64_asm.hpp"

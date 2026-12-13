@@ -28,8 +28,8 @@
 // zext.h/rol/ror/rori/orc.b/rev8, bclr/bext/binv/bset + immediate
 // forms, czero.eqz/nez) + the integer RV64C subset (all shared RV32C
 // forms plus c.ld/c.sd/c.ldsp/c.sdsp/c.addiw/c.addw/c.subw/c.sub/
-// c.xor/c.or/c.and). FP mnemonics, .d atomics, and the XLEN-dependent
-// bitmanip the decoder rejects (pack/packh/clmul*/xperm*/brev8/zip/
+// c.xor/c.or/c.and). FP mnemonics and the XLEN-dependent bitmanip the
+// decoder rejects (pack/packh/clmul*/xperm*/brev8/zip/
 // unzip, c.fld/c.fsd/c.fldsp/c.fsdsp/c.flw*/c.fsw*) fail with a clean
 // Result::error — every emitted word MUST decode via decodeInsnRv64.
 
