@@ -1,10 +1,15 @@
-# riscv-decomp
+# Crucible
 
-A multi-architecture binary decompiler that lifts machine code to an internal
-IR, runs SSA construction and optimization passes, recovers control flow, and
-emits readable pseudo-C. Self-contained C++20 — the engine, CLI, debugger,
-emulators, and agent interfaces have no third-party runtime dependencies
-beyond an auto-fetched z3 binary (see [Building](#building)).
+A multi-architecture binary decompiler that melts machine code down to its
+essence: it lifts binaries to an internal IR, runs SSA construction and
+optimization passes, recovers control flow, and emits readable pseudo-C.
+Self-contained C++20 — the engine, CLI, debugger, emulators, and agent
+interfaces have no third-party runtime dependencies beyond an auto-fetched
+z3 binary (see [Building](#building)).
+
+> **Naming note:** the project is Crucible; the CLI binary is still
+> `riscv-decomp` for historical reasons (the project started as a RISC-V-only
+> decompiler). A binary rename is planned.
 
 ```console
 $ riscv-decomp --func main program.elf
