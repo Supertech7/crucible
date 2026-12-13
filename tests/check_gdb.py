@@ -189,7 +189,7 @@ def main():
             # little-endian so bits [1:0] are the insn's low bits.
             # RV32: bits[1:0]==0b11 means a 32-bit insn (4 bytes);
             # 00/01/10 are RVC compressed insns (2 bytes).
-            hw = int.from_bytes(bytes.fromhex(reply), "little")
+            hw = int.from_bytes(bytes.fromhex(reply.decode()), "little")
             next_pc = entry_pc + (4 if (hw & 3) == 3 else 2)
             sock.sendall(frame(b"Z0%x,1" % next_pc))
             reply = read_packet(sock)
