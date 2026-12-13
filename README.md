@@ -147,3 +147,8 @@ recompilable C; see the *Known limitations* section of the user manual for
 the precise current boundaries (per-architecture emulation coverage,
 remaining opaque instruction classes, and reduced feature sets on some
 input paths).
+
+## License
+
+[Apache-2.0](LICENSE). Vendored components retain their own licenses:
+z3 (MIT), Zydis (MIT), SQLite (public domain).
