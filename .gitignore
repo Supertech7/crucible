@@ -11,3 +11,9 @@ CMakeUserPresets.json
 __pycache__/
 *.pyc
 nul
+
+# libz3 binary artifacts: not stored in git, fetched+verified at
+# CMake configure time from the pinned upstream release (see CMakeLists.txt)
+third_party/z3/lib/libz3.dll
+third_party/z3/lib/libz3.lib
+third_party/z3/lib/libz3.so

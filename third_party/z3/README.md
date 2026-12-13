@@ -14,6 +14,11 @@ analysis (jump-table bounds proofs, opaque predicates, deobfuscation).
 - `lib/libz3.so` — Linux x86-64 (glibc >= 2.39) shared library
 - `VERSION` — pinned version string
 
+The `lib/` binaries are **not stored in git** (they are in `.gitignore`);
+CMake downloads them from the pinned upstream release at configure time
+when missing and SHA256-verifies the extracted bits. Offline reconfigures
+work once the files are present.
+
 ## Provenance
 
 Fetched from GitHub release assets:
@@ -34,4 +39,5 @@ runtime. If a runtime DLL is ever missing on a target machine, copy
 
 Download the matching `*-win.zip` / `*-glibc-2.39.zip` assets from
 https://github.com/Z3Prover/z3/releases/tag/z3-5.4.1 (or a newer stable
-tag), re-extract the same paths, and bump `VERSION`.
+tag), re-extract the same paths, bump `VERSION`, and update the asset
+names + SHA256 pins in the fetch block in `CMakeLists.txt`.

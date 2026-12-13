@@ -97,7 +97,70 @@ target_include_directories(dc_sqlite PRIVATE
 target_link_libraries(dc PRIVATE dc_sqlite)
 
 # Vendored Z3 5.4.1 (MIT, prebuilt binaries — see third_party/z3/README.md
-# for provenance and the VERSION pin). Always-on: the dc/smt.hpp wrapper
+# for provenance and the VERSION pin). The binary artifacts themselves are
+# NOT stored in git (they dominated the repository pack); configure
+# downloads them from the pinned upstream release when missing and
+# SHA256-verifies the extracted bits against the artifacts that were
+# originally vendored. Artifacts already present are trusted as-is, so
+# offline reconfigures and deliberate local z3 swaps keep working.
+set(DC_Z3_LIBDIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/z3/lib")
+if(WIN32)
+    set(DC_Z3_ASSET "z3-5.4.1-x64-win")
+    set(DC_Z3_ARTIFACTS libz3.dll libz3.lib)
+    set(DC_Z3_SHA256_libz3_dll "6b1ff40d6b87076eefc21c215e394ebe38d0af05ed0d8d42f4c606a608bafd3d")
+    set(DC_Z3_SHA256_libz3_lib "c2f077d4983c1745f59f8b57d73df6258394ff054e00d3df09e758780cc51cd7")
+else()
+    set(DC_Z3_ASSET "z3-5.4.1-x64-glibc-2.39")
+    set(DC_Z3_ARTIFACTS libz3.so)
+    # Pin is the upstream artifact, not the formerly vendored .so: the
+    # vendored copy was this same build with the symbol table stripped.
+    set(DC_Z3_SHA256_libz3_so "139a7a93c9a1cb7171ba500cc63efc505f08df412eb039b093ac2a27313085e3")
+endif()
+set(DC_Z3_MISSING "")
+foreach(dc_z3_a IN LISTS DC_Z3_ARTIFACTS)
+    if(NOT EXISTS "${DC_Z3_LIBDIR}/${dc_z3_a}")
+        list(APPEND DC_Z3_MISSING "${dc_z3_a}")
+    endif()
+endforeach()
+if(DC_Z3_MISSING)
+    set(DC_Z3_DLDIR "${CMAKE_BINARY_DIR}/_z3fetch")
+    set(DC_Z3_ZIP "${DC_Z3_DLDIR}/${DC_Z3_ASSET}.zip")
+    file(REMOVE_RECURSE "${DC_Z3_DLDIR}")
+    file(MAKE_DIRECTORY "${DC_Z3_DLDIR}")
+    message(STATUS "Fetching libz3 (${DC_Z3_MISSING}) from pinned release ${DC_Z3_ASSET}")
+    file(DOWNLOAD
+        "https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/${DC_Z3_ASSET}.zip"
+        "${DC_Z3_ZIP}" STATUS dc_z3_st TIMEOUT 600 SHOW_PROGRESS)
+    list(GET dc_z3_st 0 dc_z3_rc)
+    list(GET dc_z3_st 1 dc_z3_msg)
+    if(NOT dc_z3_rc EQUAL 0)
+        file(REMOVE_RECURSE "${DC_Z3_DLDIR}")
+        message(FATAL_ERROR
+            "libz3 download failed: ${dc_z3_msg}. Manually download "
+            "https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/${DC_Z3_ASSET}.zip "
+            "and copy bin/libz3.* into third_party/z3/lib/")
+    endif()
+    foreach(dc_z3_a IN LISTS DC_Z3_MISSING)
+        execute_process(
+            COMMAND ${CMAKE_COMMAND} -E tar xf "${DC_Z3_ZIP}" -- "${DC_Z3_ASSET}/bin/${dc_z3_a}"
+            WORKING_DIRECTORY "${DC_Z3_DLDIR}"
+            RESULT_VARIABLE dc_z3_tar_rc)
+        if(dc_z3_tar_rc)
+            message(FATAL_ERROR "extracting ${dc_z3_a} from the z3 release zip failed")
+        endif()
+        file(COPY "${DC_Z3_DLDIR}/${DC_Z3_ASSET}/bin/${dc_z3_a}" DESTINATION "${DC_Z3_LIBDIR}")
+        string(REPLACE "." "_" dc_z3_key "${dc_z3_a}")
+        file(SHA256 "${DC_Z3_LIBDIR}/${dc_z3_a}" dc_z3_got)
+        if(NOT dc_z3_got STREQUAL DC_Z3_SHA256_${dc_z3_key})
+            file(REMOVE "${DC_Z3_LIBDIR}/${dc_z3_a}")
+            message(FATAL_ERROR
+                "${dc_z3_a} hash mismatch: got ${dc_z3_got}, expected ${DC_Z3_SHA256_${dc_z3_key}}")
+        endif()
+    endforeach()
+    file(REMOVE_RECURSE "${DC_Z3_DLDIR}")
+endif()
+
+# Always-on: the dc/smt.hpp wrapper
 # is part of the dc library surface for solver-backed path analysis.
 # Windows links the import lib + a build-wide target copies libz3.dll
 # next to the exes; Linux links libz3.so and propagates an rpath to it.
