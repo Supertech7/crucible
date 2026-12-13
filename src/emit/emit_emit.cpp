@@ -970,6 +970,11 @@ private:
     // specBudget_ is the remaining emitSeq-entry allowance under probes,
     // initialized in the constructor. Committed emission is never charged.
     int specDepth_ = 0;
+    // swArmDepth_ > 0 while emitSeq runs inside a switch arm. Inside a
+    // switch arm a `break` binds the switch, not any enclosing loop, so
+    // loop-exit edges must lower to plain gotos instead (continue is
+    // unaffected — C's continue passes through switches).
+    int swArmDepth_ = 0;
     long specBudget_ = 0;
     // Structural profiling counters (reported only through progress_).
     long emitSeqEntries_ = 0;
@@ -1935,12 +1940,36 @@ private:
                         // recorded emission position (the label retrofit
                         // would dangle). Unconditional Jumps whose target
                         // is not a known block would throw inside emitSeq.
+                        // Loop-entry exits are not automatically fatal
+                        // inside a loop context: advance() emits
+                        // `continue` for an edge to the innermost loop's
+                        // header/latch — which correctly binds the loop
+                        // even inside a switch arm, since C's continue
+                        // passes through switches — and a plain goto to
+                        // the continuation label for an outer loop's
+                        // header/latch. Both are exact, and neither needs
+                        // a block label on the target (so the
+                        // consumed-without-position veto does not apply
+                        // either). Loop EXIT edges keep the veto class:
+                        // advance() would emit `break`, which inside a
+                        // switch binds the switch, not the loop — as do
+                        // pre-header edges (a goto there re-runs init).
+                        const auto loopExact = [&](int e) -> bool {
+                            if (ctx_.empty()) return false;
+                            const LoopCtx& L = ctx_.back();
+                            if (e == L.header ||
+                                (L.latch != -1 && e == L.latch)) {
+                                return true;
+                            }
+                            return outerLoopTarget(e);
+                        };
                         for (int i = 0; i < nb; ++i) {
                             if (arm[i] || bodies[i].id < 0) continue;
                             bool bad = false;
                             for (int e : exitsOf[i]) {
-                                if (loopEntry.count(e) != 0 ||
-                                    (consumed_[e] && !blockPos_.count(e))) {
+                                if ((loopEntry.count(e) != 0 ||
+                                     (consumed_[e] && !blockPos_.count(e))) &&
+                                    !loopExact(e)) {
                                     bad = true;
                                     break;
                                 }
@@ -2295,7 +2324,9 @@ private:
                         const size_t bodyOff = out_.size();
                         depth_++;
                         ++specDepth_;
+                        ++swArmDepth_;
                         const int r = emitSeq(body.id, bstop[rep]);
+                        --swArmDepth_;
                         --specDepth_;
                         depth_--;
                         const std::string tail = out_.substr(bodyOff);
@@ -2393,7 +2424,9 @@ private:
                                      : "case " + caseValueText(cur, mb.value) + ":");
                         }
                         depth_++;
+                        ++swArmDepth_;
                         const int r = emitSeq(body.id, bstop[i]);
+                        --swArmDepth_;
                         depth_--;
                         // Fallthrough is only exact into the case entry
                         // after the WHOLE run — for a grouped run the
@@ -2538,6 +2571,13 @@ private:
                 return -1;
             }
             if (S == L.exit) {
+                // Inside a switch arm `break` would bind the switch, not
+                // the loop — the loop-exit edge lowers to a plain goto
+                // onto the exit block's label (emitted after the loop).
+                if (swArmDepth_ > 0) {
+                    gotoLabel(S, edgeAddr);
+                    return -1;
+                }
                 line("break;", edgeAddr);
                 return -1;
             }
@@ -2577,7 +2617,10 @@ private:
         if (!ctx_.empty()) {
             const LoopCtx& L = ctx_.back();
             if (S == L.header || (L.latch != -1 && S == L.latch)) return "continue;";
-            if (S == L.exit) return "break;";
+            if (S == L.exit) {
+                if (swArmDepth_ > 0) return gotoTargetText(S);
+                return "break;";
+            }
             if (outerLoopTarget(S)) {
                 for (size_t i = ctx_.size() - 1; i-- > 0;) {
                     const LoopCtx& O = ctx_[i];

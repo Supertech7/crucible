@@ -1,5 +1,56 @@
 # riscv-decomp — agent knowledge
 
+## Switch-inside-loop arm inlining (VALIDATED)
+
+The switch-inside-loop veto analysis (see the superseded "veto evidence"
+section) is resolved. Corpus instrumentation on `_dl_relocate_object_no_relro`
+(static glibc x64, dispatch `cur=442444`) classified every vetoed arm exit:
+9/10 were direct innermost-loop-header targets in the continuation chain
+(`ctx-header`) and 1/10 an outer-loop header (`outer-target`) — zero loop-exit
+or pre-header edges. Two cooperating changes implement the fix in
+`src/emit/emit_emit.cpp`:
+
+1. The loopEntry/consumed-no-position veto in switch-arm establishment now
+   consults `loopExact(e)`: an exit is inlinable when it targets the innermost
+   loop context's header/latch (`advance()` emits `continue`, which in C
+   passes through switches and binds the enclosing loop — exact) or any
+   enclosing outer loop's header/latch (`advance()` emits a plain
+   continuation-label goto — also exact inside a switch, since goto does not
+   bind). Neither needs a block label on the target, so the
+   consumed-without-position veto does not apply to them either. Pre-header
+   exits keep the veto (a goto there re-runs init), as do exits with no
+   loop-aware representation.
+2. New `swArmDepth_` emission state, incremented around both arm-emission
+   `emitSeq` calls (main loop and dup probe). When `advance()`/`actionText()`
+   classify an edge to the innermost loop's exit block while inside a switch
+   arm, they now lower it to `goto L_<exit>` instead of `break` — `break`
+   inside a switch binds the switch, not the loop, so this was a latent
+   miscompile class for any arm that inlined with a loop-exit edge even
+   before this batch. `continue` needed no such guard (it passes through
+   switches). Nested loops structured inside an arm make the break-goto
+   lowering slightly conservative (a correct goto where a break would bind
+   the nested loop correctly) — output-volume-only cost, not a miscompile.
+
+Validation: full MSVC + gcc builds clean; pinned switch suite 47/47; full
+legacy suite `ctest -R '^decompile_'` 134/134; probe output for
+`_dl_relocate_object_no_relro` is gcc-syntax-clean with verified-correct
+`continue`/outer-cont-goto placement (labels retrofit inside loop bodies,
+`L_cont_` labels at loop-body ends). FULL REALBENCH VALIDATED: 93/93
+binaries, 9792 functions, 0 hard failures, 0 decompiler-reported failures,
+93/93 syntax-clean, 93 truth executions. Corpus aggregate: `goto L_` count
+88542 -> 78910 (**-9632**), switches 33 -> 108 (+75 newly structured
+dispatches), lines 1414296 -> 1422525 and bytes 60536895 -> 61106523 (the
+cost of inlined arm prefixes and case structure replacing goto chains).
+
+Residual classes documented for the next increment: inter-case trampoline
+exits (arm exits directly into another case entry), pre-header re-entry
+edges (e.g. `case 1: goto L_442470` re-entering the loop nest with
+recomputed values — needs loop-restart representation, not continue), and
+shared consumed/default tails already owned by outer stops. The
+`coneToJoin` disabled-in-loop-context hammer (`if (!ctx_.empty()) return
+false;`) is unchanged — arms whose exits need the branching-cone proof
+inside loops still cannot certify joins there.
+
 ## string_view-of-temporary dangling pitfall (post-532587e, permanent)
 
 Never bind a `std::string_view` to the result of `std::string::substr` (or
