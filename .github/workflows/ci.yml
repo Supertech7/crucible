@@ -19,6 +19,16 @@ jobs:
       - name: Check out sources
         uses: actions/checkout@v4
 
+      # z3 binaries are fetched at configure time (see CMakeLists.txt);
+      # cache them so the 71MB release zip downloads once per z3 bump,
+      # not once per run. Keyed on CMakeLists.txt so a z3 version/hash
+      # bump (which edits that file) busts the cache automatically.
+      - name: Cache z3 binaries
+        uses: actions/cache@v4
+        with:
+          path: third_party/z3/lib
+          key: z3-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
       - name: Configure
         shell: cmd
         run: |
@@ -48,6 +58,46 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-msvc-test-diagnostics
+          if-no-files-found: ignore
+          path: |
+            build-ci/fuzz-batch-artifacts/
+            build-ci/Testing/Temporary/LastTest.log
+
+  linux-gcc:
+    name: linux-gcc-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      # See the windows job — cache the configure-time z3 download.
+      # NOTE: ubuntu-24.04 has glibc 2.39, matching the pinned z3 asset
+      # (z3-5.4.1-x64-glibc-2.39); do not downgrade the runner image.
+      - name: Cache z3 binaries
+        uses: actions/cache@v4
+        with:
+          path: third_party/z3/lib
+          key: z3-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure
+        run: cmake -S . -B build-ci -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build-ci --parallel "$(nproc)"
+
+      # Same fast subset as the windows job. Linux-only tests (e.g.
+      # dc_ptrace_smoke) run here; Windows-only ones are not defined in
+      # this build tree, so the shared exclusion regex is safe everywhere.
+      - name: Run fast tests
+        run: ctest --test-dir build-ci --output-on-failure --parallel "$(nproc)" -E "^(real_binary_benchmark|ir_difftest.*|rv32_exec_difftest|arm64_exec_difftest|rv64_exec_difftest|x64_exec_difftest|dc_fuzz_smoke_corpus|dc_fuzz_smoke_corpus_deep)$"
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-gcc-test-diagnostics
           if-no-files-found: ignore
           path: |
             build-ci/fuzz-batch-artifacts/
