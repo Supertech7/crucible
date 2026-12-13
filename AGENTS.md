@@ -1,5 +1,20 @@
 # riscv-decomp — agent knowledge
 
+## libz3 binaries are NOT in git (post-slim, permanent)
+
+The repository history was rewritten on 2026-12-13 to strip the vendored
+`third_party/z3/lib/libz3.{dll,lib,so}` artifacts (plus stray committed
+`*.obj` build junk); clone size dropped ~33 MiB -> ~9 MiB. Do not re-vendor
+or commit those binaries — they are gitignored on purpose. CMake downloads
+them at configure time from the pinned upstream z3-5.4.1 release zip when
+missing and SHA256-verifies the extracted bits; upgrading z3 means bumping
+the asset names + hash pins in the `CMakeLists.txt` fetch block (see
+`third_party/z3/README.md`). Pre-rewrite history exists in the local bundle
+`../decompiler-backup-pre-slim.bundle` if ever needed. Note the upstream
+glibc zip's `libz3.so` carries its symbol table — the formerly vendored
+`.so` was the same build stripped — so Linux builds now link a slightly
+larger but functionally identical library.
+
 ## Deep load-chain stack overflow remediation (uncommitted, VALIDATED)
 
 The P0 recursive-print stack overflow is fixed in two cooperating layers; do
