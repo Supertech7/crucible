@@ -22,7 +22,7 @@ using namespace dc;
 
 namespace {
 int failures = 0;
-#define CHECK(condition)                                                          \
+#define CHECK(condition, ...)                                                          \
     do {                                                                          \
         if (!(condition)) {                                                       \
             std::cerr << __FILE__ << ':' << __LINE__ << ": check failed: "        \

@@ -20,7 +20,7 @@ namespace {
 
 int failures = 0;
 
-#define CHECK(condition)                                                          \
+#define CHECK(condition, ...)                                                          \
     do {                                                                          \
         if (!(condition)) {                                                       \
             std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__,           \
@@ -68,6 +68,7 @@ struct Buf {
         b.push_back(0);
     }
     void padTo(size_t align) {
+        if (align == 0) return;
         while (b.size() % align) b.push_back(0);
     }
 };
