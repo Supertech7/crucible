@@ -141,6 +141,22 @@
           "type": "string",
           "default": "",
           "description": "Path to the re-collab executable used for the collaboration op-log status/info. Empty = look next to riscvDecomp.executable."
+        },
+        "riscvDecomp.aiProvider": {
+          "type": "string",
+          "enum": ["orcarouter", "openai", "ollama"],
+          "default": "orcarouter",
+          "description": "AI assistant provider for explaining, renaming, and auditing decompiled pseudo-C."
+        },
+        "riscvDecomp.aiBaseUrl": {
+          "type": "string",
+          "default": "https://api.orcarouter.ai/v1",
+          "description": "OpenAI-compatible base URL used by the Crucible AI assistant."
+        },
+        "riscvDecomp.aiModel": {
+          "type": "string",
+          "default": "orcarouter/free",
+          "description": "Model ID for the Crucible AI assistant (e.g. orcarouter/free, orcarouter/auto, orca/orcacyber-ultra-1.0)."
         }
       }
     }

@@ -1,0 +1,33 @@
+{
+  "default_provider": "orcarouter",
+  "providers": {
+    "orcarouter": {
+      "name": "OrcaRouter",
+      "base_url": "https://api.orcarouter.ai/v1",
+      "env_key": "ORCAROUTER_API_KEY",
+      "fallback_env_keys": ["ORCA_KEY", "OPENAI_API_KEY"],
+      "default_model": "orcarouter/free",
+      "recommended_models": {
+        "free": "orcarouter/free",
+        "auto": "orcarouter/auto",
+        "cyber_audit": "orca/orcacyber-ultra-1.0",
+        "cyber_zero": "orca/orcacyber-zero-1.5"
+      }
+    },
+    "openai": {
+      "name": "OpenAI",
+      "base_url": "https://api.openai.com/v1",
+      "env_key": "OPENAI_API_KEY",
+      "fallback_env_keys": [],
+      "default_model": "gpt-4.1-mini"
+    },
+    "ollama": {
+      "name": "Ollama (Local)",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "env_key": "OLLAMA_API_KEY",
+      "fallback_env_keys": [],
+      "default_model": "qwen2.5-coder:14b",
+      "optional_key": true
+    }
+  }
+}

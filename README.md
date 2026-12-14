@@ -137,6 +137,24 @@ Pseudo-C goes to stdout; diagnostics, stats, and progress go to stderr, so
 - [`AGENTS.md`](AGENTS.md) — engineering knowledge base (invariants,
   pitfalls, validation history) maintained for agentic contributors
 
+## MCP & AI Assistant Integration
+
+Crucible's 78-tool MCP server (`riscv-decomp --mcp sample.elf`) connects directly
+to AI coding and security agents (Claude Code, Codex CLI, Cursor, Cline,
+OpenCode) backed by **OrcaRouter** (200+ models, `orcarouter/free`,
+`orcarouter/auto`, and `orca/orcacyber-ultra-1.0`), **OpenAI**, or local
+**Ollama**:
+
+- **MCP setup & config:** [`docs/MCP_ORCAROUTER.md`](docs/MCP_ORCAROUTER.md) and [`docs/mcp-orcarouter.json`](docs/mcp-orcarouter.json)
+- **Get an OrcaRouter API key (free models to start):** <https://www.orcarouter.ai/ref/ref_0c78ce8ee87ba029a826>
+- **CLI helper (`tools/crucible_ai.py`, zero dependencies):** reads `tools/ai_providers.json` to `explain`, `rename`, or `audit` decompiled pseudo-C:
+
+```bash
+export ORCAROUTER_API_KEY=sk-orca-...
+riscv-decomp --func main sample.elf | python tools/crucible_ai.py explain
+python tools/crucible_ai.py audit --binary prog.exe --image --func main --model orca/orcacyber-ultra-1.0
+```
+
 ## Testing
 
 `ctest` runs 270+ tests: unit suites, per-function end-to-end decompilation

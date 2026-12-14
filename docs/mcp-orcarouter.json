@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "crucible": {
+      "command": "riscv-decomp",
+      "args": ["--mcp", "${workspaceFolder}/sample.elf"],
+      "env": {
+        "ORCAROUTER_BASE_URL": "https://api.orcarouter.ai/v1"
+      }
+    }
+  },
+  "orcarouter": {
+    "provider": "orcarouter",
+    "base_url": "https://api.orcarouter.ai/v1",
+    "env_key": "ORCAROUTER_API_KEY",
+    "default_model": "orcarouter/auto",
+    "recommended_models": {
+      "free": "orcarouter/free",
+      "auto": "orcarouter/auto",
+      "cyber_audit": "orca/orcacyber-ultra-1.0",
+      "cyber_zero": "orca/orcacyber-zero-1.5"
+    }
+  }
+}
