@@ -887,13 +887,8 @@ def verify(outdir, decomp, resiggen):
     check("fat/universal Mach-O", [d, "--image", "--list",
                                    outdir / "macho-universal"], "fn_")
     check("Intel HEX", [d, "--image", "--json", outdir / "firmware.hex"])
-    # KNOWN PARSER BUG: src/firmware.cpp verifies S-record checksums with
-    # the Intel HEX two's-complement rule (sum incl. checksum == 0 mod
-    # 256) instead of the Motorola ones'-complement rule (== 0xFF), so
-    # standards-compliant files — including this sample — are rejected.
-    check("Motorola S-Record (STANDARD file, parser bug rejects it)",
-          [d, "--image", "--json", outdir / "firmware.srec"],
-          xfail="checksum mismatch")
+    check("Motorola S-Record (standards-compliant checksums)",
+          [d, "--image", "--json", outdir / "firmware.srec"])
     check("raw RV32 blob", [d, "--image", "--raw", "0x1000", "--arch", "rv32",
                             "--json", outdir / "raw-rv32.bin"])
     check("raw x64 blob", [d, "--image", "--raw", "0x10000", "--arch", "x64",

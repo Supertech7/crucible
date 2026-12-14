@@ -1,5 +1,28 @@
 # riscv-decomp â€” agent knowledge
 
+## Motorola S-record standards compliance (VALIDATED)
+
+`src/firmware.cpp` previously verified Motorola S-record checksums with
+Intel HEX's two's-complement-zero rule, while the test fixture writer
+shared the same mistake, so standards-compliant files were rejected and
+the tests self-passed. The correct rule is the ones' complement of the
+count+address+data sum: the inclusive low byte (including checksum) is
+`0xFF`. Termination records are standard-width exact: S7 terminates S3
+with a 32-bit entry address, S8 terminates S2 with 24 bits, and S9
+terminates S1 with 16 bits. Do not generalize S9 to a 32-bit entry —
+S3/S7 is the 32-bit pair.
+
+Regression coverage in `testBinaryImageFirmware`: the independent
+reference data record
+`S1130000285F245F2212226A000424290008237C2A` plus standard
+`S9030000FC` termination loads with the expected bytes and entry; the
+same data record with Intel-style checksum `...2B` is rejected, and an
+S7-width address encoded as S9 is rejected. Validation: MSVC Release
+build, `dc_tests` all pass, direct CLI load of the reference pair and
+`samples/firmware.srec` succeeds, and `python samples/generate_samples.py
+--verify` passes 46/46 (45 positive rows plus the intentional x86-32
+rejection row).
+
 ## Affine/64-bit frame recovery (post-13b2023, VALIDATED)
 
 `recoverFrame` no longer depends on one canonical `sp/fp ± constant`

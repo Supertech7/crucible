@@ -404,10 +404,11 @@ Result<BinaryImage> parseSRecord(const std::vector<uint8_t>& data) {
         if (rec.size() != count + 1) {
             return fail("byte count does not match record length");
         }
-        // Checksum: sum of count + addr + data + checksum == 0 mod 256.
+        // Checksum: ones' complement of count + addr + data, so the
+        // inclusive sum's low byte is 0xff (NOT Intel HEX's zero).
         uint32_t sum = 0;
         for (uint8_t b : rec) sum += b;
-        if ((sum & 0xff) != 0) {
+        if ((sum & 0xff) != 0xff) {
             return fail("checksum mismatch");
         }
         // rec[1..count] = addr + data + checksum; last is the checksum.
@@ -449,23 +450,15 @@ Result<BinaryImage> parseSRecord(const std::vector<uint8_t>& data) {
                 }
                 break;
             }
-            case '7':  // entry point
-            case '8': {  // entry point
-                // S7/S8 carry a bare address (3 or 4 bytes observed in the
-                // wild for S7; S8 is 4). Accept either width.
-                if (payloadLen != 3 && payloadLen != 4) {
+            case '7':  // entry point terminating S3 data: 32-bit address
+            case '8':   // entry point terminating S2 data: 24-bit address
+            case '9': { // entry point terminating S1 data: 16-bit address
+                const size_t addrLen =
+                    typeCh == '7' ? 4 : typeCh == '8' ? 3 : 2;
+                if (payloadLen != addrLen) {
                     return fail("entry record has unexpected length");
                 }
-                entry = readAddr(payloadLen);
-                break;
-            }
-            case '9': {  // entry point + record count
-                // Standard S9: 4-byte entry + 2-byte count. Accept a bare
-                // 4-byte address too (lenient producers).
-                if (payloadLen != 4 && payloadLen != 6) {
-                    return fail("S9 record has unexpected length");
-                }
-                entry = readAddr(4);
+                entry = readAddr(addrLen);
                 break;
             }
             default:

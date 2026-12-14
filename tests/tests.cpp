@@ -4759,7 +4759,8 @@ void testBinaryImageFirmware() {
         return s;
     };
     // S-Record builder: count = addr + data + checksum bytes (excludes
-    // the count byte itself); same complement checksum rule.
+    // the count byte itself); checksum is the ones' complement of the
+    // count+address+data sum, making the inclusive low byte 0xff.
     const auto srecRec = [](char type, const std::vector<uint8_t>& addr,
                             const std::vector<uint8_t>& data) {
         std::vector<uint8_t> body = addr;
@@ -4767,7 +4768,7 @@ void testBinaryImageFirmware() {
         const uint8_t count = static_cast<uint8_t>(body.size() + 1);
         uint32_t sum = count;
         for (uint8_t b : body) sum += b;
-        body.push_back(static_cast<uint8_t>((0x100 - (sum & 0xff)) & 0xff));
+        body.push_back(static_cast<uint8_t>(0xff - (sum & 0xff)));
         std::string s = "S";
         s.push_back(type);
         static constexpr char kHex[] = "0123456789ABCDEF";
@@ -4915,7 +4916,7 @@ void testBinaryImageFirmware() {
         std::remove(path);
     }
 
-    // ---- Motorola S-Record: S0 header + S3 data + gap + S9 entry ----
+    // ---- Motorola S-Record: S0 header + S3 data + gap + S7 entry ----
     {
         const char* path = "dc_test_fw.srec";
         std::string text;
@@ -4924,26 +4925,7 @@ void testBinaryImageFirmware() {
         text += srecRec('3', a0, {0x11, 0x22, 0x33});
         const std::vector<uint8_t> a1 = {0x08, 0x00, 0x10, 0x00};
         text += srecRec('3', a1, {0x44});
-        // S9: 4-byte entry + 2-byte record count.
-        {
-            std::vector<uint8_t> body = a0;
-            body.push_back(0x00);
-            body.push_back(0x03);
-            const uint8_t count = static_cast<uint8_t>(body.size() + 1);
-            uint32_t sum = count;
-            for (uint8_t b : body) sum += b;
-            body.push_back(
-                static_cast<uint8_t>((0x100 - (sum & 0xff)) & 0xff));
-            text += "S9";
-            static constexpr char kHex[] = "0123456789ABCDEF";
-            auto emit = [&](uint8_t b) {
-                text.push_back(kHex[b >> 4]);
-                text.push_back(kHex[b & 0xf]);
-            };
-            emit(count);
-            for (uint8_t b : body) emit(b);
-        }
-        text += "\n";
+        text += srecRec('7', a0, {});
         writeText(path, text);
 
         auto res = dc::BinaryImage::loadSRecord(path);
@@ -4976,6 +4958,39 @@ void testBinaryImageFirmware() {
         std::remove(path);
     }
 
+    // ---- Motorola S-Record: standards-reference checksum vector ----
+    {
+        const char* path = "dc_test_fw_reference.srec";
+        // Independent reference record (the classic Motorola/Wikipedia
+        // example): 16 data bytes at address zero. Its checksum is the
+        // ones' complement of count+address+data, so the inclusive low
+        // byte sum is 0xff — not the Intel HEX two's-complement zero.
+        // S9030000FC is the standard 16-bit termination record for a
+        // zero entry point.
+        writeText(path,
+                  "S1130000285F245F2212226A000424290008237C2A\n"
+                  "S9030000FC\n");
+        auto res = dc::BinaryImage::loadSRecord(path);
+        CHECK(res.has_value());
+        if (res) {
+            CHECK(res->imageBase() == 0);
+            CHECK(res->entry() == 0);
+            CHECK(res->segments.size() == 1);
+            if (res->segments.size() == 1) {
+                CHECK(res->segments[0].vaddr == 0);
+                CHECK(res->segments[0].memsz == 16);
+            }
+            auto v = res->view(0, 16);
+            CHECK(v.has_value());
+            if (v) {
+                CHECK((*v)[0] == 0x28);
+                CHECK((*v)[1] == 0x5f);
+                CHECK((*v)[15] == 0x7c);
+            }
+        }
+        std::remove(path);
+    }
+
     // ---- Motorola S-Record: 16/24-bit records + robustness ----
     {
         const char* path = "dc_test_fw16.srec";
@@ -4999,6 +5014,16 @@ void testBinaryImageFirmware() {
 
         // Bad checksum (well-formed S1 record, wrong checksum byte).
         writeText(path, "S1070000AABBCCDD00\n");
+        CHECK(!dc::BinaryImage::loadSRecord(path).has_value());
+        // The reference data record with Intel HEX's two's-complement
+        // checksum (0x2b) must NOT satisfy Motorola's ones'-complement
+        // rule — the standards vector above ends in 0x2a.
+        writeText(path,
+                  "S1130000285F245F2212226A000424290008237C2B\n");
+        CHECK(!dc::BinaryImage::loadSRecord(path).has_value());
+        // S9 termination is 16-bit only; the same bytes shaped like an
+        // S7-width address are malformed under type S9.
+        writeText(path, "S104100001EA\nS90500000000FA\n");
         CHECK(!dc::BinaryImage::loadSRecord(path).has_value());
         // Non-S line.
         writeText(path, "hello world\n");

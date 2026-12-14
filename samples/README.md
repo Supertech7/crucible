@@ -12,8 +12,8 @@ python generate_samples.py --verify   # regenerate + verify all checks
 
 `--verify` runs each sample through `build-rel/riscv-decomp.exe` (or
 `re-siggen.exe` for COFF/archive inputs) and prints a PASS/FAIL matrix.
-Last run on this machine: **46/46 PASS** (44 positive checks, 2
-documented expected-failure rows).
+Last run on this machine: **46/46 PASS** (45 positive checks, 1
+documented expected-failure row).
 
 ## File-type inventory
 
@@ -161,20 +161,16 @@ build-rel\riscv-decomp.exe --mcp samples\go-hello-linux-x64
 
 ## Known issues surfaced by this corpus
 
-1. **S-record checksum rule deviates from the Motorola standard** (real
-   parser bug, repro in this corpus). `src/firmware.cpp` verifies
-   `sum(count + addr + data + checksum) == 0 mod 256` — the *Intel HEX*
-   two's-complement rule. The Motorola standard is the *ones'-complement*
-   rule: the same sum must be `0xFF`. Consequence: every real-world
-   `.srec`/`.s19`/`.s37` file (GNU objcopy, `srec_cat`, embedded
-   toolchains) is rejected with `error: line 1: checksum mismatch`.
-   Repro: `firmware.srec` here is standards-compliant and fails to load;
-   Wikipedia's reference record
-   `S1130000285F245F2212226A000424290008237C2A` is rejected the same way.
-   The parser *and* the in-tree test fixture writer
-   (`tests/tests.cpp` `srecRec`) share the same wrong rule, so the unit
-   tests are self-consistent and never catch it. The fix is one line in
-   the verifier plus the fixture writer checksum.
+1. **S-record checksum + termination widths � FIXED.**
+   `src/firmware.cpp` previously verified the Intel HEX two's-complement
+   rule and rejected standards-compliant Motorola files; the in-tree fixture
+   writer shared that wrong rule. The parser now requires the Motorola
+   ones'-complement low-byte sum `0xFF`, and S7/S8/S9 termination records
+   use the standard 32/24/16-bit entry-address widths. Regression coverage
+   includes the independent reference record
+   `S1130000285F245F2212226A000424290008237C2A` plus standard `S9030000FC`
+   termination, so the fixture no longer mirrors the parser. `firmware.srec`
+   here is standards-compliant and loads successfully.
 
 2. **PE/Mach-O naming enrichment gate — FIXED 2026-12-14.** The gate
    was three independent defects producing one symptom (pclntab/PDB/sig
