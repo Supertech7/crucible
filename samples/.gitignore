@@ -1,0 +1,7 @@
+# Generated sample binaries and regeneration artifacts. The reproducible
+# inputs are README.md and generate_samples.py; regenerate the corpus in
+# place with `python generate_samples.py`.
+*
+!.gitignore
+!README.md
+!generate_samples.py
