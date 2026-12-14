@@ -564,10 +564,12 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     set_tests_properties(depth_export PROPERTIES
         FIXTURES_REQUIRED sample_elf)
 
-    # --mcp JSON-RPC 2.0 stdio server: initialize/tools-list/tools-call.
-    add_test(NAME mcp_server COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_mcp.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
+    # --mcp JSON-RPC 2.0 stdio server: initialize/tools-list/tools-call,
+    # including multi-architecture --image/--arch target selection against
+    # the hand-assembled RV64 ELF64 fixture.
+    add_test(NAME mcp_server COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_mcp.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE} --rv64elf ${CMAKE_CURRENT_BINARY_DIR}/rv64.elf64 --plugin $<TARGET_FILE:dc_test_plugin>)
     set_tests_properties(mcp_server PROPERTIES
-        FIXTURES_REQUIRED sample_elf)
+        FIXTURES_REQUIRED "sample_elf;rv64_elf")
 
     add_test(NAME decompile_locals COMMAND $<TARGET_FILE:riscv-decomp> --func locals ${DC_FIXTURE})
     set_tests_properties(decompile_locals PROPERTIES

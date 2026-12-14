@@ -1816,18 +1816,34 @@ int main(int argc, char** argv) {
     if (!parseCliArgs(argc, argv, opt, parseCode)) return parseCode;
 
     // --mcp: JSON-RPC 2.0 server on stdin/stdout. Takes over before any
-    // pipeline work; the positional path (optional) and --raw base become
-    // the default tool-call target. Other decompile flags are ignored.
+    // pipeline work; the positional path (optional), --raw base, --image,
+    // --arch/--arch-id, and the image backend-selection flags become the
+    // default tool-call target. Other decompile flags are ignored.
     // Tool calls run in-process through runCliInProcess, which reuses a
     // cached PipelineContext across calls; it falls back to spawning a
     // child CLI whenever in-process execution is unavailable.
     if (opt.mcpMode) {
         auto cache = std::make_shared<CliSessionCache>();
+        dc::McpTargetDefaults targetDefaults;
+        targetDefaults.image = opt.imageMode;
+        targetDefaults.arch = opt.archHint;
+        const auto appendImageArg = [&targetDefaults](
+                const char* flag, const std::string& value) {
+            targetDefaults.imageArgs.push_back(flag);
+            targetDefaults.imageArgs.push_back(value);
+        };
+        if (!opt.sleighPath.empty()) appendImageArg("--sleigh", opt.sleighPath);
+        if (!opt.sleighCspecPath.empty())
+            appendImageArg("--sleigh-cspec", opt.sleighCspecPath);
+        if (!opt.sleighVariant.empty())
+            appendImageArg("--sleigh-variant", opt.sleighVariant);
+        for (const std::string& plugin : opt.pluginPaths)
+            appendImageArg("--plugin", plugin);
         return dc::runMcpServer(
             dc::currentExePath(), argv[0], opt.path, opt.rawBase,
             [cache](const std::vector<std::string>& a) {
                 return runCliInProcess(*cache, a);
-            });
+            }, targetDefaults);
     }
 
     // --rpc: VS Code extension daemon — newline-delimited JSON on

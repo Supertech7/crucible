@@ -23,28 +23,22 @@ ACTIVE SUGGESTIONS
    the legacy noise is either fixed or explicitly suppressed with documented
    rationale.
 
-3. Expose the multi-arch --image surface through MCP deliberately. The MCP
-   decompile tool currently describes its actual legacy RV32 ELF/raw surface;
-   ELF64, PE, Mach-O, and explicit raw architecture selection remain CLI
-   --image capabilities. If MCP clients need those formats, add schema fields
-   and end-to-end tests rather than merely broadening the description.
-
-4. Close the remaining fuzz coverage holes documented in tests/fuzz/README.md:
+3. Close the remaining fuzz coverage holes documented in tests/fuzz/README.md:
    real --rpc method implementations, DWARF exactly as consumed through
    ElfFile, and deeper .reproj import/export/--db-decompile behavior. Keep
    the batch-isolated smoke runner as the CI entry point.
 
-5. Compact the long-lived knowledge documents periodically. AGENTS.md and
+4. Compact the long-lived knowledge documents periodically. AGENTS.md and
    docs/BUG_FIXES.md are valuable operational memory, but they are large
    enough that targeted search is now the practical interface. Preserve
    validated invariants and reproduce-before-trusting warnings when
    compacting.
 
-6. Resolve duplicated/overlapping user documentation. docs/features/,
+5. Resolve duplicated/overlapping user documentation. docs/features/,
    MANUAL.md, and USER_MANUAL.md should have one canonical ownership model
    so capability statements do not drift the way this file did.
 
-7. Remove ignored local build debris when convenient (the accidental nul
+6. Remove ignored local build debris when convenient (the accidental nul
    artifact and stray *.obj files in the repository root). They are not part
    of the source tree, but they confuse manual inspection.
 
@@ -58,6 +52,11 @@ CLOSED SINCE THE OLD REVIEW — DO NOT RE-FILE WITHOUT NEW EVIDENCE
 * dc::Result-style error values exist and are used across loader surfaces.
 * Parser fuzzing exists under tests/fuzz/, including structure-aware mutators
   and post-lift decompile smoke coverage.
+* Multi-architecture input is exposed through MCP `image`/`arch` schema
+  arguments, startup `--image`/`--arch` propagation, and end-to-end
+  check_mcp coverage. xrefs/refs/search/db-decompile/project load-save
+  remain deliberately ELF32-bound rather than advertising false multi-arch
+  support.
 * Pass-level and end-to-end regression tests exist across tests/tests.cpp,
   architecture-specific unit binaries, CTest Python checks, and differential
   harnesses.

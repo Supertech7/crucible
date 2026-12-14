@@ -1,5 +1,64 @@
 # riscv-decomp — agent knowledge
 
+## MCP multi-architecture image targets (VALIDATED)
+
+MCP image-capable analysis tools now expose optional boolean `image` and
+string `arch` schema arguments instead of being confined to the legacy
+ELF32 surface. `image:true` appends `--image`; server startup `--mcp
+--image` makes that the default for image-capable calls, and per-call
+`image:false` is a real override back to the ELF32 pipeline. `arch` is
+accepted only when the effective call is image-mode (so it cannot silently
+no-op), is forwarded as `--arch`, and unknown names surface honestly as
+tool errors from CLI validation. Startup `--arch`/`--arch-id` values are
+propagated through `McpTargetDefaults` (named arches as `--arch`, plugin
+ids 7..15 as `--arch-id`). There is intentionally no per-call numeric
+`arch_id` schema field yet; plugin-backend selection is a startup-target
+mode.
+
+The ELF32-bound tools are capability-honest rather than globally forced
+into image mode: `xrefs`, `refs`, `search`, `db_decompile`, and project
+save use `argvFor(..., false)`, omit `image`/`arch` from their schemas,
+stay on the legacy pipeline even on an image-mode server, and reject an
+explicit unsupported `image:true`/`arch` as a protocol argument error.
+Project load remains a session override for the ELF32 project format.
+`debug_start` is different by design: it has `arch` but no `image` flag
+because its persistent `--rpc` child already loads through the image-like
+`EmuDebuggerBackend` path (rv32/rv64/aarch64/x86-64 execution engines).
+
+Startup backend-selection flags are target state too: `--sleigh`,
+`--sleigh-cspec`, `--sleigh-variant`, and repeatable `--plugin` are copied
+into image-mode tool invocations that use the startup architecture. An
+explicit per-call `arch` is an override and deliberately drops those
+startup backend flags; otherwise a startup MIPS/PPC SLEIGH spec would
+force every later raw `rv64`/`x64` call back onto the wrong backend.
+Dynamic-backend calls must be process-isolated: `runCliInProcess` declines
+argv containing `--sleigh` or `--plugin` because the image pipeline
+registers borrowed backend pointers only for the call lifetime. Built-in
+`--image` architectures still run in-process; they bypass and do not
+contaminate the ELF32 PipelineContext cache.
+
+End-to-end pins in `tests/check_mcp.py`: schema presence/absence, legacy
+ELF64 rejection vs `image:true` inventory and typed RV64 decompile, arch
+without image (`-32602`) and invalid-arch honesty, `debug_start` rv64
+arch forwarding, startup-image default plus `image:false` override,
+ELF32-only xrefs behavior on an image-mode server, a raw `addiw a0,a1,0;
+ret` blob proving explicit/startup `rv64` arch is semantically load
+bearing (default RV32 discovers only the ret at +4), startup MIPS SLEIGH
+spec propagation plus explicit-arch override away from it, and startup
+toy-plugin `--plugin`/`--arch-id 7` inventory+decompile. CMake passes the
+RV64 ELF64 fixture and `$<TARGET_FILE:dc_test_plugin>` into the harness.
+
+Validation: final MSVC Release build of `riscv-decomp`, `dc_tests`, and
+`dc_gopcln_tests`; both unit binaries pass; final
+`python tests/check_mcp.py --decomp ... --elf ... --rv64elf ... --plugin
+...` passes; final `ctest -R '^mcp_server$'` passes including fixture
+setup. A full `ctest -LE slow` run during this arc passed 288/288
+(including realbench, image checks, and fuzz smoke); subsequent edits
+were confined to the MCP target plumbing covered by the final targeted
+tests. `docs/CODE_REVIEW_SUGGESTIONS.txt`, `docs/MANUAL.md`, and
+`docs/MCP_ORCAROUTER.md` now describe the supported surface and the
+ELF32-only boundary.
+
 ## Motorola S-record standards compliance (VALIDATED)
 
 `src/firmware.cpp` previously verified Motorola S-record checksums with

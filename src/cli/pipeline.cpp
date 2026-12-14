@@ -2113,12 +2113,24 @@ class CaptureBuf : public std::streambuf {
 // Runs the full CLI in-process: identical argv handling to a spawned child,
 // but reuses the cached PipelineContext when the context key matches.
 // Returns a failed Result when the caller should fall back to spawning
-// (recursive --mcp, or any exception — the partial capture is discarded and
-// the child path produces the authoritative output).
+// (recursive --mcp, dynamic-backend isolation, or any exception — the
+// partial capture is discarded and the child path produces the
+// authoritative output).
 dc::Result<dc::CliCaptureResult> runCliInProcess(
         CliSessionCache& cache, const std::vector<std::string>& args) {
     for (const std::string& a : args) {
-        if (a == "--mcp") return dc::Result<dc::CliCaptureResult>::failure("recursive --mcp");
+        if (a == "--mcp")
+            return dc::Result<dc::CliCaptureResult>::failure("recursive --mcp");
+        // SLEIGH/plugin arch backends are function-lifetime registrations
+        // in the image pipeline, and the backend registry only borrows
+        // them. Keep calls using those dynamic backends in an isolated
+        // child process instead of letting borrowed backend pointers
+        // outlive a call here. Built-in --image architectures remain
+        // in-process (they bypass, but do not contaminate, the ELF32
+        // PipelineContext cache).
+        if (a == "--sleigh" || a == "--plugin")
+            return dc::Result<dc::CliCaptureResult>::failure(
+                "dynamic arch backends require an isolated child CLI");
     }
     std::vector<std::string> storage;
     storage.reserve(args.size() + 1);

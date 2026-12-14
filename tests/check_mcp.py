@@ -9,8 +9,10 @@ tools/call.
 
 import argparse
 import json
+import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--decomp", required=True)
     ap.add_argument("--elf", required=True)
+    ap.add_argument("--rv64elf", required=True)
+    ap.add_argument("--plugin", required=True)
     args = ap.parse_args()
 
     proc = subprocess.Popen(
@@ -95,6 +99,103 @@ def main():
     for t in tools:
         if "inputSchema" not in t:
             fail("tool %r lacks inputSchema" % t.get("name"))
+
+    # Multi-architecture target schema: image-capable tools advertise
+    # per-call image/arch selection, while the ELF32-bound query/project
+    # tools deliberately do not. debug_start is special: its persistent
+    # --rpc engine already loads through the image machinery, so it takes
+    # an architecture hint without an image boolean.
+    by_name = {t.get("name"): t for t in tools}
+    image_tools = {
+        "decompile", "list_functions", "list_objects", "list_strings",
+        "fid", "callees", "callers", "call_path", "emulate", "disasm",
+        "get_cfg", "entropy", "unpack", "call_graph", "reproj",
+        "sig_match", "sig_build", "meta_export", "meta_import",
+    }
+    for name in sorted(image_tools):
+        props = by_name[name]["inputSchema"].get("properties", {})
+        if props.get("image", {}).get("type") != "boolean":
+            fail("%s lacks boolean image target property" % name)
+        if props.get("arch", {}).get("type") != "string":
+            fail("%s lacks string arch target property" % name)
+    for name in ("xrefs", "refs", "search", "db_decompile",
+                 "load_project", "save_project"):
+        props = by_name[name]["inputSchema"].get("properties", {})
+        if "image" in props or "arch" in props:
+            fail("ELF32-bound tool %s advertises image/arch" % name)
+    dbg_props = by_name["debug_start"]["inputSchema"].get("properties", {})
+    if "arch" not in dbg_props or "image" in dbg_props:
+        fail("debug_start target schema unexpected: %r" % dbg_props)
+
+    # Legacy mode remains honest for ELF64 input, while image:true reaches
+    # the generic image pipeline. An explicit arch is accepted in image
+    # mode, rejected as a protocol error without it, and an unknown value
+    # is surfaced as a tool error rather than silently selecting RV32.
+    lf64 = rpc(300, "tools/call", {
+        "name": "list_functions",
+        "arguments": {"path": args.rv64elf}})["result"]
+    if "isError" not in lf64 or "only 32-bit ELF" not in \
+            lf64["content"][0]["text"]:
+        fail("legacy ELF64 control did not fail cleanly: %r" % lf64)
+    for reqid, extra in ((301, {"image": True}),
+                         (302, {"image": True, "arch": "rv64"})):
+        arguments = {"path": args.rv64elf}
+        arguments.update(extra)
+        r = rpc(reqid, "tools/call", {
+            "name": "list_functions", "arguments": arguments})["result"]
+        if "isError" in r:
+            fail("image-mode list_functions failed: %r" % r)
+        text = r["content"][0]["text"]
+        if "add" not in text or "caller" not in text:
+            fail("image-mode list_functions missing rv64 symbols: %r" % r)
+    r = rpc(303, "tools/call", {
+        "name": "list_functions",
+        "arguments": {"path": args.rv64elf, "arch": "rv64"}})
+    if r.get("error", {}).get("code") != -32602 or \
+            "requires" not in r["error"].get("message", ""):
+        fail("arch without image not rejected as -32602: %r" % r)
+    r = rpc(304, "tools/call", {
+        "name": "list_functions",
+        "arguments": {"path": args.rv64elf, "image": True,
+                      "arch": "notanarch"}})["result"]
+    if "isError" not in r or "--arch must be one of" not in \
+            r["content"][0]["text"]:
+        fail("invalid arch did not fail honestly: %r" % r)
+
+    # Cover the headline decompile path too, not just inventory: the RV64
+    # ELF64 fixture emits a typed 64-bit function body through image:true.
+    r = rpc(308, "tools/call", {
+        "name": "decompile",
+        "arguments": {"path": args.rv64elf, "image": True,
+                      "function": "add"}})["result"]
+    text = r["content"][0]["text"] if "content" in r else ""
+    if "isError" in r or "int64_t add(int64_t a1, int64_t a2)" not in text \
+            or "return a1 + a2" not in text:
+        fail("image-mode decompile(add) failed: %r" % r)
+
+    # debug_start forwards arch to its persistent --rpc engine. The rv64
+    # ELF64 fixture both opens under the rv64 emulation backend and
+    # reports the forwarded architecture in the session summary.
+    ds64 = rpc(305, "tools/call", {
+        "name": "debug_start",
+        "arguments": {"path": args.rv64elf, "function": "add",
+                      "arch": "rv64"}})["result"]
+    if "isError" in ds64 or not re.search(
+            r"arch:\s+rv64", ds64["content"][0]["text"]):
+        fail("debug_start rv64/arch failed: %r" % ds64)
+    m = re.search(r"debug session (\S+) open",
+                  ds64["content"][0]["text"])
+    if not m:
+        fail("debug_start rv64 did not report a session id: %r" % ds64)
+    rpc(306, "tools/call", {
+        "name": "debug_stop", "arguments": {"session": m.group(1)}})
+    r = rpc(307, "tools/call", {
+        "name": "debug_start",
+        "arguments": {"path": args.rv64elf, "function": "add",
+                      "arch": "notanarch"}})["result"]
+    if "isError" not in r or "unknown arch" not in \
+            r["content"][0]["text"]:
+        fail("debug_start invalid arch not honest: %r" % r)
 
     lf = rpc(4, "tools/call", {
         "name": "list_functions", "arguments": {}})["result"]
@@ -614,6 +715,172 @@ def main():
     except subprocess.TimeoutExpired:
         proc.kill()
         fail("server did not exit on stdin EOF")
+
+    # Startup target-mode propagation needs servers launched with different
+    # global flags, so exercise it in short-lived secondary sessions.
+    def run_extra_server(server_args, exercise):
+        env = os.environ.copy()
+        # The sample plugin clamps its declared API through this test hook
+        # in the plugin unit tests. Never let a caller's environment
+        # accidentally disable the v3 arch-backend registration here.
+        env.pop("DC_TEST_PLUGIN_API_VERSION", None)
+        extra = subprocess.Popen(
+            [args.decomp, "--mcp"] + server_args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            text=True,
+        )
+
+        def esend(obj):
+            extra.stdin.write(json.dumps(obj) + "\n")
+            extra.stdin.flush()
+
+        def eread():
+            line = extra.stdout.readline()
+            if not line:
+                fail("secondary server closed stdout")
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError as e:
+                fail("secondary server non-JSON response: %r (%s)" %
+                     (line, e))
+
+        def erpc(i, method, params=None):
+            msg = {"jsonrpc": "2.0", "id": i, "method": method}
+            if params is not None:
+                msg["params"] = params
+            esend(msg)
+            return eread()
+
+        def ecall(i, name, arguments):
+            return erpc(i, "tools/call", {
+                "name": name, "arguments": arguments})
+
+        exercise(ecall)
+        extra.stdin.close()
+        try:
+            extra.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            extra.kill()
+            fail("secondary server did not exit on stdin EOF")
+        if extra.returncode != 0:
+            fail("secondary server exited %d" % extra.returncode)
+
+    def check_startup_image(call):
+        # --image at server startup becomes the default target mode.
+        r = call(1, "list_functions", {"path": args.rv64elf})["result"]
+        if "isError" in r or "caller" not in r["content"][0]["text"]:
+            fail("startup --image default did not reach image pipeline: %r" % r)
+        # ...and an explicit per-call false overrides it back to legacy.
+        r = call(2, "list_functions", {
+            "path": args.rv64elf, "image": False})["result"]
+        if "isError" not in r or "only 32-bit ELF" not in \
+                r["content"][0]["text"]:
+            fail("image:false did not override startup --image: %r" % r)
+        # ELF32-bound tools remain usable on ELF32 input despite the
+        # image-mode server default; they do not silently inherit --image.
+        r = call(3, "xrefs", {"path": args.elf})["result"]
+        if "isError" in r or "add @" not in r["content"][0]["text"]:
+            fail("xrefs did not stay on the ELF32 pipeline: %r" % r)
+        r = call(4, "xrefs", {"path": args.elf, "image": True})
+        if r.get("error", {}).get("code") != -32602 or \
+                "does not support" not in r["error"].get("message", ""):
+            fail("explicit image on xrefs not rejected: %r" % r)
+
+    run_extra_server(["--image"], check_startup_image)
+
+    # Raw input is where arch is semantically load-bearing. This byte pair
+    # is `addiw a0,a1,0; ret`: RV64-only opcode 0x1b followed by a shared
+    # ret. As default RV32 raw input the first word is not decodable and
+    # discovery starts at the ret; with --arch rv64 the whole 8-byte
+    # function is recovered.
+    with tempfile.TemporaryDirectory() as td:
+        raw64 = Path(td) / "rv64-addiw.bin"
+        addiw_a0_a1_0 = (11 << 15) | (10 << 7) | 0x1B
+        raw64.write_bytes(struct.pack("<II", addiw_a0_a1_0, 0x00008067))
+
+        def check_raw_explicit_arch(call):
+            r = call(1, "list_functions", {"path": str(raw64)})["result"]
+            if "isError" in r or "sub_10004" not in \
+                    r["content"][0]["text"]:
+                fail("raw default-rv32 control unexpected: %r" % r)
+            r = call(2, "list_functions", {
+                "path": str(raw64), "arch": "rv64"})["result"]
+            text = r["content"][0]["text"] if "content" in r else ""
+            if "isError" in r or "0x00010000" not in text or \
+                    "0x00000008" not in text or "sub_10000" not in text:
+                fail("explicit raw arch did not reach image pipeline: %r" % r)
+
+        run_extra_server(
+            ["--image", "--raw", "0x10000"], check_raw_explicit_arch)
+
+        def check_raw_startup_arch(call):
+            r = call(1, "list_functions", {"path": str(raw64)})["result"]
+            text = r["content"][0]["text"] if "content" in r else ""
+            if "isError" in r or "0x00010000" not in text or \
+                    "0x00000008" not in text or "sub_10000" not in text:
+                fail("startup --arch was not propagated: %r" % r)
+
+        run_extra_server(
+            ["--image", "--raw", "0x10000", "--arch", "rv64"],
+            check_raw_startup_arch)
+
+        # Backend-selection startup flags ride image-mode calls too. This
+        # MIPS `jr ra; nop` blob is meaningless to the built-in raw RV32
+        # default, while --arch sleigh is only usable when the server
+        # startup --sleigh spec is propagated into the tool invocation.
+        mips32 = Path(td) / "mips32be.bin"
+        mips32.write_bytes(struct.pack(">II", 0x03E00008, 0x00000000))
+        spec = Path(__file__).resolve().parent.parent / \
+            "libs/dc_sleigh/specs/mips32/mips32be.slaspec"
+        if not spec.exists():
+            fail("missing MIPS SLEIGH spec fixture: %s" % spec)
+
+        def check_sleigh_startup(call):
+            r = call(1, "list_functions", {"path": str(mips32)})["result"]
+            text = r["content"][0]["text"] if "content" in r else ""
+            if "isError" in r or "sub_10000" not in text:
+                fail("startup --sleigh was not propagated: %r" % r)
+            # An explicit per-call arch is a real override: it must not
+            # inherit the startup SLEIGH spec and be forced back to MIPS.
+            r = call(2, "list_functions", {
+                "path": str(raw64), "arch": "rv64"})["result"]
+            text = r["content"][0]["text"] if "content" in r else ""
+            if "isError" in r or "0x00000008" not in text or \
+                    "sub_10000" not in text:
+                fail("explicit arch did not override startup --sleigh: %r" % r)
+
+        run_extra_server(
+            ["--image", "--raw", "0x10000", "--arch", "sleigh",
+             "--sleigh", str(spec)],
+            check_sleigh_startup)
+
+        # Startup --plugin/--arch-id propagation covers the numeric plugin
+        # backend path. The bytes are toy-ISA `li r2,7; ret` (one 32-bit
+        # little-endian word per instruction; see tests/plugin_sample.cpp).
+        toy = Path(td) / "toy-isa.bin"
+        toy.write_bytes(bytes([0x01, 0x01, 0x07, 0x00,
+                               0x05, 0x00, 0x00, 0x00]))
+
+        def check_plugin_startup(call):
+            r = call(1, "list_functions", {"path": str(toy)})["result"]
+            text = r["content"][0]["text"] if "content" in r else ""
+            if "isError" in r or "0x00001000" not in text or \
+                    "0x00000008" not in text or "sub_1000" not in text:
+                fail("startup --plugin/--arch-id list failed: %r" % r)
+            r = call(2, "decompile", {
+                "path": str(toy), "function": "sub_1000"})["result"]
+            text = r["content"][0]["text"] if "content" in r else ""
+            if "isError" in r or "return 7" not in text:
+                fail("startup --plugin/--arch-id decompile failed: %r" % r)
+
+        run_extra_server(
+            ["--image", "--raw", "0x1000", "--plugin", args.plugin,
+             "--arch-id", "7"],
+            check_plugin_startup)
+
     print("check_mcp: ok")
 
 

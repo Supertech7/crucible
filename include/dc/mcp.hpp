@@ -26,6 +26,19 @@ using CliRunner =
     std::function<Result<CliCaptureResult>(
         const std::vector<std::string>& args)>;
 
+// Default input-mode flags applied to image-capable MCP tool targets.
+// `image` mirrors a server-startup --image; `arch` mirrors
+// --arch/--arch-id and is emitted only for image-mode targets.
+// `imageArgs` carries the backend-selection flags those arch values may
+// depend on (--sleigh/--sleigh-cspec/--sleigh-variant/--plugin), likewise
+// only for image-mode targets that use the startup arch. Per-call
+// image/arch arguments can override the mode and architecture.
+struct McpTargetDefaults {
+    bool image = false;
+    std::optional<ArchId> arch;
+    std::vector<std::string> imageArgs;
+};
+
 // Optional Model Context Protocol (MCP) interface: a JSON-RPC 2.0 server
 // over newline-delimited JSON on stdin/stdout (the MCP stdio transport).
 //
@@ -44,7 +57,8 @@ using CliRunner =
 // Returns the process exit code (0 on clean EOF/shutdown).
 int runMcpServer(const std::string& exePath, const std::string& argv0,
                  const std::string& defaultPath,
-                 std::optional<Addr> rawBase, CliRunner inProcess = {});
+                 std::optional<Addr> rawBase, CliRunner inProcess = {},
+                 McpTargetDefaults targetDefaults = {});
 
 // Best-effort absolute path of the running executable, used to re-invoke
 // the CLI for tool calls. Returns empty when it cannot be determined;

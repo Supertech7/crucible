@@ -24,7 +24,23 @@ Copy the `mcpServers` block from [`docs/mcp-orcarouter.json`](mcp-orcarouter.jso
 }
 ```
 
-*(On Windows, point `command` to `build-msvc\\riscv-decomp.exe` or add it to `PATH`. For PE/Mach-O/ELF64 x86-64/AArch64 targets, pass `--image` if required by your workflow.)*
+*(On Windows, point `command` to `build-msvc\\riscv-decomp.exe` or add it to `PATH`.)*
+
+### Target formats
+
+By default MCP calls use Crucible's legacy RV32 ELF/raw pipeline. For ELF64, PE, Mach-O, firmware, or explicit-architecture raw input, either:
+
+- start the server with `--image` (and optionally `--arch rv64`, `--arch x64`, `--arch aarch64`, etc.; plugin backends use `--arch-id N` together with `--plugin`) so image mode is the session default:
+
+  ```json
+  "args": ["--mcp", "--image", "--arch", "rv64", "/path/to/target.bin"]
+  ```
+
+- or pass per-call tool arguments such as `"image": true` and `"arch": "rv64"` on image-capable tools (`decompile`, `list_functions`, `emulate`, `disasm`, `get_cfg`, signature/metadata tools, and related analysis tools). `"image": false` overrides an image-mode server for one call. `arch` is primarily needed for raw input; ELF64/PE/Mach-O containers carry their own architecture metadata.
+
+Startup `--sleigh`/`--sleigh-cspec`/`--sleigh-variant` and `--plugin` backend-selection flags are propagated with image-mode calls that use the startup architecture, so launch the server with those flags when analyzing a SLEIGH or plugin-backend target. An explicit per-call `arch` is an override and does not inherit those startup backend flags.
+
+`xrefs`, `refs`, `search`, `db_decompile`, and project save/load remain ELF32-bound and intentionally do not advertise multi-architecture target arguments.
 
 ---
 

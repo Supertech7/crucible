@@ -313,7 +313,19 @@ Emulation notes:
 - **Debug sessions**: `debug_start` (emulation by default; `pid`/`exe`/`target` opens a native win32/ptrace process), `debug_step`, `debug_step_over` (rv32 only — real call-step-over), `debug_step_out` (rv32/rv64/aarch64 link-register heuristic; x86-64 reports unsupported), `debug_continue` (`until_address`/`max_steps`), `debug_read_mem`, `debug_write_mem`, `debug_read_reg`, `debug_write_reg`, `debug_set_pc`, `debug_break`, `debug_unbreak`, `debug_breaks`, `debug_threads`, `debug_stack` (native sessions only), `debug_watch`, `debug_unwatch`, `debug_rewind`, `debug_rewind_to`, `debug_reset`, `debug_list`, `debug_stop`.
 - **Live GUI bridge** (`gui_*` — require a running `re-gui --gui-bridge PORT`): `gui_connect`, `gui_disconnect`, `gui_status`, `gui_functions`, `gui_strings`, `gui_objects`, `gui_entropy`, `gui_decompile`, `gui_disasm`, `gui_cfg`, `gui_xrefs`, `gui_read_bytes`, `gui_rename`, `gui_type_override`, `gui_signature`, `gui_add_comment`, `gui_comments`, `gui_findings`, `gui_search`.
 
-Session tools accumulate overrides applied to later calls; `clear_overrides` resets. Each `tools/call` re-invokes the CLI, so the full pipeline is reused (the `debug_*` tools are the exception — they hold live `--rpc` children).
+Session tools accumulate overrides applied to later calls; `clear_overrides` resets. Each `tools/call` reuses the CLI pipeline, normally in-process with a spawn fallback (the `debug_*` tools are the exception — they hold live `--rpc` children). Image-mode calls using SLEIGH/plugin backends are deliberately process-isolated because those backend registrations are call-lifetime state.
+
+Multi-architecture MCP targets:
+
+- Analysis/image tools (`decompile`, `list_functions`, `emulate`, `disasm`, `get_cfg`, `entropy`, `unpack`, `call_graph`, `reproj`, signatures, and metadata import/export) accept optional `"image": true` and `"arch": "rv64"` arguments. `image:true` selects the generic `--image` loader for ELF64, PE, Mach-O, firmware, and raw input; `arch` is meaningful for raw input and is rejected when the effective call is not image-mode so it cannot silently no-op.
+- Starting the server as `riscv-decomp --mcp --image [--arch rv64 | --arch-id N] [binary]` makes those target modes the default for image-capable tools. Startup `--sleigh`/`--sleigh-cspec`/`--sleigh-variant` and `--plugin` backend-selection flags are propagated with image-mode calls that use the startup architecture, so a server launched for a SLEIGH or plugin-backend target keeps that backend; an explicit per-call `arch` is an override and does not inherit those startup backend flags. A per-call `"image": false` overrides the server default and forces the legacy ELF32 pipeline.
+- `xrefs`, `refs`, `search`, `db_decompile`, and project load/save remain ELF32-bound. They deliberately do not advertise `image`/`arch` and stay on the legacy pipeline even for an image-mode server.
+- `debug_start` accepts `arch` directly because its persistent `--rpc` engine already uses the image-like multi-architecture loader (rv32/rv64/aarch64/x86-64 emulation).
+
+Example image-mode call:
+```json
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"decompile","arguments":{"path":"firmware-or-elf64.bin","image":true,"arch":"rv64","function":"0x10000"}}}
+```
 
 Example session:
 ```json

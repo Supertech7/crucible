@@ -1068,11 +1068,47 @@ struct GuiSession {
 // MCP session
 // ---------------------------------------------------------------------------
 
+// Maps a named architecture to its CLI spelling. appendArchArg emits the
+// CLI flag form for a startup --arch/--arch-id value: named architectures
+// use --arch; plugin backend ids (7..15, cast into ArchId by the CLI
+// parser) use --arch-id. It returns false for values outside both
+// representations.
+const char* archCliName(ArchId arch) {
+    switch (arch) {
+        case ArchId::RV32: return "rv32";
+        case ArchId::RV64: return "rv64";
+        case ArchId::X86: return "x86";
+        case ArchId::X64: return "x64";
+        case ArchId::ARM: return "arm";
+        case ArchId::AARCH64: return "aarch64";
+        case ArchId::SLEIGH: return "sleigh";
+    }
+    return nullptr;
+}
+
+bool appendArchArg(std::vector<std::string>& argv, ArchId arch) {
+    const unsigned n = static_cast<unsigned>(arch);
+    if (const char* name = archCliName(arch)) {
+        argv.push_back("--arch");
+        argv.push_back(name);
+        return true;
+    }
+    if (n >= 7 && n <= 15) {
+        argv.push_back("--arch-id");
+        argv.push_back(std::to_string(n));
+        return true;
+    }
+    return false;
+}
+
 struct McpSession {
     std::string exePath;
     std::string argv0;
     std::string defaultPath;
     std::optional<Addr> rawBase;
+    bool defaultImage = false;
+    std::optional<ArchId> defaultArch;
+    std::vector<std::string> defaultImageArgs;
     // Optional in-process runner (persistent session fast path). When it
     // returns a result the spawn path is skipped entirely.
     CliRunner inProcess;
@@ -1101,20 +1137,82 @@ struct McpSession {
             return p;
         }
         if (!defaultPath.empty()) return defaultPath;
-        err = "no input ELF: pass \"path\" or start the server with one";
+        err = "no input binary: pass \"path\" or start the server with one";
         return {};
     }
 
     // Builds the full argv (after the executable) for a tool call:
-    // session args first so later session tools can chain.
-    std::vector<std::string> argvFor(const Json& args, std::string& err) const {
+    // session args first so later session tools can chain. Target-mode
+    // arguments are deliberately explicit: "image" selects the generic
+    // --image loader for this call (defaulting to the server startup
+    // mode, with false overriding it), and "arch" is accepted only for
+    // image-mode targets so it cannot silently no-op on the legacy
+    // ELF32 pipeline. imageCapable=false marks the ELF32-bound tools
+    // (--xrefs/--refs/--search/--db-decompile/project save): they stay
+    // on the legacy pipeline even when the server default is --image,
+    // and explicit multi-arch target arguments fail as argument errors
+    // instead of surfacing later as unrelated CLI flag conflicts.
+    std::vector<std::string> argvFor(const Json& args, std::string& err,
+                                     bool imageCapable = true) const {
         std::vector<std::string> argv = sessionArgs;
         if (rawBase) {
             char buf[16];
-            std::snprintf(buf, sizeof(buf), "0x%08x", static_cast<uint32_t>(*rawBase));
+            std::snprintf(buf, sizeof(buf), "0x%08x",
+                          static_cast<uint32_t>(*rawBase));
             argv.push_back("--raw");
             argv.push_back(buf);
         }
+
+        bool requestedImage = false;
+        bool useImage = imageCapable && defaultImage;
+        if (member(args, "image")) {
+            bool b = false;
+            if (!argBool(args, "image", b)) {
+                err = "target argument \"image\" must be boolean";
+                return {};
+            }
+            requestedImage = b;
+            useImage = imageCapable && b;
+        }
+        std::string archName;
+        if (member(args, "arch")) {
+            if (!argString(args, "arch", archName) || archName.empty()) {
+                err = "target argument \"arch\" must be a non-empty string";
+                return {};
+            }
+        }
+        if (!imageCapable) {
+            if (requestedImage) {
+                err = "this tool does not support target argument \"image\"";
+                return {};
+            }
+            if (!archName.empty()) {
+                err = "this tool does not support target argument \"arch\"";
+                return {};
+            }
+            useImage = false;
+        }
+        if (!archName.empty() && !useImage) {
+            err = "target argument \"arch\" requires \"image\": true";
+            return {};
+        }
+        if (useImage) {
+            argv.push_back("--image");
+            // Startup backend-selection flags belong to the startup target:
+            // an explicit per-call arch is an override and must not be
+            // silently pulled back to the startup SLEIGH/plugin backend.
+            if (archName.empty()) {
+                argv.insert(argv.end(), defaultImageArgs.begin(),
+                            defaultImageArgs.end());
+            }
+        }
+        if (!archName.empty()) {
+            argv.push_back("--arch");
+            argv.push_back(archName);
+        } else if (useImage && defaultArch) {
+            appendArchArg(argv, *defaultArch);
+        }
+
         std::string p = resolvePath(args, err);
         if (p.empty()) return {};
         argv.push_back(p);
@@ -1507,6 +1605,17 @@ Json debugCallTool(McpSession& s, const std::string& name, const Json& args,
             if (s.rawBase) {
                 params.set("rawBase",
                            Json::stringV(hex64(*s.rawBase)));
+            }
+            std::string archName;
+            if (member(args, "arch")) {
+                if (!argString(args, "arch", archName) || archName.empty()) {
+                    errMsg = "debug_start: \"arch\" must be a non-empty string";
+                    return Json{};
+                }
+                params.set("arch", Json::stringV(archName));
+            } else if (s.defaultArch) {
+                if (const char* n = archCliName(*s.defaultArch))
+                    params.set("arch", Json::stringV(n));
             }
 
             if (!debugRpc(*ds, "emuOpen", std::move(params), open, err)) {
@@ -3202,7 +3311,7 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
         if (argv.empty()) { errMsg = err; return Json{}; }
         argv.push_back("--fid");
     } else if (name == "xrefs") {
-        argv = s.argvFor(args, err);
+        argv = s.argvFor(args, err, false);
         if (argv.empty()) { errMsg = err; return Json{}; }
         argv.push_back("--xrefs");
         // Whole-program scan unless a function is named (mirrors --xrefs
@@ -3214,7 +3323,7 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
         }
     } else if (name == "refs") {
         std::string target;
-        argv = s.argvFor(args, err);
+        argv = s.argvFor(args, err, false);
         if (argv.empty()) { errMsg = err; return Json{}; }
         if (!need("target", target)) return Json{};
         argv.push_back("--refs");
@@ -3304,7 +3413,7 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
         }
     } else if (name == "search") {
         std::string pattern;
-        argv = s.argvFor(args, err);
+        argv = s.argvFor(args, err, false);
         if (argv.empty()) { errMsg = err; return Json{}; }
         if (!need("pattern", pattern)) return Json{};
         argv.push_back("--search");
@@ -3380,7 +3489,7 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
         argv.push_back(file);
     } else if (name == "db_decompile") {
         std::string file, f;
-        argv = s.argvFor(args, err);
+        argv = s.argvFor(args, err, false);
         if (argv.empty()) { errMsg = err; return Json{}; }
         if (!need("file", file)) return Json{};
         argv.push_back("--db-decompile");
@@ -3571,7 +3680,7 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
         s.sessionArgs.clear();
     } else if (name == "save_project") {
         std::string file;
-        argv = s.argvFor(args, err);
+        argv = s.argvFor(args, err, false);
         if (argv.empty()) { errMsg = err; return Json{}; }
         if (!need("file", file)) return Json{};
         saveFile = file;
@@ -3697,20 +3806,31 @@ Json makeTool(const char* name, const char* desc, Json schema) {
 Json toolsList() {
     Json tools = Json::arrayV();
 
-    const Json pathProp = strProp("input ELF path (default: server path)");
+    const Json pathProp = strProp("input binary path (default: server path)");
     const Json funcProp = strProp("function name, 0xADDR, or decimal address");
     const Json depthProp = numProp("depth limit (0 = roots only)");
+    const Json imageProp = boolProp(
+        "use the generic --image loader for this call (ELF64/PE/Mach-O/"
+        "firmware/raw; default: the server's startup --image mode; false "
+        "forces the legacy ELF32 pipeline)");
+    const Json archProp = strProp(
+        "architecture for --image raw input: rv32, rv64, x86, x64, arm, "
+        "aarch64, or sleigh (requires image mode)");
+    const Json debugArchProp = strProp(
+        "emulation architecture hint for raw/ambiguous input: rv32, rv64, "
+        "x86, x64, arm, or aarch64");
 
     tools.arr.push_back(makeTool(
         "decompile",
-        "Decompile a function (or all with \"all\": true) to pseudo-C "
-        "through the MCP target surface: RV32IMC/RVC ELF input, or RV32 "
-        "raw input when the server was started with --raw. The MCP tool "
-        "argv does not expose --image/--arch, so multi-arch ELF64/PE/"
-        "Mach-O input currently requires the standalone CLI. "
-        "Optional dump_ir/dump_cfg/dump_disasm, with_callees recursive "
-        "export, depth limit, no_structure.",
-        toolSchema({{"path", pathProp}, {"function", funcProp},
+        "Decompile a function (or all with \"all\": true) to pseudo-C. "
+        "The default target is the legacy RV32 ELF/raw surface; pass "
+        "\"image\": true to use the generic --image loader for ELF64, "
+        "PE, Mach-O, firmware, and explicit-architecture raw input. "
+        "\"arch\" selects the raw-input architecture and is valid only "
+        "in image mode. Optional dump_ir/dump_cfg/dump_disasm, "
+        "with_callees recursive export, depth limit, no_structure.",
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp}, {"function", funcProp},
                     {"all", boolProp("decompile every function")},
                     {"with_callees", boolProp("include direct callees")},
                     {"depth", depthProp},
@@ -3724,23 +3844,27 @@ Json toolsList() {
         "list_functions",
         "List function symbols (name, address, size). Set \"json\": true "
         "for a machine-readable inventory.",
-        toolSchema({{"path", pathProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp},
                     {"json", boolProp("emit JSON inventory")}}, {})));
 
     tools.arr.push_back(makeTool(
         "list_objects",
         "List STT_OBJECT data symbols.",
-        toolSchema({{"path", pathProp}}, {})));
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp}}, {})));
 
     tools.arr.push_back(makeTool(
         "list_strings",
         "List discovered string literals with addresses.",
-        toolSchema({{"path", pathProp}}, {})));
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp}}, {})));
 
     tools.arr.push_back(makeTool(
         "fid",
         "Print a per-function FNV-1a hash of raw bytes (library fingerprint).",
-        toolSchema({{"path", pathProp}}, {})));
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp}}, {})));
 
     tools.arr.push_back(makeTool(
         "xrefs",
@@ -3760,7 +3884,8 @@ Json toolsList() {
         "callees",
         "List direct (or \"transitive\": true) callees of a function, or "
         "of all functions with \"all\": true.",
-        toolSchema({{"path", pathProp}, {"function", funcProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp}, {"function", funcProp},
                     {"all", boolProp("all functions")},
                     {"transitive", boolProp("reachable callees")},
                     {"depth", depthProp}}, {})));
@@ -3768,14 +3893,16 @@ Json toolsList() {
     tools.arr.push_back(makeTool(
         "callers",
         "List direct (or \"transitive\": true) callers of a function.",
-        toolSchema({{"path", pathProp}, {"function", funcProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp}, {"function", funcProp},
                     {"transitive", boolProp("reachable callers")},
                     {"depth", depthProp}}, {"function"})));
 
     tools.arr.push_back(makeTool(
         "call_path",
         "Print a call path between two functions.",
-        toolSchema({{"path", pathProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp},
                     {"from", funcProp}, {"to", funcProp}},
                    {"from", "to"})));
 
@@ -3786,12 +3913,16 @@ Json toolsList() {
                     Json::stringV("numeric args for a0..a7"));
         tools.arr.push_back(makeTool(
             "emulate",
-            "Run a function in the RV32IMC interpreter; optional numeric "
-            "args go to a0..a7. Returns a0 on success. Optional "
+            "Run a function in the target instruction emulator (legacy "
+            "RV32IMC by default, or the --image engines with image:true); "
+            "optional numeric args go to a0..a7/x0..x7/the SysV integer "
+            "argument registers. Returns the integer return register on "
+            "success. Optional "
             "trace/replay controls record or reload a .retrace execution "
             "history; rewind/rewind_to step the emulated state backwards "
             "through a replayed trace.",
-            toolSchema({{"path", pathProp}, {"function", funcProp},
+            toolSchema({{"path", pathProp}, {"image", imageProp},
+                        {"arch", archProp}, {"function", funcProp},
                         {"args", std::move(argsArr)},
                         {"trace", strProp("write a .retrace execution trace")},
                         {"replay", strProp("load a .retrace and rewind it")},
@@ -3824,6 +3955,7 @@ Json toolsList() {
             "Returns a session id for the other debug_* tools. Max 8 "
             "sessions, LRU eviction.",
             toolSchema({{"path", pathProp}, {"function", funcProp},
+                        {"arch", debugArchProp},
                         {"address", dbgAddr},
                         {"entry", dbgAddr},
                         {"pid", strProp("native: attach to process id")},
@@ -4068,7 +4200,8 @@ Json toolsList() {
         "disasm",
         "Print disassembly for one function (\"function\") or every "
         "function (\"all\": true); pseudo-C follows the listing.",
-        toolSchema({{"path", pathProp}, {"function", funcProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp}, {"function", funcProp},
                     {"all", boolProp("disassemble every function")}}, {})));
 
     tools.arr.push_back(makeTool(
@@ -4076,14 +4209,16 @@ Json toolsList() {
         "Print the lifted control-flow graph for one function "
         "(\"function\") or every function (\"all\": true); the pseudo-C "
         "output follows the CFG listing.",
-        toolSchema({{"path", pathProp}, {"function", funcProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp}, {"function", funcProp},
                     {"all", boolProp("dump every function's CFG")}}, {})));
 
     tools.arr.push_back(makeTool(
         "entropy",
         "Print a Shannon-entropy report over the image's allocated "
         "sections (packed/encrypted-region detection).",
-        toolSchema({{"path", pathProp}}, {})));
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp}}, {})));
 
     tools.arr.push_back(makeTool(
         "unpack",
@@ -4091,7 +4226,8 @@ Json toolsList() {
         "engines; reports stop reason, steps, and captured writes. "
         "Optional \"dump\" (ADDR:SIZE) snapshots memory after emulation "
         "to \"out\" (raw bytes) or stderr (hex).",
-        toolSchema({{"path", pathProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp},
                     {"address", strProp("entry address (0xADDR or decimal)")},
                     {"max_steps", numProp("instruction budget")},
                     {"dump", strProp("region to snapshot, ADDR:SIZE")},
@@ -4101,7 +4237,8 @@ Json toolsList() {
     tools.arr.push_back(makeTool(
         "call_graph",
         "Export the whole-program call graph as Graphviz DOT on stdout.",
-        toolSchema({{"path", pathProp}}, {})));
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp}}, {})));
 
     tools.arr.push_back(makeTool(
         "reproj",
@@ -4109,7 +4246,8 @@ Json toolsList() {
         "(imports segments/symbols, runs auto-analysis). Idempotent: an "
         "existing database with a matching image fingerprint is left "
         "untouched.",
-        toolSchema({{"path", pathProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp},
                     {"file", strProp(".reproj database path")}},
                    {"file"})));
 
@@ -4129,7 +4267,8 @@ Json toolsList() {
         "Match functions against a signature corpus (FLIRT-style DCSG "
         "binary or 'DCSG 1' text). Matches are reported and matched names "
         "fill synthesized sub_* fallbacks only.",
-        toolSchema({{"path", pathProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp},
                     {"file", strProp("signature corpus file")}},
                    {"file"})));
 
@@ -4137,7 +4276,8 @@ Json toolsList() {
         "sig_build",
         "Export a signature corpus for this image ('DCSG 1' text, or "
         "binary with \"binary\": true). Re-importable via sig_match.",
-        toolSchema({{"path", pathProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp},
                     {"file", strProp("output corpus path")},
                     {"binary", boolProp("write binary DCSG format")}},
                    {"file"})));
@@ -4149,7 +4289,8 @@ Json toolsList() {
         "names) to \"file\". Covers the post-naming function list, so "
         "session renames/meta_import results are captured. Runs as an "
         "inventory pass (--list); re-importable via meta_import.",
-        toolSchema({{"path", pathProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp},
                     {"file", strProp("output .json meta DB path")}},
                    {"file"})));
 
@@ -4162,7 +4303,8 @@ Json toolsList() {
         "Optional \"function\"/\"all\" runs a decompile pass, which is "
         "also what prints the \"meta:\" match report; without a "
         "selector the call lists functions with applied names.",
-        toolSchema({{"path", pathProp}, {"function", funcProp},
+        toolSchema({{"path", pathProp}, {"image", imageProp},
+                    {"arch", archProp}, {"function", funcProp},
                     {"all", boolProp("apply + decompile every function")},
                     {"file", strProp("dc-funcmeta DB path")}},
                    {"file"})));
@@ -4580,12 +4722,16 @@ std::string currentExePath() {
 
 int runMcpServer(const std::string& exePath, const std::string& argv0,
                  const std::string& defaultPath,
-                 std::optional<Addr> rawBase, CliRunner inProcess) {
+                 std::optional<Addr> rawBase, CliRunner inProcess,
+                 McpTargetDefaults targetDefaults) {
     McpSession session;
     session.exePath = exePath;
     session.argv0 = argv0;
     session.defaultPath = defaultPath;
     session.rawBase = rawBase;
+    session.defaultImage = targetDefaults.image;
+    session.defaultArch = targetDefaults.arch;
+    session.defaultImageArgs = std::move(targetDefaults.imageArgs);
     session.inProcess = std::move(inProcess);
 
     std::fprintf(stderr,
