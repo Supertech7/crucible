@@ -16,29 +16,59 @@ uint32_t slotReg(int offset, const ArchInfo& arch) {
     return SLOT_REG_BASE + static_cast<uint32_t>(-offset);
 }
 
-// True when v is `sp + constant` (either operand order, and the `sp - c`
-// form that negative Add constants canonicalize to); yields the constant.
-bool spAdjustOf(const ExprPtr& v, int64_t& c, const ArchInfo& arch) {
-    if (!v || v->kind != Expr::Kind::Bin) return false;
-    if (v->binOp == BinOp::Sub &&
-        v->lhs && v->lhs->kind == Expr::Kind::Reg && v->lhs->reg == arch.conv.stackPointer &&
-        v->rhs && v->rhs->kind == Expr::Kind::Imm &&
-        v->rhs->imm != INT64_MIN) {
-        c = -v->rhs->imm;
+// True when e is affine in exactly the register `reg` with coefficient
+// +1 plus a constant — i.e. `reg + c` under any re-associated nesting of
+// Add/Sub with bare immediates. Reassociation of pure constant arithmetic
+// is exact, so `(reg - 8) - 44` and `reg - 52` are the same shape; passes
+// matching frame/table addresses must not depend on how the simplifier
+// happened to nest the constants. Any other register occurrence (or a
+// reg-reg combination) rejects.
+static bool affineRegOffset(const ExprPtr& e, uint32_t reg, int64_t& c, int depth = 0) {
+    if (!e || depth > 24) return false;
+    if (e->kind == Expr::Kind::Reg) {
+        if (e->reg != reg) return false;
+        c = 0;
         return true;
     }
-    if (v->binOp != BinOp::Add) return false;
-    if (v->lhs && v->lhs->kind == Expr::Kind::Reg && v->lhs->reg == arch.conv.stackPointer &&
-        v->rhs && v->rhs->kind == Expr::Kind::Imm) {
-        c = v->rhs->imm;
-        return true;
+    if (e->kind != Expr::Kind::Bin) return false;
+    // Constant arithmetic is mod 2^64 on the machine, so accumulating in
+    // uint64_t (well-defined wrap) is the exact semantics — no overflow
+    // cases exist to reject.
+    if (e->binOp == BinOp::Add) {
+        int64_t inner;
+        if (e->rhs && e->rhs->kind == Expr::Kind::Imm &&
+            affineRegOffset(e->lhs, reg, inner, depth + 1)) {
+            c = static_cast<int64_t>(static_cast<uint64_t>(inner) +
+                                     static_cast<uint64_t>(e->rhs->imm));
+            return true;
+        }
+        if (e->lhs && e->lhs->kind == Expr::Kind::Imm &&
+            affineRegOffset(e->rhs, reg, inner, depth + 1)) {
+            c = static_cast<int64_t>(static_cast<uint64_t>(inner) +
+                                     static_cast<uint64_t>(e->lhs->imm));
+            return true;
+        }
+        return false;
     }
-    if (v->rhs && v->rhs->kind == Expr::Kind::Reg && v->rhs->reg == arch.conv.stackPointer &&
-        v->lhs && v->lhs->kind == Expr::Kind::Imm) {
-        c = v->lhs->imm;
-        return true;
+    if (e->binOp == BinOp::Sub) {
+        int64_t inner;
+        if (e->rhs && e->rhs->kind == Expr::Kind::Imm &&
+            affineRegOffset(e->lhs, reg, inner, depth + 1)) {
+            c = static_cast<int64_t>(static_cast<uint64_t>(inner) -
+                                     static_cast<uint64_t>(e->rhs->imm));
+            return true;
+        }
+        return false;
     }
     return false;
+}
+
+// True when v is `sp + constant` (either operand order, the `sp - c`
+// form that negative Add constants canonicalize to, or any re-associated
+// nesting of those); yields the constant.
+bool spAdjustOf(const ExprPtr& v, int64_t& c, const ArchInfo& arch) {
+    if (!v || v->kind != Expr::Kind::Bin) return false;
+    return affineRegOffset(v, arch.conv.stackPointer, c);
 }
 
 // True when addr is sp-based; yields the offset relative to the entry sp.
@@ -56,42 +86,17 @@ bool spOffsetOf(const ExprPtr& addr, int64_t delta, int64_t& offset, const ArchI
     return false;
 }
 
-// True when addr is `fpReg` or `fpReg ± imm` where fpReg is a proven
-// frame-pointer alias holding entry_sp + fpOff; yields the entry-relative
-// offset (fpOff + imm). Only single-level reg+imm shapes match — deeper
-// arithmetic stays on the raw deref form.
+// True when addr is affine in `fpReg` (`fpReg ± const` under any re-
+// associated nesting) where fpReg is a proven frame-pointer alias holding
+// entry_sp + fpOff; yields the entry-relative offset (fpOff + const).
 bool fpOffsetOf(const ExprPtr& addr, uint32_t fpReg, int64_t fpOff,
                 int64_t& offset, const ArchInfo& arch) {
     if (!addr) return false;
-    if (addr->kind == Expr::Kind::Reg && addr->reg == fpReg) {
-        offset = fpOff;
-        return true;
-    }
-    if (addr->kind != Expr::Kind::Bin) return false;
-    const auto isFp = [&](const ExprPtr& e) {
-        return e && e->kind == Expr::Kind::Reg && e->reg == fpReg;
-    };
-    const auto isImm = [&](const ExprPtr& e, int64_t& v) {
-        if (!e || e->kind != Expr::Kind::Imm) return false;
-        v = e->imm;
-        return true;
-    };
     int64_t k;
-    if (addr->binOp == BinOp::Add) {
-        if (isFp(addr->lhs) && isImm(addr->rhs, k)) {
-            offset = fpOff + k;
-            return true;
-        }
-        if (isFp(addr->rhs) && isImm(addr->lhs, k)) {
-            offset = fpOff + k;
-            return true;
-        }
-    } else if (addr->binOp == BinOp::Sub && isFp(addr->lhs) &&
-               isImm(addr->rhs, k)) {
-        offset = fpOff - k;
-        return true;
-    }
-    return false;
+    if (!affineRegOffset(addr, fpReg, k)) return false;
+    offset = static_cast<int64_t>(static_cast<uint64_t>(fpOff) +
+                                  static_cast<uint64_t>(k));
+    return true;
 }
 
 

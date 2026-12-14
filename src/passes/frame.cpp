@@ -91,9 +91,13 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                 fpDefs[stmt.dst].push_back({cur + fc, static_cast<int>(i), j});
             } else if (stmt.value && stmt.value->kind == Expr::Kind::Load) {
                 // Epilogue restore `fp = *(sp + k)` reloads the caller's
-                // frame pointer — a legitimate non-fp definition.
+                // frame pointer — a legitimate non-fp definition. x64
+                // `leave` instead reloads through the fp itself
+                // (`rbp = *(rbp)`); both shapes are restores.
                 int64_t off;
-                if (!spOffsetOf(stmt.value->lhs, cur, off)) fpBad.insert(stmt.dst);
+                if (!spOffsetOf(stmt.value->lhs, cur, off, arch) &&
+                    !fpOffsetOf(stmt.value->lhs, stmt.dst, 0, off, arch))
+                    fpBad.insert(stmt.dst);
             } else {
                 fpBad.insert(stmt.dst);
             }
@@ -123,7 +127,7 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                 int64_t off;
                 switch (e->kind) {
                     case Expr::Kind::Load:
-                        return fpOffsetOf(e->lhs, r, fpOff, off) ||
+                        return fpOffsetOf(e->lhs, r, fpOff, off, arch) ||
                                fpUsedBefore(e->lhs, depth + 1);
                     case Expr::Kind::Bin:
                         return fpUsedBefore(e->lhs, depth + 1) ||
@@ -161,9 +165,15 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
     // dynamic offsets, conflicting slot widths) aborts recovery.
     // Slot bookkeeping: every matched stack-slot offset records its access
     // width so overlapping accesses at one offset with different widths are
-    // rejected. Only word (4-byte) accesses promote to slot registers —
-    // narrower fp-relative accesses keep their memory form, which stays
-    // faithful because the width survives in the dereference.
+    // rejected. Only full machine-word accesses promote to slot registers —
+    // 4 bytes on 32-bit targets, 8 bytes on 64-bit targets. Narrower
+    // fp-relative accesses keep their memory form, which stays faithful
+    // because the width survives in the dereference. Sub-word accesses on
+    // 64-bit do NOT promote: the lifter carries their truncation/extension
+    // implicitly in the load/store width, so a bare slot register would
+    // round-trip the untruncated value — only a full-word slot round-trips
+    // exactly.
+    const uint32_t wordBytes = arch.addrBits / 8;
     std::map<int, uint32_t> slotWidth;
     int64_t cur = 0;
     // Returns 1 = promote to slot reg, 2 = leave as raw access, 0 = reject.
@@ -173,7 +183,7 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
         auto it = slotWidth.find(o);
         if (it != slotWidth.end()) {
             if (it->second != w) return 0;
-            return w == 4 ? 1 : 2;
+            return w == wordBytes ? 1 : 2;
         }
         // Reject overlapping-but-not-identical byte ranges: `sw -20` (w4)
         // and `sw -18` (w4) clobber each other's halves on the machine,
@@ -186,7 +196,7 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                 return 0;
         }
         slotWidth[o] = w;
-        return w == 4 ? 1 : 2;
+        return w == wordBytes ? 1 : 2;
     };
     // Classifies a memory address: tries each proven frame pointer first
     // (entry-relative offsets), then the current-sp delta. Returns the
@@ -301,9 +311,9 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
     // Word-sized accesses at in-range negative offsets promote to slot
     // registers; anything else matched stays raw (its width survives).
     const auto promotable = [&](int64_t off, uint32_t w) -> bool {
-        return w == 4 && off < 0 && off >= -FRAME_BUDGET &&
+        return w == wordBytes && off < 0 && off >= -FRAME_BUDGET &&
                slotWidth.count(static_cast<int>(off)) &&
-               slotWidth[static_cast<int>(off)] == 4;
+               slotWidth[static_cast<int>(off)] == wordBytes;
     };
     // Phase 3: rewrite. Stack loads become slot-register reads, stack stores
     // become slot assignments, sp adjustments are stripped (all their readers
@@ -332,10 +342,10 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
             case Expr::Kind::Load: {
                 int64_t off;
                 for (const auto& [r, fo] : validFp) {
-                    if (fpOffsetOf(e->lhs, r, fo, off) && promotable(off, e->width))
+                    if (fpOffsetOf(e->lhs, r, fo, off, arch) && promotable(off, e->width))
                         return Expr::makeReg(slotReg(static_cast<int>(off), arch));
                 }
-                if (spOffsetOf(e->lhs, delta, off) && promotable(off, e->width))
+                if (spOffsetOf(e->lhs, delta, off, arch) && promotable(off, e->width))
                     return Expr::makeReg(slotReg(static_cast<int>(off), arch));
                 return Expr::makeLoad(rewrite(e->lhs, delta), e->width, e->signExt, e->fpSize);
             }

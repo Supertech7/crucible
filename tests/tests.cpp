@@ -7520,6 +7520,215 @@ void testFrameRecoveryOverlapAbort() {
     }
 }
 
+void testFrameRecoveryWidth8() {
+    // RV64 callee-save frame: sp -= 32; sd ra,24(sp); sd s0,16(sp);
+    // a0 = 2; ld ra,24(sp); ld s0,16(sp); sp += 32; ret.
+    // Width-8 word accesses must promote on 64-bit targets exactly as
+    // width-4 slots do on RV32: the closed ra/s0 save/restore pairs and
+    // the frame adjustments vanish entirely.
+    const dc::ArchInfo& arch = dc::rv64Arch();
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1020;
+    const auto spPlus = [](int k) {
+        return dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::SP), dc::Expr::makeImm(k));
+    };
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(-32)));
+    b.stmts.push_back(dc::Stmt::makeStore(spPlus(24), dc::Expr::makeReg(dc::rv::RA), 8));
+    b.stmts.push_back(dc::Stmt::makeStore(spPlus(16), dc::Expr::makeReg(dc::rv::S0), 8));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(2)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::RA, dc::Expr::makeLoad(spPlus(24), 8, true)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::S0, dc::Expr::makeLoad(spPlus(16), 8, true)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(32)));
+    b.term.kind = dc::TermKind::Return;
+    fn.blocks.push_back(b);
+
+    dc::recoverFrame(fn, arch);
+
+    CHECK(fn.blocks[0].stmts.empty());
+    CHECK(fn.blocks[0].term.retVal &&
+          fn.blocks[0].term.retVal->kind == dc::Expr::Kind::Imm &&
+          fn.blocks[0].term.retVal->imm == 2);
+}
+
+
+void testFrameRecoveryAffineNesting() {
+    // Raw lifter expressions are not always canonicalized by
+    // Expr::makeBin: passes can see re-associated constants such as
+    // `(sp - 8) - 24`. Frame matching must recognize the affine sum as
+    // sp - 32 rather than depending on one exact nesting shape. Build
+    // raw nodes deliberately — makeBin would fold them at construction.
+    const dc::ArchInfo& arch = dc::rv64Arch();
+    const auto rawBin = [](dc::BinOp op, dc::ExprPtr lhs, dc::ExprPtr rhs) {
+        dc::Expr e;
+        e.kind = dc::Expr::Kind::Bin;
+        e.binOp = op;
+        e.lhs = std::move(lhs);
+        e.rhs = std::move(rhs);
+        return dc::Expr::intern(std::move(e));
+    };
+    const auto sp = dc::Expr::makeReg(dc::rv::SP);
+    const auto nestedDown = rawBin(dc::BinOp::Sub,
+        rawBin(dc::BinOp::Sub, sp, dc::Expr::makeImm(8)), dc::Expr::makeImm(24));
+    const auto nestedUp = rawBin(dc::BinOp::Add,
+        rawBin(dc::BinOp::Add, sp, dc::Expr::makeImm(24)), dc::Expr::makeImm(8));
+    const auto spPlus = [](int k) {
+        return dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::SP), dc::Expr::makeImm(k));
+    };
+
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1020;
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, nestedDown));
+    b.stmts.push_back(dc::Stmt::makeStore(spPlus(24), dc::Expr::makeReg(dc::rv::RA), 8));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A0, dc::Expr::makeImm(2)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::RA, dc::Expr::makeLoad(spPlus(24), 8, true)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, nestedUp));
+    b.term.kind = dc::TermKind::Return;
+    fn.blocks.push_back(b);
+
+    dc::recoverFrame(fn, arch);
+
+    CHECK(fn.blocks[0].stmts.empty());
+    CHECK(fn.blocks[0].term.retVal &&
+          fn.blocks[0].term.retVal->kind == dc::Expr::Kind::Imm &&
+          fn.blocks[0].term.retVal->imm == 2);
+}
+
+void testFrameRecoveryX64Leave() {
+    // x64 frame-pointer shape: push rbp; mov rbp,rsp; a width-8 local
+    // round-trip through rbp; pop rbp; ret. `leave`/pop restore rbp
+    // through the frame/stack pointer rather than as a sp ± k setup, and
+    // width-8 slots are the full machine word on 64-bit targets.
+    const dc::ArchInfo& arch = dc::x64Arch();
+    const uint32_t kRsp = arch.conv.stackPointer;
+    const uint32_t kRbp = arch.conv.framePointer;
+    const uint32_t kRax = arch.conv.retReg;
+    dc::Function fn;
+    fn.name = "x64frame";
+    fn.address = 0x1000;
+    dc::BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1020;
+    const auto rspSub = [kRsp](int k) {
+        return dc::Expr::makeBin(dc::BinOp::Sub, dc::Expr::makeReg(kRsp), dc::Expr::makeImm(k));
+    };
+    const auto rbpSub = [kRbp](int k) {
+        return dc::Expr::makeBin(dc::BinOp::Sub, dc::Expr::makeReg(kRbp), dc::Expr::makeImm(k));
+    };
+    // push rbp
+    b.stmts.push_back(dc::Stmt::makeStore(rspSub(8), dc::Expr::makeReg(kRbp), 8));
+    b.stmts.push_back(dc::Stmt::makeAssign(kRsp, rspSub(8)));
+    // mov rbp, rsp
+    b.stmts.push_back(dc::Stmt::makeAssign(kRbp, dc::Expr::makeReg(kRsp)));
+    // [rbp-8] = 7 ; rax = [rbp-8]
+    b.stmts.push_back(dc::Stmt::makeStore(rbpSub(8), dc::Expr::makeImm(7), 8));
+    b.stmts.push_back(dc::Stmt::makeAssign(kRax, dc::Expr::makeLoad(rbpSub(8), 8, true)));
+    // pop rbp
+    b.stmts.push_back(dc::Stmt::makeAssign(kRbp, dc::Expr::makeLoad(dc::Expr::makeReg(kRsp), 8, true)));
+    b.stmts.push_back(dc::Stmt::makeAssign(kRsp,
+        dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(kRsp), dc::Expr::makeImm(8))));
+    b.term.kind = dc::TermKind::Return;
+    b.term.retVal = dc::Expr::makeReg(kRax);
+    fn.blocks.push_back(b);
+
+    dc::recoverFrame(fn, arch);
+
+    CHECK(fn.blocks[0].stmts.empty());
+    CHECK(fn.blocks[0].term.retVal &&
+          fn.blocks[0].term.retVal->kind == dc::Expr::Kind::Imm &&
+          fn.blocks[0].term.retVal->imm == 7);
+}
+
+void testFrameRecoveryWidth4On64Aborts() {
+    // A width-4 access is sub-word on RV64. Promoting it to a bare slot
+    // register would round-trip the full untruncated 64-bit value, so
+    // recovery must reject the frame rather than partially rewrite it.
+    const dc::ArchInfo& arch = dc::rv64Arch();
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1010;
+    const auto spPlus = [](int k) {
+        return dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::SP), dc::Expr::makeImm(k));
+    };
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(-32)));
+    b.stmts.push_back(dc::Stmt::makeStore(spPlus(8), dc::Expr::makeReg(dc::rv::A0), 4));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(32)));
+    b.term.kind = dc::TermKind::Return;
+    fn.blocks.push_back(b);
+
+    dc::recoverFrame(fn, arch);
+
+    CHECK(fn.blocks[0].stmts.size() == 3);
+    if (fn.blocks[0].stmts.size() == 3) {
+        CHECK(fn.blocks[0].stmts[0].dst == dc::rv::SP);
+        CHECK(fn.blocks[0].stmts[1].kind == dc::StmtKind::Store);
+        CHECK(fn.blocks[0].stmts[2].dst == dc::rv::SP);
+    }
+}
+
+void testFrameRecoveryWidth8MixedLocal() {
+    // RV64 frame mixing a width-8 callee save with a width-8 local:
+    // sp -= 32; sd ra,24(sp); sd a0,8(sp); ld a0,8(sp); ld ra,24(sp);
+    // sp += 32; ret a0 â€” the local round-trips through its slot register
+    // and the closed ra pair vanishes. Neither the local slot nor the ra
+    // slot may remain a memory access.
+    const dc::ArchInfo& arch = dc::rv64Arch();
+    dc::Function fn;
+    fn.name = "f";
+    fn.address = 0x1000;
+    dc::BasicBlock b;
+    b.id = 0;
+    b.start = 0x1000;
+    b.end = 0x1020;
+    const auto spPlus = [](int k) {
+        return dc::Expr::makeBin(dc::BinOp::Add, dc::Expr::makeReg(dc::rv::SP), dc::Expr::makeImm(k));
+    };
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(-32)));
+    b.stmts.push_back(dc::Stmt::makeStore(spPlus(24), dc::Expr::makeReg(dc::rv::RA), 8));
+    b.stmts.push_back(dc::Stmt::makeStore(spPlus(8), dc::Expr::makeReg(dc::rv::A0), 8));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::A1, dc::Expr::makeLoad(spPlus(8), 8, true)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::RA, dc::Expr::makeLoad(spPlus(24), 8, true)));
+    b.stmts.push_back(dc::Stmt::makeAssign(dc::rv::SP, spPlus(32)));
+    b.term.kind = dc::TermKind::Return;
+    b.term.retVal = dc::Expr::makeReg(dc::rv::A1);
+    fn.blocks.push_back(b);
+
+    dc::recoverFrame(fn, arch);
+
+    // No memory access to the frame survives: the local round-trips
+    // through the width-8 slot register, the ra pair vanishes, sp
+    // adjustments strip.
+    for (const auto& stmt : fn.blocks[0].stmts) {
+        CHECK(stmt.kind != dc::StmtKind::Store);
+        if (stmt.kind == dc::StmtKind::Assign) {
+            CHECK(stmt.dst != dc::rv::SP);
+        }
+    }
+    CHECK(fn.blocks[0].term.retVal != nullptr);
+    // The round-tripped local must not involve a memory load.
+    std::string dump;
+    for (const auto& stmt : fn.blocks[0].stmts) {
+        if (stmt.kind == dc::StmtKind::Assign && stmt.value &&
+            stmt.value->kind == dc::Expr::Kind::Load)
+            dump = "load survived";
+    }
+    CHECK(dump.empty());
+}
+
 void testFramePointerRecovery() {
     // GCC -O0 shape: sp -= 32; save ra/s0; s0 = sp + 32; locals accessed as
     // s0 - N (word slots promote, the byte slot stays a raw deref).
@@ -23691,6 +23900,11 @@ int main() {
     testFrameRecovery();
     testFrameRecoveryAbort();
     testFrameRecoveryOverlapAbort();
+    testFrameRecoveryWidth8();
+    testFrameRecoveryAffineNesting();
+    testFrameRecoveryX64Leave();
+    testFrameRecoveryWidth4On64Aborts();
+    testFrameRecoveryWidth8MixedLocal();
     testFramePointerRecovery();
     testFrameStructRecovery();
     testSignatureAndSimplify();
