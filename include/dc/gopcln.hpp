@@ -101,10 +101,13 @@ class GoPclnTab {
 public:
     // Parse a pclntab byte span. `data` must begin exactly at the
     // pcHeader (the magic word). `textStartOverride`, when engaged,
-    // replaces the header's textStart field — useful when the table was
-    // captured pre-relocation (mirrors debug/gosym passing the .text
-    // section address). For Go <=1.17 the functab stores absolute PCs
-    // and the override is ignored.
+    // fills in the header's textStart field when the header carries
+    // zero — the normal case for linked binaries, where the field is
+    // a file-format placeholder and the runtime resolves entry offsets
+    // against moduledata.text at startup (mirrors debug/gosym expecting
+    // the caller to pass the .text section address). A nonzero header
+    // field is authoritative and is never replaced. For Go <=1.17 the
+    // functab stores absolute PCs and the override is ignored.
     static Result<GoPclnTab> parse(
         std::span<const uint8_t> data,
         std::optional<uint64_t> textStartOverride = std::nullopt);

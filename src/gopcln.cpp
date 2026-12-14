@@ -261,7 +261,11 @@ Result<GoPclnTab> GoPclnTab::parse(
         return Result<GoPclnTab>::failure("pclntab: functab out of range");
     }
 
-    if (textStartOverride && *textStartOverride != 0) {
+    // The override fills in a zero header field only: real linked
+    // binaries store textStart=0 in the file image (the runtime resolves
+    // entry offsets against moduledata.text at startup), so the header
+    // value is authoritative whenever it is nonzero.
+    if (textStart == 0 && textStartOverride && *textStartOverride != 0) {
         textStart = *textStartOverride;
     }
     t.textStart_ = textStart;
@@ -419,9 +423,13 @@ Result<GoPclnTab> GoPclnTab::parse(
             }
         }
 
-        // Function name: NUL-terminated inside funcnametab.
-        if (static_cast<int32_t>(nameOff) > 0 &&
-            static_cast<uint64_t>(nameOff) < funcnameRegion.size()) {
+        // Function name: NUL-terminated inside funcnametab. nameOff==0
+        // is a VALID reference — real linkers do not pad the funcnametab,
+        // so the first name sits at offset 0 (verified against Go 1.27
+        // output on ELF and PE; on PE it is the linker's "go:buildid"
+        // carrier). Tables that do pad still resolve to an empty string
+        // naturally at the NUL byte. The bounds check is the only guard.
+        if (static_cast<uint64_t>(nameOff) < funcnameRegion.size()) {
             f.name = cstrSpan(funcnameRegion,
                               static_cast<uint32_t>(nameOff));
         }
@@ -570,6 +578,42 @@ Result<GoPclnTab> GoPclnTab::parse(const ProgramView& view) {
 
     const auto& secs = view.sections();
 
+    // Derive the text base functab entry offsets are relative to, in the
+    // view's own coordinate space. Real linked binaries store textStart=0
+    // in the pcHeader — at runtime the base is moduledata.text — so the
+    // base must come from the image: the runtime.text symbol when present
+    // (exact by definition), else the canonical .text/__text section,
+    // else the lowest executable section. Engaged only when the header
+    // field is zero (see parse(span)).
+    std::optional<uint64_t> textBase;
+    auto scanSymbols = [&](const std::vector<ElfSymbol>& syms) {
+        for (const ElfSymbol& sym : syms) {
+            if (sym.name == "runtime.text" && sym.value != 0) {
+                textBase = sym.value;
+                return;
+            }
+        }
+    };
+    scanSymbols(view.symbols());
+    if (!textBase) scanSymbols(view.objects());
+    if (!textBase) {
+        for (const ElfSection& sec : secs) {
+            if ((sec.name == ".text" || sec.name == "__text") &&
+                sec.size != 0) {
+                textBase = sec.addr;
+                break;
+            }
+        }
+    }
+    if (!textBase) {
+        uint64_t best = 0;
+        for (const ElfSection& sec : secs) {
+            if ((sec.flags & 0x4) == 0 || sec.size == 0) continue;  // SHF_EXECINSTR
+            if (best == 0 || sec.addr < best) best = sec.addr;
+        }
+        if (best != 0) textBase = best;
+    }
+
     // 1. Sections named *gopclntab* — the canonical location on ELF
     //    (.gopclntab) and Mach-O (__gopclntab).
     for (const ElfSection& sec : secs) {
@@ -578,7 +622,7 @@ Result<GoPclnTab> GoPclnTab::parse(const ProgramView& view) {
         }
         auto span = view.view(sec.addr, static_cast<size_t>(sec.size));
         if (!span) continue;
-        auto r = tryParse(*span, std::nullopt);
+        auto r = tryParse(*span, textBase);
         if (r) return r;
         // The table may not sit at the section start — fall through to
         // the magic scan below for this section.
@@ -590,7 +634,7 @@ Result<GoPclnTab> GoPclnTab::parse(const ProgramView& view) {
             if (p[i + 6] != 1 && p[i + 6] != 2 && p[i + 6] != 4) continue;
             if (p[i + 7] != 4 && p[i + 7] != 8) continue;
             auto sub = tryParse(
-                std::span<const uint8_t>(p + i, n - i), std::nullopt);
+                std::span<const uint8_t>(p + i, n - i), textBase);
             if (sub) return sub;
         }
     }
@@ -611,7 +655,7 @@ Result<GoPclnTab> GoPclnTab::parse(const ProgramView& view) {
             const uint64_t off = sym.value - sec.addr;
             if (off >= span->size()) continue;
             return tryParse(
-                span->subspan(static_cast<size_t>(off)), std::nullopt);
+                span->subspan(static_cast<size_t>(off)), textBase);
         }
         return Result<GoPclnTab>::failure("pclntab symbol unmapped");
     };
@@ -652,7 +696,7 @@ Result<GoPclnTab> GoPclnTab::parse(const ProgramView& view) {
                 }
             }
             auto sub = tryParse(
-                std::span<const uint8_t>(p + i, n - i), std::nullopt);
+                std::span<const uint8_t>(p + i, n - i), textBase);
             if (sub) return sub;
         }
     }

@@ -69,9 +69,12 @@ void poke16(std::vector<uint8_t>& b, size_t off, uint16_t v) {
 // ------------------------------------------------------------------
 // Synthetic Go 1.20+/1.18 pclntab builder (see makeGo118ish below).
 // ------------------------------------------------------------------
-// Sequential builder for the Go 1.18/1.20 family. NOTE: pclntab
-// convention — nameOff==0 and pc-table offset 0 both mean "absent", so
-// funcnametab starts with a NUL pad and pctab with a 4-byte pad.
+// Sequential builder for the Go 1.18/1.20 family. NOTE: pc-table
+// offset 0 means "absent" (a real pclntab convention), so pctab starts
+// with a 4-byte pad. The funcnametab is NOT padded in real linker
+// output — the first name sits at offset 0 and nameOff==0 is a valid
+// reference; this fixture pads it anyway so both layouts get coverage
+// (the unpadded reality is pinned in testNoFuncnamePad).
 std::vector<uint8_t> makeGo118ish(uint32_t magic, bool hasStartLine) {
     Buf b;
     b.zeros(72);  // pcHeader: 8 + 8*u64 words
@@ -196,11 +199,32 @@ void testGo120() {
     auto lbad = t.lineForPC(0x500000);
     CHECK(!lbad.valid);
 
-    // textStart override (pre-relocation capture).
+    // textStart override: fills in a ZERO header field only — a nonzero
+    // header value is authoritative. This fixture carries 0x401000, so
+    // the override must be ignored.
     auto r2 = dc::GoPclnTab::parse(
         std::span<const uint8_t>(bytes), 0x900000);
     CHECK(r2.ok);
-    if (r2.ok) CHECK(r2.value.functions()[0].entry == 0x900000);
+    if (r2.ok) CHECK(r2.value.functions()[0].entry == 0x401000);
+
+    // Zero header field (what real linked binaries store — the runtime
+    // resolves entries against moduledata.text at startup): the
+    // override fills in.
+    auto zeroed = bytes;
+    poke64(zeroed, 8 + 2 * 8, 0);  // header word index 2 == textStart
+    auto r3 = dc::GoPclnTab::parse(
+        std::span<const uint8_t>(zeroed), 0x900000);
+    CHECK(r3.ok);
+    if (r3.ok) {
+        CHECK(r3.value.textStart() == 0x900000);
+        CHECK(r3.value.functions()[0].entry == 0x900000);
+        CHECK(r3.value.functions()[1].entry == 0x900200);
+    }
+    // Zero header and no override: entries stay raw text-relative
+    // offsets (span-only parse has no image to derive a base from).
+    auto r4 = dc::GoPclnTab::parse(std::span<const uint8_t>(zeroed));
+    CHECK(r4.ok);
+    if (r4.ok) CHECK(r4.value.functions()[0].entry == 0);
 }
 
 void testGo118() {
@@ -646,6 +670,151 @@ void testProgramViewLocate() {
     }
 }
 
+void testNoFuncnamePad() {
+    // Real linker output (verified on Go 1.27 ELF+PE): the funcnametab
+    // starts with the first name directly — no NUL pad — and the first
+    // functab entry carries nameOff==0. The parser must resolve it.
+    auto bytes = makeGo118ish(0xFFFFFFF1, true);
+    // Rebuild the funcnametab region without the leading pad: fixture
+    // layout is funcnametab @72 " main.main main.foo " with name
+    // offsets 1/11. Strip byte 72 and shift every table that follows
+    // back by one, then rewrite the header offsets and the two _func
+    // nameOff fields (1->0, 11->10).
+    // Simpler and more robust: patch in place — move the tail over the
+    // pad byte and fix every offset the move invalidates.
+    std::vector<uint8_t> v(bytes.begin(), bytes.end());
+    const size_t funcnameOff = 72;
+    v.erase(v.begin() + funcnameOff);  // drop the NUL pad
+    // Header words: funcnameOff stays 72; cu/filetab/pctab/pcln each
+    // shrink by 1. They are u64 header words 3..7 (offsets 8+i*8).
+    for (int i = 4; i < 8; ++i) {
+        uint64_t w = 0;
+        for (int k = 0; k < 8; ++k)
+            w |= static_cast<uint64_t>(v[8 + i * 8 + k]) << (8 * k);
+        poke64(v, 8 + i * 8, w - 1);
+    }
+    // functab funcoffs are relative to pclnOff — unaffected by the
+    // shift (everything before pclnOff shifted together). The _func
+    // records themselves moved with the region, so only their nameOff
+    // fields need rewriting: entry0 1->0, entry1 11->10. _func0 sits at
+    // pclnOff+f0off; locate via the (shifted) header pclnOff word and
+    // the functab's first funcoff.
+    uint64_t pclnOff = 0;
+    for (int k = 0; k < 8; ++k)
+        pclnOff |= static_cast<uint64_t>(v[8 + 7 * 8 + k]) << (8 * k);
+    uint32_t f0off = 0, f1off = 0;
+    std::memcpy(&f0off, v.data() + pclnOff + 4, 4);
+    std::memcpy(&f1off, v.data() + pclnOff + 12, 4);
+    poke32(v, static_cast<size_t>(pclnOff + f0off + 4), 0);   // f0 nameOff
+    poke32(v, static_cast<size_t>(pclnOff + f1off + 4), 10);  // f1 nameOff
+
+    auto r = dc::GoPclnTab::parse(std::span<const uint8_t>(v));
+    CHECK(r.ok);
+    if (!r.ok) {
+        std::fprintf(stderr, "no-pad parse failed: %s\n",
+                     r.error.c_str());
+        return;
+    }
+    CHECK(r.value.functions().size() == 2);
+    CHECK(r.value.functions()[0].name == "main.main");
+    CHECK(r.value.functions()[1].name == "main.foo");
+    // And the nameOff==0 record carries a valid zero offset.
+    CHECK(r.value.functions()[0].nameOff == 0);
+}
+
+void testProgramViewTextBase() {
+    // Real linked binaries store textStart=0 in the pcHeader (verified
+    // against Go 1.27 toolchain output: the field is a file-format
+    // placeholder, with the runtime resolving entries against
+    // moduledata.text at startup). parse(view) must derive the base
+    // from the image or every functab entry stays a raw text-relative
+    // offset — outside the image's text, undecodable.
+    auto pclnZero = makeGo118ish(0xFFFFFFF1, true);
+    poke64(pclnZero, 8 + 2 * 8, 0);  // zero header textStart word
+
+    // 1. Canonical .text section supplies the base.
+    {
+        StubView v;
+        v.base = 0x1000;
+        v.mem = pclnZero;
+        v.secs = {mkSec(".gopclntab", 0x1000, pclnZero.size())};
+        dc::ElfSection text = mkSec(".text", 0x500000, 0x1000);
+        text.flags |= 0x4;  // SHF_EXECINSTR
+        v.secs.push_back(text);
+        auto r = dc::GoPclnTab::parse(v);
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.value.textStart() == 0x500000);
+            CHECK(r.value.functions()[0].entry == 0x500000);
+            CHECK(r.value.functions()[1].entry == 0x500200);
+        }
+    }
+
+    // 2. No canonical section: the runtime.text symbol wins.
+    {
+        StubView v;
+        v.base = 0x2000;
+        v.mem = pclnZero;
+        v.secs = {mkSec(".gopclntab", 0x2000, pclnZero.size())};
+        dc::ElfSymbol sym;
+        sym.name = "runtime.text";
+        sym.value = 0x600000;
+        v.syms.push_back(sym);
+        auto r = dc::GoPclnTab::parse(v);
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.value.textStart() == 0x600000);
+            CHECK(r.value.functions()[0].entry == 0x600000);
+        }
+    }
+
+    // 3. Neither section name nor symbol: lowest executable section.
+    {
+        StubView v;
+        v.base = 0x3000;
+        v.mem = pclnZero;
+        dc::ElfSection hi = mkSec(".text.unlikely", 0x450000, 0x1000);
+        hi.flags |= 0x4;
+        dc::ElfSection lo = mkSec(".fini", 0x480000, 0x100);
+        lo.flags |= 0x4;
+        v.secs = {mkSec(".gopclntab", 0x3000, pclnZero.size()), hi, lo};
+        auto r = dc::GoPclnTab::parse(v);
+        CHECK(r.ok);
+        if (r.ok) CHECK(r.value.textStart() == 0x450000);
+    }
+
+    // 4. A nonzero header field is authoritative: derivation never
+    //    replaces it even when the image disagrees.
+    {
+        auto pclnHdr = makeGo118ish(0xFFFFFFF1, true);  // header 0x401000
+        StubView v;
+        v.base = 0x4000;
+        v.mem = pclnHdr;
+        v.secs = {mkSec(".gopclntab", 0x4000, pclnHdr.size())};
+        dc::ElfSection text = mkSec(".text", 0x500000, 0x1000);
+        text.flags |= 0x4;
+        v.secs.push_back(text);
+        auto r = dc::GoPclnTab::parse(v);
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.value.textStart() == 0x401000);
+            CHECK(r.value.functions()[0].entry == 0x401000);
+        }
+    }
+
+    // 5. Nothing derivable (no symbols, no canonical/exec sections):
+    //    parse still succeeds with raw offsets — graceful degradation.
+    {
+        StubView v;
+        v.base = 0x5000;
+        v.mem = pclnZero;
+        v.secs = {mkSec(".gopclntab", 0x5000, pclnZero.size())};
+        auto r = dc::GoPclnTab::parse(v);
+        CHECK(r.ok);
+        if (r.ok) CHECK(r.value.functions()[0].entry == 0);
+    }
+}
+
 // ------------------------------------------------------------------
 // Go build ID + .go.buildinfo fixtures.
 // ------------------------------------------------------------------
@@ -964,6 +1133,10 @@ void testRealGoBinary(const char* path) {
     CHECK(anyLine);
     auto l = t.lineForPC(t.functions()[0].entry);
     (void)l;  // informational; tables may legitimately miss edge PCs
+    // Entries must be image virtual addresses inside executable text —
+    // the textStart=0-in-file regression listed them as raw offsets.
+    CHECK(view.isExecutableAddress(t.functions()[0].entry));
+    CHECK(view.isExecutableAddress(t.functions().back().entry));
 }
 
 }  // namespace
@@ -975,6 +1148,8 @@ int main(int argc, char** argv) {
     testGo12();
     testMalformed();
     testProgramViewLocate();
+    testNoFuncnamePad();
+    testProgramViewTextBase();
     testBuildInfoInline();
     testBuildInfoPointerForm();
     testBuildIDMarker();
