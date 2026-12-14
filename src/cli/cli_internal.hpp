@@ -337,12 +337,6 @@ struct PdbImageInfo {
 PdbImageInfo loadImagePdb(const dc::BinaryImage& img,
                           const std::string& pePath);
 
-// Renames discovered functions carrying synthesized fallback names
-// ("sub_<hex>"/"sub_<dec>"/"entry") to their PDB names. Runs after
-// --rename so explicit names keep precedence; only generated names are
-// touched, and PDB names in the generated namespace are skipped.
-void applyPdbFunctionNames(const PdbImageInfo& info,
-                           std::vector<dc::ElfSymbol>& discovered);
 
 // 1-based PE section number -> VA of that section's start in `img`
 // (BinaryImage::sections preserves PE section-table order — the same
@@ -1263,6 +1257,14 @@ void printMetaMatchReport(const std::string& path,
 // upgraded — symbols, --load project names, and --rename always win.
 // No-op when the index is absent or resolves nothing. Returns the
 // number of renames applied.
+// Chooses the emitted spelling for a .debug_names-named function
+// (heuristics.cpp): the most source-like candidate — survives
+// sanitizeName unchanged, no Itanium/Rust mangling prefix — else the
+// sanitized first usable candidate, "" when all land in the generated
+// namespace. Exposed so imagepipe's pre-view enrichment seeding applies
+// the same policy as applyDwarfFunctionNames.
+std::string pickDwarfFuncName(const std::vector<std::string>& cands);
+
 size_t applyDwarfFunctionNames(const dc::DwarfInfo& dwarf,
                                const std::vector<const dc::ElfSymbol*>& functions,
                                std::vector<dc::ElfSymbol>& discovered,

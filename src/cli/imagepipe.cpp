@@ -1408,23 +1408,46 @@ int runImagePipeline(const CliOptions& opt,
     if (img.arch() == ArchId::AARCH64) (void)dc::arm64Backend();
 
     // ---- --rename phase A already ran above (before plugin loading so
-    // the bridge's ScriptContext copy sees the renamed names); phase B
-    // for discovered-only renames runs after function discovery below.
+    // the bridge's ScriptContext copy sees the renamed names); deferred
+    // renames resolve after the enrichment pass below so they can also
+    // hit pclntab-added entries (explicit user intent always wins —
+    // enrichment itself never touches non-fallback spellings).
 
-    ImageProgramView view(img);
-
-    // Language detection (Go pclntab / Rust fingerprint — see
-    // heuristics.cpp). One stderr line per invocation; the Rust result
-    // also feeds string-slice recovery below.
-    LanguageInfo lang = detectLanguage(view);
-    std::unique_ptr<ProgramView> rustView;
-    if (lang.kind == LanguageInfo::Kind::Rust) {
-        rustView = rustAugmentedView(view, lang.rust);
-    }
-    const ProgramView& stringView = rustView ? *rustView : view;
+    // ---- naming enrichment: pre-view consolidation ----
+    // PE/Mach-O inventories are NEVER empty: .pdata and
+    // LC_FUNCTION_STARTS mint fn_<hex> entries into img.symbols at load
+    // time. Gating enrichment on an empty inventory (the previous
+    // shape) therefore made it unreachable on exactly those formats,
+    // and even ungated renames had nowhere to land — ImageProgramView
+    // snapshots its symbol tables at construction and the CLI-local
+    // `discovered` list is empty for symbolized images. So every
+    // channel derives names inside one probe scope here and applies
+    // them to img.symbols BEFORE the authoritative snapshot exists.
+    // Renames touch fallback spellings only (fn_<hex>/sub_*/entry per
+    // isSigFallbackName); explicit names — symtabs, exports, --rename —
+    // always win. Precedence among channels is seeding order (first
+    // emplace wins): pclntab > PDB > DWARF names > vtable/RTTI > --sig
+    // > metadb.
+    std::vector<ElfSymbol> discovered;  // traversal-discovery storage
+    LanguageInfo lang;
+    PdbImageInfo pdb;
+    std::string pdbHint;
+    std::vector<dc::VtableInfo> vtInfos;
+    SigCorpusAny sigCorpus;
+    std::vector<SigHit> sigHits;
+    bool sigLoaded = false;
+    SigCorpusAny metaCorpus;
+    std::vector<SigHit> metaHits;
+    size_t metaAmbiguous = 0;
+    size_t metaRenamed = 0;
+    size_t metaTypesApplied = 0;
+    // addr -> serialized functions.proto extras, applied as
+    // fallback-only seeds after the emission-metadata merge below.
+    std::unordered_map<dc::Addr, std::vector<uint8_t>> metaTypeSeeds;
+    bool metaLoaded = false;
 
     // ---- DWARF debug sections (ELF64/ELF32-via---image): parsed lazily,
-    // once, and shared between the .debug_names naming pass below and the
+    // once, and shared between the .debug_names seeding below and the
     // emission-metadata merge near the end. parseImageDwarf is a no-op
     // (empty DwarfInfo) when the image carries no usable .debug_* bytes.
     std::optional<dc::DwarfInfo> dwarfInfo;
@@ -1434,20 +1457,253 @@ int runImagePipeline(const CliOptions& opt,
         return dwarfInfo ? &*dwarfInfo : nullptr;
     };
 
-    // PDB enrichment for PE images (no-op for every other format or a
-    // missing PDB): publics/procedures -> discovered-symbol names and
-    // LF_PROCEDURE signatures -> SigOverride fields. --rename/--type
-    // keep precedence (applied by the caller after).
-    PdbImageInfo pdb = loadImagePdb(img, opt.path);
-    std::string pdbHint;
-    if (pdb.loaded) {
-        pdbHint = "pdb: " + pdb.path + " (" +
-                  std::to_string(pdb.publics) + " publics, " +
-                  std::to_string(pdb.functions) + " functions, " +
-                  std::to_string(pdb.modules) + " modules)";
+    {
+        // The probe view is a temporary read-only lens for the
+        // table-driven channels — pclntab parsing, traversal discovery,
+        // signature matching. It dies at the end of this scope; the
+        // authoritative view below snapshots the enriched tables.
+        ImageProgramView probe(img);
+
+        // Language detection (Go pclntab / Rust fingerprint — see
+        // heuristics.cpp). One stderr line per invocation, printed at
+        // the bottom with the other hints; the Rust result also feeds
+        // string-slice recovery below.
+        lang = detectLanguage(probe);
+
+        // PDB enrichment for PE images (no-op for every other format or
+        // a missing PDB): publics/procedures seed the name map below
+        // and LF_PROCEDURE signatures fill SigOverride fields later.
+        pdb = loadImagePdb(img, opt.path);
+        if (pdb.loaded) {
+            pdbHint = "pdb: " + pdb.path + " (" +
+                      std::to_string(pdb.publics) + " publics, " +
+                      std::to_string(pdb.functions) + " functions, " +
+                      std::to_string(pdb.modules) + " modules)";
+        }
+
+        // Inventory coverage: function-kind entries already in the
+        // image table. pclntab entries nothing covers — leaf functions
+        // without unwind info on PE — become additions below (a real
+        // inventory gain, not just renames).
+        std::unordered_set<Addr> covered;
+        for (const auto& s : img.symbols) {
+            if (s.kind == SymbolKind::Function) covered.insert(s.value);
+        }
+
+        // addr -> name seeds, precedence-resolved (first emplace wins);
+        // provenance tracks which channel claimed each address for the
+        // metadb report's rename count.
+        std::unordered_map<Addr, std::string> wanted;
+        std::unordered_map<Addr, int> seededBy;
+        int seedChannel = 0;
+        const auto seed = [&](Addr a, const std::string& n) {
+            if (a == 0 || n.empty()) return;
+            if (isGeneratedSymbolName(n) ||
+                isGeneratedSymbolName(sanitizeName(n)))
+                return;
+            if (wanted.emplace(a, n).second) seededBy.emplace(a, seedChannel);
+        };
+
+        // Go pclntab — authoritative names + extents for Go images.
+        std::vector<ElfSymbol> goAdditions;
+        seedChannel = 1;
+        if (lang.go) {
+            std::vector<ElfSymbol> goSyms;
+            goPclnFunctions(*lang.go, goSyms, probe);
+            for (const ElfSymbol& g : goSyms) {
+                seed(g.value, g.name);
+                if (!covered.count(g.value)) {
+                    covered.insert(g.value);
+                    goAdditions.push_back(g);
+                }
+            }
+        }
+
+        // Traversal discovery — only when nothing else inventories the
+        // image at all (stripped non-Go). Results stay CLI-local in
+        // `discovered` (same as before); they carry no names beyond
+        // sub_<hex> fallbacks.
+        if (covered.empty()) {
+            if (auto disc = discoverFunctions(probe); disc) {
+                discovered = std::move(disc.value);
+            }
+        }
+
+        // PDB publics/procedures.
+        seedChannel = 2;
+        if (pdb.loaded) {
+            for (const auto& [addr, name] : pdb.names) seed(addr, name);
+        }
+
+        // DWARF5 .debug_names — same section probe as before so
+        // non-DWARF5 images skip the parse entirely.
+        seedChannel = 3;
+        if (img.sectionBytes(".debug_names") ||
+            img.sectionBytes(".debug_names.dwo")) {
+            if (const dc::DwarfInfo* d = ensureImageDwarf()) {
+                for (const auto& [addr, cands] : d->funcNames) {
+                    seed(addr, pickDwarfFuncName(cands));
+                }
+            }
+        }
+
+        // RTTI vtable seeds; vtInfos is kept for emitProgram's vtable
+        // devirtualization annotation.
+        seedChannel = 4;
+        {
+            dc::RttiInventory rttiInv = dc::scanRtti(img);
+            for (const dc::VtableNameSeed& s :
+                 dc::vtableFunctionNames(rttiInv)) {
+                seed(s.addr, s.name);
+            }
+            if (!rttiInv.vtables.empty())
+                vtInfos = dc::collectVtables(rttiInv);
+        }
+
+        // Signature-match candidates the probe inventory does not
+        // cover: pclntab additions plus traversal discovery.
+        std::vector<ElfSymbol> matchExtras = goAdditions;
+        matchExtras.insert(matchExtras.end(), discovered.begin(),
+                           discovered.end());
+
+        // ---- --sig FILE: signature-corpus matching. Hits arrive
+        // score-sorted, so the first seed per address is the best one.
+        // --reproj defers to reprojBuildCore (Sig-priority names inside
+        // the database).
+        seedChannel = 5;
+        if (!opt.sigPath.empty() && opt.reprojPath.empty()) {
+            int sigCode = 0;
+            if (!loadSigCorpusAny(opt.sigPath, sigCorpus, sigCode))
+                return sigCode;
+            SigCandidateView sigView(probe, matchExtras);
+            auto hits = matchSigCorpusAny(sigView, sigCorpus);
+            if (!hits) {
+                std::cerr << "error: --sig " << opt.sigPath << ": "
+                          << hits.error << "\n";
+                return 1;
+            }
+            for (const SigHit& h : *hits) seed(h.addr, h.name);
+            sigHits = std::move(*hits);
+            sigLoaded = true;
+        }
+
+        // ---- --meta-import FILE: function-metadata DB — same matching
+        // as --sig, seeded last so every other channel keeps precedence.
+        seedChannel = 6;
+        if (!opt.metaImportPath.empty() && opt.reprojPath.empty()) {
+            SigCandidateView metaView(probe, matchExtras);
+            MetaImportOutcome mo;
+            const int metaRc =
+                runMetaImportMatch(opt.metaImportPath, metaView, mo);
+            if (metaRc != 0) return metaRc;
+            for (const SigHit& h : mo.hits) seed(h.addr, h.name);
+            metaCorpus = std::move(mo.corpus);
+            metaHits = std::move(mo.hits);
+            metaAmbiguous = mo.ambiguous;
+            for (const SigHit& h : metaHits) {
+                if (h.entryIndex == static_cast<size_t>(-1) ||
+                    h.entryIndex >= mo.typeSeeds.size())
+                    continue;
+                const std::vector<uint8_t>& blob = mo.typeSeeds[h.entryIndex];
+                if (!blob.empty()) metaTypeSeeds.emplace(h.addr, blob);
+            }
+            metaLoaded = true;
+        }
+
+        // ---- application: rename fallback-spelled entries wherever
+        // they live — image tables first, traversal discovery second —
+        // then append pclntab additions to the image table so the
+        // authoritative view inventories them like any other function.
+        // taken/used dedup mirrors renameFallbackFunctions: a name
+        // already carried by any live symbol is never duplicated, and
+        // two addresses never receive the same name.
+        {
+            std::unordered_set<std::string> taken;
+            const auto addTaken = [&](const std::string& n) {
+                taken.insert(n);
+                taken.insert(sanitizeName(n));
+            };
+            for (const auto& s : img.symbols) addTaken(s.name);
+            for (const auto& s : img.imports) addTaken(s.name);
+            for (const auto& s : discovered) addTaken(s.name);
+            std::unordered_set<std::string> used;
+            const auto tryRename = [&](std::string& cur, Addr value) {
+                if (!isSigFallbackName(cur, value)) return;
+                const auto it = wanted.find(value);
+                if (it == wanted.end()) return;
+                const std::string& n = it->second;
+                const std::string san = sanitizeName(n);
+                if (used.count(n) || used.count(san) || taken.count(n) ||
+                    taken.count(san))
+                    return;
+                cur = n;
+                used.insert(n);
+                used.insert(san);
+                const auto pit = seededBy.find(value);
+                if (pit != seededBy.end() && pit->second == 6)
+                    ++metaRenamed;
+            };
+            for (auto& s : img.symbols) {
+                if (s.kind == SymbolKind::Function)
+                    tryRename(s.name, s.value);
+            }
+            for (auto& d : discovered) tryRename(d.name, d.value);
+        }
+        for (const ElfSymbol& g : goAdditions) {
+            ImageSymbol is;
+            is.name = g.name;
+            is.value = g.value;
+            is.size = g.size;
+            is.kind = SymbolKind::Function;
+            img.symbols.push_back(std::move(is));
+        }
+
+        // ---- --rename phase B: deferred renames retry against the
+        // enriched image tables first (pclntab-added entries included),
+        // then the traversal-discovery list — same name-then-address
+        // precedence as phase A. User renames are not fallback-gated:
+        // they overwrite whatever they match, enrichment names included.
+        if (!deferredRenames.empty()) {
+            std::vector<std::pair<std::string, std::string>> stillDeferred;
+            for (const auto& [oldName, newName] : deferredRenames) {
+                Addr renameAddr = 0;
+                const bool oldIsAddr = parseAddress(oldName, renameAddr);
+                auto hits = collectImageRenameHits(img, oldName, false, 0);
+                const bool byAddr = hits.empty() && oldIsAddr;
+                if (byAddr)
+                    hits = collectImageRenameHits(img, oldName, true,
+                                                  renameAddr);
+                if (!hits.empty()) {
+                    if (const int rc =
+                            applyImageRename(img, oldName, newName, hits,
+                                             byAddr, renameAddr);
+                        rc != 0)
+                        return rc;
+                } else {
+                    stillDeferred.emplace_back(oldName, newName);
+                }
+            }
+            if (!stillDeferred.empty()) {
+                const int rc = applyDiscoveredRename(stillDeferred,
+                                                     discovered, img);
+                if (rc != 0) return rc;
+            }
+        }
     }
 
-    // ---- function list: defined symbols, else Go pclntab / traversal
+    // ---- authoritative view: snapshots the enriched image tables.
+    // Every consumer below — inventories, buildFunction header names,
+    // emission call-site naming, xrefs, call-graph queries — resolves
+    // through this one object. ----
+    ImageProgramView view(img);
+
+    std::unique_ptr<ProgramView> rustView;
+    if (lang.kind == LanguageInfo::Kind::Rust) {
+        rustView = rustAugmentedView(view, lang.rust);
+    }
+    const ProgramView& stringView = rustView ? *rustView : view;
+
+    // ---- function list: the enriched image inventory, else traversal
     // discovery, else the bare entry point (same fallback chain as
     // buildContext). ----
     std::vector<const ElfSymbol*> functions;
@@ -1455,20 +1711,8 @@ int runImagePipeline(const CliOptions& opt,
         auto ptrs = view.functions();
         functions = std::move(ptrs);
     }
-    std::vector<ElfSymbol> discovered;  // storage for stripped images
     ElfSymbol fallback;
     if (functions.empty()) {
-        // Go pclntab first (authoritative names + extents for stripped
-        // Go images); traversal discovery is the fallback — same
-        // precedence as buildContext.
-        if (lang.go) {
-            goPclnFunctions(*lang.go, discovered, view);
-        }
-        if (discovered.empty()) {
-            if (auto disc = discoverFunctions(view); disc) {
-                discovered = std::move(disc.value);
-            }
-        }
         for (const auto& sym : discovered) functions.push_back(&sym);
         if (functions.empty()) {
             fallback.name = "entry";
@@ -1476,115 +1720,6 @@ int runImagePipeline(const CliOptions& opt,
             fallback.size = 0;
             functions.push_back(&fallback);
         }
-        // ---- --rename phase B: discovered-only renames ----
-        if (!deferredRenames.empty()) {
-            const int rc =
-                applyDiscoveredRename(deferredRenames, discovered, img);
-            if (rc != 0) return rc;
-        }
-        // PDB names fill remaining synthesized fallback names only.
-        applyPdbFunctionNames(pdb, discovered);
-    } else if (!deferredRenames.empty()) {
-        // Symbolized image: every rename must have matched the image
-        // tables; leftovers have nothing left to hit.
-        const std::string& oldName = deferredRenames.front().first;
-        std::cerr << "error: --rename: no symbol matches '" << oldName
-                  << "'\n";
-        return 1;
-    }
-
-    // DWARF5 .debug_names -> synthesized-fallback function names. Same
-    // precedence as the ELF path (symbols/--rename/discovery names
-    // always win; applyDwarfFunctionNames only touches sub_*/entry
-    // fallbacks) and same section probe so non-DWARF5 images skip the
-    // parse entirely. The cached DwarfInfo is reused by the emission
-    // merge below; absent/malformed index leaves funcNames empty.
-    if (img.sectionBytes(".debug_names") ||
-        img.sectionBytes(".debug_names.dwo")) {
-        if (const dc::DwarfInfo* d = ensureImageDwarf())
-            applyDwarfFunctionNames(*d, functions, discovered, nullptr);
-    }
-
-    // RTTI vtables -> synthesized-fallback function names — same
-    // precedence as the ELF path; `img` is already the BinaryImage
-    // scanRtti consumes (elf == nullptr: renames land on `discovered`,
-    // same as the --sig/--meta-import passes below). vtInfos is kept for
-    // emitProgram's vtable devirtualization annotation.
-    std::vector<dc::VtableInfo> vtInfos;
-    {
-        dc::RttiInventory rttiInv = dc::scanRtti(img);
-        const auto vtSeeds = dc::vtableFunctionNames(rttiInv);
-        if (!vtSeeds.empty())
-            applyVtableFunctionNames(vtSeeds, functions, discovered,
-                                     nullptr);
-        if (!rttiInv.vtables.empty()) vtInfos = dc::collectVtables(rttiInv);
-    }
-
-    // ---- --sig FILE: signature-corpus matching + fallback-name upgrade.
-    // Runs after --rename (phase B) and applyPdbFunctionNames so every
-    // explicit naming channel keeps precedence; applySigFunctionNames
-    // only touches synthesized sub_*/entry fallbacks. ImageProgramView's
-    // discoveredSymbols() is always empty, so SigCandidateView exposes
-    // the CLI-local discovery list to matchSignatures. --reproj defers
-    // to reprojBuildCore (Sig-priority names inside the database).
-    SigCorpusAny sigCorpus;
-    std::vector<SigHit> sigHits;
-    bool sigLoaded = false;
-    if (!opt.sigPath.empty() && opt.reprojPath.empty()) {
-        int sigCode = 0;
-        if (!loadSigCorpusAny(opt.sigPath, sigCorpus, sigCode))
-            return sigCode;
-        SigCandidateView sigView(view, discovered);
-        auto hits = matchSigCorpusAny(sigView, sigCorpus);
-        if (!hits) {
-            std::cerr << "error: --sig " << opt.sigPath << ": "
-                      << hits.error << "\n";
-            return 1;
-        }
-        applySigHitNames(*hits, functions, discovered, nullptr);
-        sigHits = std::move(*hits);
-        sigLoaded = true;
-    }
-
-    // ---- --meta-import FILE: function-metadata DB (metadb.cpp) — same
-    // fallback-only rename rule as --sig, plus the equal-score
-    // different-name ambiguity gate. Runs after --sig so corpus names
-    // keep precedence for the fallbacks they already claimed.
-    // --reproj defers to reprojBuildCore (Sig-priority db names).
-    SigCorpusAny metaCorpus;
-    std::vector<SigHit> metaHits;
-    size_t metaAmbiguous = 0;
-    size_t metaRenamed = 0;
-    size_t metaTypesApplied = 0;
-    // addr -> serialized functions.proto extras, collected below and
-    // applied as fallback-only seeds after the emission-metadata merge.
-    std::unordered_map<dc::Addr, std::vector<uint8_t>> metaTypeSeeds;
-    bool metaLoaded = false;
-    if (!opt.metaImportPath.empty() && opt.reprojPath.empty()) {
-        std::unique_ptr<SigCandidateView> metaView;
-        const ProgramView* matchView = &view;
-        if (!discovered.empty()) {
-            metaView =
-                std::make_unique<SigCandidateView>(view, discovered);
-            matchView = metaView.get();
-        }
-        MetaImportOutcome mo;
-        const int metaRc =
-            runMetaImportMatch(opt.metaImportPath, *matchView, mo);
-        if (metaRc != 0) return metaRc;
-        metaRenamed =
-            applySigHitNames(mo.hits, functions, discovered, nullptr);
-        metaCorpus = std::move(mo.corpus);
-        metaHits = std::move(mo.hits);
-        metaAmbiguous = mo.ambiguous;
-        for (const SigHit& h : metaHits) {
-            if (h.entryIndex == static_cast<size_t>(-1) ||
-                h.entryIndex >= mo.typeSeeds.size())
-                continue;
-            const std::vector<uint8_t>& blob = mo.typeSeeds[h.entryIndex];
-            if (!blob.empty()) metaTypeSeeds.emplace(h.addr, blob);
-        }
-        metaLoaded = true;
     }
 
     // ---- --sig-build FILE: corpus export over the same candidate set

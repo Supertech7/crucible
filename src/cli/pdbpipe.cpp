@@ -40,21 +40,6 @@ namespace clidetail {
 
 namespace {
 
-// "sub_<hex>" exactly as cfg.cpp/disasm.cpp synthesize it — full-width
-// lowercase hex of the 64-bit VA (hexPlain() truncates to u32 and is
-// RV32-only, so it cannot be reused for x64 image bases).
-std::string subHexName(Addr addr) {
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "sub_%llx",
-                  static_cast<unsigned long long>(addr));
-    return buf;
-}
-
-bool isFallbackName(const ElfSymbol& s) {
-    return s.name == subHexName(s.value) ||
-           s.name == "sub_" + std::to_string(s.value) || s.name == "entry";
-}
-
 // Clamps a 64-bit image extent down to a u32 PdbSection field.
 uint32_t clamp32(uint64_t v) {
     return static_cast<uint32_t>(v > 0xffffffffull ? 0xffffffffull : v);
@@ -101,23 +86,6 @@ PdbImageInfo loadImagePdb(const BinaryImage& img, const std::string& pePath) {
     // yet at this point, and moduleLines() decodes lazily per module.
     info.pdbFile = std::move(pdb);
     return info;
-}
-
-void applyPdbFunctionNames(const PdbImageInfo& info,
-                           std::vector<ElfSymbol>& discovered) {
-    if (!info.loaded) return;
-    for (auto& s : discovered) {
-        if (!isFallbackName(s)) continue;
-        const auto it = info.names.find(s.value);
-        if (it == info.names.end() || it->second.empty()) continue;
-        // Never let a PDB name squat in the generated-name namespace
-        // (sub_*/str_*/csr_*/tmp_*/...) — same rule --rename enforces.
-        if (isGeneratedSymbolName(it->second) ||
-            isGeneratedSymbolName(sanitizeName(it->second))) {
-            continue;
-        }
-        s.name = it->second;
-    }
 }
 
 std::optional<Addr> pdbSectionVa(const BinaryImage& img, uint16_t section) {

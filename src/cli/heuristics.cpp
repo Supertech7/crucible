@@ -533,9 +533,10 @@ bool isGeneratedSymbolName(const std::string& nm) {
         nm.rfind("local_", 0) == 0 ||
         nm.rfind("dc_", 0) == 0)
         return true;
-    // Emitter-synthesized globals: str_<addr> string objects, sub_<addr>
-    // external prototypes. Both use lowercase hexDigits.
-    for (const char* p : {"str_", "sub_"}) {
+    // Emitter/loader-synthesized globals: str_<addr> string objects,
+    // sub_<addr> external prototypes, fn_<addr> .pdata/LC_FUNCTION_STARTS
+    // inventory entries. All use lowercase hexDigits.
+    for (const char* p : {"str_", "sub_", "fn_"}) {
         const size_t plen = std::strlen(p);
         if (nm.rfind(p, 0) == 0 && nm.size() > plen &&
             std::all_of(nm.begin() + static_cast<long>(plen), nm.end(),
@@ -856,17 +857,23 @@ bool parseSubTail(const std::string& rest, int base, unsigned long long& out) {
 
 // True when `name` is one of the synthesized fallback spellings for
 // `addr`: "entry" (bare entry fallback), "sub_<hex>" (cfg.cpp/discovery
-// — also the disasm.cpp %llx form), or "sub_<dec>" (elf.cpp unnamed
-// symtab entries, cfg.cpp:180). Anything else is an explicit name and
-// always wins over a signature match — the same precedence rule
-// applyPdbFunctionNames uses. Defined at namespace scope (declared in
-// cli_internal.hpp) so the --reproj path can apply the same
-// fallback-only gate to database symbol names.
+// — also the disasm.cpp %llx form), "sub_<dec>" (elf.cpp unnamed
+// symtab entries, cfg.cpp:180), or "fn_<hex>" (pe.cpp .pdata/macho.cpp
+// LC_FUNCTION_STARTS inventory minting — the only fallback spelling
+// stripped PE/Mach-O images ever carry). Anything else is an explicit
+// name and always wins over enrichment names. Defined at namespace
+// scope (declared in cli_internal.hpp) so the --reproj path can apply
+// the same fallback-only gate to database symbol names.
 bool isSigFallbackName(const std::string& name, Addr addr) {
     if (name == "entry") return true;
+    unsigned long long v = 0;
+    if (name.rfind("fn_", 0) == 0) {
+        // pe.cpp/macho.cpp mint fn_%llx of the VA — hex only.
+        if (parseSubTail(name.substr(3), 16, v) && v == addr) return true;
+        return false;
+    }
     if (name.rfind("sub_", 0) != 0) return false;
     const std::string rest = name.substr(4);
-    unsigned long long v = 0;
     if (parseSubTail(rest, 16, v) && v == addr) return true;
     if (parseSubTail(rest, 10, v) && v == addr) return true;
     return false;
@@ -1156,6 +1163,8 @@ size_t renameFallbackFunctions(
 // When none qualifies, the sanitized form of the first usable candidate
 // is the fallback; "" means every candidate landed in the generated
 // namespace.
+}  // namespace
+
 std::string pickDwarfFuncName(const std::vector<std::string>& cands) {
     std::string fallback;
     for (const std::string& c : cands) {
@@ -1169,8 +1178,6 @@ std::string pickDwarfFuncName(const std::vector<std::string>& cands) {
     }
     return fallback;
 }
-
-}  // namespace
 
 size_t applySigFunctionNames(const dc::SigCorpus& corpus,
                              const std::vector<dc::SigMatch>& matches,
