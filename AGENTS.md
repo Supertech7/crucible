@@ -1,5 +1,150 @@
 # riscv-decomp — agent knowledge
 
+## Affine/64-bit frame recovery (post-13b2023, VALIDATED)
+
+`recoverFrame` no longer depends on one canonical `sp/fp � constant`
+expression tree. `affineRegOffset` in `src/passes/detail_recovery.cpp`
+recognizes coefficient-+1 register arithmetic under re-associated
+Add/Sub nesting (`(sp - 8) - 24` is exactly `sp - 32`), accumulates the
+constant with machine-word wrap semantics, rejects any second/wrong
+register, and is depth-capped. Raw lifter expressions can retain those
+shapes even though `Expr::makeBin` folds test-constructed ones, so the
+regression pin builds raw `Expr` nodes directly.
+
+Width handling is architecture-aware: only a full machine word
+(`arch.addrBits / 8`) promotes to a bare slot register � width 4 on
+32-bit targets, width 8 on 64-bit targets. Sub-word accesses must stay
+raw or reject the frame; promoting a width-4 access on RV64/x64 would
+round-trip the untruncated 64-bit slot and lose the store width. x64
+frame-pointer epilogues are also recognized both as `fp = *(sp + k)`
+and the leave/pop shape `rbp = *(rbp)`/`rbp = *(rsp)`. Pass the active
+`ArchInfo` explicitly to `spAdjustOf`/`spOffsetOf`/`fpOffsetOf`; their
+RV32 defaults exist only for legacy call sites.
+
+Regression pins in `tests/tests.cpp`: width-8 RV64 closed save/restore
+frames vanish completely, raw nested affine adjustments recover, x64
+push/mov/leave-shaped frames recover, width-4-on-RV64 aborts without a
+partial rewrite, and mixed width-8 locals round-trip through slot
+registers. Fresh validation after audit cleanup: MSVC Release build of
+`riscv-decomp`/`dc_tests`/`dc_gopcln_tests`; `dc_tests` and
+`dc_gopcln_tests` both pass.
+
+## PE/Mach-O naming-enrichment gate restructure (post-55d8f1e, VALIDATED)
+
+The "PE pclntab/PDB names never apply" gate was three independent
+defects; the fix restructures how runImagePipeline obtains the
+inventory. Diagnosis evidence and repro fixtures: samples/README.md
+known-issue 2 (Go PE/stripped-PE binaries, MSVC PE+PDB pair).
+
+The three layers, all required for the symptom:
+1. imagepipe.cpp gated ALL naming enrichment inside
+   `if (functions.empty())`, but pe.cpp parsePdata/macho.cpp
+   LC_FUNCTION_STARTS mint fn_<hex> entries into img.symbols at load
+   time, so image inventories are never empty on PE/Mach-O.
+2. The fallback-spelling recognizers (isSigFallbackName,
+   isGeneratedSymbolName, pdbpipe's isFallbackName) accepted sub_*/
+   entry but not fn_<hex> — even dead code could not have matched.
+3. renameFallbackFunctions writes only to the CLI-local `discovered`
+   vector (empty for symbolized images) or the legacy ElfFile;
+   ImageProgramView SNAPSHOTS its symbol tables at construction, so
+   image-resident entries were immutable by enrichment time.
+
+Fix architecture (imagepipe.cpp runImagePipeline): enrichment is
+consolidated into a PROBE-SCOPE before the authoritative view exists.
+A temporary ImageProgramView probe lenses the table-driven channels
+(GoPclnTab::parse/discoverFunctions/matchSignatures all need only a
+read-only view), every channel seeds a precedence-ordered
+addr->name map (pclntab > PDB > DWARF .debug_names > vtable/RTTI >
+--sig > metadb; first emplace wins, generated-namespace spellings
+rejected), renames apply to img.symbols fallback-spellings-only
+(isSigFallbackName now covers fn_<hex>), and pclntab entries nothing
+covers — PE leaf functions without unwind info, ~300 on go-hello.exe —
+are APPENDED to img.symbols. The authoritative ImageProgramView is
+constructed AFTER the mutation, so inventory, buildFunction header
+names, emission call-site names, xrefs and callgraph all resolve
+enriched names with zero downstream edits. Deferred --rename (phase B)
+retries against the enriched tables, so user renames can now target
+pclntab-added names. ImageProgramView conversion is first-wins-by-
+address, so appending additions never displaces pdata entries. Traversal
+discovery for empty inventories is unchanged (CLI-local `discovered`);
+pickDwarfFuncName moved out of its anonymous namespace for the seeding;
+applyPdbFunctionNames + its isFallbackName helper were deleted as dead
+code (PDB names seed the unified map instead). reproj benefits without
+edits: applySigHitNamesToDb uses the shared isSigFallbackName.
+
+Measured effects (samples corpus): go-hello.exe inventory 1588 -> 1888
+functions with real pclntab names; stripped Go PE identical AND
+decompiles with runtime_morestack_noctxt call-site names + (hello.go:N)
+line annotations; hello-debug.exe lists fib/main instead of fn_*;
+gcc-mingw.exe (no enrichment sources) unchanged. KNOWN LIMITATION:
+PluginBridge copies img BEFORE enrichment (plugins see phase-A names
+only) — reordering is blocked by plugin-registered arch backends being
+needed by the arch gate; cosmetic only.
+
+Validation: full MSVC build; ctest -LE slow 288/288 including
+real_binary_benchmark (349.28 s); samples corpus 46/46 including the new
+Go darwin Mach-O cross-compile rows (stripped darwin renames every
+LC_FUNCTION_STARTS fn_* end-to-end — zero fn_ residue, real pclntab
+extents); dead-code removal of applyPdbFunctionNames rebuild-verified
+behavior-identical. Rename-matrix spot checks: --rename by pclntab name,
+by address, on pdata-covered entries, and from fn_ spellings all land.
+
+## Go pclntab textStart/nameOff reality fixes (post-3205e7e, VALIDATED)
+
+Two parser defects in `src/gopcln.cpp`, both invisible until Go binaries
+are STRIPPED (`-ldflags="-s -w"`), because non-stripped binaries carry
+`.symtab` and the correct symtab addresses mask every pclntab mistake.
+Both were fixture-mirrors-parser bugs: the synthetic fixtures in
+tests/gopcln_tests.cpp encoded the parser's wrong assumptions, so tests
+self-passed forever — the same anti-pattern as the S-record checksum
+bug (standards-compliant files rejected, in-tree fixture sharing the
+wrong rule). When writing parser fixtures, derive them from real
+toolchain output bytes, not from the parser's own model.
+
+1. **textStart=0 in real binaries.** Real linked Go binaries store
+   `pcHeader.textStart = 0` in the file image (verified byte-level on
+   Go 1.27.5 ELF+PE output: go120 magic 0xfffffff1, `functab[0].entryoff
+   == 0`, `runtime.text == .text` section start). The field is a
+   file-format placeholder — the runtime resolves functab entry offsets
+   against `moduledata.text` at startup; debug/gosym expects callers to
+   pass the .text section address. The parser used the zero verbatim, so
+   every Go>=1.18 pclntab entry was a raw text-relative offset: stripped
+   binaries listed `main.fib @ 0x98e40` OUTSIDE the image (text at
+   0x400000+), decompile failed "no decodable instructions", and the
+   `gf.entry == 0` guard in goPclnFunctions silently dropped functab
+   entry 0. Fix: `GoPclnTab::parse(view)` derives the base in the view's
+   coordinate space — `runtime.text` symbol, else `.text`/`__text`
+   section, else lowest SHF_EXECINSTR section — and passes it through
+   the textStartOverride plumbing (previously std::nullopt at every call
+   site). Override semantics are now fill-in-only-if-zero: a nonzero
+   header field is authoritative, so behavior changes only in the
+   previously broken case. NOTE the correct base is the `.text` SECTION
+   start (0x401000), NOT the RX PT_LOAD segment base (0x400000) — the
+   segment includes the ELF header, a segment-base fallback is off by
+   0x1000.
+2. **nameOff==0 is a valid reference.** The parser treated it as
+   "absent" because the synthetic fixtures pad funcnametab with a
+   leading NUL. Real linkers do not pad: the first name sits at offset 0
+   (`internal/abi.BoundsDecode` on ELF; on PE it is `go:buildid`, the
+   linker's build-ID carrier function at text start). Fix: resolve
+   whatever nameOff references, bounded only by the region size —
+   padded tables yield empty names naturally at the NUL.
+
+Validation: full MSVC build; `ctest -LE slow` 288/288 including
+real_binary_benchmark (93/93 binaries, 9792 functions, 0 hard failures,
+93/93 syntax-clean, 93 truth executions). Regression coverage:
+testProgramViewTextBase (derivation order: .text section / runtime.text
+symbol / lowest-exec / nonzero-header-wins / graceful degradation),
+testNoFuncnamePad (unpadded funcnametab surgery), strengthened
+testRealGoBinary (now RUNS for the first time — it auto-discovers
+C:/Program Files/Go/bin/go.exe installed 2026-12-14 — and pins first+
+last entries inside executable image text). End-to-end repro fixtures
+in the generated `samples/` corpus: `go-hello-stripped-linux-x64` now
+lists `main.fib @ 0x499e40` (exactly .text 0x401000 + 0x98e40) and
+decompiles with correct `(hello.go:6)` line annotations; verification
+matrix 42/42 at the time. The PE/Mach-O enrichment gate mentioned here
+as still open was fixed by post-55d8f1e; see the entry above.
+
 ## T1 print-level conversion-noise reduction (type lattice arc, VALIDATED)
 
 Corpus census across 93 realbench outputs counted 432,908 textual `intptr_t`
