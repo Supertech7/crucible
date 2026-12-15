@@ -1302,6 +1302,184 @@ void duplicateThreadedTails(Function& fn, const ArchInfo& arch) {
     }
 }
 
+// Emission aid: duplicate small switch-arm entry tails for OUT-OF-SWITCH
+// predecessors.
+//
+// duplicateThreadedTails reverses sharing among the arms of one dispatch,
+// but real jump-threaded cascades also merge pre-switch special cases into
+// a non-postdominating arm entry. The x64 mode-string scanner is the
+// canonical shape: several x/a character paths jump directly to the final
+// default entry D, D executes one small tail statement (for example
+// `r13 = rdi`) and falls into the post-switch continuation. D must remain
+// the dispatch's default target, so it cannot simply be trampolined; the
+// external edges are also outside every per-arm reach slice, so the
+// intra-switch pass never sees them.
+//
+// This pass handles the narrow profitable shape exactly: an arm entry with
+// a short straight-line body and exactly one successor keeps the original
+// block for every switch-dispatch edge, while each reachable predecessor
+// outside the dispatch's forward arm region receives a private verbatim
+// copy of that entry block. Copy exits still target the original
+// continuation. As with the other node-splitting passes, duplication is
+// semantics-preserving independent of the classification heuristic; the
+// dispatch-reach and cycle checks exist only to avoid making structuring
+// worse. Unresolved computed gotos veto the pass because predecessorhood
+// is not provably complete in those functions.
+void duplicateExternalArmEntryTails(Function& fn, const ArchInfo& arch) {
+    (void)arch;
+    if (fn.hasIndirectJump && !indirectTargetsResolved(fn)) return;
+    // Most functions have no recovered dispatch at all. Building the
+    // terminator-complete reachability graph is worthwhile only when a
+    // resolved switch can actually own an arm-entry candidate.
+    bool haveResolvedSwitch = false;
+    for (const auto& b : fn.blocks) {
+        const Terminator& t = b.term;
+        if (t.kind == TermKind::IndirectJump && t.isSwitch && t.switchIndex) {
+            haveResolvedSwitch = true;
+            break;
+        }
+    }
+    if (!haveResolvedSwitch) return;
+    constexpr int kMaxRounds = 16;
+    constexpr size_t kMaxTailStmts = 4;
+    constexpr size_t kMaxCopies = 32;
+
+    size_t copyTotal = 0;
+    for (int round = 0; round < kMaxRounds && copyTotal < kMaxCopies;
+         ++round) {
+        const int n = static_cast<int>(fn.blocks.size());
+        if (n == 0) return;
+        std::unordered_map<Addr, int> byStart;
+        byStart.reserve(n * 2);
+        for (int i = 0; i < n; ++i) byStart[fn.blocks[i].start] = i;
+
+        // Analysis adjacency is terminator-complete: compare-chain switches
+        // intentionally leave succ empty, so their case/default targets are
+        // added here. Transformations still use succ through
+        // duplicateRegionForEntries; this graph is for classification only.
+        std::vector<std::vector<int>> adj(n), pred(n);
+        const auto addAdj = [&](int u, int v) {
+            if (v < 0 || v >= n) return;
+            if (std::find(adj[u].begin(), adj[u].end(), v) == adj[u].end())
+                adj[u].push_back(v);
+        };
+        const auto addAddr = [&](int u, Addr a) {
+            const auto it = byStart.find(a);
+            if (it != byStart.end()) addAdj(u, it->second);
+        };
+        for (int u = 0; u < n; ++u) {
+            for (int s : fn.blocks[u].succ) addAdj(u, s);
+            const Terminator& t = fn.blocks[u].term;
+            if (t.kind == TermKind::IndirectJump && t.isSwitch) {
+                if (t.cond) addAddr(u, t.fallthrough);
+                for (const auto& c : t.switchCases) addAddr(u, c.second);
+                if (t.switchDefault != 0) addAddr(u, t.switchDefault);
+            }
+        }
+        for (int u = 0; u < n; ++u)
+            for (int v : adj[u]) pred[v].push_back(u);
+
+        const auto reachFrom = [&](int start) {
+            std::set<int> out;
+            if (start < 0 || start >= n) return out;
+            std::vector<int> work{start};
+            out.insert(start);
+            while (!work.empty()) {
+                const int x = work.back();
+                work.pop_back();
+                for (int y : adj[x]) {
+                    if (out.insert(y).second) work.push_back(y);
+                }
+            }
+            return out;
+        };
+        const std::set<int> entryReach = reachFrom(fn.entry);
+
+        const auto switchSourceTo = [&](int u, int target) {
+            const Terminator& t = fn.blocks[u].term;
+            if (t.kind != TermKind::IndirectJump || !t.isSwitch) return false;
+            const Addr start = fn.blocks[target].start;
+            if (t.switchDefault == start) return true;
+            for (const auto& c : t.switchCases)
+                if (c.second == start) return true;
+            return false;
+        };
+
+        std::vector<std::pair<int, int>> jobs;  // (external pred, arm entry)
+        for (int d = 0; d < n; ++d) {
+            const Terminator& dt = fn.blocks[d].term;
+            if (dt.kind != TermKind::IndirectJump || !dt.isSwitch ||
+                !dt.switchIndex)
+                continue;
+            std::vector<int> arms;
+            std::set<int> armSet;
+            const auto addArm = [&](Addr a) {
+                const auto it = byStart.find(a);
+                if (it == byStart.end() || it->second == d) return;
+                if (armSet.insert(it->second).second) arms.push_back(it->second);
+            };
+            for (const auto& c : dt.switchCases) addArm(c.second);
+            if (dt.switchDefault != 0) addArm(dt.switchDefault);
+            if (arms.empty()) continue;
+
+            // Restrict the expensive dispatch reachability walk to
+            // dispatches with at least one narrow tail candidate.
+            std::vector<int> candidates;
+            for (int a : arms) {
+                if (a < 0 || a >= n || !entryReach.count(a)) continue;
+                const BasicBlock& ab = fn.blocks[a];
+                if (ab.stmts.size() > kMaxTailStmts) continue;
+                if (ab.term.kind != TermKind::Jump &&
+                    ab.term.kind != TermKind::Fall)
+                    continue;
+                if (ab.succ.size() != 1) continue;
+                const int cont = ab.succ[0];
+                if (cont < 0 || cont >= n || cont == a) continue;
+                candidates.push_back(a);
+            }
+            if (candidates.empty()) continue;
+
+            const std::set<int> dispatchReach = reachFrom(d);
+            for (int a : candidates) {
+                std::vector<int> external;
+                for (int p : pred[a]) {
+                    if (p == d || p < 0 || p >= n) continue;
+                    if (!entryReach.count(p)) continue;
+                    if (dispatchReach.count(p)) continue;
+                    if (switchSourceTo(p, a)) continue;
+                    external.push_back(p);
+                }
+                if (external.empty()) continue;
+                // A predecessor reachable downstream of the arm entry is
+                // part of a cycle/back-edge shape. Duplicating that entry
+                // edge is still exact, but it tends to replace one honest
+                // loop-entry goto with a copied loop fragment; decline it.
+                const std::set<int> targetReach = reachFrom(a);
+                for (int p : external) {
+                    if (targetReach.count(p)) continue;
+                    jobs.push_back({p, a});
+                }
+            }
+        }
+        if (jobs.empty()) break;
+        std::sort(jobs.begin(), jobs.end());
+        jobs.erase(std::unique(jobs.begin(), jobs.end()), jobs.end());
+
+        bool progressed = false;
+        for (const auto& [p, a] : jobs) {
+            if (copyTotal >= kMaxCopies) break;
+            const size_t before = fn.blocks.size();
+            if (duplicateRegionForEntries(fn, std::set<int>{a},
+                                          std::set<int>{p},
+                                          kMaxCopies - copyTotal)) {
+                copyTotal += fn.blocks.size() - before;
+                progressed = true;
+            }
+        }
+        if (!progressed) break;
+    }
+}
+
 // Emission aid: join-arm entry splitting for switch structuring.
 //
 // The structurer's join reasoning excludes every case-arm target block

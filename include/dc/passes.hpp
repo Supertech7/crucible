@@ -343,6 +343,14 @@ void splitIrreducibleEntries(Function& fn, const ArchInfo& arch = rv32Arch());
 // honest goto fallback.
 void duplicateThreadedTails(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// Emission aid: duplicates small non-postdominating switch-arm entry tails
+// for reachable predecessors outside the dispatch's arm region. This reverses
+// pre-switch jump-threading into entries such as x64 mode-scan default tails
+// while the original entry remains the switch target. Copies are verbatim,
+// share the original continuation, and are budget-capped; unresolved computed
+// gotos keep the honest goto fallback.
+void duplicateExternalArmEntryTails(Function& fn, const ArchInfo& arch = rv32Arch());
+
 // Emission aid: join-arm entry splitting. Arm entries doubling as
 // continuation targets (the default arm targeting the convergence block
 // directly — the common gcc shape) can never establish as the switch join

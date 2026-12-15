@@ -5628,6 +5628,10 @@ EmitDocument emitFunction(Function& fn, const ProgramView& elf, bool structure,
     // disjoint per-case regions. Runs before irreducible-entry splitting so
     // that pass analyzes the post-duplication graph.
     if (structure) duplicateThreadedTails(fn, arch);
+    // Out-of-switch arm-entry tail duplication: handles pre-switch special
+    // cases threaded into small non-postdominating arm entries, after the
+    // intra-switch threading pass and before irreducible-entry analysis.
+    if (structure) duplicateExternalArmEntryTails(fn, arch);
     if (structure) splitIrreducibleEntries(fn, arch);
     // Provably-redundant mask/extension cleanup is the final expression
     // transform: it only deletes or narrows And/ZeroExt/Extract nodes whose
@@ -6879,6 +6883,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         // runs — kept in lockstep so bodies stay byte-identical.
         stage("join-arm-entries", [&] { if (structure) splitJoinArmEntries(fn, arch); });
         stage("threaded-tails", [&] { if (structure) duplicateThreadedTails(fn, arch); });
+        stage("external-arm-tails", [&] { if (structure) duplicateExternalArmEntryTails(fn, arch); });
         stage("irreducible-entries", [&] { if (structure) splitIrreducibleEntries(fn, arch); });
         // Same final expression cleanup emitFunction runs — kept in
         // lockstep so bodies stay byte-identical.

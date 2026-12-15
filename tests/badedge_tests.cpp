@@ -934,7 +934,83 @@ std::string emitDefaultEntryMergeSwitch() {
 }
 
 // ---------------------------------------------------------------------------
-// Fixture 14: inverted guard whose guarded region leaves through a goto to
+// Fixture 14: out-of-switch entry into a non-postdominating default arm.
+// This is the generalized x64 mode-cascade shape: a pre-switch special-case
+// path and a case arm both merge into the small default-entry tail D, while
+// case 0 bypasses D entirely. The intra-switch merge is handled by threaded
+// tail duplication; the external edge needs the same one-block tail copy or
+// it prints `goto L_D` even though its path is otherwise structurable.
+//
+//   b0:  if (a1 > 0) goto X else dispatch
+//   X:   t0 = 7; goto D              // external special-case path
+//   dsp: switch (a0): 0 -> C0, 1 -> P1, default -> D
+//   C0:  t0 = 0; goto J              // bypasses D
+//   P1:  t0 = 1; goto D              // threaded intra-switch merge
+//   D:   t4 = 5; goto J              // one-statement shared arm-entry tail
+//   J:   t5 = 6; return
+// ---------------------------------------------------------------------------
+Function externalArmEntryMergeFn() {
+    Function fn;
+    fn.name = "externentrymerge";
+    fn.address = 0x4000;
+    fn.entry = 0;
+    fn.hasIndirectJump = true;
+
+    auto b0 = blk(0, 0x4000, 0x4004);  // pre-switch guard
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = gt0(dc::rv::A1);
+    b0.term.target = 0x4010;
+    b0.term.fallthrough = 0x4020;
+    b0.succ = {1, 2};
+
+    auto b1 = blk(1, 0x4010, 0x4014);  // X external special-case path
+    b1.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(7)));
+    b1.term.kind = TermKind::Jump;
+    b1.term.target = 0x4060;
+    b1.succ = {5};
+
+    auto b2 = blk(2, 0x4020, 0x4024);  // dispatch
+    b2.term.kind = TermKind::IndirectJump;
+    b2.term.isSwitch = true;
+    b2.term.switchIndex = reg(dc::rv::A0);
+    b2.term.switchCases = {{0, 0x4030}, {1, 0x4040}};
+    b2.term.switchDefault = 0x4060;
+    b2.succ = {3, 4, 5};
+
+    auto b3 = blk(3, 0x4030, 0x4034);  // C0 — bypasses D
+    b3.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(0)));
+    b3.term.kind = TermKind::Jump;
+    b3.term.target = 0x4070;
+    b3.succ = {6};
+
+    auto b4 = blk(4, 0x4040, 0x4044);  // P1
+    b4.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(1)));
+    b4.term.kind = TermKind::Jump;
+    b4.term.target = 0x4060;
+    b4.succ = {5};
+
+    auto b5 = blk(5, 0x4060, 0x4064);  // D — default-entry tail
+    b5.stmts.push_back(Stmt::makeAssign(dc::rv::T4, imm(5)));
+    b5.term.kind = TermKind::Jump;
+    b5.term.target = 0x4070;
+    b5.succ = {6};
+
+    auto b6 = blk(6, 0x4070, 0x4074);  // J join continuation
+    b6.stmts.push_back(Stmt::makeAssign(dc::rv::T5, imm(6)));
+    b6.term.kind = TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3, b4, b5, b6};
+    return fn;
+}
+
+std::string emitExternalArmEntryMergeSwitch() {
+    ElfFile elf;
+    Function fn = externalArmEntryMergeFn();
+    return dc::emitFunction(fn, elf).text;
+}
+
+// ---------------------------------------------------------------------------
+// Fixture 15: inverted guard whose guarded region leaves through a goto to
 // code that was already emitted.
 //
 //   b0: if (a0 > 0) goto b2 else b1
@@ -1214,7 +1290,43 @@ int main() {
     CHECK(countImmAssigns(demCfg, dc::rv::T4, 5) == 3);
     CHECK(countImmAssigns(demCfg, dc::rv::T5, 6) == 1);
 
-    // Fixture 14: a guarded region may leave through a goto to code that
+    // Fixture 14: the same small default-entry tail shared by an
+    // out-of-switch special-case path. Every entrant needs a private tail
+    // copy (external path, threaded case arm, original default), or the
+    // external edge strands the whole shape on `goto L_4060`.
+    const std::string eem = emitExternalArmEntryMergeSwitch();
+    std::fprintf(stderr, "=== external arm-entry merge switch ===\n%s\n", eem.c_str());
+    CHECK(eem.find("switch (") != std::string::npos);
+    CHECK(eem.find("goto *") == std::string::npos);
+    CHECK(eem.find("goto L_4060") == std::string::npos);
+    CHECK(countOccur(eem, "t4 = 5;") == 3);
+    CHECK(eem.find("goto L_") == std::string::npos);
+
+    // CFG-level pinning: the intra-switch and external passes each add one
+    // private copy of D; the continuation remains single. An unresolved
+    // computed goto anywhere in the function vetoes the external pass.
+    Function eemCfg = externalArmEntryMergeFn();
+    dc::duplicateThreadedTails(eemCfg);
+    dc::duplicateExternalArmEntryTails(eemCfg);
+    CHECK(countImmAssigns(eemCfg, dc::rv::T4, 5) == 3);
+    CHECK(countImmAssigns(eemCfg, dc::rv::T5, 6) == 1);
+    // The external pass alone duplicates only the out-of-dispatch edge:
+    // the dispatch edge itself and the intra-switch threaded predecessor
+    // are inside the dispatch's forward arm region and must be left for
+    // duplicateThreadedTails.
+    Function eemExternalOnly = externalArmEntryMergeFn();
+    dc::duplicateExternalArmEntryTails(eemExternalOnly);
+    CHECK(countImmAssigns(eemExternalOnly, dc::rv::T4, 5) == 2);
+    CHECK(countImmAssigns(eemExternalOnly, dc::rv::T5, 6) == 1);
+    Function eemVeto = externalArmEntryMergeFn();
+    auto cg = blk(7, 0x4080, 0x4084);
+    cg.term.kind = TermKind::IndirectJump;
+    cg.term.targetExpr = reg(dc::rv::A0);
+    eemVeto.blocks.push_back(cg);
+    dc::duplicateExternalArmEntryTails(eemVeto);
+    CHECK(countImmAssigns(eemVeto, dc::rv::T4, 5) == 1);
+
+    // Fixture 15: a guarded region may leave through a goto to code that
     // was already emitted; only that one backward goto remains.
     const std::string gex = emitGuardExitToEmitted();
     std::fprintf(stderr, "=== guard exit to emitted ===\n%s\n", gex.c_str());

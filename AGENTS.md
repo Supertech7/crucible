@@ -3686,3 +3686,107 @@ globally with:
 ```powershell
 cargo install --path tools/samplegen-rs --locked --force
 ```
+
+## emission CFG: resolved-switch pruning and external arm-entry tails (VALIDATED)
+
+`deobfuscateControlFlow` now has a fourth sub-pass,
+`pruneResolvedUnreachableBlocks` in `src/passes/deobf_cfg.cpp`. Once every
+`IndirectJump` in a function is a resolved `isSwitch` dispatch with a proven
+`switchIndex`, the terminator-carried target set is exact: jump-table and
+compare-chain recovery prove no in-range index escapes `switchCases` plus
+`switchDefault`. In that case unreachable decoded padding/dead trampoline
+fragments can never execute and are compacted away before structuring. The
+reachability walk must use terminator fields, not `succ` alone, because
+compare-chain switches deliberately clear `succ`; conditional indirect
+fallthrough is a real edge. Direct target address zero is valid and must not
+be filtered, while `switchDefault == 0` remains the established "no default"
+sentinel. Direct-only functions are deliberately excluded: hand-built unit
+fixtures use unreachable blocks as negative controls, and real direct-only
+lifting does not need the indirect keep-everything approximation. Unresolved
+computed gotos veto the pass. A terminator-field audit immediately before
+compaction is load-bearing fail-safe coverage; do not remove it as redundant
+with the `succ` audit.
+
+`duplicateExternalArmEntryTails` in `src/passes/emit_prep.cpp` handles the
+next `_IO_new_file_fopen` jump-threading shape: predecessors outside a switch
+dispatch's forward arm region enter a small non-postdominating arm-entry tail
+(for example the final default tail that executes `r13 = rdi` and falls into
+the post-switch continuation). The pass keeps the original entry as the
+dispatch target and gives each qualifying outside predecessor a private
+verbatim one-block copy whose exits still target the original continuation.
+Candidates are straight-line `Jump`/`Fall` blocks with at most four IR
+statements and exactly one successor; copies are capped at 32 per function.
+The pass uses terminator-complete analysis adjacency for classification but
+the existing `duplicateRegionForEntries` machinery for transformation.
+Predecessors inside the dispatch reach, predecessors downstream of the entry
+(cycle/back-edge shapes), and other switch sources are declined. Unresolved
+computed gotos veto because predecessorhood is incomplete. Pipeline order in
+both emission paths is load-bearing: `splitJoinArmEntries` ->
+`duplicateThreadedTails` -> `duplicateExternalArmEntryTails` ->
+`splitIrreducibleEntries`. A resolved-switch pre-scan avoids even building
+the analysis graph for the common no-switch function; this is a compile-time
+guard only, not a semantic requirement.
+
+Regression coverage: `tests/tests.cpp` `prsw` prunes unreachable padding for
+a resolved compare-chain-style switch with empty `succ`, while `prcg` keeps
+exactly the same block under an unresolved computed goto.
+`tests/badedge_tests.cpp` fixture 14 (`externentrymerge`) pins clean outer
+if/else output with no `goto L_`, three total copies of the shared tail after
+threaded+external duplication, exactly one copy when the external pass runs
+alone (the intra-switch predecessor is not external), and the unresolved
+computed-goto veto.
+
+Measured `_IO_new_file_fopen` effect in `algo_static_x64_O2`: compared with
+the pre-prune baseline (882 body lines / 30.0 KiB / 87 ordinary gotos / 6
+switches / zero indirect gotos), final output is 835 body lines / about
+28.8 KiB / 58 ordinary gotos / 6 switches / zero indirect gotos. The ten
+`goto L_427230` references are gone; `goto L_427233` rose from five to ten
+because copied tails now name the true continuation directly rather than the
+default-entry trampoline. Against the much older pre-threaded-tail frontier
+(1,892 lines, 190 ordinary gotos), the same function is now less than half
+the line count with 132 fewer ordinary gotos.
+
+Broad real-binary quality measurement over all 93 realbench outputs (before
+vs after these two passes): bytes 55,701,714 -> 55,660,653 (-41,061), lines
+1,390,636 -> 1,389,038 (-1,598), ordinary label gotos 78,175 -> 77,672
+(-503), label variety 47,783 -> 47,664 (-119), indirect `goto *` unchanged
+at 1,503, switches unchanged at 108. x64 accounts for -23,994 bytes, -978
+lines, and -381 ordinary gotos; rv64 accounts for -17,067 bytes, -620 lines,
+and -122 ordinary gotos. aarch64 and rv32 outputs are byte-identical. Each
+static x64 binary dropped 127 ordinary gotos, 326 lines, and 7,998 bytes;
+`algo_static_rv64_O2` dropped 84 ordinary gotos and `hello/math` rv64
+dropped 19 each. No measured per-file output regression.
+
+Validation on 2026-12-15: full MSVC Release build; targeted 15/15 suite
+including `dc_tests`, badedge/switch tests, and the 237 s `ir_difftest_x64`;
+final fast CTest suite 278/278 in 314 s; targeted post-pre-scan suite
+13/13; `_IO_new_file_fopen` output byte-identical across the no-op
+compile-time pre-scan; and real_binary_benchmark passed twice, in 377 s
+before the pre-scan and in 463 s on the final tree while overlapping the
+fast suite. Both benchmark runs had 93/93 binaries, 9,792 functions,
+zero decompiler-reported failures, zero hard failures, 93/93
+syntax-clean outputs, and 93 truth rows. The final overlapped run's
+reported total decompile wall was 440,591 ms versus 351,362 ms for the
+first post-change run and 315,733 ms for the older artifact. Do not
+treat those wall times as controlled performance measurements: outputs
+show no adverse effect, `external-arm-tails` measured only 11 ms across
+all 962 aarch64 functions and 0.607 ms for `_IO_new_file_fopen`, and
+the runs shared the machine with different concurrent test loads.
+
+Residual frontier correction: the remaining `_IO_new_file_fopen` gotos are
+NOT primarily irreducible-loop entries. SCC analysis of the raw 145-block
+CFG finds only cyclic SCCs of sizes 9 (the `,ccs=` scan loop around
+0x4272e0), 5 (the 0x42703e/0x427041 epilogue loop), and 1 (a self-loop).
+The mode-cascade subgraph is acyclic; its backward-in-layout edges are
+jump-threaded DAG joins. `L_427233` is a true forward continuation that is
+consumed before several scan-tail regions, so those later regions print
+backward `goto L_427233` edges. Hot cascade entries (`L_4270f0`,
+`L_427140`, `L_427190`, `L_4271e0`) are conditional/dispatch heads, not
+small straight-line tails; copying only the head would trade one goto for
+one or more gotos to already-consumed successors. The next useful work is
+therefore join/region-ordering or a carefully bounded multi-block DAG
+duplication strategy, not more one-block trampoline removal and not the
+existing whole-loop irreducible splitter. Fully eliminating these shared
+suffix gotos may require controlled duplication or introducing structured
+guard state; naive unconditional duplication can explode the jump-threaded
+cascade exponentially.
