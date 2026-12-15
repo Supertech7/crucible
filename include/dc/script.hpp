@@ -142,7 +142,9 @@ public:
     // Opens (creating if absent) a .reproj at `path`, importing the image
     // on first use. Re-attaching to a database whose stored image
     // fingerprint matches is a no-op import (analyst edits preserved);
-    // a fingerprint mismatch is an error — same rule as --reproj.
+    // durable function renames/type overrides in that database are
+    // synchronized into the session-visible query/emitter view. A
+    // fingerprint mismatch is an error — same rule as --reproj.
     // `allowImport == false` attaches an EXISTING populated database
     // without ever importing (used by the CLI plugin bridge alongside
     // --db-decompile, whose own open already fingerprint-checked the
@@ -226,6 +228,9 @@ public:
     Result<void> setFunctionEnd(Addr addr, Addr end);
     Result<uint64_t> patchBytes(Addr addr,
                                 std::span<const uint8_t> bytes);
+    // Replay the durable ReprojDb undo/redo transaction, then resync the
+    // session-visible rename/type override caches from the resulting db
+    // state. (Other row kinds live only in the db and need no cache copy.)
     Result<bool> undo();
     Result<bool> redo();
 

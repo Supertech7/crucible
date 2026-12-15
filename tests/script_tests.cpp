@@ -203,9 +203,31 @@ void testDbLifecycle(const char* path) {
     CHECK(ctx->rename(add->addr, "add_renamed"));
     CHECK(findFn(ctx->functions(), "add_renamed") != nullptr);
 
-    // undo/redo round-trip the rename transaction.
+    // undo/redo round-trip the rename transaction in both the durable db
+    // and the session-visible function/type caches.
     CHECK(ctx->undo());
+    CHECK(findFn(ctx->functions(), "add") != nullptr);
+    CHECK(findFn(ctx->functions(), "add_renamed") == nullptr);
     CHECK(ctx->redo());
+    CHECK(findFn(ctx->functions(), "add_renamed") != nullptr);
+    CHECK(findFn(ctx->functions(), "add") == nullptr);
+
+    // Type overrides participate in the same db/session resynchronization.
+    CHECK(ctx->setType("add_renamed", "void(int,int)"));
+    auto typed = ctx->decompile("add_renamed");
+    CHECK(typed);
+    if (typed) CHECK(typed->find("void add_renamed(") != std::string::npos);
+    CHECK(ctx->undo());
+    auto untyped = ctx->decompile("add_renamed");
+    CHECK(untyped);
+    if (untyped) {
+        CHECK(untyped->find("void add_renamed(") == std::string::npos);
+        CHECK(untyped->find("int32_t add_renamed(") != std::string::npos);
+    }
+    CHECK(ctx->redo());
+    typed = ctx->decompile("add_renamed");
+    CHECK(typed);
+    if (typed) CHECK(typed->find("void add_renamed(") != std::string::npos);
 
     CHECK(ctx->closeDb());
     CHECK(!ctx->hasDb());
@@ -228,6 +250,30 @@ void testOpenReproj(const char* path) {
         if (!ctx) return;
         CHECK(ctx->attachDb(dbPath));
         CHECK(ctx->analyze(0));
+        auto add = ctx->findFunction("add");
+        CHECK(add);
+        if (add) {
+            CHECK(ctx->rename(add->addr, "persisted_add"));
+            CHECK(ctx->setType("persisted_add", "void(int,int)"));
+        }
+        CHECK(ctx->closeDb());
+    }
+
+    // Attaching the existing project beside its original image must adopt
+    // durable db renames/types into the session-visible view.
+    {
+        auto ctx = ScriptContext::open(path);
+        CHECK(ctx);
+        if (!ctx) {
+            std::filesystem::remove(dbPath, ec);
+            return;
+        }
+        CHECK(ctx->attachDb(dbPath));
+        CHECK(findFn(ctx->functions(), "persisted_add") != nullptr);
+        auto typed = ctx->decompile("persisted_add");
+        CHECK(typed);
+        if (typed)
+            CHECK(typed->find("void persisted_add(") != std::string::npos);
         CHECK(ctx->closeDb());
     }
 
@@ -240,7 +286,7 @@ void testOpenReproj(const char* path) {
     CHECK(ro->hasDb());
     const auto fns = ro->functions();
     CHECK(!fns.empty());
-    CHECK(findFn(fns, "add") != nullptr || findFn(fns, "main") != nullptr);
+    CHECK(findFn(fns, "persisted_add") != nullptr);
     // xrefs work off the stored graph.
     auto any = ro->functions().empty() ? Addr{0} : ro->functions().front().addr;
     if (any != 0) {

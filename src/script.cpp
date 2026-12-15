@@ -155,6 +155,10 @@ std::string hexBytes(std::span<const uint8_t> bytes, size_t maxChars = 48) {
 struct ScriptContext::Impl {
     std::string label;
     BinaryImage img;
+    // Pristine symbol table captured before session renames mutate img.
+    // Database undo/redo and existing-project attach use this as the
+    // baseline when deciding which db function names are true overrides.
+    std::vector<ImageSymbol> originalSymbols;
     // Constructed once img is final — ImageProgramView references img.
     std::unique_ptr<ImageProgramView> view;
     std::optional<ReprojDb> db;
@@ -186,12 +190,108 @@ struct ScriptContext::Impl {
 
     explicit Impl(BinaryImage image, std::string lbl)
         : label(std::move(lbl)), img(std::move(image)) {
+        originalSymbols = img.symbols;
         view = std::make_unique<ImageProgramView>(img);
         archInfo = archById(view->arch());
         haveArch = archInfo != nullptr;
     }
 
     const ArchInfo* arch() const { return haveArch ? archInfo : nullptr; }
+
+    std::string baselineFunctionName(Addr addr) const {
+        for (const ImageSymbol& s : originalSymbols) {
+            if (s.value == addr &&
+                (s.kind == SymbolKind::Function ||
+                 s.kind == SymbolKind::Label))
+                return s.name;
+        }
+        for (const ElfSymbol& s : discovered)
+            if (s.value == addr) return s.name;
+        return {};
+    }
+
+    // Rebuild the session-visible rename/type overrides from the attached
+    // database. ReprojDb owns durable undo/redo state; the session maps are
+    // only a view cache over it once a db is attached. Without this resync,
+    // undoing a rename or retype replayed the database correctly while the
+    // scripting queries and emitter kept using the pre-undo session value.
+    Result<void> syncSessionFromDb() {
+        if (!db) return Result<void>::success();
+        ensureDiscovered();
+        auto rows = db->functions();
+        if (!rows) return Result<void>::failure(rows.error);
+
+        renames.clear();
+        typeOverrides.clear();
+        typeOverrideText.clear();
+        img.symbols = originalSymbols;
+
+        for (const FunctionRow& f : *rows) {
+            if (!f.name.empty()) {
+                const std::string base = baselineFunctionName(f.addr);
+                if (f.name != base) renames[f.addr] = f.name;
+                for (auto& s : img.symbols) {
+                    if (s.value == f.addr &&
+                        (s.kind == SymbolKind::Function ||
+                         s.kind == SymbolKind::Label))
+                        s.name = f.name;
+                }
+            }
+
+            char key[40];
+            std::snprintf(key, sizeof key, "fn_type_0x%llx",
+                          static_cast<unsigned long long>(f.addr));
+            auto tid = db->getMeta(key);
+            if (!tid) return Result<void>::failure(tid.error);
+            if (!tid->has_value() || (*tid)->empty()) continue;
+            uint64_t id = 0;
+            try {
+                id = std::stoull(**tid);
+            } catch (...) {
+                continue;
+            }
+            auto blob = db->getType(id);
+            if (!blob) return Result<void>::failure(blob.error);
+            if (!blob->has_value() || (*blob)->empty()) continue;
+            const std::string text((*blob)->begin(), (*blob)->end());
+            SigOverride ov;
+            std::string error;
+            if (parseSig(text, ov, error)) {
+                typeOverrides[f.addr] = ov;
+                typeOverrideText[f.addr] = text;
+            }
+        }
+        return Result<void>::success();
+    }
+
+    // Adopt an opened db and synchronize durable analyst state into the
+    // session view. Edits made before attach have no durable home yet, so
+    // they are overlaid again after the db baseline is reconstructed.
+    Result<void> adoptDb(ReprojDb&& opened, const std::string& path) {
+        const auto pendingRenames = renames;
+        const auto pendingTypes = typeOverrides;
+        const auto pendingTypeText = typeOverrideText;
+        db.emplace(std::move(opened));
+        dbPath = path;
+        if (auto synced = syncSessionFromDb(); !synced) {
+            db.reset();
+            dbPath.clear();
+            return synced;
+        }
+        for (const auto& [addr, name] : pendingRenames) {
+            renames[addr] = name;
+            for (auto& s : img.symbols) {
+                if (s.value == addr &&
+                    (s.kind == SymbolKind::Function ||
+                     s.kind == SymbolKind::Label))
+                    s.name = name;
+            }
+        }
+        for (const auto& [addr, ov] : pendingTypes) typeOverrides[addr] = ov;
+        for (const auto& [addr, text] : pendingTypeText)
+            typeOverrideText[addr] = text;
+        return Result<void>::success();
+    }
 
     // Merged defined-function list: view symbols plus lazily discovered
     // traversal results, deduplicated by entry address, rename overrides
@@ -456,9 +556,7 @@ Result<void> ScriptContext::attachDb(const std::string& path,
         }
         if (match) {
             // Same image: keep analyst edits, skip re-import.
-            impl_->db.emplace(std::move(db));
-            impl_->dbPath = path;
-            return Result<void>::success();
+            return impl_->adoptDb(std::move(db), path);
         }
     }
 
@@ -468,18 +566,14 @@ Result<void> ScriptContext::attachDb(const std::string& path,
         // whatever remains is safe to edit in place. Skipping
         // importFromImage matters — it clears image-derived tables
         // (symbols included) and would clobber analyst rows.
-        impl_->db.emplace(std::move(db));
-        impl_->dbPath = path;
-        return Result<void>::success();
+        return impl_->adoptDb(std::move(db), path);
     }
 
     if (auto imp = db.importFromImage(impl_->img); !imp) {
         (void)db.close();
         return Result<void>::failure(imp.error);
     }
-    impl_->db.emplace(std::move(db));
-    impl_->dbPath = path;
-    return Result<void>::success();
+    return impl_->adoptDb(std::move(db), path);
 }
 
 Result<void> ScriptContext::analyze(unsigned jobs) {
@@ -926,12 +1020,16 @@ Result<bool> ScriptContext::undo() {
     if (!impl_->db) return Result<bool>::failure("undo() requires a database");
     auto r = impl_->db->undo();
     if (!r) return Result<bool>::failure(r.error);
+    if (auto synced = impl_->syncSessionFromDb(); !synced)
+        return Result<bool>::failure(synced.error);
     return Result<bool>::success(true);
 }
 Result<bool> ScriptContext::redo() {
     if (!impl_->db) return Result<bool>::failure("redo() requires a database");
     auto r = impl_->db->redo();
     if (!r) return Result<bool>::failure(r.error);
+    if (auto synced = impl_->syncSessionFromDb(); !synced)
+        return Result<bool>::failure(synced.error);
     return Result<bool>::success(true);
 }
 
