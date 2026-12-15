@@ -483,15 +483,62 @@ int main(void) {
 """
 
 
+def newest_msvc_cl(install):
+    """Return the newest x64 cl.exe under a Visual Studio installation."""
+    root = Path(install) / "VC" / "Tools" / "MSVC"
+    if not root.is_dir():
+        return None
+
+    def version_key(path):
+        try:
+            return tuple(int(part) for part in path.name.split("."))
+        except ValueError:
+            return (0,)
+
+    candidates = []
+    for version in root.iterdir():
+        cl = version / "bin" / "Hostx64" / "x64" / "cl.exe"
+        if cl.is_file():
+            candidates.append((version_key(version), cl))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item[0])[1]
+
+
+def find_msvc_cl():
+    if os.name != "nt":
+        return None
+    tools = os.environ.get("VCToolsInstallDir")
+    if tools:
+        cl = Path(tools) / "bin" / "Hostx64" / "x64" / "cl.exe"
+        if cl.is_file():
+            return cl
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    vswhere = Path(pf86) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    if not vswhere.is_file():
+        return None
+    try:
+        r = subprocess.run(
+            [str(vswhere), "-latest", "-products", "*", "-requires",
+             "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+             "-property", "installationPath"],
+            capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    install = r.stdout.splitlines()[0].strip() if r.stdout.splitlines() else ""
+    return newest_msvc_cl(install) if install else None
+
+
 def find_cl():
     env = os.environ.get("DC_CL")
     if env and Path(env).exists():
         return Path(env)
-    default = Path("F:/VSBuildTools/VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/cl.exe")
-    if default.exists():
-        return default
     found = shutil.which("cl.exe")
-    return Path(found) if found else None
+    if found:
+        return Path(found)
+    return find_msvc_cl()
 
 
 def msvc_compile(outdir, cl):
@@ -605,9 +652,6 @@ def find_rustc():
     env = os.environ.get("DC_RUSTC")
     if env and Path(env).exists():
         return Path(env)
-    default = Path("F:/Migration/Rust/cargo/bin/rustc.exe")
-    if default.exists():
-        return default
     found = shutil.which("rustc")
     return Path(found) if found else None
 

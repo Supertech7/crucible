@@ -3613,3 +3613,76 @@ beyond switch-arm threading (much riskier — needs dominance/loop-aware
 region selection) or attack loop establishment/irreducible entries in the
 x/a scanning chain. Do not simply trampoline L_427230: it is not a
 postdominating switch join for those external paths.
+
+## tools/samplegen-rs - Rust sample-corpus workbench (VALIDATED)
+
+`tools/samplegen-rs` is a native Rust/egui port of `samples/generate_samples.py`.
+It installs two user binaries: `samplegen` (hybrid CLI; no arguments opens the
+GUI) and `samplegen-gui` (always GUI). Python-compatible shorthand remains
+available as `samplegen --outdir <dir> [--verify] [--skip-compilers]`; explicit
+subcommands are `generate`, `verify`, `inventory`, and `guide`.
+
+The complex hand-assembled ELF/PE/Mach-O fixture payloads are embedded under
+`assets/fixtures/` as frozen binary templates captured from the deterministic
+Python reference generators. The Rust implementation natively performs ELF
+executable-section extraction and ELF32 symtab stripping, Intel HEX and
+standards-compliant Motorola S-Record writers (Windows CRLF text output matching
+Python's `write_text` behavior on this machine), SysV ar archives, thin/fat
+Mach-O construction, MIPS32/PPC32 SLEIGH blobs, compiler orchestration for
+MSVC/GCC/rustc/Go, and the full verification matrix. Compiler source files must
+be written with normalized CRLF line endings on Windows to mirror the Python
+generator. Compiler discovery is portable: `DC_CL`/`DC_GCC`/`DC_RUSTC`/`DC_GO`
+overrides first, then PATH, with MSVC additionally resolved through
+`VCToolsInstallDir` or the standard `vswhere` installation query. Do not
+reintroduce checkout-local absolute compiler paths. The embedded fallback COFF
+fixture (`probe-coff.bin`) had its local absolute object path sanitized; verify
+replacement fixtures do not embed machine/user paths.
+
+Version 0.2.0 adds the output-protection and process-hardening layer. Generated
+files are plain validated file names written through same-directory atomic
+replacement. `.crucible-samplegen.json` is schema 1 and records size, SHA-256,
+source, and description for managed outputs. Modified managed files and
+unmanaged/foreign collisions are refused by default; `--force` first copies the
+previous bytes into `.samplegen-backup/<unixtime>-<pid>/`. Symlink outputs and
+non-file collisions are never replaced, even with force. High-risk output roots
+(Windows/system/Program Files/ProgramData roots, filesystem roots, home,
+Desktop, Documents) are rejected. Existing legacy corpora are recognized by the
+default samples path, `generate_samples.py`, or multiple fixture markers and are
+adopted non-destructively with backups for differing managed outputs. Optional
+`--read-only` marks generated files and the manifest read-only; protected
+rewrites temporarily clear only the files being replaced.
+
+Inventory now reports full/short SHA-256 plus `protected`, `modified`,
+`unmanaged`, `unknown`, and `missing` integrity states and can emit table, JSON,
+or CSV. `samplegen inventory --output` refuses to replace an existing export
+unless `--force` is passed. Verification rows include exit status, duration,
+timeout state, and stdout/stderr tails; `samplegen verify --report <path>`
+writes a structured JSON report atomically. Compiler and analyzer execution uses
+stdin null, per-process `--timeout-secs`, bounded stdout/stderr capture,
+capture-truncation metadata, and Windows process-tree termination on timeout.
+The GUI exposes the force/read-only/timeout controls, integrity column,
+inventory CSV/JSON export, verification duration column, and JSON report export.
+
+Release hardening is enabled in `.cargo/config.toml` with
+`-C control-flow-guard=yes`; release binaries are thin-LTO, codegen-units=1,
+and symbol-stripped. `samplegen.exe` is a console-subsystem executable while
+`samplegen-gui.exe` remains GUI-subsystem. On 2026-12-15 the installed release
+PE files had high-entropy ASLR, dynamic base, NX, and CFG; dumpbin showed
+nonzero Guard CF function tables (0x532 entries for samplegen.exe, 0x4c3 for
+samplegen-gui.exe).
+
+Validation on 2026-12-15: `cargo fmt --all -- --check`,
+`cargo test --locked --all-targets` (18 tests), and
+`cargo clippy --locked --all-targets -- -D warnings` pass on Windows; a Linux
+`cargo check --locked --all-targets` also passes in WSL. Functional tests in
+temporary corpora passed clean generation, unchanged rerun, JSON/CSV inventory
+exports, export-overwrite refusal, modified-file blocking, force backup and
+restoration, read-only reruns, symlink protection, and legacy-corpus migration.
+A release-mode full compiler corpus generated 45 files and passed
+`samplegen verify --report` 46/46. The release GUI also started successfully.
+CI runs the same fmt/test/clippy gates on Windows and Linux. Install/update
+globally with:
+
+```powershell
+cargo install --path tools/samplegen-rs --locked --force
+```

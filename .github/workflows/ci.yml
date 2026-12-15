@@ -104,3 +104,46 @@ jobs:
             build-ci/fuzz-batch-artifacts/
             build-ci/fuzz-integration-artifacts/
             build-ci/Testing/Temporary/LastTest.log
+
+  rust-samplegen:
+    name: rust-samplegen-${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      # The hosted images carry rustup; select the current stable toolchain
+      # explicitly rather than depending on image-update timing.
+      - name: Select stable Rust
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add rustfmt clippy
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            tools/samplegen-rs/target
+          key: samplegen-${{ runner.os }}-${{ hashFiles('tools/samplegen-rs/Cargo.lock') }}
+          restore-keys: samplegen-${{ runner.os }}-
+
+      - name: Format check
+        working-directory: tools/samplegen-rs
+        run: cargo fmt --all -- --check
+
+      - name: Unit tests
+        working-directory: tools/samplegen-rs
+        run: cargo test --locked --all-targets
+
+      - name: Clippy
+        working-directory: tools/samplegen-rs
+        run: cargo clippy --locked --all-targets -- -D warnings

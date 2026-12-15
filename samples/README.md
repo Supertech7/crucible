@@ -15,6 +15,25 @@ python generate_samples.py --verify   # regenerate + verify all checks
 Last run on this machine: **46/46 PASS** (45 positive checks, 1
 documented expected-failure row).
 
+### Native Rust workbench
+
+`tools/samplegen-rs` is a supported Rust/egui front-end for the same corpus.
+It coexists with `generate_samples.py`: the Python script remains the compact
+reference implementation, while the Rust tool adds a GUI, atomic writes,
+manifest/integrity tracking, backup-on-overwrite, inventory export, structured
+verification reports, and process timeouts. Useful invocations:
+
+```powershell
+cargo run --manifest-path tools\samplegen-rs\Cargo.toml --locked -- generate --outdir samples --verify
+cargo run --manifest-path tools\samplegen-rs\Cargo.toml --locked -- inventory --outdir samples
+cargo run --manifest-path tools\samplegen-rs\Cargo.toml --locked -- guide
+cargo install --path tools\samplegen-rs --locked --force   # optional: samplegen + samplegen-gui
+```
+
+Running `samplegen` with no arguments opens the GUI. Compiler-produced samples
+are optional and use `DC_CL`, `DC_GCC`, `DC_RUSTC`, and `DC_GO` overrides when
+compilers are not discoverable automatically.
+
 ## File-type inventory
 
 ### ELF executables — hand-assembled fixtures (from `tests/` generators)
@@ -161,7 +180,7 @@ build-rel\riscv-decomp.exe --mcp samples\go-hello-linux-x64
 
 ## Known issues surfaced by this corpus
 
-1. **S-record checksum + termination widths � FIXED.**
+1. **S-record checksum + termination widths — FIXED.**
    `src/firmware.cpp` previously verified the Intel HEX two's-complement
    rule and rejected standards-compliant Motorola files; the in-tree fixture
    writer shared that wrong rule. The parser now requires the Motorola
