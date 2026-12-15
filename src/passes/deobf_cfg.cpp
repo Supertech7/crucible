@@ -93,7 +93,7 @@ PredInfo buildPredInfo(const Function& fn, const CfgMaps& maps) {
         }
         const Terminator& t = fn.blocks[i].term;
         if (t.kind == TermKind::IndirectJump) {
-            if (t.isSwitch) {
+            if (t.isSwitch && t.switchIndex) {
                 for (const auto& c : t.switchCases) sw.push_back({i, c.second});
                 if (t.switchDefault != 0) sw.push_back({i, t.switchDefault});
             } else {
@@ -177,6 +177,111 @@ void compactOutBlocks(Function& fn, const std::unordered_set<int>& dead) {
     for (size_t i = 0; i < kept.size(); ++i) kept[i].id = static_cast<int>(i);
     fn.entry = remap[fn.entry];
     fn.blocks = std::move(kept);
+}
+
+// Pass 4: exact-reachability pruning for resolved indirect CFGs.
+//
+// buildFunction keeps every decoded block whenever an indirect jump is
+// present because a computed goto can name targets that have no static
+// predecessor. Switch recovery changes that contract: an isSwitch
+// terminator with a proven index carries its complete target set in
+// switchCases/switchDefault (plus the real fallthrough edge for a
+// conditional indirect). Once every indirect terminator has that form,
+// terminator-expressed reachability is exact rather than approximate, and
+// decoded padding/dead trampoline blocks can never execute. Drop them so
+// the structurer does not emit orphan labels and gotos for unreachable
+// machine code. Compare-chain switches deliberately have empty succ
+// lists, so the walk derives edges from terminator fields instead of
+// trusting succ alone.
+void pruneResolvedUnreachableBlocks(Function& fn) {
+    // Only indirect discovery uses the keep-everything reachability
+    // approximation. In a direct-only function unreachable hand-built IR
+    // blocks are often deliberate structural negative controls, and real
+    // lifting never discovers them in the first place.
+    if (!fn.hasIndirectJump) return;
+    const int n = static_cast<int>(fn.blocks.size());
+    if (n == 0 || fn.entry < 0 || fn.entry >= n) return;
+    const CfgMaps maps = buildMaps(fn);
+
+    std::vector<std::vector<int>> adj(n);
+    const auto addEdge = [&](int u, Addr a) {
+        const auto it = maps.idxAt.find(a);
+        if (it == maps.idxAt.end()) return;
+        const int v = it->second;
+        if (std::find(adj[u].begin(), adj[u].end(), v) == adj[u].end())
+            adj[u].push_back(v);
+    };
+    for (int u = 0; u < n; ++u) {
+        const Terminator& t = fn.blocks[u].term;
+        switch (t.kind) {
+            case TermKind::Fall:
+                addEdge(u, fn.blocks[u].end);
+                break;
+            case TermKind::Jump:
+                addEdge(u, t.target);
+                break;
+            case TermKind::CondJump:
+                addEdge(u, t.target);
+                addEdge(u, t.fallthrough);
+                break;
+            case TermKind::IndirectJump:
+                if (!t.isSwitch || !t.switchIndex) return;
+                if (t.cond) addEdge(u, t.fallthrough);
+                for (const auto& c : t.switchCases) addEdge(u, c.second);
+                if (t.switchDefault != 0) addEdge(u, t.switchDefault);
+                break;
+            case TermKind::Return:
+            case TermKind::TailCall:
+                break;
+        }
+    }
+
+    std::vector<char> seen(n, false);
+    std::vector<int> work{fn.entry};
+    seen[fn.entry] = true;
+    while (!work.empty()) {
+        const int u = work.back();
+        work.pop_back();
+        for (int v : adj[u]) {
+            if (!seen[v]) {
+                seen[v] = true;
+                work.push_back(v);
+            }
+        }
+    }
+
+    std::unordered_set<int> dead;
+    for (int i = 0; i < n; ++i)
+        if (!seen[i]) dead.insert(i);
+    if (dead.empty()) return;
+
+    // compactOutBlocks checks succ references, but compare-chain switches
+    // intentionally carry their edges only in terminator fields. Repeat
+    // the exact edge audit here so a future edge-model bug fails safe
+    // (no pruning) rather than deleting a reachable arm.
+    for (int u = 0; u < n; ++u) {
+        if (dead.count(u)) continue;
+        const Terminator& t = fn.blocks[u].term;
+        const auto hitsDead = [&](Addr a) {
+            const auto it = maps.idxAt.find(a);
+            return it != maps.idxAt.end() && dead.count(it->second);
+        };
+        if ((t.kind == TermKind::Fall && hitsDead(fn.blocks[u].end)) ||
+            ((t.kind == TermKind::Jump || t.kind == TermKind::CondJump) &&
+             hitsDead(t.target)) ||
+            (t.kind == TermKind::CondJump && hitsDead(t.fallthrough)))
+            return;
+        if (t.kind == TermKind::IndirectJump) {
+            if (t.cond && hitsDead(t.fallthrough)) return;
+            if (t.switchDefault != 0 && hitsDead(t.switchDefault)) return;
+            bool armHitsDead = false;
+            for (const auto& c : t.switchCases)
+                if (hitsDead(c.second)) { armHitsDead = true; break; }
+            if (armHitsDead) return;
+        }
+    }
+
+    compactOutBlocks(fn, dead);
 }
 
 // Pass 1: collapse edges that land on dead-end trampoline chains — the
@@ -826,7 +931,7 @@ void resolveConstantDispatch(Function& fn, const ArchInfo& arch) {
 
 }  // namespace
 
-// Control-flow deobfuscation (Z3-backed where needed). Three
+// Control-flow deobfuscation (Z3-backed where needed). Four
 // semantics-preserving sub-passes, run in order:
 //
 //  1. resolveTrampolines — collapses and DELETES dead-end chains of
@@ -855,16 +960,23 @@ void resolveConstantDispatch(Function& fn, const ArchInfo& arch) {
 //     is deleted — bounded flattened state-machine recovery (<=64
 //     distinct states, provable unreachability required). Unresolved
 //     predecessors keep the dispatcher edge.
+//  4. pruneResolvedUnreachableBlocks — when every indirect terminator is
+//     a resolved isSwitch dispatch, terminator-expressed reachability is
+//     exact and unreachable decoded fragments are deleted.
 //
 // A final trampoline sweep cleans up chains the folds just created (and
-// deletes them). Runs once at emission time after foldOpaquePredicates;
-// per-function solver and expression budgets bound compile-time cost.
+// deletes them). Once every indirect target set is enumerable, a final
+// exact-reachability prune then drops decoded padding and trampoline
+// fragments the folds orphaned. Runs once at emission time after
+// foldOpaquePredicates; per-function solver and expression budgets bound
+// compile-time cost.
 void deobfuscateControlFlow(Function& fn, const ArchInfo& arch) {
     if (fn.blocks.empty()) return;
     resolveTrampolines(fn, arch);
     foldDuplicatedCondEdges(fn, arch);
     resolveConstantDispatch(fn, arch);
     resolveTrampolines(fn, arch);
+    pruneResolvedUnreachableBlocks(fn);
 }
 
 }  // namespace dc

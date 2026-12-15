@@ -438,6 +438,10 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch = rv32Arch());
 //     dispatcher is deleted — bounded flattened state-machine recovery
 //     (<=16 distinct states). Unresolved predecessors keep the
 //     dispatcher edge.
+//  4. Once every indirect terminator is a resolved isSwitch dispatch,
+//     terminator-expressed reachability is exact; unreachable decoded
+//     padding/dead fragments are pruned so the structurer does not emit
+//     orphan labels. Unresolved computed gotos veto this final prune.
 // Runs once at emission time after foldOpaquePredicates; safe to call
 // standalone.
 void deobfuscateControlFlow(Function& fn, const ArchInfo& arch = rv32Arch());

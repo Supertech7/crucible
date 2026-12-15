@@ -20201,6 +20201,62 @@ void testDeobfuscateControlFlow() {
         CHECK(fn.blocks.size() == 4);
         CHECK(fn.blocks[0].term.target == 0x2000);
     }
+    // Resolved switch target sets make reachability exact even when the
+    // dispatcher's succ list is empty (the compare-chain representation):
+    // decoded padding with no incoming edge can never execute and is
+    // pruned instead of emitted as orphan goto fragments.
+    {
+        dc::Function fn;
+        fn.name = "prsw";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        fn.hasIndirectJump = true;
+        dc::BasicBlock sw;
+        sw.id = 0; sw.start = 0x1000; sw.end = 0x1004;
+        sw.term.kind = dc::TermKind::IndirectJump;
+        sw.term.isSwitch = true;
+        sw.term.switchIndex = dc::Expr::makeReg(dc::rv::A0);
+        sw.term.switchCases = {{0, 0x2000}};
+        sw.term.switchDefault = 0x3000;
+        sw.succ = {};  // compare-chain switches carry edges only in term
+        dc::BasicBlock dead;
+        dead.id = 3; dead.start = 0x4000; dead.end = 0x4004;
+        dead.term.kind = dc::TermKind::Jump;
+        dead.term.target = 0x2000;
+        dead.succ = {1};
+        fn.blocks = {sw, retBlock(1, 0x2000), retBlock(2, 0x3000), dead};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks.size() == 3);
+        for (const auto& b : fn.blocks) CHECK(b.start != 0x4000);
+        CHECK(fn.blocks[0].start == 0x1000);
+        CHECK(fn.blocks[1].start == 0x2000);
+        CHECK(fn.blocks[2].start == 0x3000);
+    }
+    // An unresolved computed goto still makes reachability unknowable:
+    // exactly the same dead block must be retained because it could be a
+    // hidden indirect target.
+    {
+        dc::Function fn;
+        fn.name = "prcg";
+        fn.address = 0x1000;
+        fn.entry = 0;
+        fn.hasIndirectJump = true;
+        dc::BasicBlock ind;
+        ind.id = 0; ind.start = 0x1000; ind.end = 0x1004;
+        ind.term.kind = dc::TermKind::IndirectJump;
+        ind.term.targetExpr = dc::Expr::makeReg(dc::rv::A0);
+        ind.succ = {};
+        dc::BasicBlock dead;
+        dead.id = 2; dead.start = 0x4000; dead.end = 0x4004;
+        dead.term.kind = dc::TermKind::Jump;
+        dead.term.target = 0x2000;
+        dead.succ = {1};
+        fn.blocks = {ind, retBlock(1, 0x2000), dead};
+        dc::deobfuscateControlFlow(fn);
+        CHECK(fn.blocks.size() == 3);
+        CHECK(fn.blocks[2].start == 0x4000);
+    }
+
     // Trampoline self-cycle must not be rewritten into anything odd.
     {
         dc::Function fn;
