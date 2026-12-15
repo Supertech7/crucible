@@ -2055,6 +2055,26 @@ if(Python3_Interpreter_FOUND)
             TIMEOUT 1200
             ENVIRONMENT "FUZZ_DECOMP_TIMEOUT_MS=120000")
     endif()
+
+    # Process-level complement to dc_fuzz: mutate structured ELF/.reproj
+    # seeds and launch the real riscv-decomp executable so the CLI-side RPC
+    # dispatcher, .reproj import/export/decompile paths, and end-to-end
+    # DWARF consumers are covered. Keep this deterministic smoke small —
+    # twelve iterations are four RPC batches plus four database and four
+    # DWARF cases (only a few seconds in a Release build).
+    add_test(NAME dc_fuzz_integration_smoke
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/fuzz_integration.py
+                --decompiler $<TARGET_FILE:riscv-decomp>
+                --elf ${DC_FIXTURE}
+                --iterations 12 --seed 1 --timeout 10
+                --artifact-dir ${CMAKE_CURRENT_BINARY_DIR}/fuzz-integration-artifacts)
+    set_tests_properties(dc_fuzz_integration_smoke PROPERTIES
+        FIXTURES_REQUIRED sample_elf
+        TIMEOUT 240)
+    if(NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+        set_tests_properties(dc_fuzz_integration_smoke PROPERTIES TIMEOUT 600)
+    endif()
 endif()
 
 # --retypes-out round-trip + --diff BSim report CLI checks. Hand-encodes a

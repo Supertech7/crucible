@@ -26,13 +26,17 @@ dc_fuzz [--iterations N] [--max-len BYTES] [--seed S]
   Intel HEX/S-record, C-header text, .retrace TLV trace files, .retypes
   "RTYP" archives, .reproj "DCPJ" project files, .reops JSON-lines op logs,
   --rpc JSON-lines request frames).
-- `tests/fuzz/corpus/` ships small real ELF seeds plus `seed.reproj`, a real
-  .reproj SQLite database built by `riscv-decomp --reproj` (VACUUMed to
+- `tests/fuzz/corpus/` ships small real ELF seeds (including two DWARF ELF
+  fixtures), PE/Mach-O seeds, plus `seed.reproj`, a real .reproj SQLite
+  database built by `riscv-decomp --reproj` (VACUUMed to
   1024-byte pages so it fits `--max-len`); add PE/Mach-O/PDB samples
   there or pass extra paths. Files larger than `--max-len` are skipped as
   seeds (mutants stay bounded).
 - Every mutant is fed through: `BinaryImage::load` (ELF/PE/Mach-O/raw/IHex/
-  SRec sniffing), `ElfFile::load` + `parseDwarf`, `PdbFile::load`,
+  SRec sniffing), `ElfFile::load` + `parseDwarf` (successful parses are
+  swept through line lookup, aranges/CU attribution, `.debug_names`,
+  loc/range-list selection/expression evaluation, and TypeFactory sizing/
+  alignment/member queries), `PdbFile::load`,
   `ArchiveFile::parse`, `GoPclnTab::parse` (raw span and via ProgramView),
   `parseDwarfSections`, `parseCHeader`, `fingerprintRust` /
   `recoverStringSlices`, `ReprojDb::open` + (on a valid db) the read
@@ -40,7 +44,10 @@ dc_fuzz [--iterations N] [--max-len BYTES] [--seed S]
   comments/bookmarks/patches scans, point queries, readBytes — plus a
   bounded write surface (addComment/addBookmark/addXref/upsertSymbol/
   setComment + undo/redo) that exercises transactions, undo logging and
-  delta replay, `loadTrace` (.retrace),
+  delta replay, and a sampled deep surface (every fourth mutant: canonical
+  image import, image reconstruction/hash/fingerprint/section reads,
+  patched-binary export, project import, and function-extras reads),
+  `loadTrace` (.retrace),
   `parseRetypes` (.retypes), `loadProject` (.reproj project file),
   `SyncEngine::loadLog` (.reops sidecar), `rpcHandleLine` (the --rpc
   JSON-lines wire format from dc/rpcproto: JsonParser, param accessors,
@@ -69,15 +76,41 @@ dc_fuzz [--iterations N] [--max-len BYTES] [--seed S]
   hang exits 3 like a crash — the pass chain has unbounded fixpoint/
   structurer loops), `FUZZ_DECOMP_TRACE` prints per-stage progress
   (useful for locating which pass spins).
-- Not yet covered: the --rpc *method implementations* (`RpcServer::call`
-  in src/cli/rpc.cpp runs the real CLI pipeline — only reachable in the
-  riscv-decomp exe, so the fuzz stub covers the wire format but not
-  decompile/disasm/rename end-to-end), DWARF consumed via
-  `ElfFile` beyond `parseDwarf`, and deep `.reproj` content beyond the
-  exercised read/write surface above (import/export, --db-decompile).
+- Remaining boundary: the in-process harness still uses a stub --rpc method
+  handler. Real CLI-side method implementations are covered by the
+  process-level integration harness below rather than by `dc_fuzz` itself.
+  Both harnesses are bounded mutation smokes/campaigns, not proof of
+  semantic correctness on valid inputs.
 
 Each parse is wrapped in try/catch; parse *errors* are expected and ignored.
 Only hard crashes matter.
+
+## Process-level integration fuzzing
+
+`tests/fuzz/fuzz_integration.py` complements the in-process driver by
+launching the real `riscv-decomp` executable against structure-aware mutants:
+
+```
+python tests/fuzz/fuzz_integration.py --decompiler build-rel/riscv-decomp.exe --elf build-rel/sample.elf --iterations 12 --seed 1 --timeout 10
+```
+
+Iterations round-robin through three lanes:
+
+- newline-delimited `--rpc` batches against a mutated ELF plus a
+  fingerprint-compatible `.reproj`, including query, emulation-session,
+  project load/save, rename, and type-override methods; every stdout line
+  must be valid UTF-8 JSON with exactly one response per request;
+- row-level `.reproj` mutation followed by `--db-decompile` or
+  `--reproj-export`;
+- DWARF-section-weighted ELF mutation followed by normal CLI inventory,
+  decompile, and type-export paths.
+
+Malformed inputs may fail cleanly. A harness failure is a crash, timeout,
+abnormal process status, missing RPC response, or invalid JSON transport
+frame; the mutant, payload/argv, stdout, and stderr are preserved under the
+artifact directory (`fuzz-integration-artifacts/` by default). The
+registered deterministic smoke is `ctest -R dc_fuzz_integration_smoke` (12
+iterations, seed 1), and CI uploads that artifact directory on failure.
 
 ## Reproducing a crash
 

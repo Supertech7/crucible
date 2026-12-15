@@ -11,6 +11,7 @@ CMakeUserPresets.json
 __pycache__/
 *.pyc
 nul
+fuzz-integration-artifacts/
 
 # libz3 binary artifacts: not stored in git, fetched+verified at
 # CMake configure time from the pinned upstream release (see CMakeLists.txt)

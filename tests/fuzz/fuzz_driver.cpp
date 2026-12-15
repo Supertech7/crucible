@@ -1662,7 +1662,8 @@ struct Stats {
              sigMatches = 0, sigBuilt = 0, parsedScript = 0,
              scriptDb = 0, emuSteps = 0, emuGdbDispatches = 0,
              emuRuns = 0, decompRuns = 0, decompEmits = 0,
-             decompFails = 0, decompHash = 0;
+             decompFails = 0, decompHash = 0, dwarfQueries = 0,
+             reprojDeep = 0;
 };
 
 // Stub --rpc method dispatcher for fuzzing the wire format (dc::rpcproto):
@@ -2156,7 +2157,205 @@ void decompileSmoke(const std::vector<uint8_t>& buf, Stats& st) {
     }
 }
 
-void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
+// Bounded DwarfInfo consumer sweep. parseDwarf() alone already exercises
+// the section reader, but the production consumers chiefly use the
+// derived query/type surface: line slices, aranges/CU attribution,
+// .debug_names lookups, loc/range-list selection + expression rendering/
+// evaluation, and the TypeFactory aggregate lattice. Keep every loop
+// bounded; errors/Unknown results are expected and ignored.
+uint64_t sweepDwarfInfo(const DwarfInfo& d) {
+    uint64_t probes = 0;
+    size_t n = 0;
+    for (const auto& [addr, f] : d.funcs) {
+        (void)addr;
+        if (++n > 8) break;
+        (void)d.lineForAddr(f.lowPc);
+        if (f.hasHighPc) (void)d.lineForAddr(f.highPc);
+        const Addr hi = (f.hasHighPc && f.highPc > f.lowPc)
+                            ? f.highPc
+                            : f.lowPc + 1;
+        (void)d.linesForRange(f.lowPc, hi);
+        ++probes;
+    }
+    if (!d.lineRows.empty()) {
+        (void)d.lineForAddr(d.lineRows.front().addr);
+        (void)d.lineForAddr(d.lineRows.back().addr);
+        (void)d.lineForAddr(d.lineRows[d.lineRows.size() / 2].addr + 1);
+        ++probes;
+    }
+    n = 0;
+    for (const DwarfArange& a : d.aranges) {
+        if (++n > 8) break;
+        (void)d.arangeForAddr(a.begin);
+        if (a.end > a.begin) (void)d.arangeForAddr(a.end - 1);
+        (void)d.cuNameForAddr(a.begin);
+        (void)d.streamIdForCu(a.cuOffset);
+        ++probes;
+    }
+    n = 0;
+    for (const auto& [cuOffset, stream] : d.cuStreamIds) {
+        (void)stream;
+        if (++n > 8) break;
+        (void)d.streamIdForCu(cuOffset);
+        ++probes;
+    }
+
+    DwarfLocEvalCtx locCtx;
+    locCtx.addrSize = 4;
+    locCtx.offsetSize = 4;
+    n = 0;
+    for (const DwarfLocList& ll : d.locLists) {
+        if (++n > 8) break;
+        (void)d.locListAt(ll.offset, ll.stream);
+        if (!ll.entries.empty()) {
+            const DwarfLocEntry& e = ll.entries.front();
+            (void)locEntryForAddr(ll, e.begin);
+            (void)locEntryForRange(ll, e.begin, e.end);
+            (void)evalLocListAt(ll, e.begin, locCtx);
+            (void)evalLocExpr(e.expr, locCtx);
+            (void)formatLocExpr(e.expr, 4, 4);
+        }
+        ++probes;
+    }
+    n = 0;
+    for (const DwarfRangeList& rl : d.rngLists) {
+        if (++n > 8) break;
+        (void)d.rngListAt(rl.offset, rl.stream);
+        ++probes;
+    }
+    n = 0;
+    for (const auto& [name, hits] : d.nameIndex) {
+        (void)hits;
+        if (++n > 8) break;
+        (void)d.lookupName(name);
+        (void)d.lookupLinkageName(name);
+        ++probes;
+    }
+    n = 0;
+    for (const auto& [name, id] : d.types.byName) {
+        (void)name;
+        if (++n > 8) break;
+        if (!d.types.tf.valid(id)) continue;
+        (void)d.types.tf.typeName(id);
+        (void)d.types.tf.sizeOf(id, 32);
+        (void)d.types.tf.alignOf(id, 32);
+        if (d.types.tf.isAggregate(id))
+            (void)d.types.tf.memberIndexAt(id, 0, 32);
+        ++probes;
+    }
+    n = 0;
+    for (const DwarfDwoRef& ref : d.dwoRefs) {
+        if (++n > 8) break;
+        if (ref.signature != 0) {
+            (void)d.cuIndex.find(ref.signature);
+            (void)d.tuIndex.find(ref.signature);
+            (void)d.cuIndex.findByInfoOffset(ref.signature & 0xffff);
+        }
+        ++probes;
+    }
+    n = 0;
+    for (const DwarfTypeUnit& tu : d.typeUnits) {
+        if (++n > 8) break;
+        if (tu.signature != 0) {
+            (void)d.cuIndex.find(tu.signature);
+            (void)d.tuIndex.find(tu.signature);
+        }
+        ++probes;
+    }
+    return probes;
+}
+
+// Canonical tiny image/project imported into every successfully opened
+// mutant database. The database file supplies the hostile schema/content
+// state; these inputs are deliberately valid so import/export reaches the
+// deep row rewriting, proto serialization, image reconstruction, and
+// patched-binary export logic instead of stopping at the input loader.
+BinaryImage makeReprojSeedImage() {
+    // addi a0, zero, 7; ret — semantically irrelevant, but a valid tiny
+    // executable segment with one function symbol.
+    static const uint8_t kCode[] = {
+        0x13, 0x05, 0x70, 0x00, 0x67, 0x80, 0x00, 0x00,
+    };
+    BinaryImage img;
+    img.setArch(ArchId::RV32);
+    img.setImageBase(0x1000);
+    img.entryPoints.push_back(0x1000);
+
+    ImageSegment seg;
+    seg.vaddr = 0x1000;
+    seg.memsz = sizeof(kCode);
+    seg.filesz = sizeof(kCode);
+    seg.perms = Perm::Read | Perm::Exec;
+    seg.space = AddrSpace::Ram;
+    img.addSegment(seg, std::span<const uint8_t>(kCode, sizeof(kCode)));
+
+    ImageSection sec;
+    sec.name = ".text";
+    sec.addr = 0x1000;
+    sec.size = sizeof(kCode);
+    sec.perms = Perm::Read | Perm::Exec;
+    sec.fileBacked = true;
+    sec.fileOffset = 0;
+    img.sections.push_back(sec);
+
+    ImageSymbol sym;
+    sym.name = "fuzz_fn";
+    sym.value = 0x1000;
+    sym.size = sizeof(kCode);
+    sym.kind = SymbolKind::Function;
+    img.symbols.push_back(sym);
+    img.exports.push_back(sym);
+
+    img.setSourceFormat("raw");
+    img.setSourceBytes(std::vector<uint8_t>(kCode, kCode + sizeof(kCode)));
+    return img;
+}
+
+ProjectData makeReprojSeedProject() {
+    ProjectData p;
+    p.symbolNames.push_back({0x1000, "fuzz_fn_project"});
+    p.externalRenames.push_back({"extern_old", "extern_new"});
+    p.elfFingerprint = 0x1122334455667788ull;
+
+    SigOverride sig;
+    sig.hasRetType = true;
+    sig.retType = "int32_t";
+    sig.hasParams = true;
+    sig.params.push_back("int32_t");
+    p.typeOverrides[0x1000] = sig;
+
+    StructMemberOverride member;
+    member.name = "field";
+    member.offset = 0;
+    member.width = 4;
+    member.type = "int32_t";
+    StructOverride so;
+    so.name = "FuzzStruct";
+    so.members.push_back(member);
+    p.structOverrides[0x1000][rv::A0] = so;
+    p.regNames[0x1000][rv::A0] = "alpha";
+
+    FrameSlot slot;
+    slot.fbreg = -4;
+    slot.name = "local";
+    slot.type = "int32_t";
+    slot.width = 4;
+    p.frameSlots[0x1000].push_back(slot);
+
+    SourceLoc loc;
+    loc.file = "fuzz.c";
+    loc.line = 7;
+    p.sourceLocs[0x1000] = loc;
+    LineMark mark;
+    mark.addr = 0x1000;
+    mark.file = "fuzz.c";
+    mark.line = 7;
+    p.lineMarks[0x1000].push_back(mark);
+    return p;
+}
+
+void feedAll(const std::vector<uint8_t>& buf, Stats& st,
+             bool reprojDeepSample) {
     const bool trace = std::getenv("FUZZ_TRACE") != nullptr;
     auto mark = [&](const char* tag) {
         if (trace) std::cerr << "  [" << tag << "]\n";
@@ -2165,6 +2364,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     const std::string tmpDb = "fuzz-tmp.reproj";
     const std::string tmpSig = "fuzz-tmp.sig";
     const std::string tmpSig2 = "fuzz-tmp2.sig";
+    const std::string tmpExport = "fuzz-tmp-export.bin";
 
     // Write the mutant once; path-based loaders share it. The .sig
     // copy is only materialized when the mutant carries the "DCSG"
@@ -2371,7 +2571,8 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
         if (elf) {
             st.parsedElf++;
             try {
-                (void)parseDwarf(*elf);
+                DwarfInfo dw = parseDwarf(*elf);
+                st.dwarfQueries += sweepDwarfInfo(dw);
             } catch (...) {
             }
             // RSP command parser: only reachable with a working emulator.
@@ -2628,7 +2829,16 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
             if (nm.empty()) nm = "fuzz";
             (void)db->tableCounts();
             (void)db->getMeta("schema_version");
-            (void)db->functions();
+            auto fnRows = db->functions();
+            if (fnRows) {
+                const size_t nFn = std::min<size_t>(fnRows->size(), 8);
+                for (size_t i = 0; i < nFn; ++i) {
+                    // Malformed functions.proto blobs are attacker-controlled
+                    // input to the --db-decompile extras codec; parse the
+                    // first few here as well as scanning the raw rows.
+                    (void)db->functionExtras((*fnRows)[i].addr);
+                }
+            }
             (void)db->symbols();
             (void)db->items();
             (void)db->segments();
@@ -2661,6 +2871,35 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
             (void)db->setComment(probe, kCommentPre, nm);
             (void)db->undo();
             (void)db->redo();
+            // Deep import/export surface, sampled because SQLite row
+            // rewrites are the most expensive part of this block. The
+            // mutant supplies the database state; canonical tiny inputs
+            // carry the operation past the trivially-invalid-input gate:
+            // importFromImage clears/repopulates every image-derived
+            // table inside one logged transaction, toImage rebuilds
+            // segments/symbols/relocations/source bytes, exportPatchedBinary
+            // replays the patch layer, and importProject exercises the
+            // functions.proto extras serializer. Errors are expected.
+            if (reprojDeepSample) {
+                ++st.reprojDeep;
+                BinaryImage seedImg = makeReprojSeedImage();
+                (void)db->importFromImage(seedImg);
+                if (auto rebuilt = db->toImage()) {
+                    (void)rebuilt->sha256();
+                    (void)rebuilt->fingerprint();
+                    (void)rebuilt->readU32(0x1000);
+                    (void)rebuilt->sectionBytes(".text");
+                }
+                (void)db->exportPatchedBinary(tmpExport);
+                std::remove(tmpExport.c_str());
+                ProjectData seedProject = makeReprojSeedProject();
+                (void)db->importProject(seedProject);
+                if (auto fns = db->functions()) {
+                    const size_t nFn = std::min<size_t>(fns->size(), 4);
+                    for (size_t i = 0; i < nFn; ++i)
+                        (void)db->functionExtras((*fns)[i].addr);
+                }
+            }
             (void)db->close();
         }
     } catch (...) {
@@ -2946,6 +3185,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st) {
     std::remove(tmpDb.c_str());
     std::remove(tmpSig.c_str());
     std::remove(tmpSig2.c_str());
+    std::remove(tmpExport.c_str());
     std::remove((tmpDb + "-wal").c_str());
     std::remove((tmpDb + "-shm").c_str());
 }
@@ -3084,7 +3324,12 @@ int main(int argc, char** argv) {
             buf = mutate(s, rng, maxLen);
         }
         saveCurrent(buf);
-        feedAll(buf, st);
+        // Deep .reproj import/export is sampled deterministically every
+        // fourth mutant. Do not key this on input bytes: valid SQLite
+        // databases share a fixed magic/page layout, so byte-keyed
+        // sampling can unintentionally make the deep path unreachable
+        // for exactly the well-formed seeds it is meant to exercise.
+        feedAll(buf, st, (it & 3) == 0);
         if ((it & 0xFF) == 0xFF || it + 1 == iterations) {
             std::cerr << "iter=" << (it + 1) << "/" << iterations
                       << " corpus=" << corpus.size()
@@ -3110,7 +3355,9 @@ int main(int argc, char** argv) {
                       << " egdb=" << st.emuGdbDispatches
                       << " dec=" << st.decompRuns
                       << "/" << st.decompEmits
-                      << " (fail " << st.decompFails << ")\n";
+                      << " (fail " << st.decompFails << ")"
+                      << " dwfq=" << st.dwarfQueries
+                      << " rdeep=" << st.reprojDeep << "\n";
         }
     }
     std::remove("fuzz-current.bin");
