@@ -85,3 +85,13 @@ detail)` tuples — no engine changes required.
   enough for the slice).
 * No DWARF/PDB enrichment, no `--load`/`--save` project files, no
   emulator — same reduced-feature surface as `--image` mode.
+
+## Validation
+
+When the module is enabled, CTest registers `python_bindings_smoke`
+(`tests/check_python_bindings.py`). The smoke covers module import, image
+open, architecture/function queries, decompilation, rename/type edits,
+masked-string search, hook dispatch, and wrapper destruction. The GitHub
+`python-bindings` matrix builds the `dc_python` target and runs that smoke
+on Windows and Linux without making the default decompiler build depend on
+Python development files or nanobind availability.

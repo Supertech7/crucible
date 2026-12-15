@@ -1968,6 +1968,15 @@ if(DC_BUILD_PYTHON)
         # "<module>.lib" import lib would collide with libdc's dc.lib)
         # and sets OUTPUT_NAME dc so the extension imports as `dc`.
         add_subdirectory(bindings/python)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME python_bindings_smoke
+                COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_python_bindings.py
+                    --module-dir ${CMAKE_BINARY_DIR}/python
+                    --elf ${DC_FIXTURE})
+            set_tests_properties(python_bindings_smoke PROPERTIES
+                FIXTURES_REQUIRED sample_elf)
+        endif()
     endif()
 endif()
 

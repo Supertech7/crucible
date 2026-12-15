@@ -105,6 +105,71 @@ jobs:
             build-ci/fuzz-integration-artifacts/
             build-ci/Testing/Temporary/LastTest.log
 
+  python-bindings:
+    name: python-bindings-${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Select Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # nanobind is fetched at configure time when no installed CMake
+      # package is visible (see the DC_BUILD_PYTHON block in CMakeLists).
+      # Cache the fetched source so the pin in CMakeLists, not image or
+      # network state, decides when the dependency is refreshed.
+      - name: Cache nanobind source
+        uses: actions/cache@v4
+        with:
+          path: build-py-ci/_deps
+          key: nanobind-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSINSTALL=%%i
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
+          cmake -S . -B build-py-ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DDC_BUILD_PYTHON=ON
+
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
+        run: cmake -S . -B build-py-ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DDC_BUILD_PYTHON=ON
+
+      - name: Build Python module (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSINSTALL=%%i
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
+          cmake --build build-py-ci --target dc_python --parallel 2
+
+      - name: Build Python module (Linux)
+        if: runner.os == 'Linux'
+        run: cmake --build build-py-ci --target dc_python --parallel "$(nproc)"
+
+      # The fixture setup test is included explicitly: ctest fixture
+      # dependencies order python_bindings_smoke after sample.elf creation.
+      - name: Run binding smoke
+        run: ctest --test-dir build-py-ci --output-on-failure -R "^(make_fixture|python_bindings_smoke)$"
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-bindings-${{ matrix.os }}-diagnostics
+          if-no-files-found: ignore
+          path: build-py-ci/Testing/Temporary/LastTest.log
+
   rust-samplegen:
     name: rust-samplegen-${{ matrix.os }}
     strategy:

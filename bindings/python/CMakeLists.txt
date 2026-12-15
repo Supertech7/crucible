@@ -27,3 +27,14 @@ set_target_properties(dc_python PROPERTIES
 target_link_libraries(dc_python PRIVATE dc dc_x86 dc_arm)
 target_include_directories(dc_python PRIVATE
     ${CMAKE_SOURCE_DIR}/include)
+
+# The extension lives in python/, while the build-wide dc_z3_runtime
+# staging target covers only executables in the flat build root. Stage
+# libz3 beside the module itself so importing the target-only build does
+# not depend on PATH or on building every executable.
+if(WIN32)
+    add_custom_command(TARGET dc_python POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/third_party/z3/lib/libz3.dll"
+            "$<TARGET_FILE_DIR:dc_python>")
+endif()
