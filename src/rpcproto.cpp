@@ -4,6 +4,7 @@
 // consumers such as the dc_fuzz harness, not just the riscv-decomp exe.
 
 #include "dc/rpcproto.hpp"
+#include "dc/jsonutil.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -237,25 +238,7 @@ bool JsonParser::object(Json& out) {
 namespace {
 
 void jsonEscapeInto(std::string& out, const std::string& s) {
-    for (const unsigned char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out += static_cast<char>(c);
-                }
-        }
-    }
+    dc::jsonutil::escapeInto(out, s);
 }
 
 void jsonDumpInto(std::string& out, const Json& j) {

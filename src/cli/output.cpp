@@ -1,4 +1,5 @@
 #include "cli_internal.hpp"
+#include "dc/jsonutil.hpp"
 
 namespace dc {
 namespace clidetail {
@@ -85,28 +86,7 @@ void dumpDisasm(const dc::Function& fn) {
 }
 
 std::string jsonEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 2);
-    for (const char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20 ||
-                    static_cast<unsigned char>(c) >= 0x80) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x",
-                                  static_cast<unsigned char>(c));
-                    out += buf;
-                } else {
-                    out += c;
-                }
-        }
-    }
-    return out;
+    return dc::jsonutil::escape(s);
 }
 
 // Escapes a string for embedding in a DOT quoted label/ID.

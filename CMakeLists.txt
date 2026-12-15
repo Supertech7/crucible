@@ -571,6 +571,14 @@ print('vtable names: --list shows A::vfunc0/A::vfunc1; --func ok')
     set_tests_properties(mcp_server PROPERTIES
         FIXTURES_REQUIRED "sample_elf;rv64_elf")
 
+    # Non-UTF-8 bytes are legal in binary-format symbol strings but not in
+    # JSON transport text. Patch the fixture in-memory and require strict
+    # UTF-8/JSON decoding of both RPC and MCP frames (regression for the
+    # process-fuzz artifact where response framing broke on loopcon\xf4).
+    add_test(NAME json_protocol_utf8 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_json_utf8.py --decomp $<TARGET_FILE:riscv-decomp> --elf ${DC_FIXTURE})
+    set_tests_properties(json_protocol_utf8 PROPERTIES
+        FIXTURES_REQUIRED sample_elf)
+
     add_test(NAME decompile_locals COMMAND $<TARGET_FILE:riscv-decomp> --func locals ${DC_FIXTURE})
     set_tests_properties(decompile_locals PROPERTIES
         FIXTURES_REQUIRED sample_elf

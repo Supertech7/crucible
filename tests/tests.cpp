@@ -6,12 +6,14 @@
 #include "dc/image.hpp"
 #include "dc/emit.hpp"
 #include "dc/interp.hpp"
+#include "dc/jsonutil.hpp"
 #include "dc/ir.hpp"
 #include "dc/passes.hpp"
 #include "dc/project.hpp"
 #include "dc/rust.hpp"
 #include "dc/riscv.hpp"
 #include "dc/riscv_asm.hpp"
+#include "dc/rpcproto.hpp"
 #include "dc/ssa.hpp"
 
 #include <algorithm>
@@ -23861,6 +23863,56 @@ void testExtractPrintCompaction() {
     CHECK(out.find(">> 0)") == std::string::npos);
 }
 
+
+void testJsonUtilEscaping() {
+    std::string input = "plain";
+    input.push_back('"');
+    input.push_back('\\\\');
+    input.push_back('\\n');
+    input.push_back('\x01');
+    const std::string eacute("\xC3\xA9", 2);
+    const std::string emoji("\xF0\x9F\x98\x80", 4);
+    const std::string replacement("\xEF\xBF\xBD", 3);
+    input += eacute;
+    input.push_back(static_cast<char>(0xF4));  // invalid alone: UTF-8 prefix
+    input.push_back(static_cast<char>(0xC0));  // overlong-form prefix
+    input.push_back(static_cast<char>(0xAF));  // stray continuation byte
+    input += emoji;
+
+    const std::string escaped = dc::jsonutil::escape(input);
+    CHECK(dc::jsonutil::isValidUtf8(escaped));
+    CHECK(escaped.find(eacute) != std::string::npos);
+    CHECK(escaped.find(emoji) != std::string::npos);
+    CHECK(escaped.find("\\ufffd") != std::string::npos);
+    CHECK(escaped.find("\\u0001") != std::string::npos);
+    CHECK(escaped.find("\\\"") != std::string::npos);
+    CHECK(escaped.find("\\\\") != std::string::npos);
+    CHECK(escaped.find("\\n") != std::string::npos);
+
+    // The RPC serializer inherits the same byte-string policy through the
+    // shared helper, including object keys. This is the regression shape hit
+    // by malformed ELF symbol bytes in the process-level integration fuzzer.
+    dc::Json j = dc::Json::stringV(input);
+    const std::string dumped = dc::jsonDump(j);
+    CHECK(dc::jsonutil::isValidUtf8(dumped));
+    CHECK(dumped.find(eacute) != std::string::npos);
+    CHECK(dumped.find(emoji) != std::string::npos);
+    CHECK(dumped.find("\\ufffd") != std::string::npos);
+
+    dc::Json parsed;
+    CHECK(dc::JsonParser::parse(dumped, parsed));
+    CHECK(parsed.type == dc::Json::Type::Str);
+    CHECK(parsed.str.find(replacement) != std::string::npos);
+    CHECK(parsed.str.find(static_cast<char>(0xF4)) == std::string::npos);
+
+    dc::Json obj = dc::Json::objectV();
+    obj.obj.emplace_back(std::string("bad") + static_cast<char>(0xF4),
+                         dc::Json::stringV("value"));
+    const std::string objDump = dc::jsonDump(obj);
+    CHECK(dc::jsonutil::isValidUtf8(objDump));
+    CHECK(objDump.find("bad\\ufffd") != std::string::npos);
+}
+
 int main() {
     // Solver-backed passes cap each Z3 check() at ~100ms wall-clock; on an
     // oversubscribed machine (ctest -j) a trivially-provable query can
@@ -24055,6 +24107,7 @@ int main() {
     testPropagateCallConstants();
     testPropagateReturnConstants();
     testReprojDirtyPropagation();
+    testJsonUtilEscaping();
     failures += runStrippedTests();
     failures += runSwitchTests();
     failures += runDbTests();

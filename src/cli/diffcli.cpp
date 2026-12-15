@@ -23,6 +23,7 @@
 // token stream, so they are deliberately not run here.
 
 #include "cli_internal.hpp"
+#include "dc/jsonutil.hpp"
 
 #include "dc/arch_backend.hpp"  // x64Backend/arm64Backend self-registration
 #include "dc/bsim.hpp"
@@ -274,26 +275,7 @@ const char* directionName(dc::MatchDirection d) {
 // symbol strings; control chars and quotes/backslashes must not break
 // the document).
 std::string jsonEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (const char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof buf, "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out += c;
-                }
-        }
-    }
-    return out;
+    return dc::jsonutil::escape(s);
 }
 
 // One fixed-precision number for JSON (scores are already [0,1] doubles;

@@ -220,6 +220,12 @@ i387/fpu state stubbed to zero, xmm0–xmm15 + mxcsr). RV64 and other
 |---|---|
 | `--rpc` | Run as a headless daemon for the VS Code extension: newline-delimited JSON requests `{"id":N,"method":M,"params":{...}}` on stdin, `{"id":N,"result":...}` or `{"id":N,"error":{"message":...}}` on stdout. An optional positional path (and `--raw`) becomes the default binary for calls that omit `params.elf`. |
 
+JSON transport strings are UTF-8. Binary symbol, comment, and type strings
+are byte strings rather than guaranteed Unicode, so every JSON writer keeps
+well-formed UTF-8 unchanged and replaces malformed byte sequences with
+U+FFFD. This applies consistently to `--rpc`, `--mcp`, `--json`, SARIF,
+metadata export, collaboration sync, and `.reproj` history output.
+
 Methods: `inventory`, `decompile`, `disasm`, `xrefs`, `callers`,
 `callees`, `emulate`, `rename`, `setType`, `ping`, plus the read-only
 query surface `search`, `objects`, `strings`, `fid`, `refs`, `path`,
