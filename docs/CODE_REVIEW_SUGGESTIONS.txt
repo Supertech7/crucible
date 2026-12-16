@@ -11,44 +11,46 @@ old review debt is not re-filed as new work.
 ACTIVE SUGGESTIONS
 ------------------
 
-1. Finish modularizing the top-level CLI parser. The cli/ split now owns
-   pipeline, image, output, call-graph, project, and other subcommand logic,
-   but src/main.cpp still contains a roughly 1000-line parseCliArgs. Moving
-   that parser behind a small cli/options interface would reduce merge
-   friction and make validation errors easier to test.
-
-2. Add a warnings budget, then ratchet it down. MSVC currently emits repeated
+1. Add a warnings budget, then ratchet it down. MSVC currently emits repeated
    C4100/C4996/C4389 warnings from pre-existing code. Start by preventing new
    warnings in changed files; do not enable global warnings-as-errors until
    the legacy noise is either fixed or explicitly suppressed with documented
    rationale.
 
-3. Close the remaining fuzz coverage holes documented in tests/fuzz/README.md:
-   real --rpc method implementations, DWARF exactly as consumed through
-   ElfFile, and deeper .reproj import/export/--db-decompile behavior. Keep
-   the batch-isolated smoke runner as the CI entry point.
-
-4. Compact the long-lived knowledge documents periodically. AGENTS.md and
+2. Compact the long-lived knowledge documents periodically. AGENTS.md and
    docs/BUG_FIXES.md are valuable operational memory, but they are large
    enough that targeted search is now the practical interface. Preserve
    validated invariants and reproduce-before-trusting warnings when
-   compacting.
+   compacting. Progress: AGENTS.md now opens with a "How to use this file"
+   orientation layer (operational rules + topic map) and BUG_FIXES.md
+   counts were mechanically re-verified; deep archival compaction of the
+   chronological entries is deliberately conservative since the detail is
+   the file's value.
 
-5. Resolve duplicated/overlapping user documentation. docs/features/,
-   MANUAL.md, and USER_MANUAL.md should have one canonical ownership model
-   so capability statements do not drift the way this file did.
-
-6. Remove ignored local build debris when convenient (the accidental nul
+3. Remove ignored local build debris when convenient (the accidental nul
    artifact and stray *.obj files in the repository root). They are not part
    of the source tree, but they confuse manual inspection.
 
 CLOSED SINCE THE OLD REVIEW — DO NOT RE-FILE WITHOUT NEW EVIDENCE
 -----------------------------------------------------------------
 
+* The top-level CLI parser is modularized: parseCliArgs/usage and the
+  --db-*/meta operand helpers moved from src/main.cpp (1858 -> 355 lines)
+  into src/cli/argparse.cpp, verified as a pure move with the full 290-test
+  suite green (e700afa).
+* Fuzz coverage holes closed: the process-level integration harness
+  tests/fuzz/fuzz_integration.py covers real CLI-side --rpc method
+  implementations, DWARF consumed through ElfFile, and .reproj
+  import/export/--db-decompile behavior, and is registered as a bounded
+  deterministic CTest smoke.
+* User documentation is consolidated: docs/USER_MANUAL.md is the single
+  canonical manual (GUI/collaboration/recipes merged in); docs/MANUAL.md is
+  a redirect stub and tools/to_pdf.py points at the canonical file with
+  repo-relative paths (85ba88c).
 * IR hash-consing/interning is implemented in src/ir.cpp with weak-entry
   interning; sameExpr no longer has to be the primary dedup mechanism.
 * The cli/ modular split exists and owns substantial subcommand/pipeline
-  logic, even though parseCliArgs itself remains in main.cpp.
+  logic, since completed by the argparse extraction above.
 * dc::Result-style error values exist and are used across loader surfaces.
 * Parser fuzzing exists under tests/fuzz/, including structure-aware mutators
   and post-lift decompile smoke coverage.
