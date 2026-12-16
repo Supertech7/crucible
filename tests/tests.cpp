@@ -21900,7 +21900,8 @@ void testVector128Emission() {
         nullptr, nullptr, nullptr, x64Arch());
     CHECK(out.find("uint64_t xmm0_hi") != std::string::npos);
     CHECK(out.find("dc_splat32(") != std::string::npos);
-    CHECK(out.find("xmm0_hi = (uint64_t)((vtmp) >> 64)") != std::string::npos);
+    CHECK(out.find("dc_vsplit128(") != std::string::npos);
+    CHECK(out.find("&xmm0_hi);") != std::string::npos);
     CHECK(out.find("dc_store128(") != std::string::npos);
     CHECK(out.find("__dc_wide_vector()") == std::string::npos);
 
@@ -23366,8 +23367,8 @@ void testXmmNarrowBisect() {
             // The low 128 bits of the 32-byte load reach the lane split.
             CHECK(out.find("dc_load128((uintptr_t)(r8))") != std::string::npos);
             // Both lanes of xmm0 come from the split, not a zeroed companion.
-            CHECK(out.find("xmm0_hi = (uint64_t)((vtmp) >> 64)") !=
-                  std::string::npos);
+            CHECK(out.find("dc_vsplit128(") != std::string::npos);
+            CHECK(out.find("&xmm0_hi);") != std::string::npos);
             // The scalarized narrowing form is gone.
             CHECK(out.find("double xmm0 = dc_u64d((uint64_t)(uintptr_t)(*(uint64_t *)") ==
                   std::string::npos);

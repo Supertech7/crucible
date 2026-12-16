@@ -3003,9 +3003,11 @@ public:
         if (extXmmPseudo(reg))
             return "((unsigned __int128)(" + nameOfReg(reg, names_, arch_) +
                    "))";
-        const std::string lo = fpBitsText(nameOfReg(reg, names_, arch_));
-        return "(((unsigned __int128)(" + vectorHighName(reg) +
-               ")) << 64 | (unsigned __int128)(" + lo + "))";
+        // Lane reconstruction goes through the dc_v128 demand helper:
+        // bit-identical to the expanded shift/or form (~76 chars) it
+        // replaces at every wide read of a split vector register.
+        return "dc_v128(" + nameOfReg(reg, names_, arch_) + ", " +
+               vectorHighName(reg) + ")";
     }
 
     // Expression text coerced to an unsigned 128-bit bit container. FP-valued

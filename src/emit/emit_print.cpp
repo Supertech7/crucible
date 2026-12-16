@@ -816,12 +816,13 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
             // 128-bit bit container exactly instead of silently dropping
             // bits [127:64] (the historical scalar-C approximation).
             if (stmt.value && printer.vectorSplitReg(stmt.dst)) {
+                // dc_vsplit128 evaluates the wide argument exactly once and
+                // distributes the lanes bit-identically to the historical
+                // braced vtmp block, at a fraction of the print volume.
                 const std::string wide = printer.vectorWideText(stmt.value);
                 const std::string lo = nameOfReg(stmt.dst, names, arch);
-                return "{ unsigned __int128 vtmp = " + wide + "; " + lo +
-                       " = dc_u64d((uint64_t)(vtmp)); " +
-                       printer.vectorHighName(stmt.dst) +
-                       " = (uint64_t)((vtmp) >> 64); }";
+                return "dc_vsplit128(" + wide + ", &" + lo + ", &" +
+                       printer.vectorHighName(stmt.dst) + ");";
             }
             // Unsplit 128-bit container destinations (ymm/zmm lane
             // pseudos, extended xmm chunks): foldRedundantMasks legally

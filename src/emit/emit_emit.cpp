@@ -5805,6 +5805,18 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
     demandHelperDefs += "static inline void dc_store128(uintptr_t a,unsigned __int128 v){"
            "uint64_t lo=(uint64_t)v,hi=(uint64_t)(v>>64);"
            "dc_memcpy((void *)a,&lo,8);dc_memcpy((void *)(a+8),&hi,8);}\n\n";
+    // Split-vector lane compression: architectural 128-bit vector registers
+    // are represented as a scalar-FP low lane plus a uint64 high companion.
+    // dc_v128 rebuilds the wide bit container from the lanes (replacing the
+    // ~76-char shift/or reconstruction at every wide read) and dc_vsplit128
+    // distributes a wide value into the lanes (replacing the braced
+    // vtmp-ceremony at every vector assignment). Both evaluate their wide
+    // argument exactly once, matching the expanded forms bit-for-bit.
+    demandHelperDefs += "static inline unsigned __int128 dc_v128(double lo,uint64_t hi){"
+           "uint64_t u;dc_memcpy(&u,&lo,8);"
+           "return ((unsigned __int128)hi<<64)|(unsigned __int128)u;}\n";
+    demandHelperDefs += "static inline void dc_vsplit128(unsigned __int128 w,double *lo,uint64_t *hi){"
+           "uint64_t u=(uint64_t)w;dc_memcpy(lo,&u,8);*hi=(uint64_t)(w>>64);}\n";
     if (arch.id == ArchId::X64 || arch.id == ArchId::AARCH64) {
         demandHelperDefs += "static inline unsigned __int128 dc_splat8(uint64_t x){"
                "unsigned __int128 v=(uint8_t)x;v|=v<<8;v|=v<<16;v|=v<<32;v|=v<<64;return v;}\n";
