@@ -615,6 +615,101 @@ void simplifyFunction(Function& fn, const ArchInfo& arch) {
 }
 
 
+size_t sweepDeadFlagWrites(Function& fn, const ArchInfo& arch) {
+    // x64/AArch64 lazy-flag lifters write the flag pseudos (0x600..0x605)
+    // on every ALU op, but condition recovery rewrites most branch
+    // conditions into direct comparisons — the writes die without the
+    // register ever losing its last reader. Register-level elimination
+    // cannot see this (a flag read anywhere keeps every write); write-exact
+    // backward liveness can. Memory-reading values are eligible too, but
+    // only inside this register class: a flag write is always the whole
+    // effect of a cmp/test-class instruction, so when the flags are dead
+    // the load inside is unobservable — the same dead-load elimination
+    // the global DAE already performs, here bounded to a range that can
+    // never carry a memory-state payload.
+    //
+    // Reads of a dead write's value are still treated as live within one
+    // scan round (they disappear with the removed statement); the outer
+    // iteration lets the cascade settle — e.g. a chain of overwritten
+    // shift flag-preservation selects feeding only each other.
+    std::unordered_set<Addr> blockStarts;
+    for (const auto& b : fn.blocks) blockStarts.insert(b.start);
+    const auto liveOut = liveOutSets(fn, arch);
+    size_t totalRemoved = 0;
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+        auto& b = fn.blocks[bi];
+        for (int round = 0; round < 8; ++round) {
+            std::unordered_set<uint32_t> live(liveOut[bi].begin(),
+                                              liveOut[bi].end());
+            const Terminator& t = b.term;
+            for (const ExprPtr& e : {t.cond, t.targetExpr, t.retVal, t.switchIndex})
+                collectReads(e, live);
+            for (const auto& a : t.tailArgs) collectReads(a, live);
+            if (t.kind == TermKind::Return && !t.retVal && !t.trap) {
+                live.insert(arch.conv.retReg);
+                live.insert(arch.conv.fpRetReg);
+            }
+            if (t.tailArgs.empty() &&
+                (t.kind == TermKind::TailCall ||
+                 (t.kind == TermKind::CondJump &&
+                  (!blockStarts.count(t.target) || !blockStarts.count(t.fallthrough))))) {
+                const int count = t.argCount >= 0 ? std::min(t.argCount, 8) : 8;
+                for (int j = 0; j < count; ++j)
+                    live.insert(arch.conv.intArgRegAt(j));
+                const int fcount = t.fpArgCount >= 0 ? std::min(t.fpArgCount, 8) : 0;
+                for (int j = 0; j < fcount; ++j)
+                    live.insert(arch.conv.fpArgRegAt(static_cast<uint32_t>(j)));
+            }
+            std::vector<size_t> dead;
+            for (int i = static_cast<int>(b.stmts.size()) - 1; i >= 0; --i) {
+                const Stmt& s = b.stmts[static_cast<size_t>(i)];
+                if (s.kind == StmtKind::Assign && s.value &&
+                    s.dst >= 0x600 && s.dst <= 0x605 &&
+                    !live.count(s.dst)) {
+                    dead.push_back(static_cast<size_t>(i));
+                }
+                switch (s.kind) {
+                    case StmtKind::Assign:
+                        live.erase(s.dst);
+                        collectReads(s.value, live);
+                        break;
+                    case StmtKind::Store:
+                        collectReads(s.addr, live);
+                        collectReads(s.value, live);
+                        collectReads(s.mask, live);
+                        break;
+                    case StmtKind::Call:
+                    case StmtKind::Syscall: {
+                        std::unordered_set<uint32_t> defs;
+                        collectStmtDefs(s, defs, arch);
+                        for (uint32_t r : defs) live.erase(r);
+                        collectStmtReadsAll(s, live, arch);
+                        break;
+                    }
+                }
+            }
+            if (dead.empty()) break;
+            totalRemoved += dead.size();
+            std::vector<Stmt> kept;
+            kept.reserve(b.stmts.size() - dead.size());
+            size_t di = 0;
+            // dead was collected scanning backward — it is in descending
+            // order, so walk it in reverse for ascending indices.
+            for (size_t i = 0; i < b.stmts.size(); ++i) {
+                const size_t diFromEnd = dead.size() - 1 - di;
+                if (di < dead.size() && dead[diFromEnd] == i) {
+                    ++di;
+                    continue;
+                }
+                kept.push_back(std::move(b.stmts[i]));
+            }
+            b.stmts = std::move(kept);
+        }
+    }
+    return totalRemoved;
+}
+
+
 void foldPathConditions(Function& fn, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;

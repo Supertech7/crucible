@@ -2081,6 +2081,7 @@ int runImagePipeline(const CliOptions& opt,
         dc::ObjectAccessWidths ownAccesses;
         dc::foldConstDataLoads(*fn, view, &ownAccesses, arch);
         dc::recoverFrame(*fn, arch);
+        dc::sweepDeadFlagWrites(*fn, arch);
         out.objAccesses = std::move(ownAccesses);
         out.fn = std::move(*fn);
         return out;

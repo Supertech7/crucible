@@ -1535,6 +1535,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
         dc::ObjectAccessWidths ownAccesses;
         dc::foldConstDataLoads(*fn, *elf, &ownAccesses, viewArch);
         dc::recoverFrame(*fn, viewArch);
+        dc::sweepDeadFlagWrites(*fn, viewArch);
         if (ctx.retainBuiltCache) {
             std::lock_guard<std::mutex> lock(ctx.builtCacheMu);
             BuiltFunction& slot = ctx.builtCache[sym];

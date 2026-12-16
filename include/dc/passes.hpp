@@ -178,6 +178,20 @@ void markCallResults(Function& fn, const ArchInfo& arch = rv32Arch());
 // Run after simplifyFunction.
 void recoverFrame(Function& fn, const ArchInfo& arch = rv32Arch());
 
+// Write-exact dead flag-write elimination. The x64/AArch64 lazy-flag
+// lifters write the flag pseudo-registers (0x600..0x605) on every ALU op,
+// but condition recovery rewrites most branch conditions into direct
+// comparisons, killing the reads without any register-level death: a flag
+// read anywhere in the function keeps every write of it alive for a
+// register-level sweep. Backward write-exact liveness (liveOutSets seed,
+// terminator + implicit ABI reads, same model as the arith orphan sweep)
+// removes the overwritten/unread writes. Memory-reading values are
+// eligible too: inside this register class a write is always the whole
+// effect of a cmp/test-class instruction, so a dead write's load is
+// unobservable. Returns the number of eliminated assignments. Run late —
+// after the passes whose rewrites kill the flag reads.
+size_t sweepDeadFlagWrites(Function& fn, const ArchInfo& arch = rv32Arch());
+
 // Jump-table switch recovery: recognizes an IndirectJump whose target is a
 // load from base + index*4, validates every table entry against the function's
 // block leaders, and (when a guarding bounds check supplies a defensible
