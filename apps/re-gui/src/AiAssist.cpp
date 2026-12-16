@@ -259,7 +259,7 @@ quint64 AiAssist::sendChat(const QList<ChatMessage>& messages) {
 
     QNetworkReply* reply =
         net_->post(request, body);
-    pending_.append({reinterpret_cast<quintptr>(id), reply});
+    pending_.append({static_cast<quintptr>(id), reply});
 
     if (config_.streaming) {
         // Incremental SSE parsing off readyRead — the GUI never waits
@@ -503,7 +503,7 @@ void AiAssist::flushStream(StreamState& st) {
 }
 
 void AiAssist::finishReply(QNetworkReply* reply, quint64 requestId) {
-    pending_.removeAll({reinterpret_cast<quintptr>(requestId), reply});
+    pending_.removeAll({static_cast<quintptr>(requestId), reply});
     const int status =
         reply->attribute(QNetworkRequest::HttpStatusCodeAttribute)
             .toInt();
