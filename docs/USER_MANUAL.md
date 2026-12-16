@@ -9,6 +9,18 @@ It lifts machine code to an
 internal IR, runs SSA construction and optimization passes, recovers control
 flow, and emits readable pseudo-C — with no external dependencies.
 
+The repository contains these user-facing components:
+
+| Component | Purpose |
+|---|---|
+| `riscv-decomp.exe` | Command-line decompiler (the primary user-facing tool) |
+| `re-gui.exe` | Qt 6 desktop front-end (optional, `-DDC_GUI=ON`; §8) |
+| `re-server` | Standalone `.reproj` collaboration sync daemon (§9) |
+| `re-collab` | CLI collab client / op-log tool |
+| `re-headless.exe` | CI/CD batch decompilation runner (Windows) |
+| `tools/re-siggen` | Signature corpus generator |
+
+
 This manual describes the current build. For internals and the engineering
 log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
 (defect history).
@@ -28,21 +40,33 @@ log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
 - The codebase is C++20 and self-contained — no third-party libraries.
 - Python 3 is needed only to *generate* test fixtures and run some
   ctest checks, not to run the tool.
+- **Qt 6.5+** (6.8 LTS recommended) with the Widgets module is required
+  *only* for `re-gui` (§8). Without it, or without `-DDC_GUI=ON`,
+  the GUI subdirectory is skipped and the CLI build is unaffected.
 
 ```powershell
 cmake -S . -B build-msvc -G Ninja
 cmake --build build-msvc
-ctest --test-dir build-msvc          # 265 tests
+ctest --test-dir build-msvc          # 288 tests
 ```
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build                # 267 tests (dc_ptrace_smoke is Linux-only)
+ctest --test-dir build                # plus the Linux-only dc_ptrace_smoke
 ```
 
 The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
 `build-msvc/sample.elf` (built by `tests/make_fixture.py`).
+
+`build.ps1` performs a Debug CMake + Ninja build and runs ctest,
+resolving CMake/Ninja/g++ from PATH first, then falling back to CLion's
+bundled toolchain. `tools/build_gui.bat` wraps the GUI build flow
+against `build-gui/`.
+
+Release packaging: `python tools/build_dist.py` assembles `dist/` with
+the CLI executables, their runtime dependencies (`libz3.dll`, MSVC CRT),
+the Qt-deployed GUI payload, and this manual (see §8.1).
 
 ---
 
@@ -65,6 +89,7 @@ The binary is `build-msvc/riscv-decomp.exe`. Test fixture:
 # Non-RISC-V / 64-bit input goes through the generic image loader
 .\riscv-decomp.exe --image --list prog.exe        # PE x86-64
 .\riscv-decomp.exe --image --func main a64.elf    # ELF64 AArch64
+.\riscv-decomp.exe --image --raw 0x1000 --arch rv32 firmware.bin  # flat raw blob
 ```
 
 Without `--func`/`--all`, a single-function binary decompiles directly and a
@@ -196,7 +221,7 @@ Engine coverage by input:
 The RV32 interpreter covers the full integer/bitmanip/atomic/CSR/FP decode
 space. `ecall`/`ebreak` stop execution (no OS syscall emulation); the
 64-bit engines likewise stop on syscall/trap instructions. Remaining
-coverage gaps are listed under *Known limitations* (§9).
+coverage gaps are listed under *Known limitations* (§11).
 
 ### GDB stub
 
@@ -532,9 +557,275 @@ falls back to spawning the CLI as a child process.
 
 The `mcp_server` ctest (`tests/check_mcp.py`) exercises a full session.
 
+Multi-architecture MCP targets:
+
+- Analysis/image tools (`decompile`, `list_functions`, `emulate`,
+  `disasm`, `get_cfg`, `entropy`, `unpack`, `call_graph`, `reproj`,
+  signatures, and metadata import/export) accept optional `"image": true`
+  and `"arch": "rv64"` arguments. `image:true` selects the generic
+  `--image` loader for ELF64, PE, Mach-O, firmware, and raw input; `arch`
+  is meaningful for raw input and is rejected when the effective call is
+  not image-mode so it cannot silently no-op.
+- Starting the server as `riscv-decomp --mcp --image [--arch rv64 |
+  --arch-id N] [binary]` makes those target modes the default for
+  image-capable tools. Startup `--sleigh`/`--sleigh-cspec`/
+  `--sleigh-variant` and `--plugin` backend-selection flags are propagated
+  with image-mode calls that use the startup architecture; an explicit
+  per-call `arch` is an override and does not inherit those startup
+  backend flags. A per-call `"image": false` forces the legacy ELF32
+  pipeline.
+- `xrefs`, `refs`, `search`, `db_decompile`, and project load/save remain
+  ELF32-bound. They deliberately do not advertise `image`/`arch` and stay
+  on the legacy pipeline even for an image-mode server.
+- `debug_start` accepts `arch` directly because its persistent `--rpc`
+  engine already uses the image-like multi-architecture loader
+  (rv32/rv64/aarch64/x86-64 emulation).
+
+Example image-mode call:
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"decompile","arguments":{"path":"firmware-or-elf64.bin","image":true,"arch":"rv64","function":"0x10000"}}}
+```
+
 ---
 
-## 8. Supported ISA
+## 8. Graphical user interface (re-gui)
+
+`re-gui` is a native Qt 6 Widgets front-end for the decompiler engine
+(`libdc`). It consumes the engine in-process through `dc::ProgramView` /
+`dc::buildFunction` / `dc::emitFunction` — it never shells out to the CLI.
+
+### 8.1 Build and launch
+
+```powershell
+cmake -S . -B build-msvc -G Ninja -DCMAKE_BUILD_TYPE=Release -DDC_GUI=ON
+ninja -C build-msvc re-gui
+build-msvc\re-gui.exe path\to\binary.elf
+```
+
+Requires Qt 6.5+ (6.8 LTS recommended) with the Widgets module. Without
+`-DDC_GUI=ON` (the default) or without Qt installed, the GUI subdirectory
+is skipped and the CLI build is unaffected. On Windows the build runs
+`windeployqt` as a post-build step, so the output directory is already a
+redistributable Qt payload; `tools/build_dist.py` copies it into `dist/`
+verbatim. The repo's `tools/build_gui.bat` wraps the same flow against
+`build-gui/`.
+
+`--selftest-gui` drives the prompt-less hooks (`renameFunctionAt`,
+`compareFunctions`, `setSignatureAt`, `setDecompileOptions`,
+`matchSignatureCorpus`, `diffOpenCompareImage`/`diffExtractFeatures`/
+`diffRunMatch`, `exportAllDecompilation`, `loadFindingsDatabase`)
+headlessly.
+
+### 8.2 Dock reference
+
+| Dock | What it does |
+|---|---|
+| **Decompile view** | Real rendering of `dc::EmitDocument::text` with a hand-rolled `QSyntaxHighlighter` (`CHeaderHighlighter`), find bar (Ctrl+F), goto-definition (Ctrl+click), and "Find References". |
+| **Linear disassembly view** | Address/bytes/mnemonic table via `IArchBackend::decode`/`formatDecoded`; block-extent windows from the CFG dock. |
+| **Hex dump** | Paged byte reads through `WorkspaceController::requestBytes`. |
+| **CFG view** | `cfgForFunction()` graph render + Graphviz PNG/DOT export. |
+| **Xrefs dock** | Caller/callee rows from the auto-analysis database. |
+| **Function list dock** | Real data (symbols + discovered functions); click → decompile + disasm; rename (F2) and signature-override context actions. |
+| **Strings dock** | `ProgramView::strings()` data, filter + jump. |
+| **Compare dock** | Paired decompile of two functions in the same image, side-by-side or unified line diff. |
+| **Entropy dock** | `dc::scanEntropy` packed/encrypted-region table (mean/peak bits-per-byte, section, exec flag); row jump to hex/disasm. |
+| **Signatures dock** | `.resig` bundle (`DCRS`) and DCSG corpus (binary/text) matching via `WorkspaceController::requestSigMatch`; score/function/signature/engine rows with jump-to-function. |
+| **Diff dock** | Cross-image BSim matching: loads a second image in its own `WorkspaceController`, extracts `FuncFeature`s via `requestBsimFeatures`, runs `dc::matchFunctions`, and double-click decompiles the pair into the Compare dock. |
+| **Findings dock** | Findings from a `.reproj` database: the structured `findings` table (rule/level/message/uri/src, written by the CLI's `--sarif-in` import) is canonical, with legacy `[sarif:<rule>] <level>: <msg>` comments as fallback. Auto-loads a sibling `.reproj`/`<base>.reproj` on image open; View → Load Findings Database… picks any other file. Columns: level (severity-tinted), rule, kind, src, function, address, URI, message (props JSON on tooltip). Double-click/Enter jumps to the finding's address. |
+| **AI Assist dock** | LLM chat panel (see §8.4). |
+
+Menus/layout: File → Open/Exit, Edit → Rename/Signature/Find,
+Decompile → option toggles + Export.
+
+### 8.3 Architecture notes
+
+- `WorkspaceController` is the pub/sub seam: views query it and subscribe
+  to its signals. Keep engine calls on it, not in widgets.
+- New query kinds follow the `request*()` pattern — snapshot inputs on
+  the GUI thread, run under `queryLock_` read holds on `queryPool_`,
+  deliver via queued `QMetaObject::invokeMethod` with generation +
+  latest-request checks.
+- Heavy queries run async on a `QThreadPool` (max 4) with
+  generation-tagged supersede-on-new-request delivery; a background
+  `dc::Analyzer` fills the xref database.
+- Cross-image features: the Diff dock's compare image gets its own
+  `WorkspaceController` — never share one controller across two images.
+
+### 8.4 AI Assist
+
+The **AI Assist** dock (right column, tabbed with Findings) chats with an
+LLM about the currently displayed function. It is off until configured:
+
+1. Expand **Provider settings** in the dock.
+2. Pick a provider — **OpenAI-compatible** covers OpenAI, Azure-style
+   gateways, LM Studio, Ollama (`http://localhost:11434/v1`), OpenRouter,
+   etc.; **Anthropic** speaks the Messages API
+   (`https://api.anthropic.com`).
+3. Enter the base URL (the `/v1` prefix for OpenAI-style servers), model
+   name, and API key. Local servers typically need no key — leave it
+   empty.
+4. Tick **Enable AI Assist** and **Save**. **Test connection** pings the
+   provider's model-listing endpoint.
+
+On send, the typed question goes to the provider together with any
+attached context: the active function's decompiled C and/or linear
+disassembly (each bounded — oversized functions are truncated with a
+`[… truncated …]` marker, and the dock shows what was attached). Nothing
+is transmitted without an explicit Send, and replies are labelled
+`Assistant (AI generated)` — they are never written back to the database
+or the image.
+
+The API key persists in `QSettings` (`dc`/`re-gui`, group `aiAssist`)
+only — it is sent exclusively as the provider auth header
+(`Authorization: Bearer` / `x-api-key`) and never appears in request
+bodies, the transcript, or logs.
+
+### 8.5 GUI bridge (`--gui-bridge PORT`)
+
+`re-gui.exe --gui-bridge PORT [image]` opens a localhost-only
+(127.0.0.1) newline-JSON TCP server (`GuiBridge`, dedicated worker
+thread) exposing live `WorkspaceController` ops to external tools —
+`status`, `functions`, `strings`, `objects`, `entropy`, `decompile`,
+`disasm`, `cfg`, `xrefs`, `read_bytes`, `rename`, `type_override`,
+`signature`, `add_comment`, `comments`, `findings`, `search`. Max line
+1 MiB, 8 clients; every frame gets `{id, ok, result|error}`.
+
+The companion consumer is `riscv-decomp --mcp`: its `gui_connect`/`gui_*`
+tools (18 of them) drive a running GUI session — analyses and mutations
+hit the live controller, so dock state, rename overrides, and comments
+stay in sync with what the analyst sees. Without a bridge the `gui_*`
+tools fail cleanly. Aliases: `--mcp-bridge`, `--gui-bridge=PORT`.
+
+---
+
+## 9. Collaboration server (re-server)
+
+`re-server` is a standalone collaboration sync daemon for `.reproj`
+project files. It hosts one project database and serves the op-log sync
+protocol implemented by `dc::CollabServer` (`include/dc/collab_server.hpp`,
+`src/collab_server.cpp`) to any number of TCP clients.
+
+### 9.1 Run
+
+```
+re-server PROJECT.reproj [--host H] [--port P] [--author ID]
+        [--max-clients N] [--save-ms N]
+        [--tls --tls-cert FILE.pfx [--tls-cert-password PW]]
+```
+
+| flag | default | meaning |
+|---|---|---|
+| `--host` | `127.0.0.1` | bind address (IPv4 dotted-quad only; `0.0.0.0` = all interfaces) |
+| `--port` | `0` | TCP port; `0` picks an ephemeral port, printed on the `re-server listening on HOST:PORT` line |
+| `--author` | `re-server` | server identity recorded in op logs / welcome frames |
+| `--max-clients` | `32` | simultaneous client cap |
+| `--save-ms` | `500` | `.reops` sidecar save poll interval (also saved once on shutdown) |
+| `--tls` | off | serve TLS instead of plaintext TCP; requires `--tls-cert` |
+| `--tls-cert` | — | server cert+key bundle: PKCS#12 (`.pfx`) on all backends; PEM bundle (cert [+chain] + private key) also accepted on OpenSSL builds |
+| `--tls-cert-password` | none | password for the PFX / encrypted PEM key |
+
+Stop with Ctrl+C / SIGINT / SIGTERM.
+
+### 9.2 Protocol and wire compatibility
+
+Line-delimited JSON, one object per `\n`-terminated line (max 1 MiB per
+line). Client frames: `hello` (author + since watermark), `pull`, `push`,
+`ops`, `ping`. Server replies: `welcome` (with `opsSince(since)` delta),
+`ops` (pull response + broadcasts to other clients), `ack`, `pong`,
+`error`.
+
+`re-server` is wire-compatible with:
+
+- `re-collab serve` / `re-collab sync` (`apps/re-collab`) — the CLI
+  client used by `tests/check_collab.py` and `tests/check_re_server.py`.
+- `dc::CollabClient` in libdc — the same class a future re-gui sync panel
+  will use.
+
+Ops are merged through `SyncEngine::merge/submit`, so conflict resolution
+is the same deterministic LWW used by `.reops` file sync — no divergent
+semantics between transports.
+
+### 9.3 Persistence
+
+- Project data: the hosted `PROJECT.reproj` SQLite db (client-pushed ops
+  are applied to it).
+- Op log: `PROJECT.reops` JSON-lines sidecar. The daemon loads it at
+  startup (pre-server history is served to new clients) and rewrites it
+  whenever the merged log grows, plus once on shutdown. Restarting the
+  daemon on the same `.reproj` preserves the full log.
+
+### 9.4 TLS
+
+`--tls` enables TLS on the public listener via `apps/re-server/tls.cpp`:
+**Windows Schannel** (zero new dependencies — `secur32`+`crypt32` are OS
+libraries) or **OpenSSL** on other platforms when CMake's
+`find_package(OpenSSL)` succeeded at configure time. The public
+`--host`/`--port` socket terminates TLS and pipes plaintext to an inner
+`CollabServer` bound to `127.0.0.1` on an ephemeral port, so the op-log
+protocol inside TLS is byte-identical to plaintext mode.
+
+- **Cert**: `--tls-cert FILE` — PKCS#12 bundle containing cert + private
+  key works on every backend; on OpenSSL builds a PEM bundle
+  (certificate, optional chain certs, private key — encrypted keys use
+  `--tls-cert-password`) is also accepted. Generate a self-signed dev
+  cert with openssl:
+  ```
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem \
+      -out cert.pem -days 365 -subj "/CN=localhost" \
+      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+      -addext "extendedKeyUsage=serverAuth"
+  openssl pkcs12 -export -out server.pfx -inkey key.pem -in cert.pem -passout pass:
+  ```
+- **Clients**: `re-collab sync --tls` runs a loopback TLS relay (same
+  backend as the server) so the plaintext-only `dc::CollabClient` can
+  reach the TLS port. Server-cert validation uses the platform trust
+  store (Windows trusted roots / OpenSSL default paths, honoring
+  `SSL_CERT_FILE`/`SSL_CERT_DIR`) plus hostname check; `--tls-insecure`
+  skips validation (still fully encrypted — for self-signed dev certs
+  only).
+- **Limitations**: Windows always has TLS (Schannel); other platforms
+  have it only in OpenSSL-enabled builds — otherwise `--tls` fails
+  loudly, never downgrades; TLS 1.2+; no client-cert auth; plaintext
+  remains the default.
+
+Without `--tls`, the transport is **plaintext TCP**: the default bind is
+loopback-only and a non-loopback bind prints a loud `WARNING: …
+PLAINTEXT TCP` banner. For remote plaintext use, keep `re-server` on
+`127.0.0.1` behind a TLS-terminating proxy or SSH tunnel.
+
+### 9.5 Filesystem notes (slow / network / 9p mounts)
+
+The hosted `.reproj` is a SQLite db in WAL mode and the op log is a
+`.reops` JSON-lines sidecar rewritten via tmp-file + rename. Both are
+synchronous filesystem operations on every client push and every
+`--save-ms` tick.
+
+On filesystems where metadata or fsync round-trips are pathologically
+slow — observed on WSL2 `/mnt/<drive>` (DrvFs/9p), where a single
+`fsync`/`rename` can stall in uninterruptible kernel I/O for tens of
+seconds — sync clients can appear to "hang" even though no code is
+deadlocked. This is environmental, not a server bug:
+
+- Prefer hosting the `.reproj` on a native filesystem (ext4 inside WSL,
+  local NTFS paths accessed from Windows binaries).
+- The sidecar write is snapshotted under the engine lock but performed
+  after unlocking, so a slow `.reops` write cannot serialize client
+  request handling; raise `--save-ms` to reduce write frequency if
+  needed.
+- Client-side `re-collab edit/sync/info` on the same slow mount has the
+  same exposure (SQLite open/checkpoint + sidecar rewrite).
+
+### 9.6 Not in this slice
+
+- Conflict-resolution UI (ops carry `conflicted` flags; surfacing them in
+  re-gui is a separate item).
+- Private-Lumina-style function-metadata lookup server.
+- Authentication / multi-project hosting (one `.reproj` per process).
+
+---
+
+## 10. Supported ISA
 
 Decompilation backends (decode → lift → shared IR pipeline):
 
@@ -586,7 +877,7 @@ RV32 detail:
   ELF32 path, non-RISC-V architectures on the default path (custom ISAs
   go through `--image --plugin`/`--sleigh` instead).
 
-## 9. Known limitations
+## 11. Known limitations
 
 What is still opaque or partial today:
 
@@ -633,7 +924,7 @@ What is still opaque or partial today:
 
 ---
 
-## 10. Troubleshooting
+## 12. Troubleshooting
 
 | Symptom | Likely cause / fix |
 |---|---|
@@ -655,9 +946,9 @@ input error.
 
 ---
 
-## 11. Testing
+## 13. Testing
 
-`ctest --test-dir build-msvc` runs 265 tests: unit tests (`dc_tests`),
+`ctest --test-dir build-msvc` runs 288 tests: unit tests (`dc_tests`),
 DWARF parser tests (`dc_dwarf_tests`), per-function end-to-end
 decompilation checks, switch/jump-table fixtures, stripped-binary
 discovery, call-graph queries, `--jobs` determinism, `--emulate`,
@@ -673,6 +964,71 @@ Unicorn-oracle run where available).
 
 ---
 
-*Keep this manual in sync with `src/main.cpp` usage text,
-`CMakeLists.txt` test targets, and the Roadmap section of
-`Features/README.md`.*
+---
+
+## Appendix: workflow recipes
+
+### A. Decompile a single function from a RISC-V ELF
+```powershell
+.\riscv-decomp.exe --func main --output main.c sample.elf
+```
+
+### B. Decompile everything with parallel workers
+```powershell
+.\riscv-decomp.exe --all --jobs 8 --output full.c sample.elf
+```
+
+### C. Analyze a stripped binary iteratively (.dcp project)
+```powershell
+.\riscv-decomp.exe --all --save work.dcp stripped.elf
+.\riscv-decomp.exe --load work.dcp --func sub_0x401000 --output f.c stripped.elf
+.\riscv-decomp.exe --load work.dcp --rename sub_0x401000=parse_input --type parse_input=int32_t(int8_t*) --all --save work.dcp stripped.elf
+```
+
+### D. Generic image (PE/ELF64/firmware)
+```powershell
+.\riscv-decomp.exe --image --list prog.exe
+.\riscv-decomp.exe --image --func main a64.elf
+.\riscv-decomp.exe --image --raw 0x1000 --arch rv32 firmware.bin
+```
+
+### E. Search for a pattern
+```powershell
+.\riscv-decomp.exe --search bytes:DE AD ?? EF sample.elf
+.\riscv-decomp.exe --search str:"password" sample.elf
+.\riscv-decomp.exe --search mn:addi --search-in .text sample.elf
+```
+
+### F. Build and query a .reproj database
+```powershell
+.\riscv-decomp.exe --reproj work.reproj sample.elf
+.\riscv-decomp.exe --reproj-info work.reproj
+.\riscv-decomp.exe --db-rename work.reproj 0x401000 helper
+.\riscv-decomp.exe --db-comment work.reproj 0x401000 eol "validates input"
+.\riscv-decomp.exe --db-decompile work.reproj --func helper --output helper.c sample.elf
+```
+
+### G. Run the MCP server
+```powershell
+.\riscv-decomp.exe --mcp sample.elf
+```
+
+### H. Run the GUI with bridge
+```powershell
+build-msvc\re-gui.exe --gui-bridge 9000 sample.elf
+# then, in another session:
+.\riscv-decomp.exe --mcp
+# and call gui_connect / gui_decompile etc.
+```
+
+### I. Run the collaboration server
+```
+re-server project.reproj --port 5000 --author alice
+```
+
+---
+
+*This is the canonical user manual. Keep it in sync with `src/main.cpp`
+usage text, `CMakeLists.txt` test targets, `apps/re-gui/README.md`,
+`apps/re-server/README.md`, and the Roadmap section of
+`docs/features/README.md`.*

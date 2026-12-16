@@ -1,5 +1,5 @@
 r"""
-Generate F:\AiMlBrain\decompiler\docs\MANUAL.pdf from docs\MANUAL.md.
+Generate docs/USER_MANUAL.pdf from the canonical docs/USER_MANUAL.md.
 
 Produces a publication-grade technical manual with:
 - Embedded TrueType typography (Segoe UI + Consolas, with Helvetica/Courier fallback)
@@ -14,6 +14,7 @@ Produces a publication-grade technical manual with:
 
 import os
 import re
+from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 from reportlab.lib import colors
@@ -37,8 +38,8 @@ from reportlab.platypus import (
 )
 from reportlab.platypus.tableofcontents import TableOfContents
 
-MD_PATH = r"F:\AiMlBrain\decompiler\docs\MANUAL.md"
-PDF_PATH = r"F:\AiMlBrain\decompiler\docs\MANUAL.pdf"
+MD_PATH = str(Path(__file__).resolve().parent.parent / "docs" / "USER_MANUAL.md")
+PDF_PATH = str(Path(__file__).resolve().parent.parent / "docs" / "USER_MANUAL.pdf")
 
 PAGE_W, PAGE_H = letter
 MARGIN_X = 48
