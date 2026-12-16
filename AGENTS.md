@@ -3925,3 +3925,38 @@ semantics. Treat with the same care as the multi-session switch arc.
 — without it cl.exe runs but cannot find cstdint. Test binaries land in
 `build-rel/*.exe` (NOT `Release/`); the decompiler binary is
 `build-rel/riscv-decomp.exe`.
+
+
+### Backward-goto corpus census (measured, post cone-admission arc)
+
+Per-function census on `algo_static_x64_O2` after all structuring fixes
+(7,608-7,611 residual backward gotos — the count is stable because these
+are NOT loop-structuring failures in the classical sense):
+
+- 81% of backward gotos sit in functions WITH recognized (and mostly
+  structured) loops. They are **jump-threaded DAG joins**: acyclic shared
+  tails laid out backward in memory by -O2 block reordering, plus
+  mid-loop-entry edges (17 gotos into one loop latch in
+  `_dl_relocate_object_no_relro`). They are not representable without
+  either duplication or guard state — confirming the earlier
+  `_IO_new_file_fopen` SCC analysis. The only real fix is bounded
+  multi-block DAG duplication (documented explosion hazard) or
+  region-ordering work.
+- Irreducible multi-entry loops are a MINORITY class (e.g.
+  `_dl_tunable_set_hwcaps`: 0 loops recognized, 35 Tarjan-filtered edges —
+  the arm-end back edges themselves get filtered once mid-loop entries
+  like `41d8ed -> 41d900` poison the reachunder walk).
+- `__printf_fp_buffer_1_isra_0` shape: 141 backward gotos with ZERO bad
+  edges and ZERO recognized loops — i.e. provably acyclic backward-in-layout
+  jumps, pure jump-threading artifacts.
+- The coneToJoin loop-context admission (`ac7bb6c`) fires correctly but is
+  numerically marginal on -O2 corpus code (~114 changed lines) — its class
+  is real but rare in optimized output. Do NOT expect further large wins
+  from switch-arm structuring; the frontier is duplication/region-ordering.
+
+Volume side, final arc totals on the same binary: 9,806,400 -> 6,716,448
+chars (-31.5%): dead lazy-flag sweep -21.9% (`f0e0667`), lane-ceremony
+compression additional -14.1% (`e53996b`). Residual composition is now
+semantic content: 46% ordinary assignments, 14% vector lane decomposition
+(real lane trees, not ceremony), 6.5% goto lines. Big-line pathology is
+dead: 95.8%+ of bytes live in sub-800-char lines.
