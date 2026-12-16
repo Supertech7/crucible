@@ -1846,8 +1846,20 @@ private:
                         // them as for/while/do-while whose break/continue
                         // bind the LOOP — inside a switch arm those keywords
                         // would bind the SWITCH instead, so a cone touching
-                        // loop machinery must stay a goto arm.
+                        // loop machinery must stay a goto arm. The machinery
+                        // blocks are tracked separately from body blocks:
+                        // inside a loop context the innermost loop's own
+                        // body blocks are the cone's natural material (the
+                        // case-arm-internal diamonds), and swArmDepth_'s
+                        // exit-edge lowering plus C's continue-through-switch
+                        // semantics make their emission exact — what must
+                        // keep vetoing is loop machinery of ANY loop (a
+                        // header/latch inline would break the loop's own
+                        // structuring) and body blocks of loops NESTED inside
+                        // the innermost (they belong to the nested loop's
+                        // structuring, not to this cone).
                         std::unordered_set<int> loopBlocks;
+                        std::unordered_set<int> loopMachinery;
                         // Loop headers and pre-headers are NOT valid goto
                         // exits: a `goto L_<header>` lands before the
                         // `for (`/`while (` line and re-runs the init (or
@@ -1861,9 +1873,36 @@ private:
                             loopBlocks.insert(L.latch);
                             loopBlocks.insert(L.exit);
                             for (int b : L.body) loopBlocks.insert(b);
+                            if (h >= 0) loopMachinery.insert(h);
+                            if (L.preHeader >= 0) loopMachinery.insert(L.preHeader);
+                            if (L.latch >= 0) loopMachinery.insert(L.latch);
+                            if (L.exit >= 0) loopMachinery.insert(L.exit);
                             if (h >= 0) loopEntry.insert(h);
                             if (L.preHeader >= 0) loopEntry.insert(L.preHeader);
                         }
+                        // Cone admissibility of a loop-affiliated block when
+                        // a loop context is active: the block must belong to
+                        // the innermost loop's body, must not be machinery of
+                        // any loop, and must not belong to the body of any
+                        // loop nested inside the innermost one (its header
+                        // lies inside the innermost body — natural nesting is
+                        // a tree, so this exactly captures strict nesting;
+                        // outer-loop bodies contain the innermost body but
+                        // their headers do not lie inside it).
+                        const auto coneLoopOk = [&](int x) -> bool {
+                            if (!loopBlocks.count(x)) return true;
+                            if (ctx_.empty()) return false;
+                            if (loopMachinery.count(x)) return false;
+                            const LoopCtx& inner = ctx_.back();
+                            if (inner.body == nullptr ||
+                                !inner.body->count(x)) return false;
+                            for (const auto& [h2, L2] : loops_) {
+                                if (h2 == inner.header) continue;
+                                if (!inner.body->count(h2)) continue;
+                                if (L2.body.count(x)) return false;
+                            }
+                            return true;
+                        };
                         // Bounded branching-cone proof (the deferred
                         // multi-exit case): true when EVERY path from exit
                         // block e reaches J, through a small region emitSeq
@@ -1883,10 +1922,16 @@ private:
                         // bodies as goto arms rather than vacuously
                         // "reaching" every candidate join. A back-edge cycle
                         // that never reaches J also vetoes (gray revisit),
-                        // as do cones larger than kMaxConeBlocks. Disabled
-                        // inside a loop context: advance()'s
-                        // break/continue/goto choice there is ambiguous
-                        // under a switch arm. The cap is a compile-time
+                        // as do cones larger than kMaxConeBlocks. Inside a
+                        // loop context the proof is admitted for the
+                        // innermost loop's own non-machinery body blocks
+                        // (coneLoopOk): advance()/actionText() lower
+                        // loop-exit edges inside switch arms to plain gotos
+                        // via swArmDepth_, and `continue` passes through
+                        // switches to bind the enclosing loop in C — the two
+                        // exactness properties the historical blanket veto
+                        // predates (it was written before swArmDepth_
+                        // existed). The cap is a compile-time
                         // bound only — every correctness condition is a
                         // separate explicit veto above, so a larger budget
                         // cannot mis-structure; it merely spends more time
@@ -1896,7 +1941,6 @@ private:
                         constexpr int kMaxConeBlocks = 96;
                         const auto coneToJoin = [&](int e, int J) -> bool {
                             if (e == J || fwdToJoin(e, J)) return true;
-                            if (!ctx_.empty()) return false;
                             int budget = kMaxConeBlocks;
                             std::unordered_map<int, char> memo;
                             std::unordered_set<int> onstack;
@@ -1906,7 +1950,7 @@ private:
                                     if (x < 0 || x >= nB ||
                                         bodyIdSet.count(x) || x == cur ||
                                         consumed_[x] || stop.count(x) ||
-                                        loopBlocks.count(x)) {
+                                        !coneLoopOk(x)) {
                                         return false;
                                     }
                                     const auto mi = memo.find(x);
