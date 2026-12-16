@@ -1,5 +1,65 @@
 # riscv-decomp — agent knowledge
 
+## How to use this file (read first)
+
+This is an append-mostly knowledge log for agent sessions: each `##`
+section is one implementation or investigation entry, loosely
+reverse-chronological in the top half; the bottom half (from "xmm16+
+extended-register container fix" down) is the x64 vector-compression
+arc in session order. Do NOT read end-to-end - grep for the subsystem
+you are touching. Section titles are stable anchors; line numbers rot.
+
+Operational rules that have burned sessions before:
+
+- **MSVC builds need vcvars64 in the shell**: `cmd.exe //c "call
+  F:\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat >nul && cmake
+  --build build-msvc"`. A plain bash shell silently configures MinGW
+  GCC instead - wrong toolchain, wrong warning surface.
+- **cmd.exe quoting**: `|` inside a `ctest -E` regex is a pipe
+  operator under cmd. Run ctest from bash directly, or single-quote
+  carefully - a mangled exclusion regex silently runs the FULL suite
+  including hour-scale corpus fuzz campaigns.
+- **Never run parallel builds during realbench** - phase 3 has a hard
+  1800s timeout and silently records zero rows under load while ctest
+  still exits 0. See "Build & validate (Windows, MSVC)".
+- **Never bind string_view to a temporary** (substr of a temporary
+  string). Passes locally for months, fails in CI. `/RTC1 /Od /MDd`
+  debug builds expose it. See "string_view-of-temporary dangling
+  pitfall".
+- **libz3 binaries are NOT in git** - CMake downloads+verifies them at
+  configure time; do not re-vendor. Decompiling needs `libz3.dll`
+  beside the exe or on PATH. See "libz3 binaries are NOT in git".
+- **Implicit ABI-register reads defect class**: any pass enumerating
+  register reads must use `collectStmtReadsAll`/`collectStmtDefs`/
+  `collectTermReadsAll` (ir.cpp), never hand-rolled scans. Full rule:
+  docs/BUG_FIXES.md summary block.
+- **decompile_* CTest expectations are regexes on pseudo-C** - update
+  them deliberately when output legitimately improves; never weaken to
+  force green. See "Legacy decompile CTest regex maintenance".
+- **Warning budget**: `python tools/check_warnings.py <build-log>`
+  compares MSVC warning counts against tests/warning_budget.json;
+  regenerate with `--update` on a known-clean tree.
+
+Topic map (grep the quoted titles):
+
+- Active structurer frontier: "Post-compression frontier",
+  "Dispatch-entry switch-index snapshots", "Non-postdominating
+  arm-entry tail duplication", "emission CFG: resolved-switch pruning"
+- x64/aarch64 vector compression: "Lane-vector volume arc",
+  "vpcmpb compression VALIDATED", "Width-fragmentation",
+  "Lane-matcher residual - ROOT CAUSE SOLVED"
+- Type/frame recovery: "Affine/64-bit frame recovery", "T1 print-level
+  conversion-noise reduction"; invariants also in
+  .agents/skills/riscv-decomp-type-and-pointer-recovery
+- Debug metadata: "Go pclntab textStart/nameOff reality fixes",
+  "PE/Mach-O naming-enrichment gate restructure"; DWARF invariants in
+  .agents/skills/riscv-decomp-dwarf
+- Interfaces: "MCP multi-architecture image targets"; GUI/collab in
+  docs/USER_MANUAL.md sections 8-9
+- Tooling infra: "tools/samplegen-rs - Rust sample-corpus workbench",
+  tests/fuzz/README.md for the fuzz harness layout
+
+
 ## MCP multi-architecture image targets (VALIDATED)
 
 MCP image-capable analysis tools now expose optional boolean `image` and
@@ -3152,20 +3212,24 @@ highest-value single extension: it unlocks eq + minmax + gt + vpcmp
 residuals simultaneously. xmm_hi companion extraction is print-time only
 (IR positions ARE uniform) - NOT a blocker, confirmed.
 
-## vpcmpb compression VALIDATED (post-5c61763): realbench 93/93, 0 failures,
-## syntax baseline unchanged, 93 truth executions. Matcher fires 51x corpus-wide
-## including correct partial compression of ymm-tree low-16 subchains.
+## vpcmpb compression VALIDATED (post-5c61763)
 
-## Memory-lane load-splitting RULED OUT: no pass rewrites wide memory lanes
-## into per-lane narrow loads (emit_prep Load refs are constant-folding only).
-## Memory lane IR stays Extract(LoadW(uniformbase), lane*8, 8) — structurally
-## unifiable by the existing matchers. Therefore the pcmpeq-residual blocker
-## is NOT the memory side: it is the vector-register side (concat-fragmented
-## bases like Concat(tmp, dc_d64u(ft)) surviving to emission in some trees)
-## or leaf-width metadata loss. Next session: unit-harness test of the exact
-## mixed shape (xmm reg lanes vs wide-load lanes) — if it compresses, the
-## residual blocker is confirmed as the concat-fragmented vector operands,
-## which routes back to the SSA-fragmentation master item.
+Realbench 93/93, 0 failures, syntax baseline unchanged, 93 truth
+executions. Matcher fires 51x corpus-wide including correct partial
+compression of ymm-tree low-16 subchains.
+
+## Memory-lane load-splitting RULED OUT
+
+No pass rewrites wide memory lanes into per-lane narrow loads
+(emit_prep Load refs are constant-folding only).
+Memory lane IR stays Extract(LoadW(uniformbase), lane*8, 8) — structurally
+unifiable by the existing matchers. Therefore the pcmpeq-residual blocker
+is NOT the memory side: it is the vector-register side (concat-fragmented
+bases like Concat(tmp, dc_d64u(ft)) surviving to emission in some trees)
+or leaf-width metadata loss. Next session: unit-harness test of the exact
+mixed shape (xmm reg lanes vs wide-load lanes) — if it compresses, the
+residual blocker is confirmed as the concat-fragmented vector operands,
+which routes back to the SSA-fragmentation master item.
 
 ## ymm high-half offset — THE residual blocker, FOUND AND FIXED
 
