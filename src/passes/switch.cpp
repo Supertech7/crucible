@@ -12,6 +12,25 @@
 namespace dc {
 using namespace detail;
 
+namespace {
+// True when some Load node inside e reads the given register anywhere in
+// its address expression — the movslq writeback idiom, where the load
+// address uses the index register the same assign then overwrites.
+bool writebackOfIndexedLoad(const ExprPtr& e, uint32_t reg, int depth) {
+    if (!e || depth > 24) return false;
+    if (e->kind == Expr::Kind::Load) {
+        std::unordered_set<uint32_t> rd;
+        collectReads(e->lhs, rd);
+        if (rd.count(reg)) return true;
+    }
+    if (writebackOfIndexedLoad(e->lhs, reg, depth + 1) ||
+        writebackOfIndexedLoad(e->rhs, reg, depth + 1) ||
+        writebackOfIndexedLoad(e->selElse, reg, depth + 1)) return true;
+    for (const auto& a : e->args)
+        if (writebackOfIndexedLoad(a, reg, depth + 1)) return true;
+    return false;
+}
+}  // namespace
 // The DNF bound helpers used by the guard-chain attempt below
 // (BoundAlt/BoundAlts, collectBoundLeaf, collectBoundsDnfRec,
 // collectBoundsDnf, normalizeRanges) live in detail:: via
@@ -722,11 +741,48 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
                     // gate exists to reject.
                     const bool entryTerms = targetEnvComposed &&
                                             sameExpr(ri.expr, td.idx);
-                    if (!entryTempOk || !entryTerms || !isPure(switchIndex))
+                    ExprPtr captureExpr;
+                    if (entryTerms) {
+                        captureExpr = switchIndex;
+                    } else if (entryTempOk && td.idx &&
+                               td.idx->kind == Expr::Kind::Reg) {
+                        // Rebased-in-guard form: resolution rewrote the
+                        // index into guard-entry terms, so materializing
+                        // the resolved expression at dispatch entry would
+                        // misread. But a bare-register td.idx is itself
+                        // the correct entry-time index: the attempt parsed
+                        // td.idx composed through the guard env
+                        // (entryTempOk), proving the guard-constrained
+                        // value IS this register's end-of-guard value, and
+                        // the guard edge reaches the dispatch directly, so
+                        // the register holds exactly that value at block
+                        // entry. Sound only while nothing in the dispatch
+                        // rewrites the register before the table load
+                        // reads it — accept the writeback-of-the-load
+                        // itself (the movslq collision this path exists
+                        // for) but reject any earlier clobber.
+                        bool clobberedBeforeLoad = false;
+                        bool seenWriteback = false;
+                        for (const auto& s : block.stmts) {
+                            if (seenWriteback) break;
+                            if (s.kind != StmtKind::Assign ||
+                                s.dst != td.idx->reg) continue;
+                            if (s.value &&
+                                writebackOfIndexedLoad(s.value,
+                                                       td.idx->reg, 0)) {
+                                seenWriteback = true;
+                            } else {
+                                clobberedBeforeLoad = true;
+                                break;
+                            }
+                        }
+                        if (!clobberedBeforeLoad) captureExpr = td.idx;
+                    }
+                    if (!entryTempOk || !captureExpr || !isPure(captureExpr))
                         return false;
                     entryIndexTemp = allocSwitchIndexTemp();
                     if (!entryIndexTemp) return false;
-                    entryIndexExpr = switchIndex;
+                    entryIndexExpr = captureExpr;
                     switchIndex = Expr::makeReg(entryIndexTemp);
                 }
             }

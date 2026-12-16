@@ -433,6 +433,83 @@ bool sameGuardOperands(const ExprPtr& a, const ExprPtr& b, GuardPair& gp,
     return false;
 }
 
+
+// ---- constant-reassociation-tolerant ZF agreement ---------------------
+//
+// x86-64 PIC switch guards rebase the index inside the guard block itself
+// (`sub $0x4,%rax` before `cmp $0x17,%rax`). When the guard condition is
+// env-composed, the ZF atom's subtraction `Sub(x_cmp, y_cmp)` has the cmp
+// constant folded into the rebase: `Sub(Sub(rax,4),0x17)` canonicalizes to
+// `Sub(rax,0x1b)` at construction. The ordering (CF) atom keeps the true
+// cmp operands `(Sub(rax,4), 0x17)`, so naive per-operand agreement fails
+// and the whole guard never normalizes.
+//
+// Equality is immune to this: x - y == 0 depends only on the DIFFERENCE
+// value, and modular add/sub reassociation is exact. Decompose both the
+// candidate subtraction and the established pair difference into linear
+// form (single non-constant base term plus net constant offset) — when
+// base and offset agree, the zero test is provably the same equality the
+// established comparison tests. ORDERING atoms never use this path: a
+// borrow is not a function of the difference, so they keep exact
+// per-operand matching in sameGuardOperands.
+
+// Linear decomposition of an expression's value as (base, konst) with the
+// value == base + konst (mod 2^64). Fails for more than one non-constant
+// base term, a negative base coefficient, or deep chains. Pure constants
+// decompose with base == nullptr. The constant accumulates in uint64_t:
+// the domain is modular machine arithmetic, and only bit-pattern equality
+// of the net constant is ever tested.
+bool linDecompRec(const ExprPtr& e, ExprPtr& base, uint64_t& konst, int sign,
+                  int depth) {
+    if (!e || depth > 10) return false;
+    if (e->kind == Expr::Kind::Imm) {
+        if (sign > 0)
+            konst += static_cast<uint64_t>(e->imm);
+        else
+            konst -= static_cast<uint64_t>(e->imm);
+        return true;
+    }
+    if (e->kind == Expr::Kind::Bin &&
+        (e->binOp == BinOp::Add || e->binOp == BinOp::Sub)) {
+        if (!linDecompRec(e->lhs, base, konst, sign, depth + 1)) return false;
+        return linDecompRec(e->rhs, base, konst,
+                            e->binOp == BinOp::Add ? sign : -sign, depth + 1);
+    }
+    if (sign < 0 || base) return false;
+    base = e;
+    return true;
+}
+
+// True when the subtraction x - y provably evaluates to the same machine
+// difference as the established comparison pair gp.x - gp.y. Both sides
+// must reduce to the same single-base linear form; constant-only
+// differences never match a base-carrying pair (a constant zero test is
+// not a comparison of the index).
+bool zfDiffAgrees(const ExprPtr& x, const ExprPtr& y, const GuardPair& gp) {
+    if (!gp.set || !gp.x || !gp.y) return false;
+    ExprPtr baseG = nullptr;
+    uint64_t konstG = 0;
+    if (!linDecompRec(gp.x, baseG, konstG, 1, 0)) return false;
+    if (!linDecompRec(gp.y, baseG, konstG, -1, 0)) return false;
+    ExprPtr baseC = nullptr;
+    uint64_t konstC = 0;
+    if (!linDecompRec(x, baseC, konstC, 1, 0)) return false;
+    if (!linDecompRec(y, baseC, konstC, -1, 0)) return false;
+    if (!baseG || !baseC) return false;
+    return konstG == konstC && sameExpr(baseG, baseC);
+}
+
+// ZF zero-test operand agreement: exact per-operand match first, then the
+// reassociation-tolerant difference proof. The ordering atom's pair stays
+// authoritative — a borrow is not difference-determined, so only equality
+// atoms may use the tolerant path.
+bool zfSubAgrees(const ExprPtr& x, const ExprPtr& y, GuardPair& gp,
+                 bool commutative) {
+    if (sameGuardOperands(x, y, gp, commutative)) return true;
+    if (!gp.set) return false;
+    return zfDiffAgrees(x, y, gp);
+}
+
 // Outcome mask for a leaf atom, or -1 when unrecognized. Handles plain
 // unsigned/equality comparisons, the masked-subtraction zero tests the
 // narrow-width cmp lifter emits for ZF, and the 64-bit Flag carry forms.
@@ -454,7 +531,7 @@ int guardAtomMask(const ExprPtr& e, GuardPair& gp) {
         const ExprPtr& sub = inner;
         if (sub->kind == Expr::Kind::Bin && sub->binOp == BinOp::Sub &&
             sub->lhs && sub->rhs) {
-            if (sameGuardOperands(sub->lhs, sub->rhs, gp, true))
+            if (zfSubAgrees(sub->lhs, sub->rhs, gp, true))
                 return e->binOp == BinOp::Eq ? kOutEq : (kOutLt | kOutGt);
         }
         // Wrappers around the subtraction: ZeroExt / Extract / mask-And.
@@ -462,13 +539,13 @@ int guardAtomMask(const ExprPtr& e, GuardPair& gp) {
              inner->kind == Expr::Kind::Extract) && inner->lhs &&
             inner->lhs->kind == Expr::Kind::Bin &&
             inner->lhs->binOp == BinOp::Sub) {
-            if (sameGuardOperands(inner->lhs->lhs, inner->lhs->rhs, gp, true))
+            if (zfSubAgrees(inner->lhs->lhs, inner->lhs->rhs, gp, true))
                 return e->binOp == BinOp::Eq ? kOutEq : (kOutLt | kOutGt);
         }
         if (inner->kind == Expr::Kind::Bin && inner->binOp == BinOp::And &&
             inner->lhs && inner->lhs->kind == Expr::Kind::Bin &&
             inner->lhs->binOp == BinOp::Sub) {
-            if (sameGuardOperands(inner->lhs->lhs, inner->lhs->rhs, gp, true))
+            if (zfSubAgrees(inner->lhs->lhs, inner->lhs->rhs, gp, true))
                 return e->binOp == BinOp::Eq ? kOutEq : (kOutLt | kOutGt);
         }
     }
