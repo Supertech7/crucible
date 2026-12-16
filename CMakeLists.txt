@@ -273,6 +273,7 @@ endif()
 
 add_executable(riscv-decomp
     src/main.cpp
+    src/cli/argparse.cpp
     src/cli/callgraph.cpp
     src/cli/search.cpp
     src/cli/heuristics.cpp
