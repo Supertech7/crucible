@@ -6,10 +6,10 @@ Defects caught and fixed across the development of `riscv-decomp` (features excl
 
 | Session | High | Medium | Low | Total |
 |---|---:|---:|---:|---:|
-| [This session](#this-session) (`#1`–`#287`) | 63 | 128 | 96 | 287 |
+| [This session](#this-session) (`#1`–`#287`) | 62 | 125 | 100 | 287 |
 | [Previous session](#previous-session) (`#5`–`#14`) | 2 | 5 | 3 | 10 |
 | [Earlier sessions](#earlier-sessions) (`#15`–`#23`, bug groups) | 4 | 4 | 1 | 9 |
-| **Combined total** | **69** | **137** | **100** | **306** |
+| **Combined total** | **68** | **134** | **104** | **306** |
 
 > **Recurring defect class — implicit ABI-register reads:** Read-counting and scanning helpers repeatedly missed non-obvious register reads (`#4`, `#10`, `#11`, `#14`, `#29`, `#34`, `#63`, `#69`, `#70`, `#71`, Previous `#7`, Earlier `#15`, Earlier `#17`):
 > - Bare `return` implicitly reads `a0`.
@@ -20,14 +20,14 @@ Defects caught and fixed across the development of `riscv-decomp` (features excl
 
 ## Table of Contents
 
-- [This session](#this-session) (202 bugs)
-  - [SSA, dataflow, and interprocedural analysis](#ssa-dataflow-and-interprocedural-analysis) (53)
-  - [Type and pointer recovery](#type-and-pointer-recovery) (16)
+- [This session](#this-session) (287 bugs)
+  - [SSA, dataflow, and interprocedural analysis](#ssa-dataflow-and-interprocedural-analysis) (57)
+  - [Type and pointer recovery](#type-and-pointer-recovery) (15)
   - [Control-flow structuring](#control-flow-structuring) (10)
-  - [C emitter and formatting](#c-emitter-and-formatting) (33)
-  - [Function discovery, ELF, and robustness](#function-discovery-elf-and-robustness) (27)
+  - [C emitter and formatting](#c-emitter-and-formatting) (35)
+  - [Function discovery, ELF, and robustness](#function-discovery-elf-and-robustness) (150)
   - [DWARF debug info](#dwarf-debug-info) (15)
-  - [Tests and harness](#tests-and-harness) (6)
+  - [Tests and harness](#tests-and-harness) (5)
   - [Stale test expectations](#stale-test-expectations)
 - [Previous session](#previous-session) (10 bugs)
 - [Earlier sessions](#earlier-sessions) (9 bug groups)
@@ -36,7 +36,11 @@ Defects caught and fixed across the development of `riscv-decomp` (features excl
 
 ## This session
 
-**125 bugs fixed**:
+**287 bugs fixed** — the severity breakdown immediately below covers the
+original `#1`–`#125` arc exactly; later arcs extended the same numbering
+through `#287` (that extension is 31 High / 68 Medium / 63 Low):
+
+**`#1`–`#125` arc: 125 bugs fixed**:
 - **31 High** (`#3`, `#5`, `#6`, `#7`, `#8`, `#10`, `#11`, `#12`, `#13`, `#16`, `#55`, `#60`, `#61`, `#66`, `#67`, `#68`, `#70`, `#72`, `#82`, `#83`, `#95`, `#96`, `#98`, `#99`, `#100`, `#101`, `#106`, `#107`, `#108`, `#111`, `#112`)
 - **57 Medium** — 19 latent/near-miss (`#4`, `#17`, `#18`, `#29`, `#65`, `#69`, `#71`, `#97`, `#102`, `#109`, `#114`, `#115`, `#116`, `#117`, `#119`, `#120`, `#121`, `#122`, `#123`), 8 feature-blocking/DWARF (`#14`, `#19`, `#20`, `#21`, `#22`, `#27`, `#75`, `#76`), 8 broken/invalid output (`#26`, `#30`, `#33`, `#51`, `#57`, `#90`, `#110`, `#113`), 13 missed optimization/recovery (`#31`, `#34`, `#35`, `#36`, `#39`, `#52`, `#58`, `#59`, `#62`, `#63`, `#73`, `#74`, `#104`), 1 test integrity (`#9`), 5 robustness (`#78`, `#79`, `#80`, `#103`, `#105`), 3 emitter soundness (`#84`, `#85`, `#86`)
 - **37 Low** (`#1`, `#2`, `#15`, `#23`, `#24`, `#25`, `#28`, `#32`, `#37`, `#38`, `#40`, `#41`, `#42`, `#43`, `#44`, `#45`, `#46`, `#47`, `#48`, `#49`, `#50`, `#53`, `#54`, `#56`, `#64`, `#77`, `#81`, `#87`, `#88`, `#89`, `#91`, `#92`, `#93`, `#94`, `#118`, `#124`, `#125`)

@@ -47,7 +47,7 @@ log see `Features/README.md` (architecture deep-dive) and `BUG_FIXES.md`
 ```powershell
 cmake -S . -B build-msvc -G Ninja
 cmake --build build-msvc
-ctest --test-dir build-msvc          # 288 tests
+ctest --test-dir build-msvc          # 290 tests
 ```
 
 ```bash
@@ -948,7 +948,7 @@ input error.
 
 ## 13. Testing
 
-`ctest --test-dir build-msvc` runs 288 tests: unit tests (`dc_tests`),
+`ctest --test-dir build-msvc` runs 290 tests: unit tests (`dc_tests`),
 DWARF parser tests (`dc_dwarf_tests`), per-function end-to-end
 decompilation checks, switch/jump-table fixtures, stripped-binary
 discovery, call-graph queries, `--jobs` determinism, `--emulate`,
