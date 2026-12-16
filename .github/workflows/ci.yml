@@ -170,6 +170,85 @@ jobs:
           if-no-files-found: ignore
           path: build-py-ci/Testing/Temporary/LastTest.log
 
+
+  windows-package:
+    name: windows-package
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Cache z3 binaries
+        uses: actions/cache@v4
+        with:
+          path: third_party/z3/lib
+          key: z3-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      # Qt is needed only for this packaging/GUI job; the core CLI builds
+      # remain dependency-free apart from the vendored solver runtime.
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+
+      - name: Configure GUI package build
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSINSTALL=%%i
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
+          cmake -S . -B build-dist-ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DDC_GUI=ON
+
+      # re-gui's POST_BUILD step runs windeployqt, so apps/re-gui is already
+      # a redistributable Qt payload when tools/build_dist.py copies it.
+      - name: Build package targets
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSINSTALL=%%i
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
+          cmake --build build-dist-ci --target riscv-decomp re-collab re-gui --parallel 2
+
+      - name: Assemble and verify portable dist
+        shell: cmd
+        run: |
+          python tools\build_dist.py --cli-build build-dist-ci --gui-build build-dist-ci --out dist-ci --clean
+          if errorlevel 1 exit /b 1
+          if not exist dist-ci\cli\riscv-decomp.exe exit /b 1
+          if not exist dist-ci\cli\re-collab.exe exit /b 1
+          if not exist dist-ci\cli\libz3.dll exit /b 1
+          if not exist dist-ci\cli\msvcp140.dll exit /b 1
+          if not exist dist-ci\cli\vcruntime140.dll exit /b 1
+          if not exist dist-ci\gui\re-gui.exe exit /b 1
+          if not exist dist-ci\gui\Qt6Core.dll exit /b 1
+          if not exist dist-ci\gui\platforms\qwindows.dll exit /b 1
+          dist-ci\cli\riscv-decomp.exe --help >nul
+          if errorlevel 1 exit /b 1
+
+      - name: Archive portable dist
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: Compress-Archive -Path dist-ci\* -DestinationPath crucible-windows-x64.zip -Force
+
+      - name: Upload portable dist artifact
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: crucible-windows-x64
+          path: crucible-windows-x64.zip
+          retention-days: 14
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-package-diagnostics
+          if-no-files-found: ignore
+          path: build-dist-ci/CMakeFiles/CMakeOutput.log
+
   rust-samplegen:
     name: rust-samplegen-${{ matrix.os }}
     strategy:

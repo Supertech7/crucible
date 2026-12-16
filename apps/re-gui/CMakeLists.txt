@@ -48,6 +48,31 @@ set_target_properties(re-gui PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON)
 
+# Deploy the Qt runtime next to the executable on Windows. dist packaging
+# copies this directory verbatim, so relying on a manual windeployqt run
+# would make release artifacts non-reproducible (and easy to build without
+# the platform plugins). --compiler-runtime also stages the MSVC runtime
+# needed on machines without the Visual C++ redistributable installed.
+if(WIN32)
+    get_filename_component(_dc_qt_prefix "${Qt6_DIR}/../../.." ABSOLUTE)
+    find_program(DC_QT_WINDEPLOYQT_EXECUTABLE
+        NAMES windeployqt windeployqt.exe
+        HINTS "${_dc_qt_prefix}/bin"
+        NO_DEFAULT_PATH)
+    if(DC_QT_WINDEPLOYQT_EXECUTABLE)
+        add_custom_command(TARGET re-gui POST_BUILD
+            COMMAND "${DC_QT_WINDEPLOYQT_EXECUTABLE}"
+                    --no-translations --compiler-runtime
+                    "$<TARGET_FILE:re-gui>"
+            COMMENT "Deploying Qt runtime beside re-gui.exe"
+            VERBATIM)
+    else()
+        message(WARNING
+            "windeployqt not found beside ${Qt6_DIR}; re-gui.exe will run "
+            "from this build tree but will not be redistributable")
+    endif()
+endif()
+
 # Xrefs panel (split out after the initial scaffold; appended to keep
 # the shared file diff minimal).
 target_sources(re-gui PRIVATE src/XrefsDock.cpp)

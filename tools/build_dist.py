@@ -6,6 +6,8 @@ Layout produced:
     dist/
       cli/riscv-decomp.exe   decompiler CLI
       cli/re-collab.exe      collaboration op-log tool
+      cli/libz3.dll          solver runtime (hard dependency)
+      cli/msvcp140*.dll etc  MSVC CRT, best-effort when found
       gui/re-gui.exe         Qt GUI with bundled Qt6 runtime
       USER_MANUAL.md
 
@@ -29,6 +31,7 @@ cmake --build build-gui --target re-gui).
 """
 
 import argparse
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -50,10 +53,57 @@ GUI_EXCLUDES = {
 
 DOCS = ["docs/USER_MANUAL.md"]
 
+# Runtime dependencies the CLI executables need beside them on Windows.
+# libz3.dll is a hard DLL dependency (the build tree stages it next to
+# the exes via the dc_z3_runtime target, and the executables do not start
+# without it). The MSVC CRT DLLs are staged best-effort so the dist also
+# runs on machines without the Visual C++ redistributable installed.
+Z3_DLL = "libz3.dll"
+CRT_DLLS = [
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll",
+    "msvcp140_codecvt_ids.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "vcruntime140_threads.dll",
+    "concrt140.dll",
+]
+
 
 def copy_file(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
+
+
+def stage_cli_runtime(cli_build: Path, gui_dir: Path, cli_out: Path) -> None:
+    """Copy non-Qt runtime dependencies next to the CLI executables."""
+    z3_src = cli_build / Z3_DLL
+    if not z3_src.is_file():
+        z3_src = REPO_ROOT / "third_party" / "z3" / "lib" / Z3_DLL
+    if not z3_src.is_file():
+        raise FileNotFoundError(
+            f"{Z3_DLL} not found in {cli_build} or third_party/z3/lib; "
+            "the CLI executables cannot run without it")
+    copy_file(z3_src, cli_out / Z3_DLL)
+
+    # CRT DLLs: prefer copies windeployqt --compiler-runtime staged in the
+    # GUI payload; fall back to the installed system runtime. Missing DLLs
+    # from the candidate list are skipped (not all exist in every toolset).
+    system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    crt_copied = []
+    for dll in CRT_DLLS:
+        for candidate in (gui_dir / dll, system32 / dll):
+            if candidate.is_file():
+                copy_file(candidate, cli_out / dll)
+                crt_copied.append(dll)
+                break
+    if "msvcp140.dll" not in crt_copied or \
+            "vcruntime140.dll" not in crt_copied:
+        print("warning: MSVC CRT DLLs were not fully staged beside the CLI; "
+              "machines without the Visual C++ redistributable will need "
+              "gui/vc_redist.x64.exe installed first", file=sys.stderr)
 
 
 def main() -> int:
@@ -90,8 +140,11 @@ def main() -> int:
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
 
+    cli_out = out / "cli"
     for exe in CLI_EXES:
-        copy_file(cli_build / exe, out / "cli" / exe)
+        copy_file(cli_build / exe, cli_out / exe)
+    if sys.platform == "win32":
+        stage_cli_runtime(cli_build, gui_dir, cli_out)
 
     gui_out = out / "gui"
     gui_out.mkdir(parents=True, exist_ok=True)
