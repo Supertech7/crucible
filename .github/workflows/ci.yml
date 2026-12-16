@@ -36,12 +36,25 @@ jobs:
           call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
           cmake -S . -B build-ci -G Ninja -DCMAKE_BUILD_TYPE=Release
 
+      # The log is tee'd back to the console after the build so the
+      # output stays visible in the Actions log while also feeding the
+      # warning-budget ratchet below (cmd has no tee; type is close
+      # enough -- the file is the artifact that matters).
       - name: Build
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSINSTALL=%%i
           call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
-          cmake --build build-ci --parallel 2
+          cmake --build build-ci --parallel 2 > build-warnings.log 2>&1
+          if errorlevel 1 (type build-warnings.log & exit /b 1)
+          type build-warnings.log
+
+      # Compiler-warning ratchet: the CI build is always clean, so this
+      # log carries every warning in the tree. Fails if any warning code
+      # exceeds the budget in tests/warning_budget.json or a new code
+      # appears; tighten the baseline with --update when counts drop.
+      - name: Check warning budget
+        run: python tools/check_warnings.py build-warnings.log
 
       # Fast regression subset: everything except the benchmark and the
       # long-running differential/fuzz campaigns. dc_fuzz_batches is the

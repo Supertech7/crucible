@@ -1,0 +1,24 @@
+{
+  "_comment": [
+    "MSVC warning budget ratchet baseline. Regenerate on a",
+    "known-clean tree with: python tools/check_warnings.py",
+    "<clean-build-log> --update. Counts are compiler-version",
+    "sensitive: this baseline was captured with MSVC 14.52",
+    "(VSBuildTools); GitHub windows-2022 runners may differ",
+    "slightly -- if a green CI run fails the budget only on",
+    "small count deltas, recalibrate once against the CI log",
+    "rather than weakening the ratchet."
+  ],
+  "warning_counts": {
+    "C4100": 66,
+    "C4189": 3,
+    "C4244": 7,
+    "C4267": 7,
+    "C4319": 1,
+    "C4334": 1,
+    "C4389": 16,
+    "C4456": 6,
+    "C4457": 1,
+    "C4996": 94
+  }
+}
