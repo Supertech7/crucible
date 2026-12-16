@@ -638,6 +638,14 @@ headlessly.
 Menus/layout: File → Open/Exit, Edit → Rename/Signature/Find,
 Decompile → option toggles + Export.
 
+**Font zoom** (View menu): two independent zoom levels, both remembered
+across sessions. The text-view zoom scales every monospace view —
+decompile, disassembly, hex, compare panes, and the fixed-pitch dock
+tables — via Ctrl+= / Ctrl+- / Ctrl+0 or Ctrl+mouse-wheel over any
+monospace widget; the UI-font zoom scales menus, dock chrome, and
+non-monospace panels via Ctrl+Alt+= / Ctrl+Alt+- / Ctrl+Alt+0. Zoom
+steps are 10%, clamped to 50–400%.
+
 ### 8.3 Architecture notes
 
 - `WorkspaceController` is the pub/sub seam: views query it and subscribe

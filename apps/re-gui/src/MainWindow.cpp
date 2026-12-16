@@ -22,10 +22,13 @@
 #include "dc/arch.hpp"
 
 #include <QAction>
+#include <QApplication>
 #include <QCloseEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFontDatabase>
+#include <QFontInfo>
 #include <QInputDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -38,6 +41,7 @@
 #include <QStatusBar>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <QWidget>
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
@@ -96,6 +100,21 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     const QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
     restoreGeometry(settings.value(QStringLiteral("geometry")).toByteArray());
     restoreState(settings.value(QStringLiteral("windowState")).toByteArray());
+
+    // Font zoom restore. baseUiFontSize_ must be captured before
+    // applyUiZoom scales the application font for the first time — the
+    // QApplication font is otherwise indistinguishable from an
+    // already-scaled one. applyCodeZoom needs every text widget in
+    // existence, which buildUi() guarantees (all views are constructed
+    // up front; nothing creates monospace widgets lazily later).
+    baseUiFontSize_ = QApplication::font().pointSizeF();
+    codeZoomPercent_ =
+        settings.value(QStringLiteral("codeFontZoom"), 100).toInt();
+    uiZoomPercent_ =
+        settings.value(QStringLiteral("uiFontZoom"), 100).toInt();
+    if (uiZoomPercent_ != 100) applyUiZoom();
+    if (codeZoomPercent_ != 100) applyCodeZoom();
+    qApp->installEventFilter(this);
 }
 
 MainWindow::~MainWindow() = default;
@@ -374,6 +393,33 @@ void MainWindow::buildUi() {
 
     // View menu: graph export for the CFG dock's current function.
     QMenu* viewMenu = menuBar()->addMenu(QStringLiteral("&View"));
+
+    // Font zoom controls. Two independent zoom levels: the code/text
+    // views (monospace) on Ctrl+=/Ctrl+-/Ctrl+0 — also Ctrl+wheel over
+    // any fixed-pitch widget — and the application UI font on the
+    // Ctrl+Alt+ variants. Levels persist across sessions.
+    auto* zoomInAct = viewMenu->addAction(QStringLiteral("Zoom &In (Text Views)"));
+    zoomInAct->setShortcuts({QKeySequence::ZoomIn,
+                             QKeySequence(Qt::CTRL | Qt::Key_Equal)});
+    connect(zoomInAct, &QAction::triggered, this, [this] { adjustCodeZoom(1); });
+    auto* zoomOutAct = viewMenu->addAction(QStringLiteral("Zoom &Out (Text Views)"));
+    zoomOutAct->setShortcuts({QKeySequence::ZoomOut,
+                              QKeySequence(Qt::CTRL | Qt::Key_Minus)});
+    connect(zoomOutAct, &QAction::triggered, this, [this] { adjustCodeZoom(-1); });
+    auto* zoomResetAct = viewMenu->addAction(QStringLiteral("&Reset Text Zoom"));
+    zoomResetAct->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
+    connect(zoomResetAct, &QAction::triggered, this, [this] { resetCodeZoom(); });
+    auto* uiZoomInAct = viewMenu->addAction(QStringLiteral("Zoom In (&UI Font)"));
+    uiZoomInAct->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Equal));
+    connect(uiZoomInAct, &QAction::triggered, this, [this] { adjustUiZoom(1); });
+    auto* uiZoomOutAct = viewMenu->addAction(QStringLiteral("Zoom Out (U&I Font)"));
+    uiZoomOutAct->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Minus));
+    connect(uiZoomOutAct, &QAction::triggered, this, [this] { adjustUiZoom(-1); });
+    auto* uiZoomResetAct = viewMenu->addAction(QStringLiteral("Reset U&I Zoom"));
+    uiZoomResetAct->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_0));
+    connect(uiZoomResetAct, &QAction::triggered, this, [this] { resetUiZoom(); });
+    viewMenu->addSeparator();
+
     QAction* exportCfgAct =
         viewMenu->addAction(QStringLiteral("Export &CFG…"));
     connect(exportCfgAct, &QAction::triggered, this,
@@ -1997,4 +2043,124 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     settings.setValue(QStringLiteral("geometry"), saveGeometry());
     settings.setValue(QStringLiteral("windowState"), saveState());
     QMainWindow::closeEvent(event);
+}
+
+// ---- font zoom -------------------------------------------------------
+
+namespace {
+constexpr int kZoomStepPercent = 10;
+constexpr int kZoomMinPercent = 50;
+constexpr int kZoomMaxPercent = 400;
+
+int clampZoom(int percent) {
+    return qBound(kZoomMinPercent, percent, kZoomMaxPercent);
+}
+
+// Fixed-pitch detection that survives platform font matching: the
+// explicit family comparison catches fonts that QFontInfo's fixedPitch
+// bit misses when the family was requested by name (e.g. "Consolas" in
+// the CFG view) but is itself the platform's fixed font.
+bool isFixedPitchFont(const QFont& font, const QString& fixedFamily) {
+    if (QFontInfo(font).fixedPitch()) return true;
+    return font.family().compare(fixedFamily, Qt::CaseInsensitive) == 0;
+}
+}  // namespace
+
+void MainWindow::adjustCodeZoom(int direction) {
+    const int next = clampZoom(codeZoomPercent_ + direction * kZoomStepPercent);
+    if (next == codeZoomPercent_) return;
+    codeZoomPercent_ = next;
+    applyCodeZoom();
+    saveZoomState();
+    statusBar()->showMessage(
+        QStringLiteral("Text zoom: %1%").arg(codeZoomPercent_), 2000);
+}
+
+void MainWindow::adjustUiZoom(int direction) {
+    const int next = clampZoom(uiZoomPercent_ + direction * kZoomStepPercent);
+    if (next == uiZoomPercent_) return;
+    uiZoomPercent_ = next;
+    applyUiZoom();
+    saveZoomState();
+    statusBar()->showMessage(
+        QStringLiteral("UI font zoom: %1%").arg(uiZoomPercent_), 2000);
+}
+
+void MainWindow::resetCodeZoom() {
+    if (codeZoomPercent_ == 100) return;
+    codeZoomPercent_ = 100;
+    applyCodeZoom();
+    saveZoomState();
+    statusBar()->showMessage(QStringLiteral("Text zoom reset"), 2000);
+}
+
+void MainWindow::resetUiZoom() {
+    if (uiZoomPercent_ == 100) return;
+    uiZoomPercent_ = 100;
+    applyUiZoom();
+    saveZoomState();
+    statusBar()->showMessage(QStringLiteral("UI font zoom reset"), 2000);
+}
+
+void MainWindow::applyCodeZoom() {
+    const double factor = codeZoomPercent_ / 100.0;
+    const QString fixedFamily =
+        QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+    // findChildren is recursive: every dock/editor in the object tree.
+    // All monospace widgets are constructed in buildUi, so none escape
+    // the walk; any future lazily-created one joins at its natural
+    // size on the next zoom action (base snapshot on first encounter).
+    const QList<QWidget*> widgets = findChildren<QWidget*>();
+    for (QWidget* w : widgets) {
+        const QFont current = w->font();
+        if (!isFixedPitchFont(current, fixedFamily)) continue;
+        double base = w->property("reZoomBase").toDouble();
+        if (base <= 0.0) {
+            base = current.pointSizeF();
+            if (base <= 0.0) continue;  // pixel-sized fonts: leave alone
+            w->setProperty("reZoomBase", base);
+        }
+        if (!(factor > 0.0)) continue;
+        QFont scaled = current;
+        scaled.setPointSizeF(base * factor);
+        w->setFont(scaled);
+    }
+}
+
+void MainWindow::applyUiZoom() {
+    if (baseUiFontSize_ <= 0.0) return;
+    QFont appFont = QApplication::font();
+    appFont.setPointSizeF(baseUiFontSize_ * uiZoomPercent_ / 100.0);
+    // QApplication::setFont propagates to every widget that never set an
+    // explicit font (menus, dock chrome, labels, non-monospace panels);
+    // the monospace views are untouched — that is what the two zoom
+    // levels independent means in practice.
+    QApplication::setFont(appFont);
+}
+
+void MainWindow::saveZoomState() {
+    QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
+    settings.setValue(QStringLiteral("codeFontZoom"), codeZoomPercent_);
+    settings.setValue(QStringLiteral("uiFontZoom"), uiZoomPercent_);
+}
+
+bool MainWindow::eventFilter(QObject* obj, QEvent* event) {
+    if (event->type() == QEvent::Wheel) {
+        auto* wheel = static_cast<QWheelEvent*>(event);
+        if (wheel->modifiers() & Qt::ControlModifier) {
+            // Wheel events usually target the viewport() of a scroll
+            // area rather than the scroll area itself; the viewport
+            // inherits the parent's font, so the fixed-pitch check
+            // resolves either way.
+            if (auto* w = qobject_cast<QWidget*>(obj)) {
+                const QString fixedFamily =
+                    QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+                if (isFixedPitchFont(w->font(), fixedFamily)) {
+                    adjustCodeZoom(wheel->angleDelta().y() > 0 ? 1 : -1);
+                    return true;  // consume: zoom instead of scroll
+                }
+            }
+        }
+    }
+    return QMainWindow::eventFilter(obj, event);
 }

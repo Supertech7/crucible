@@ -20,6 +20,8 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QFontDatabase>
+#include <QFontInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -30,6 +32,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -2390,6 +2393,63 @@ int selfTestGui(int argc, char** argv, const QString& path) {
                         "failures=%d\n",
                         bridge.port(), bridgeChecks, bridgeFails);
             failures += bridgeFails;
+        }
+    }
+
+    // ---- font zoom ----
+    // adjustCodeZoom/adjustUiZoom are the exact View-menu action paths.
+    // Verifies fixed-pitch widget scaling, application-font scaling,
+    // independence of the two levels, and reset-to-baseline (the zoom
+    // application is absolute from a per-widget snapshot, so reset must
+    // restore the construction-time size exactly).
+    {
+        QWidget* mono = nullptr;
+        const QString fixedFamily =
+            QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+        const QList<QWidget*> all = window.findChildren<QWidget*>();
+        for (QWidget* w : all) {
+            const QFont f = w->font();
+            if (QFontInfo(f).fixedPitch() ||
+                f.family().compare(fixedFamily, Qt::CaseInsensitive) == 0) {
+                mono = w;
+                break;
+            }
+        }
+        if (!mono) {
+            std::printf("selftest-gui: zoom: no fixed-pitch widget\n");
+            ++failures;
+        } else {
+            const double monoBase = mono->font().pointSizeF();
+            const double uiBase = QApplication::font().pointSizeF();
+            window.adjustCodeZoom(1);  // 110%
+            const double monoUp = mono->font().pointSizeF();
+            const double uiAfterCode = QApplication::font().pointSizeF();
+            window.adjustUiZoom(1);  // 110%
+            const double uiUp = QApplication::font().pointSizeF();
+            const double monoAfterUi = mono->font().pointSizeF();
+            window.resetCodeZoom();
+            window.resetUiZoom();
+            const double monoReset = mono->font().pointSizeF();
+            const double uiReset = QApplication::font().pointSizeF();
+            auto close = [](double a, double b) {
+                return std::abs(a - b) < 0.01;
+            };
+            const bool codeScaled = monoUp > monoBase * 1.05;
+            const bool uiUntouchedByCode = close(uiAfterCode, uiBase);
+            const bool uiScaled = uiUp > uiBase * 1.05;
+            const bool monoUntouchedByUi = close(monoAfterUi, monoUp);
+            const bool resetsOk =
+                close(monoReset, monoBase) && close(uiReset, uiBase);
+            const bool levelsOk = window.codeZoomPercent() == 100 &&
+                                  window.uiZoomPercent() == 100;
+            std::printf("selftest-gui: zoom mono %.1f->%.1f ui %.1f->%.1f "
+                        "independent=%d reset=%d\n",
+                        monoBase, monoUp, uiBase, uiUp,
+                        (uiUntouchedByCode && monoUntouchedByUi) ? 1 : 0,
+                        resetsOk ? 1 : 0);
+            if (!codeScaled || !uiUntouchedByCode || !uiScaled ||
+                !monoUntouchedByUi || !resetsOk || !levelsOk)
+                ++failures;
         }
     }
 

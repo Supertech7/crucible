@@ -64,6 +64,20 @@ public:
     // image is loaded or either address is 0.
     bool compareFunctions(dc::Addr a, dc::Addr b);
 
+    // Font zoom — the exact code paths behind the View-menu zoom
+    // actions and Ctrl+wheel. direction is +1/-1 in 10% steps clamped
+    // to [50, 400] percent; the resets return to 100%. codezoom scales
+    // every fixed-pitch widget (decompile/disasm/hex/compare/mono
+    // docks), uizoom scales the default application font; both persist
+    // in QSettings immediately. Public so --selftest-gui and tools can
+    // drive them without synthesizing shortcuts.
+    void adjustCodeZoom(int direction);
+    void adjustUiZoom(int direction);
+    void resetCodeZoom();
+    void resetUiZoom();
+    int codeZoomPercent() const { return codeZoomPercent_; }
+    int uiZoomPercent() const { return uiZoomPercent_; }
+
     // Prompt-less signature override — the same code path as Edit →
     // Set Function Signature… and the Functions dock context menu.
     // `spec` uses the --type grammar (`void` | TYPE | TYPE(params);
@@ -170,6 +184,10 @@ public:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    // Application-wide filter for Ctrl+wheel font zoom: scales the
+    // code/monospace views when the wheel gesture lands on a widget
+    // using a fixed-pitch font. Installed on qApp in the constructor.
+    bool eventFilter(QObject* obj, QEvent* event) override;
 
 private slots:
     void onOpenImage();
@@ -370,4 +388,19 @@ private:
     // plus the reentrancy guard.
     QString pendingExportPath_;
     bool exportAllRunning_ = false;
+
+    // Font zoom state backing the public adjust/reset paths (see
+    // above). Both levels persist in QSettings.
+    // applyCodeZoom rescales fixed-pitch widget fonts absolutely: the
+    // unscaled size is snapshotted per-widget in the "reZoomBase"
+    // dynamic property on first application, so repeated zooms neither
+    // compound nor distort construction-time size ratios (e.g. the CFG
+    // view's 0.8x labels). applyUiZoom scales QApplication's font from
+    // baseUiFontSize_, captured before the first application.
+    void applyCodeZoom();
+    void applyUiZoom();
+    void saveZoomState();
+    int codeZoomPercent_ = 100;
+    int uiZoomPercent_ = 100;
+    double baseUiFontSize_ = 0.0;
 };
