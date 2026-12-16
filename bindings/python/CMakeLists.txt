@@ -21,6 +21,20 @@ set_target_properties(dc_python PROPERTIES
     OUTPUT_NAME "dc"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
 
+# Static archives linked into a shared module need PIC objects on ELF
+# platforms (ld: relocation R_X86_64_TPOFF32 can not be used when making
+# a shared object). Target properties apply at generate time, so setting
+# them here covers archives declared earlier in the root file; Windows
+# ignores PIC entirely. nanobind-static is already PIC by construction.
+if(NOT WIN32)
+    foreach(dc_lib dc dc_x86 dc_arm dc_arch dc_zydis dc_sqlite)
+        if(TARGET ${dc_lib})
+            set_target_properties(${dc_lib} PROPERTIES
+                POSITION_INDEPENDENT_CODE ON)
+        endif()
+    endforeach()
+endif()
+
 # dc_x86/dc_arm are linked so X64/AARCH64 images resolve their
 # IArchBackend via static-init self-registration (same pattern as the
 # riscv-decomp CLI link line).
