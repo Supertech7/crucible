@@ -3854,3 +3854,74 @@ existing whole-loop irreducible splitter. Fully eliminating these shared
 suffix gotos may require controlled duplication or introducing structured
 guard state; naive unconditional duplication can explode the jump-threaded
 cascade exponentially.
+
+
+---
+
+## Session arc: real-corpus switch recovery + output-volume compression (x64 static corpus)
+
+### What landed (all committed, full validation)
+
+1. **x86-64 PIC jump-table recovery** (`9dfe208`): two coupled root causes —
+   guard normalization needed linear-decomposition equality proofs for rebased
+   `sub $N; cmp $M` indices, and the movslq writeback-of-indexed-load idiom
+   needed entry-block bare-register capture admission. `_dl_tunable_set_hwcaps`
+   in `algo_static_x64_O2` now emits a structured 24-case switch. Details in
+   BUG_FIXES.md #288.
+2. **Dead lazy-flag-write sweep** (`f0e0667`): write-exact backward liveness
+   over the 0x600..0x605 flag pseudo class, wired post-frame-recovery in both
+   CLI pipelines. Corpus output -21.9%; details #289.
+3. **Split-vector lane compression** (`e53996b`): `dc_v128`/`dc_vsplit128`
+   demand helpers replace the shift/or reconstruction and braced vtmp block.
+   Additional -14.1%; details #290.
+
+Combined corpus measurement on `algo_static_x64_O2` (`--image --all`):
+chars 9,806,400 → 6,716,448 (-31.5%), lines 202,405 → 159,889, flag writes
+46k → 7.1k, zero old-shape vector ceremony. gcc -fsyntax-only clean on x64
+and aarch64 corpora. Full ctest 285/285 for the first two commits;
+emit/x64 subset 142/142 (incl. both x64 difftests) for the third.
+
+### Falsified hypothesis — read before planning goto-reduction work
+
+The strong form of "unresolved jump tables cause residual backward gotos"
+is FALSE. Census before/after switch recovery on identical output: backward
+gotos 7,876 → 7,878 (unchanged), and `_dl_tunable_set_hwcaps` specifically
+went 133 → 135 backward gotos DESPITE its dispatch recovering. Backward
+gotos are an independent loop-structuring failure.
+
+Precise diagnosis of the dominant residual shape (the specimen's parse loop):
+`L_41d9a0` is the loop head of a string-parse loop whose body contains the
+recovered 24-case switch; 93 backward gotos target it — every case arm ends
+`goto L_41d9a0` (continue-equivalent). The structurer cannot fold this because
+`coneToJoin` in `emit_emit.cpp` blanket-vetoes inside a loop context
+(`if (!ctx_.empty()) return false;` — documented as "advance()'s
+break/continue/goto choice there is ambiguous under a switch arm"). The
+`loopExact` mechanism already handles loop-ENTRY exits in loop context
+(`continue` passes through switches in C, so those bind exactly), but loop
+EXIT edges keep the veto because `break` inside a switch binds the switch,
+not the loop. A correct fix likely needs either (a) cone admission in loop
+context when all cone paths avoid loop-exit edges, or (b) labeled
+break/continue emission — C has neither, so (a) plus goto-to-continuation
+for the irreducible exits is the realistic path. This is the documented
+hardest arc in the structurer; mis-structuring here silently corrupts
+semantics. Treat with the same care as the multi-session switch arc.
+
+### Remaining known unknowns
+
+- A second unresolved dispatch shape remains in the specimen at 0x41d965:
+  `movsxd rax,DWORD PTR [r10+rax*4]; add rax,r10; notrack jmp rax` where the
+  table base `r10` is set UPSTREAM of the guard block — cross-block
+  register-held table-base resolution, deeper than the movslq fix.
+- Corpus backward-goto census post-all-fixes: 7,755-7,878 — the loop-context
+  coneToJoin veto above is the dominant documented cause.
+- vtmp compression is done; remaining volume is now dominated by genuine
+  lane-tree decomposition (documented root cause: exactness rewrite of
+  sub-128-bit lane writes), not print ceremony.
+
+### Validation-environment note
+
+`cmake --build` in build-rel requires vcvars first:
+`cmd //c "call F:\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat >nul 2>&1 && cmake --build . --config Release ..."`
+— without it cl.exe runs but cannot find cstdint. Test binaries land in
+`build-rel/*.exe` (NOT `Release/`); the decompiler binary is
+`build-rel/riscv-decomp.exe`.

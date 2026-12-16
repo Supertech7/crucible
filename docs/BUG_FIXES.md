@@ -6,10 +6,10 @@ Defects caught and fixed across the development of `riscv-decomp` (features excl
 
 | Session | High | Medium | Low | Total |
 |---|---:|---:|---:|---:|
-| [This session](#this-session) (`#1`–`#287`) | 62 | 125 | 100 | 287 |
+| [This session](#this-session) (`#1`–`#290`) | 62 | 126 | 102 | 290 |
 | [Previous session](#previous-session) (`#5`–`#14`) | 2 | 5 | 3 | 10 |
 | [Earlier sessions](#earlier-sessions) (`#15`–`#23`, bug groups) | 4 | 4 | 1 | 9 |
-| **Combined total** | **68** | **134** | **104** | **306** |
+| **Combined total** | **68** | **135** | **106** | **309** |
 
 > **Recurring defect class — implicit ABI-register reads:** Read-counting and scanning helpers repeatedly missed non-obvious register reads (`#4`, `#10`, `#11`, `#14`, `#29`, `#34`, `#63`, `#69`, `#70`, `#71`, Previous `#7`, Earlier `#15`, Earlier `#17`):
 > - Bare `return` implicitly reads `a0`.
@@ -20,7 +20,7 @@ Defects caught and fixed across the development of `riscv-decomp` (features excl
 
 ## Table of Contents
 
-- [This session](#this-session) (287 bugs)
+- [This session](#this-session) (290 bugs)
   - [SSA, dataflow, and interprocedural analysis](#ssa-dataflow-and-interprocedural-analysis) (57)
   - [Type and pointer recovery](#type-and-pointer-recovery) (15)
   - [Control-flow structuring](#control-flow-structuring) (10)
@@ -600,6 +600,13 @@ through `#287` (that extension is 31 High / 68 Medium / 63 Low):
 - **Fix:** `collectExprImms` now returns early for `CsrRead`/`CsrAddr` operands — a CSR index is not a data address.
 - **Test:** Suite green with zero drift.
 
+#### #289: Lazy-flag writes survived every dead-assignment pass
+**Severity:** Low (output volume/obfuscation, no miscompile) · **Difficulty:** Medium *(required write-exact rather than register-exact liveness)*
+
+- **Problem:** x64/AArch64 lifters write the lazy-flag pseudos (`0x600..0x605`) on every ALU op. After lazy-flag condition recovery rewrites branch conditions into direct comparisons, most of those writes die — but register-level elimination cannot see it because a flag read *anywhere* in the function keeps *every* write alive. On the corpus binary 78% of flag writes died by overwrite before any read; they were ~27% of total output volume.
+- **Fix:** New `sweepDeadFlagWrites` pass: write-exact backward liveness per block seeded from precise `liveOutSets` cross-block results. Memory-reading values are eligible only inside the flag register class — a cmp/test-class instruction's whole effect is the flags, so when they are dead the embedded load is unobservable (do not generalize this to arbitrary assignments). Iterated per block (rounds capped at 8) so chains of overwritten shift flag-preservation selects cascade away.
+- **Validation:** corpus output 9.81M→7.66M chars (-21.9%), flag writes -84.7%; survivor audit showed 96% genuinely read nearby. Full suite 285/285 incl. all execution difftests; generated output passes `gcc -fsyntax-only`.
+
 ---
 
 ### Type and pointer recovery
@@ -795,6 +802,13 @@ through `#287` (that extension is 31 High / 68 Medium / 63 Low):
 - **Problem:** `clobbersCondRead` in the loop-rotation guard looped `r < 32` only. A `while` condition reading an FP register (e.g. `(int)fa0 < n` via `FMvXW`/`FCvtWS`) inside a rotated loop whose body contains a `Call`/`Syscall` was deemed safe — but calls clobber caller-saved `fa0`–`fa7`/`ft0`–`ft11`, so the rotated `while (cond)` re-tests a different value than the machine code did.
 - **Fix:** Added the `rv::F0..rv::F31` caller-saved sweep alongside the integer one.
 - **Test:** Suite green with zero drift.
+
+#### #288: x86-64 PIC jump tables lost to guard-operand mismatch and movslq writeback
+**Severity:** Medium (unstructured output, no miscompile) · **Difficulty:** Hard *(cross-pass interaction; needed IR-shape tracing on a real glibc binary)*
+
+- **Problem:** Real x86-64 PIC dispatchers (`sub $N; cmp $M` rebased guard + `movslq rax,[rcx+rax*4]; add rax,rcx; notrack jmp rax`) never recovered. Two coupled causes: (1) after env composition the ZF equality atom folded to a difference of the original index register (`Sub(rax, N+M)`), while the ordering/CF atom kept operands shaped `(Sub(rax, N), M)` — exact-operand agreement failed even though both zero tests were the same equality; (2) the movslq table load reads the index register and clobbers it in the same dispatch block, so `switchIndexFresh` saw a clobber and the entry-temp fallback could not preserve exact `entryTerms`.
+- **Fix:** (1) Equality/ZF atoms now also accept a linear-decomposition proof that both subtractions are the same nonconstant base modulo a constant offset (`a-b==0` iff `X-Y==0` when the differences are linearly identical); ordering atoms still require exact operands because borrow/carry is not determined by the difference alone. (2) The entry-temp fallback admits a bare-register capture at block entry when the first clobber of that register is the writeback-of-indexed-load itself.
+- **Validation:** `_dl_tunable_set_hwcaps` in `algo_static_x64_O2` now emits a structured 24-case `switch`; corpus switches 18→19, indirect gotos 145→144. Full suite 285/285. Negative result worth remembering: backward gotos did **not** collapse — they are dominated by an independent loop-structuring failure (switch-inside-loop arms keep `goto` because `coneToJoin` blanket-vetoes in loop contexts), so jump-table recovery alone does not fix residual backward goto volume.
 
 ---
 
@@ -1040,6 +1054,13 @@ through `#287` (that extension is 31 High / 68 Medium / 63 Low):
 - **Problem:** `exprHasLoad` returned true only for `Kind::Load`; `UnOp::CsrRead` is `Kind::Un`, so a loop condition like `while (csr.mstatus & 1)` was treated as memory-free. The `emitGuardedWhile` rotation guard bails only when `exprHasLoad(enterCond)` and the header contains stores/calls — but a CSR write (or call, since a callee can write CSRs) in the header changes what the rotated condition observes: the exit test reads post-header CSR state while the rotated `while` reads pre-store state.
 - **Fix:** `exprHasLoad` now returns true for `unOp == UnOp::CsrRead`. `CsrAddr` cannot appear in conditions, so no other change was needed.
 - **Test:** Suite green with zero drift.
+
+#### #290: Split-vector lane reconstruction and vtmp ceremony dominated vector output volume
+**Severity:** Low (output volume, no miscompile) · **Difficulty:** Easy *(once the demand-helper infrastructure was understood; ordering bug self-caught)*
+
+- **Problem:** Every wide read of a split 128-bit vector register printed the shift/or lane reconstruction inline (~76 chars: `(((unsigned __int128)(xmm0_hi)) << 64 | (unsigned __int128)(dc_d64u(xmm0)))`), and every vector assignment printed a braced `{ unsigned __int128 vtmp = ...; ... }` block (~95 chars fixed ceremony). Together ~18% of corpus output post-flag-sweep.
+- **Fix:** Demand-selected helpers `dc_v128(lo, hi)` (lane reconstruction) and `dc_vsplit128(w, &lo, &hi)` (lane distribution), both memcpy-based bit-exact transfers that evaluate the wide argument exactly once — same established compression philosophy as `fpBitsText`. **Ordering pitfall:** helpers referencing `dc_d64u`/`dc_u64d` fail because those are defined later in the prelude (the demand closure preserves candidate definition order) — depending only on `dc_memcpy` (defined first) avoids the forward reference; `gcc -fsyntax-only` on real corpus output catches this immediately.
+- **Validation:** corpus 7.66M→6.72M chars (additional -14.1% over the flag sweep; -31.5% combined); 8,881 reconstruction sites + 6,993 split stores compressed, zero residual old-shape ceremony; x64+aarch64 outputs `gcc -fsyntax-only` clean; ctest emit/x64 subset 142/142 incl. `ir_difftest_x64`.
 
 ---
 
