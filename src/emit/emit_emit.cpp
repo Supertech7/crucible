@@ -5741,6 +5741,10 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         }
         if (progress) progress(msg);
     };
+    // The view's symbol tables are read-only for the whole emission, so
+    // name-collision answers are indexed once and shared with the workers.
+    const FunctionNameIndex fnNameIndex = buildFunctionNameIndex(elf);
+    const FunctionNameIndexScope fnNameScope(&fnNameIndex);
     std::string out;
     // Statement-source marks merged across functions: each emitFunction
     // document's SourceSpans are rebased onto the concatenated text before
@@ -5762,6 +5766,7 @@ EmitDocument emitProgram(std::vector<Function>& functions, const ProgramView& el
         }
         std::atomic<size_t> next{0};
         auto worker = [&]() {
+            const FunctionNameIndexScope workerNameScope(&fnNameIndex);
             for (;;) {
                 const size_t i = next.fetch_add(1);
                 if (i >= functions.size()) break;

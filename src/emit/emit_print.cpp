@@ -1,6 +1,9 @@
 #include "emit_internal.hpp"
 #include "dc/perf.hpp"
 
+#include <cstddef>
+#include <memory_resource>
+
 namespace dc {
 namespace detail {
 
@@ -301,8 +304,43 @@ static std::string uniqueAddressName(const ProgramView& elf,
     return candidate;
 }
 
+static thread_local const FunctionNameIndex* tlsFunctionNameIndex = nullptr;
+
+FunctionNameIndex buildFunctionNameIndex(const ProgramView& elf) {
+    FunctionNameIndex index;
+    index.elf = &elf;
+    const auto add = [&](const std::vector<ElfSymbol>& syms) {
+        for (const auto& sym : syms) {
+            const auto [it, fresh] = index.names.try_emplace(
+                sanitizeName(sym.name), FunctionNameIndex::Entry{sym.value, false});
+            if (!fresh && it->second.value != sym.value)
+                it->second.multiple = true;
+        }
+    };
+    add(elf.symbols());
+    add(elf.discoveredSymbols());
+    return index;
+}
+
+FunctionNameIndexScope::FunctionNameIndexScope(const FunctionNameIndex* index)
+    : prev_(tlsFunctionNameIndex) {
+    tlsFunctionNameIndex = index;
+}
+
+FunctionNameIndexScope::~FunctionNameIndexScope() {
+    tlsFunctionNameIndex = prev_;
+}
+
 std::string canonicalFunctionName(const ProgramView& elf, const ElfSymbol& sym) {
     const std::string base = sanitizeName(sym.name);
+    if (const FunctionNameIndex* index = tlsFunctionNameIndex;
+        index && index->elf == &elf) {
+        const auto it = index->names.find(base);
+        const bool collides =
+            it != index->names.end() &&
+            (it->second.multiple || it->second.value != sym.value);
+        return collides ? uniqueAddressName(elf, base, sym.value) : base;
+    }
     // A function/object name overlap (common for import stubs and their
     // lazy-pointer slots) cannot represent both machine entities under one C
     // identifier. Control flow must keep the function name stable, so the
@@ -895,16 +933,25 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
             // the same interned Load node it is the more faithful read
             // (one IR load event, one C load).
             if (stmt.value) {
-                std::unordered_map<const Expr*, int> useCount;
-                std::unordered_map<const Expr*, uint64_t> subSize;
-                std::unordered_map<const Expr*, ExprPtr> nodeRef;
-                std::unordered_set<const Expr*> visited;
+                // Scratch containers live in a pooled arena: this block
+                // runs for every assignment and the recount loop below
+                // clears/refills the maps per hoisted temp, so general-heap
+                // nodes dominated statement printing. The allocator does
+                // not affect iteration order.
+                std::byte scratchBuf[4096];
+                std::pmr::monotonic_buffer_resource scratchArena(
+                    scratchBuf, sizeof(scratchBuf));
+                std::pmr::unsynchronized_pool_resource scratch(&scratchArena);
+                std::pmr::unordered_map<const Expr*, int> useCount(&scratch);
+                std::pmr::unordered_map<const Expr*, uint64_t> subSize(&scratch);
+                std::pmr::unordered_map<const Expr*, ExprPtr> nodeRef(&scratch);
+                std::pmr::unordered_set<const Expr*> visited(&scratch);
                 // Nodes under a Select ARM are conditionally evaluated:
                 // hoisting one out would evaluate it unconditionally,
                 // which is wrong for partial operations (a load or
                 // division the guard excluded). Track and exclude them;
                 // Select conditions themselves are unconditional.
-                std::unordered_set<const Expr*> condNodes;
+                std::pmr::unordered_set<const Expr*> condNodes(&scratch);
                 const std::function<void(const ExprPtr&, bool)> walk =
                     [&](const ExprPtr& e, bool underArm) {
                         if (!e) return;
@@ -1003,7 +1050,7 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 // results -- select-arm nesting does not affect them.
                 // Only partial operations (loads may fault, div/rem
                 // may trap) are unsafe to hoist out of a select arm.
-                std::unordered_map<const Expr*, bool> partialMemo;
+                std::pmr::unordered_map<const Expr*, bool> partialMemo(&scratch);
                 const std::function<bool(const ExprPtr&)> containsPartial =
                     [&](const ExprPtr& e) -> bool {
                         if (!e) return false;

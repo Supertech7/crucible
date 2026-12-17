@@ -5746,6 +5746,28 @@ std::string signatureText(const Signature& sig, const TypeMap* types,
                           const ArchInfo& arch = rv32Arch(),
                           const DwarfTypes* dwarfTypes = nullptr);
 std::string canonicalFunctionName(const ProgramView& elf, const ElfSymbol& sym);
+// Sanitized function-symbol names of one image, so canonicalFunctionName
+// answers its collision question without rescanning every symbol per call.
+// Valid only while the view's symbol tables are unchanged; install it with
+// FunctionNameIndexScope on each thread that prints names for that view.
+struct FunctionNameIndex {
+    struct Entry {
+        Addr value = 0;
+        bool multiple = false;  // name used at more than one address
+    };
+    const ProgramView* elf = nullptr;
+    std::unordered_map<std::string, Entry> names;
+};
+FunctionNameIndex buildFunctionNameIndex(const ProgramView& elf);
+class FunctionNameIndexScope {
+public:
+    explicit FunctionNameIndexScope(const FunctionNameIndex* index);
+    ~FunctionNameIndexScope();
+    FunctionNameIndexScope(const FunctionNameIndexScope&) = delete;
+    FunctionNameIndexScope& operator=(const FunctionNameIndexScope&) = delete;
+private:
+    const FunctionNameIndex* prev_;
+};
 std::string canonicalObjectName(const ProgramView& elf, const ElfSymbol& sym);
 std::string functionNameAt(const ProgramView& elf, Addr addr);
 std::string ptrObjRhs(const std::string& rhs, const std::string& ptrTy);
