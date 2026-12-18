@@ -45,6 +45,16 @@ set_tests_properties(raw_deep_chain PROPERTIES
     PASS_REGULAR_EXPRESSION "deep-chain regression checks passed"
     TIMEOUT 30)
 
+# A chain of 600 conditional-return blocks: the structurer recurses once per
+# block, and without its nesting cap MSVC exhausts the 1 MiB stack reserve at
+# roughly 300 blocks.
+add_test(NAME raw_branch_chain
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_branch_chain.py"
+            --decomp $<TARGET_FILE:riscv-decomp>)
+set_tests_properties(raw_branch_chain PROPERTIES
+    PASS_REGULAR_EXPRESSION "branch-chain regression checks passed"
+    TIMEOUT 60)
+
 # One 80,000-instruction block: per-block passes must stay linear in the
 # statement count. The same-register assignment merge used to erase from the
 # middle of the block per merge, which took minutes at this size; linear

@@ -970,6 +970,10 @@ private:
     // specBudget_ is the remaining emitSeq-entry allowance under probes,
     // initialized in the constructor. Committed emission is never charged.
     int specDepth_ = 0;
+    // Live emitSeq nesting; real binaries in the realbench corpus stay
+    // below 80.
+    static constexpr int kMaxSeqDepth = 128;
+    int seqDepth_ = 0;
     // swArmDepth_ > 0 while emitSeq runs inside a switch arm. Inside a
     // switch arm a `break` binds the switch, not any enclosing loop, so
     // loop-exit edges must lower to plain gotos instead (continue is
@@ -1589,6 +1593,20 @@ private:
     // the stop block reached, or -1 when every path ended explicitly.
     int emitSeq(int cur, const std::set<int>& stop) {
         ++emitSeqEntries_;
+        // emitSeq/advance/emitCond recurse once per block along a chain,
+        // at roughly 3 KiB of stack per level in Release. Past the cap the
+        // block is left unconsumed behind a goto and emit()'s RPO sweep
+        // emits it at top level, so a long chain cannot overflow a 1 MiB
+        // worker-thread stack.
+        if (seqDepth_ >= kMaxSeqDepth) {
+            gotoLabel(cur);
+            return -1;
+        }
+        struct SeqDepthGuard {
+            int& d;
+            explicit SeqDepthGuard(int& depth) : d(depth) { ++d; }
+            ~SeqDepthGuard() { --d; }
+        } seqDepthGuard(seqDepth_);
         // Charge transactional probes against the shared budget; once it
         // is spent the probes refuse to start, so speculation degenerates
         // to the ordinary (always-correct) structured paths.
