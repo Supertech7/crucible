@@ -588,7 +588,6 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
             // registers in the hopped target must each be defined at most
             // once in this block (single-definition reads are stable, so
             // end-of-block env substitution is sound for them).
-            bool multiDef = false;
             std::unordered_map<uint32_t, int> defCount;
             for (const auto& s : block.stmts)
                 if (s.kind == StmtKind::Assign) ++defCount[s.dst];
@@ -1555,7 +1554,7 @@ void recoverSwitches(Function& fn, const ProgramView& elf, const ArchInfo& arch)
 // the structurer fold bare-return arms into a ternary (`computed` recovers
 // `return (a0 & 1) ? 222 : 111`). The conversion is semantics-identical —
 // the same two edges, evaluated at the same program point.
-void foldTwoArmSwitches(Function& fn, const ArchInfo& arch) {
+void foldTwoArmSwitches(Function& fn, const ArchInfo& /*arch*/) {
     std::unordered_map<Addr, int> blockAt;
     for (const auto& b : fn.blocks) blockAt[b.start] = b.id;
     for (auto& block : fn.blocks) {

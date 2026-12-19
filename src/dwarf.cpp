@@ -4506,12 +4506,12 @@ DwarfInfo parseDwarfSections(std::span<const uint8_t> infoSec,
             if (f.hasHighPc && !cu.lineRows.empty()) {
                 const auto rowLo = std::lower_bound(
                     cu.lineRows.begin(), cu.lineRows.end(), f.lowPc,
-                    [](const DwarfLineRow& r, uint32_t a) {
+                    [](const DwarfLineRow& r, Addr a) {
                         return r.addr < a;
                     });
                 const auto rowHi = std::lower_bound(
                     rowLo, cu.lineRows.end(), f.highPc,
-                    [](const DwarfLineRow& r, uint32_t a) {
+                    [](const DwarfLineRow& r, Addr a) {
                         return r.addr < a;
                     });
                 f.lines.assign(rowLo, rowHi);
@@ -6114,8 +6114,22 @@ bool dwoPathWithin(const std::string& rootIn, const std::string& pathIn) {
 // $DC_DEBUG_FILE_DIRECTORY (';' separated; ':' too on non-Windows).
 std::vector<std::string> dwoEnvDebugDirs() {
     std::vector<std::string> dirs;
+    std::string envStr;
+#ifdef _MSC_VER
+    {
+        char* buf = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&buf, &len, "DC_DEBUG_FILE_DIRECTORY") == 0 && buf) {
+            envStr.assign(buf);
+        }
+        std::free(buf);
+    }
+    if (envStr.empty()) return dirs;
+#else
     const char* env = std::getenv("DC_DEBUG_FILE_DIRECTORY");
     if (!env) return dirs;
+    envStr.assign(env);
+#endif
     std::string cur;
     const auto flush = [&]() {
         if (!cur.empty()) {
@@ -6123,7 +6137,7 @@ std::vector<std::string> dwoEnvDebugDirs() {
             cur.clear();
         }
     };
-    for (const char c : std::string(env)) {
+    for (const char c : envStr) {
 #ifdef _WIN32
         const bool isSep = c == ';';
 #else

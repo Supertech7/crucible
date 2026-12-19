@@ -113,8 +113,17 @@ bool applyRefineOutcome(Function& fn, const CallArityCache::RefineOutcome& outco
 void detail::prepareCallsWithCache(Function& fn, const ProgramView& elf,
                            CallArityCache& cache, const ArchInfo& arch) {
     static const bool dbg = [] {
+#ifdef _MSC_VER
+        char* buf = nullptr;
+        size_t len = 0;
+        const bool on = (_dupenv_s(&buf, &len, "DC_PREPARE_DEBUG") == 0 &&
+                         buf && buf[0] != 0 && buf[0] != '0');
+        std::free(buf);
+        return on;
+#else
         const char* v = std::getenv("DC_PREPARE_DEBUG");
         return v && v[0] != 0 && v[0] != '0';
+#endif
     }();
     const auto stage = [&](const char* name, const auto& run) {
         if (!dbg) {

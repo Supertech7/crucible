@@ -157,7 +157,7 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
     const size_t nargs = std::min<size_t>(call.args.size(), 8);
     for (size_t i = 0; i < nargs; ++i) {
         if (!call.args[i]) continue;
-        const uint32_t areg = arch.conv.intArgRegAt(i);
+        const uint32_t areg = arch.conv.intArgRegAt(static_cast<int>(i));
         bool safe = isPure(call.args[i]);
         if (safe) {
             std::unordered_set<uint32_t> reads;

@@ -1207,7 +1207,18 @@ StopKind Win32DebuggerBackend::Impl::waitForStop(bool stepping,
                     code == EXCEPTION_SINGLE_STEP ||
                     (tarch == GuestArch::X86_32 &&
                      code == 0x4000001Eu);  // STATUS_WX86_SINGLE_STEP
-                if (getenv("DC_WDBG_TRACE"))
+                static const bool wdbgTrace = [] {
+#ifdef _MSC_VER
+                    char* buf = nullptr;
+                    size_t len = 0;
+                    const bool set = (_dupenv_s(&buf, &len, "DC_WDBG_TRACE") == 0 && buf != nullptr);
+                    std::free(buf);
+                    return set;
+#else
+                    return getenv("DC_WDBG_TRACE") != nullptr;
+#endif
+                }();
+                if (wdbgTrace)
                     std::fprintf(stderr,
                                  "[wdbg] exc code=0x%08lx addr=%p "
                                  "first=%lu stepping=%d tarch=%d\n",

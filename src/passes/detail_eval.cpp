@@ -184,7 +184,7 @@ bool evalLeafCall(const Function& callee, const std::vector<ExprPtr>& args,
     Env seed;
     for (size_t i = 0; i < args.size() && i < 8; ++i) {
         if (!args[i] || args[i]->kind != Expr::Kind::Imm) return false;
-        seed[arch.conv.intArgRegAt(i)] = static_cast<uint32_t>(args[i]->imm);
+        seed[arch.conv.intArgRegAt(static_cast<int>(i))] = static_cast<uint32_t>(args[i]->imm);
     }
     const size_t entry =
         (callee.entry >= 0 && static_cast<size_t>(callee.entry) < n)
@@ -427,7 +427,7 @@ bool evalLeafExpr(const Function& callee, const std::vector<ExprPtr>& args,
     if (b.term.kind != TermKind::Return) return false;
     std::unordered_map<uint32_t, ExprPtr> env;
     for (size_t i = 0; i < args.size() && i < 8; ++i) {
-        if (args[i]) env[arch.conv.intArgRegAt(i)] = args[i];
+        if (args[i]) env[arch.conv.intArgRegAt(static_cast<int>(i))] = args[i];
     }
     for (const Stmt& s : b.stmts) {
         if (s.kind != StmtKind::Assign || !s.value || s.dst == arch.conv.zeroReg ||
@@ -513,7 +513,7 @@ bool evalLeafExprMB(const Function& callee, const std::vector<ExprPtr>& args,
     using Env = std::unordered_map<uint32_t, ExprPtr>;
     Env seed;
     for (size_t i = 0; i < args.size() && i < 8; ++i) {
-        if (args[i]) seed[arch.conv.intArgRegAt(i)] = args[i];
+        if (args[i]) seed[arch.conv.intArgRegAt(static_cast<int>(i))] = args[i];
     }
     const size_t entry =
         (callee.entry >= 0 && static_cast<size_t>(callee.entry) < n)

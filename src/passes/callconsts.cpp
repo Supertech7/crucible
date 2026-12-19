@@ -119,7 +119,7 @@ bool constArgValue(const ExprPtr& argExpr, int slot, const RegEnv& env,
     ExprPtr e = argExpr ? argExpr : Expr::makeReg(reg);
     ExprPtr r = substRegEnv(e, env, arch);
     if (!r || r->kind != Expr::Kind::Imm) return false;
-    out = r->imm;
+    out = static_cast<int32_t>(r->imm);
     return true;
 }
 
@@ -268,7 +268,7 @@ bool coverageComplete(const std::vector<Function>& fns,
 // the argument registers; privileged pseudo-syscalls preserve them but
 // clearing is only a lost optimization, never unsound).
 uint8_t killMask(uint8_t holds, const Stmt& s,
-                 const std::unordered_map<uint32_t, int>& bitOfReg,
+                 const std::unordered_map<uint32_t, int>& /*bitOfReg*/,
                  const std::vector<uint32_t>& argRegs,
                  const ArchInfo& arch) {
     if (s.kind == StmtKind::Syscall) return 0;

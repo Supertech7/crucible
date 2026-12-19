@@ -973,15 +973,15 @@ int evalBoolExpr(const ExprPtr& e, const BasicBlock& b, const RegFacts& facts,
         return v;
     }
     if (e->lhs->kind == Expr::Kind::Imm && e->rhs->kind == Expr::Kind::Imm) {
-        const int64_t a = e->lhs->imm, b = e->rhs->imm;
+        const int64_t lv = e->lhs->imm, rv = e->rhs->imm;
         bool r = false;
         switch (e->binOp) {
-            case BinOp::Eq: r = a == b; break;
-            case BinOp::Ne: r = a != b; break;
-            case BinOp::Lt: r = a < b; break;
-            case BinOp::Le: r = a <= b; break;
-            case BinOp::Gt: r = a > b; break;
-            case BinOp::Ge: r = a >= b; break;
+            case BinOp::Eq: r = lv == rv; break;
+            case BinOp::Ne: r = lv != rv; break;
+            case BinOp::Lt: r = lv < rv; break;
+            case BinOp::Le: r = lv <= rv; break;
+            case BinOp::Gt: r = lv > rv; break;
+            case BinOp::Ge: r = lv >= rv; break;
             default: return 0;
         }
         return r ? 1 : -1;

@@ -2769,6 +2769,8 @@ void PtraceDebuggerBackend::setPc(Addr pc) {
     if (!im.alive || !im.regsValid) return;
     im.curSetPc(pc);
     im.setRegs();
+#else
+    (void)pc;
 #endif
 }
 
@@ -2962,6 +2964,9 @@ void PtraceDebuggerBackend::reset(Addr entry,
         im.regs.regs[i] = args[i];
 #endif
     im.setRegs();
+#else
+    (void)entry;
+    (void)args;
 #endif
 }
 

@@ -1498,9 +1498,22 @@ void pushCandidate(std::vector<std::string>& out, const std::string& p) {
 // srv*cache*url entries skipped (store/symbol-server syntax unsupported).
 std::vector<std::string> symbolPathDirs(const char* var) {
     std::vector<std::string> dirs;
+    std::string all;
+#ifdef _MSC_VER
+    {
+        char* buf = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&buf, &len, var) == 0 && buf) {
+            all.assign(buf);
+        }
+        std::free(buf);
+    }
+    if (all.empty()) return dirs;
+#else
     const char* env = std::getenv(var);
     if (!env) return dirs;
-    const std::string all(env);
+    all.assign(env);
+#endif
     size_t start = 0;
     while (start <= all.size()) {
         const size_t semi = all.find(';', start);

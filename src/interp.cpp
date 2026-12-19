@@ -768,25 +768,25 @@ int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget, InsnInfo* info) {
             // execute with RNE semantics (documented limitation).
             const uint32_t fmt = f7 & 3;
             if (fmt > 1 || f3 == 5 || f3 == 6) return -1;
-            const uint32_t w = fmt == 0 ? 4 : 8;
+            const uint32_t fw = fmt == 0 ? 4 : 8;
             const uint32_t variant = (op - 0x43) / 4;
             const uint32_t rs3 = f7 >> 2;
-            s.fregs[rd] = boxF(fp::fmaBits(variant, w, s.fregs[rs1],
-                                          s.fregs[rs2], s.fregs[rs3]), w);
+            s.fregs[rd] = boxF(fp::fmaBits(variant, fw, s.fregs[rs1],
+                                          s.fregs[rs2], s.fregs[rs3]), fw);
             break;
         }
         case 0x53: {  // OP-FP
             const int sel = fpArithSel(f7, f3, rs2);
             if (sel < 0) return -1;
             const uint32_t fmt = f7 & 1;
-            const uint32_t w = fmt == 0 ? 4 : 8;
+            const uint32_t fw = fmt == 0 ? 4 : 8;
             const uint64_t fa = s.fregs[rs1], fb = s.fregs[rs2];
             switch (sel) {
                 case 0: case 1: case 2: case 3: {
-                    const double x = fp::bitsToDouble(fa, w);
-                    const double y = fp::bitsToDouble(fb, w);
+                    const double x = fp::bitsToDouble(fa, fw);
+                    const double y = fp::bitsToDouble(fb, fw);
                     double r;
-                    if (w == 4) {
+                    if (fw == 4) {
                         const float fx = static_cast<float>(x);
                         const float fy = static_cast<float>(y);
                         const float fr = sel == 0 ? fx + fy
@@ -797,36 +797,36 @@ int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget, InsnInfo* info) {
                         r = sel == 0 ? x + y : sel == 1 ? x - y
                           : sel == 2 ? x * y : x / y;
                     }
-                    s.fregs[rd] = boxF(std::isnan(r) ? fp::canonicalNan(w)
-                                                    : fp::doubleToBits(r, w), w);
+                    s.fregs[rd] = boxF(std::isnan(r) ? fp::canonicalNan(fw)
+                                                    : fp::doubleToBits(r, fw), fw);
                     break;
                 }
                 case 4:
-                    s.fregs[rd] = boxF(fp::sqrtBits(fa, w), w);
+                    s.fregs[rd] = boxF(fp::sqrtBits(fa, fw), fw);
                     break;
                 case 5: {
                     // fsgnj/fsgnjn/fsgnjx: sign injection on raw bits.
-                    const uint64_t signMask = w == 4 ? 0x80000000ull
-                                                     : 0x8000000000000000ull;
-                    const uint64_t mask = w == 4 ? 0xffffffffull : ~0ull;
+                    const uint64_t signMask = fw == 4 ? 0x80000000ull
+                                                      : 0x8000000000000000ull;
+                    const uint64_t mask = fw == 4 ? 0xffffffffull : ~0ull;
                     const uint64_t ab = fa & mask, bb = fb & mask;
                     const bool bSign = (bb & signMask) != 0;
                     uint64_t out = ab & ~signMask;
                     if (f3 == 0) { if (bSign) out |= signMask; }
                     else if (f3 == 1) { if (!bSign) out |= signMask; }
                     else if (((ab & signMask) != 0) != bSign) out |= signMask;
-                    s.fregs[rd] = boxF(out, w);
+                    s.fregs[rd] = boxF(out, fw);
                     break;
                 }
                 case 6:
                     s.fregs[rd] = boxF(fp::minMaxBits(
-                                           fp::bitsToDouble(fa, w),
-                                           fp::bitsToDouble(fb, w),
-                                           f3 == 1, w), w);
+                                           fp::bitsToDouble(fa, fw),
+                                           fp::bitsToDouble(fb, fw),
+                                           f3 == 1, fw), fw);
                     break;
                 case 7: {
-                    const double x = fp::bitsToDouble(fa, w);
-                    const double y = fp::bitsToDouble(fb, w);
+                    const double x = fp::bitsToDouble(fa, fw);
+                    const double y = fp::bitsToDouble(fb, fw);
                     const bool nan = std::isnan(x) || std::isnan(y);
                     // funct3: 000=FLE, 001=FLT, 010=FEQ (spec OP-FP table).
                     R[rd] = (!nan && (f3 == 0 ? x <= y : f3 == 1 ? x < y
@@ -835,11 +835,11 @@ int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget, InsnInfo* info) {
                 }
                 case 8:  // fcvt float->int (rs2 field: 0=w, 1=wu)
                     R[rd] = static_cast<uint32_t>(
-                        fp::cvtToInt(fp::bitsToDouble(fa, w), rs2 == 1));
+                        fp::cvtToInt(fp::bitsToDouble(fa, fw), rs2 == 1));
                     break;
                 case 9: {
                     // fcvt int->float; fmt is the destination precision.
-                    const uint32_t dstW = w;
+                    const uint32_t dstW = fw;
                     const double d = rs2 == 0
                         ? static_cast<double>(static_cast<int32_t>(R[rs1]))
                         : static_cast<double>(R[rs1]);
@@ -862,7 +862,7 @@ int stepInsn(Sim& s, MemAccess& mem, uint64_t stepBudget, InsnInfo* info) {
                     if (f3 == 0) {
                         R[rd] = static_cast<uint32_t>(fa);  // fmv.x.w
                     } else {
-                        R[rd] = static_cast<uint32_t>(fp::classBits(fa, w));
+                        R[rd] = static_cast<uint32_t>(fp::classBits(fa, fw));
                     }
                     break;
                 case 12:  // fmv.w.x: raw int bits -> float reg

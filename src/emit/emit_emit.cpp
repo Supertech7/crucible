@@ -71,8 +71,17 @@ constexpr size_t kMaxTernaryRegion = 32;
 // per-statement instrumentation behind DC_PROGRESS_DETAIL=1.
 bool emitDetailProgressEnabled() {
     static const bool enabled = [] {
+#ifdef _MSC_VER
+        char* buf = nullptr;
+        size_t len = 0;
+        const bool on = (_dupenv_s(&buf, &len, "DC_PROGRESS_DETAIL") == 0 &&
+                         buf && buf[0] != 0 && buf[0] != '0');
+        std::free(buf);
+        return on;
+#else
         const char* v = std::getenv("DC_PROGRESS_DETAIL");
         return v && v[0] != 0 && v[0] != '0';
+#endif
     }();
     return enabled;
 }
@@ -2250,8 +2259,19 @@ private:
                             bstop[i] = std::move(st);
                         }
                         joinBlock = joinG;
-                        static const bool kTraceJoin =
-                            std::getenv("DC_JOIN_TRACE") != nullptr;
+                        static const bool kTraceJoin = [] {
+#ifdef _MSC_VER
+                            char* buf = nullptr;
+                            size_t len = 0;
+                            const bool on =
+                                (_dupenv_s(&buf, &len, "DC_JOIN_TRACE") == 0 &&
+                                 buf != nullptr);
+                            std::free(buf);
+                            return on;
+#else
+                            return std::getenv("DC_JOIN_TRACE") != nullptr;
+#endif
+                        }();
                         if (kTraceJoin) {
                             std::fprintf(stderr,
                                          "jointrace[cur=%x] nb=%d joinG=%d "

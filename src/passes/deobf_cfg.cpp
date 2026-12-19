@@ -304,6 +304,23 @@ void pruneResolvedUnreachableBlocks(Function& fn) {
 // blocks are compacted, ids reassigned, and every succ entry remapped.
 // Terminator target/fallthrough and switch case/default fields are
 // addresses, not ids, so they need no remap.
+namespace {
+bool cfgDebugEnabled() {
+    static const bool on = [] {
+#ifdef _MSC_VER
+        char* buf = nullptr;
+        size_t len = 0;
+        const bool set = (_dupenv_s(&buf, &len, "DC_CFG_DEBUG") == 0 && buf != nullptr);
+        std::free(buf);
+        return set;
+#else
+        return getenv("DC_CFG_DEBUG") != nullptr;
+#endif
+    }();
+    return on;
+}
+}  // namespace
+
 void resolveTrampolines(Function& fn, const ArchInfo& /*arch*/) {
     const int n0 = static_cast<int>(fn.blocks.size());
     if (n0 == 0) return;
@@ -312,7 +329,7 @@ void resolveTrampolines(Function& fn, const ArchInfo& /*arch*/) {
     // Without predecessor information (unresolved indirect jumps) no
     // chain can be proven dead — leave everything alone.
     if (pi.unknownIndirect) return;
-    const bool dbg = getenv("DC_CFG_DEBUG") != nullptr;
+    const bool dbg = cfgDebugEnabled();
 
     std::unordered_set<int> dead;
     for (int i = 0; i < n0; ++i) {
@@ -466,7 +483,7 @@ void foldDuplicatedCondEdges(Function& fn, const ArchInfo& arch) {
     if (pi0.unknownIndirect) return;
 
     const unsigned word = wordBits(arch);
-    const bool dbg = getenv("DC_CFG_DEBUG") != nullptr;
+    const bool dbg = cfgDebugEnabled();
     std::optional<SmtSolver> smt;
     int tried = 0;
     int checks = 0;
@@ -837,7 +854,7 @@ void resolveConstantDispatch(Function& fn, const ArchInfo& arch) {
     const int n = static_cast<int>(fn.blocks.size());
     if (n == 0) return;
     const CfgMaps maps = buildMaps(fn);
-    const bool dbg = getenv("DC_CFG_DEBUG") != nullptr;
+    const bool dbg = cfgDebugEnabled();
 
     // Distinct Imm state values resolved per dispatcher index — the
     // recovery (orphan deletion) is capped at kMaxDispatchStates.

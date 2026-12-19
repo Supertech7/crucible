@@ -1313,9 +1313,9 @@ void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
                     // collectStmtReadsAll keeps implicit-read-only values
                     // live; collectStmtDefs avoids over-erasing regs the
                     // statement does not actually write (e.g. ra on syscall).
-                    std::unordered_set<uint32_t> defs;
-                    collectStmtDefs(s, defs, arch);
-                    for (uint32_t r : defs) live.erase(r);
+                    std::unordered_set<uint32_t> callDefs;
+                    collectStmtDefs(s, callDefs, arch);
+                    for (uint32_t r : callDefs) live.erase(r);
                     collectStmtReadsAll(s, live, arch);
                     break;
                 }

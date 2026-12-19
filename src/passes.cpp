@@ -112,7 +112,7 @@ Signature analyzeSignature(const Function& fn, const ArchInfo& arch) {
                             static_cast<size_t>(std::max(count, 0)), stmt.args.size());
                         for (size_t j = 0; j < na; ++j) {
                             if (stmt.args[j]) noteRead(stmt.args[j]);
-                            else noteRead(Expr::makeReg(arch.conv.intArgRegAt(j)));
+                            else noteRead(Expr::makeReg(arch.conv.intArgRegAt(static_cast<int>(j))));
                         }
                         for (int j = static_cast<int>(na); j < count; ++j)
                             noteRead(Expr::makeReg(arch.conv.intArgRegAt(j)));

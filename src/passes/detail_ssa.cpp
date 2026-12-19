@@ -180,7 +180,7 @@ void countStmtUses(const Stmt& stmt, int block, int stmtIdx, const SsaForm& ssa,
             const size_t covered = std::min<size_t>(stmt.args.size(),
                                                     static_cast<size_t>(std::max(count, 0)));
             for (size_t j = 0; j < covered; ++j)
-                if (!stmt.args[j]) bumpImplicit(arch.conv.intArgRegAt(j));
+                if (!stmt.args[j]) bumpImplicit(arch.conv.intArgRegAt(static_cast<int>(j)));
             for (int j = static_cast<int>(covered); j < count; ++j)
                 bumpImplicit(arch.conv.intArgRegAt(j));
             const int fcount = stmt.fpArgCount >= 0

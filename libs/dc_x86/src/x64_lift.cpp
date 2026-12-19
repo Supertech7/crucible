@@ -10687,7 +10687,18 @@ LiftedInsn liftInstruction(Addr pc, std::span<const uint8_t> bytes) {
     // Debug tracing (DC_X64_LIFT_TRACE=1): report every instruction that
     // yielded an unsupported-marker stmt, with the decode/lift cause —
     // converts corpus-ebreak attribution from archaeology to grep.
-    if (getenv("DC_X64_LIFT_TRACE") != nullptr) {
+    static const bool traceUnsupported = []() {
+#ifdef _MSC_VER
+        char* buf = nullptr;
+        size_t len = 0;
+        const bool set = (_dupenv_s(&buf, &len, "DC_X64_LIFT_TRACE") == 0 && buf != nullptr);
+        std::free(buf);
+        return set;
+#else
+        return getenv("DC_X64_LIFT_TRACE") != nullptr;
+#endif
+    }();
+    if (traceUnsupported) {
         bool unsupported = false;
         for (const auto& s : out.stmts) {
             if (s.kind == StmtKind::Syscall &&

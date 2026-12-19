@@ -122,7 +122,8 @@ std::vector<std::pair<uint32_t, typename Map::mapped_type>> sortedEntries(
     const Map& map) {
     std::vector<std::pair<uint32_t, typename Map::mapped_type>> entries;
     entries.reserve(map.size());
-    for (const auto& [key, value] : map) entries.emplace_back(key, value);
+    for (const auto& [key, value] : map)
+        entries.emplace_back(static_cast<uint32_t>(key), value);
     std::sort(entries.begin(), entries.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
     return entries;

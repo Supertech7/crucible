@@ -246,7 +246,19 @@ void annotateComplex(dc_host_api* host, void* /*user*/,
                            sizeof sigbuf, &siglen);
         const bool sawInt32 = qrc == DC_PLUGIN_OK &&
                               std::strstr(sigbuf, "int32_t") != nullptr;
-        if (std::getenv("DC_TEST_PLUGIN_V4_BATCH")) {
+        const bool v4Batch = [] {
+#ifdef _MSC_VER
+            char* buf = nullptr;
+            size_t len = 0;
+            const bool set =
+                (_dupenv_s(&buf, &len, "DC_TEST_PLUGIN_V4_BATCH") == 0 && buf);
+            std::free(buf);
+            return set;
+#else
+            return std::getenv("DC_TEST_PLUGIN_V4_BATCH") != nullptr;
+#endif
+        }();
+        if (v4Batch) {
             char batchName[160];
             std::snprintf(batchName, sizeof batchName, "%s_%s", nm,
                           sawInt32 ? "sigok" : "sigbad");
@@ -559,9 +571,25 @@ void initToyBackend() {
 // Highest host API this plugin build understands, possibly clamped by
 // the DC_TEST_PLUGIN_API_VERSION test hook (see file header).
 uint32_t declaredApiVersion() {
-    const char* e = std::getenv("DC_TEST_PLUGIN_API_VERSION");
-    if (!e || !*e) return DC_PLUGIN_API_VERSION;
-    const int v = std::atoi(e);
+    bool hasEnv = false;
+    int v = 0;
+#ifdef _MSC_VER
+    {
+        char* buf = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&buf, &len, "DC_TEST_PLUGIN_API_VERSION") == 0 && buf && *buf) {
+            hasEnv = true;
+            v = std::atoi(buf);
+        }
+        std::free(buf);
+    }
+#else
+    if (const char* e = std::getenv("DC_TEST_PLUGIN_API_VERSION"); e && *e) {
+        hasEnv = true;
+        v = std::atoi(e);
+    }
+#endif
+    if (!hasEnv) return DC_PLUGIN_API_VERSION;
     if (v < 1) return 1;
     if (v > static_cast<int>(DC_PLUGIN_API_VERSION)) {
         return DC_PLUGIN_API_VERSION;

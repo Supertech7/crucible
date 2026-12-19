@@ -50,7 +50,17 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                                      const std::vector<ExprPtr>& argExprs,
                                      int implicitArgs) {
         if (!callParams) return;
-        static const bool noPtrArg = std::getenv("DC_NOPTRARG") != nullptr;
+        static const bool noPtrArg = [] {
+#ifdef _MSC_VER
+            char* buf = nullptr;
+            size_t len = 0;
+            const bool set = (_dupenv_s(&buf, &len, "DC_NOPTRARG") == 0 && buf != nullptr);
+            std::free(buf);
+            return set;
+#else
+            return std::getenv("DC_NOPTRARG") != nullptr;
+#endif
+        }();
         if (noPtrArg) return;
         const auto pit = callParams->find(calleeAddr);
         if (pit == callParams->end()) return;
@@ -903,10 +913,10 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                 // the pointer side of the arithmetic. A def whose operands
                 // are all scalar cannot produce a pointer.
                 {
-                    auto dit = assignDefs.find(r);
-                    if (dit != assignDefs.end()) {
+                    auto adit = assignDefs.find(r);
+                    if (adit != assignDefs.end()) {
                         const auto rit = retValDefs.find(r);
-                        for (const auto& v : dit->second) {
+                        for (const auto& v : adit->second) {
                             if (rit != retValDefs.end() &&
                                 std::find(rit->second.begin(), rit->second.end(), v) != rit->second.end())
                                 continue;

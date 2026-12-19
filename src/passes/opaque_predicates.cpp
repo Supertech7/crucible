@@ -154,8 +154,19 @@ void foldOpaquePredicates(Function& fn, const ArchInfo& arch) {
     const unsigned word = wordBits(arch);
     // DC_OPAQUE_DEBUG=1 prints per-predicate translation/fold diagnostics
     // on stderr — the measurement hook for fold-rate reporting.
-    const bool dbg = getenv("DC_OPAQUE_DEBUG") != nullptr;
-    const bool prof = getenv("DC_OPAQUE_PROFILE") != nullptr;
+    auto envSet = [](const char* name) {
+#ifdef _MSC_VER
+        char* buf = nullptr;
+        size_t len = 0;
+        const bool set = (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr);
+        std::free(buf);
+        return set;
+#else
+        return getenv(name) != nullptr;
+#endif
+    };
+    const bool dbg = envSet("DC_OPAQUE_DEBUG");
+    const bool prof = envSet("DC_OPAQUE_PROFILE");
     double chainMs = 0, envMs = 0, transMs = 0, sampleMs = 0, solveMs = 0;
     int uncondFiltered = 0, pathFiltered = 0, dupRaw = 0;
     std::unordered_set<const Expr*> seenRaw;

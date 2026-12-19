@@ -107,12 +107,12 @@ bool andMaskParts(const ExprPtr& e, ExprPtr& base, int32_t& mask) {
     if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::And) return false;
     if (e->rhs->kind == Expr::Kind::Imm && e->lhs->kind != Expr::Kind::Imm) {
         base = e->lhs;
-        mask = e->rhs->imm;
+        mask = static_cast<int32_t>(e->rhs->imm);
         return true;
     }
     if (e->lhs->kind == Expr::Kind::Imm && e->rhs->kind != Expr::Kind::Imm) {
         base = e->rhs;
-        mask = e->lhs->imm;
+        mask = static_cast<int32_t>(e->lhs->imm);
         return true;
     }
     return false;
@@ -1350,7 +1350,7 @@ ExprPtr Expr::makeBin(BinOp op, ExprPtr lhs, ExprPtr rhs) {
                 if ((innerIsShr || innerIsShl) && innerIsShr == (op == BinOp::Shl) &&
                     k > 0 && k < 32) {
                     const int32_t m = innerIsShr
-                        ? wrap32(~((uint32_t(1) << k) - 1))
+                        ? wrap32(static_cast<int64_t>(static_cast<uint32_t>(~((uint32_t(1) << k) - 1))))
                         : wrap32(((uint32_t(1) << (32 - k)) - 1));
                     return makeBin(BinOp::And, lhs->lhs, makeImm(m));
                 }

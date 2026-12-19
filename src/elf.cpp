@@ -784,7 +784,7 @@ void ElfFile::applyRelocations() {
             relocBase = sections_[targetIdx].addr;
         }
 
-        const uint32_t count = sec.size / entsize;
+        const uint32_t count = static_cast<uint32_t>(sec.size / entsize);
         for (uint32_t i = 0; i < count; ++i) {
             const size_t entOff = sec.offset + static_cast<size_t>(i) * entsize;
             const uint8_t* p = data_.data() + entOff;
@@ -881,9 +881,9 @@ void ElfFile::applyRelocations() {
                 // name + slot so the emitter can render `extern` decls and
                 // resolve references through externAt()/pltExternAt().
                 uint32_t extIdx = static_cast<uint32_t>(externals_.size());
-                for (uint32_t i = 0; i < externals_.size(); ++i) {
-                    if (externals_[i].name == relocSym.name) {
-                        extIdx = i;
+                for (uint32_t ei = 0; ei < externals_.size(); ++ei) {
+                    if (externals_[ei].name == relocSym.name) {
+                        extIdx = ei;
                         break;
                     }
                 }

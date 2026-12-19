@@ -108,7 +108,12 @@ void putRecordFixed(Writer& w, const TraceRecord& r) {
 }
 
 Result<void> writeFile(const std::string& path, const std::vector<uint8_t>& b) {
-    FILE* fp = std::fopen(path.c_str(), "wb");
+    FILE* fp = nullptr;
+#ifdef _MSC_VER
+    if (fopen_s(&fp, path.c_str(), "wb") != 0) fp = nullptr;
+#else
+    fp = std::fopen(path.c_str(), "wb");
+#endif
     if (!fp) return Result<void>::failure("cannot open " + path + " for writing");
     const bool ok =
         std::fwrite(b.data(), 1, b.size(), fp) == b.size();
@@ -320,7 +325,12 @@ Result<void> saveTrace(const std::string& path,
 }
 
 Result<TraceData> loadTrace(const std::string& path) {
-    FILE* fp = std::fopen(path.c_str(), "rb");
+    FILE* fp = nullptr;
+#ifdef _MSC_VER
+    if (fopen_s(&fp, path.c_str(), "rb") != 0) fp = nullptr;
+#else
+    fp = std::fopen(path.c_str(), "rb");
+#endif
     if (!fp) return Result<TraceData>::failure("cannot open " + path);
     std::fseek(fp, 0, SEEK_END);
     const long fsz = std::ftell(fp);
@@ -730,7 +740,12 @@ Result<void> saveArchTrace(const std::string& path, uint32_t archId,
 }
 
 Result<ArchTraceData> loadArchTrace(const std::string& path) {
-    FILE* fp = std::fopen(path.c_str(), "rb");
+    FILE* fp = nullptr;
+#ifdef _MSC_VER
+    if (fopen_s(&fp, path.c_str(), "rb") != 0) fp = nullptr;
+#else
+    fp = std::fopen(path.c_str(), "rb");
+#endif
     if (!fp) return Result<ArchTraceData>::failure("cannot open " + path);
     std::fseek(fp, 0, SEEK_END);
     const long fsz = std::ftell(fp);

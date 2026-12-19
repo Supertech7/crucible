@@ -371,11 +371,11 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
     // promotion is all-or-nothing across blocks.
     for (size_t i = 0; i < n; ++i) {
         if (!deltaIn[i]) continue;
-        int64_t cur = *deltaIn[i];
+        int64_t curDelta = *deltaIn[i];
         for (const auto& stmt : fn.blocks[i].stmts) {
             if (stmt.kind == StmtKind::Assign && stmt.dst == arch.conv.stackPointer) {
                 int64_t c;
-                if (spAdjustOf(stmt.value, c, arch)) cur += c;
+                if (spAdjustOf(stmt.value, c, arch)) curDelta += c;
                 continue;
             }
             if (stmt.kind == StmtKind::Store && stmt.atomic && stmt.addr) {
@@ -384,7 +384,7 @@ void recoverFrame(Function& fn, const ArchInfo& arch) {
                     if (fpOffsetOf(stmt.addr, r, fo, off, arch) &&
                         promotable(off, stmt.width))
                         return;
-                if (spOffsetOf(stmt.addr, cur, off, arch) &&
+                if (spOffsetOf(stmt.addr, curDelta, off, arch) &&
                     promotable(off, stmt.width))
                     return;
             }

@@ -1208,7 +1208,7 @@ void markCallResults(Function& fn, const ArchInfo& arch) {
                                           stmt.args.size());
         for (size_t i = 0; i < n; ++i) {
             if (stmt.args[i]) addReads(stmt.args[i], set);
-            else set.insert(arch.conv.intArgRegAt(i));
+            else set.insert(arch.conv.intArgRegAt(static_cast<int>(i)));
         }
         for (int j = static_cast<int>(n); j < count; ++j)
             set.insert(arch.conv.intArgRegAt(j));
