@@ -58,6 +58,7 @@ add_library(dc
     src/ssa.cpp
     src/ir_path_emu.cpp
     src/interp.cpp
+    src/string_deobf.cpp
     src/project.cpp
     src/mcp.cpp
     src/db.cpp
@@ -357,6 +358,19 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_ehframe_tests>")
 endif()
 add_test(NAME dc_ehframe_tests COMMAND dc_ehframe_tests)
+
+# Emulation-backed and constant-arg string deobfuscation tests
+# (dc/string_deobf.hpp). Standalone in-memory ProgramView — no fixtures needed.
+add_executable(dc_string_deobf_tests tests/string_deobf_tests.cpp)
+target_link_libraries(dc_string_deobf_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_string_deobf_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_string_deobf_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_string_deobf_tests>")
+endif()
+add_test(NAME dc_string_deobf_tests COMMAND dc_string_deobf_tests)
 
 # IArchBackend tests (Phase 2 WS1): RV32 adapter decode/format/lift/
 # assemble round-trips and the backendFor() registry. Separate executable
