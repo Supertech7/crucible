@@ -27,6 +27,7 @@
 class QComboBox;
 class QLabel;
 class QStackedWidget;
+class QTableWidget;
 class QTextEdit;
 
 class CompareView : public QWidget {
@@ -40,6 +41,52 @@ public:
         enum Kind { Same, Changed, OnlyA, OnlyB } kind = Same;
         QString left;   // A-side text (empty for OnlyB rows)
         QString right;  // B-side text (empty for OnlyA rows)
+    };
+
+    // One matched/unmatched basic block entry from diffCfgGraphs().
+    struct CfgBlockDiff {
+        enum Kind { Unchanged, Modified, Added, Removed } kind = Unchanged;
+        int leftIndex = -1;
+        int rightIndex = -1;
+        dc::Addr leftStart = 0;
+        dc::Addr leftEnd = 0;
+        dc::Addr rightStart = 0;
+        dc::Addr rightEnd = 0;
+        int leftInsnCount = 0;
+        int rightInsnCount = 0;
+        QString leftTerm;
+        QString rightTerm;
+        bool external = false;
+        QString note;
+    };
+
+    // One matched/unmatched edge entry from diffCfgGraphs().
+    struct CfgEdgeDiff {
+        enum Kind { Unchanged, Changed, Added, Removed } kind = Unchanged;
+        int leftFrom = -1;
+        int leftTo = -1;
+        int rightFrom = -1;
+        int rightTo = -1;
+        QString leftKind;
+        QString rightKind;
+        QString leftLabel;
+        QString rightLabel;
+    };
+
+    // Complete deterministic diff of two WorkspaceController::CfgGraphs.
+    struct CfgDiffResult {
+        QString leftName;
+        QString rightName;
+        QVector<CfgBlockDiff> blocks;
+        QVector<CfgEdgeDiff> edges;
+        int unchangedBlocks = 0;
+        int modifiedBlocks = 0;
+        int addedBlocks = 0;
+        int removedBlocks = 0;
+        int unchangedEdges = 0;
+        int changedEdges = 0;
+        int addedEdges = 0;
+        int removedEdges = 0;
     };
 
     explicit CompareView(QWidget* parent = nullptr);
@@ -67,6 +114,11 @@ public:
                        const std::optional<dc::EmitDocument>& docB,
                        const QString& errorB);
 
+    // Compute and display a side-by-side CFG diff (patch diff) of two
+    // lifted control-flow graphs in the "CFG diff" panel.
+    void showCfgDiff(const WorkspaceController::CfgGraph& left,
+                     const WorkspaceController::CfgGraph& right);
+
     // ---- selftest/introspection ----
     bool hasComparison() const { return serial_ != 0; }
     // Bumped on every delivered comparison — lets selftests wait for a
@@ -80,6 +132,7 @@ public:
     dc::Addr addrB() const { return addrB_; }
     QString titleA() const { return titleA_; }
     QString titleB() const { return titleB_; }
+    const CfgDiffResult& cfgDiffResult() const { return cfgDiff_; }
 
     // Pure helpers (no widget state). diffRows aligns `a` and `b` by
     // line via LCS (common prefix/suffix fallback when the DP table
@@ -89,6 +142,13 @@ public:
                                      const QString& b);
     static QString unifiedDiff(const QString& a, const QString& b,
                                int context = 3);
+    // Deterministic block/edge diff of two CfgGraphs. Matches external
+    // nodes by normalized term/start, internal blocks by normalized
+    // terminator + instruction count + entry-relative address delta,
+    // then classifies edges across matched endpoints.
+    static CfgDiffResult diffCfgGraphs(
+        const WorkspaceController::CfgGraph& left,
+        const WorkspaceController::CfgGraph& right);
 
 private slots:
     void onCompareFinished(
@@ -105,6 +165,8 @@ private:
                  const QString& textA, const QString& textB);
     void renderRows();
     void renderUnified();
+    void renderCfgDiff(const WorkspaceController::CfgGraph& left,
+                       const WorkspaceController::CfgGraph& right);
     // Fills a read-only pane with `lines` and applies a background
     // tint per line from `kinds` (0 = none, 1 = removed/old,
     // 2 = added/new). Shared by both modes.
@@ -121,12 +183,17 @@ private:
     QTextEdit* paneA_ = nullptr;
     QTextEdit* paneB_ = nullptr;
     QTextEdit* unifiedPane_ = nullptr;
+    QWidget* cfgPanel_ = nullptr;
+    QLabel* cfgSummaryLabel_ = nullptr;
+    QTableWidget* cfgBlocksTable_ = nullptr;
+    QTableWidget* cfgEdgesTable_ = nullptr;
 
     dc::Addr reqA_ = 0, reqB_ = 0;   // pending request pair
     dc::Addr addrA_ = 0, addrB_ = 0; // delivered pair
     QString titleA_, titleB_;
     QVector<DiffRow> rows_;
     QStringList leftLines_, rightLines_;
+    CfgDiffResult cfgDiff_;
     int differing_ = 0;
     quint64 serial_ = 0;
 };

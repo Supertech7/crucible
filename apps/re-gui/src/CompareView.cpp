@@ -5,9 +5,12 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QLabel>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QTableWidget>
+#include <QTableWidgetItem>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextCharFormat>
@@ -17,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -32,6 +36,88 @@ QString docText(const std::optional<dc::EmitDocument>& doc,
                 const QString& error) {
     if (doc) return QString::fromUtf8(doc->text.c_str());
     return QStringLiteral("// decompile failed: %1").arg(error);
+}
+
+QString normTerm(const QString& term) {
+    return term.trimmed().toLower();
+}
+
+struct RelOffset {
+    bool neg = false;
+    quint64 mag = 0;
+};
+
+RelOffset relOffset(dc::Addr start, dc::Addr entry) {
+    if (start >= entry) return {false, start - entry};
+    return {true, entry - start};
+}
+
+bool sameRelOffset(const RelOffset& a, const RelOffset& b) {
+    return a.neg == b.neg && a.mag == b.mag;
+}
+
+quint64 relOffsetDist(const RelOffset& a, const RelOffset& b) {
+    if (a.neg == b.neg) {
+        return (a.mag >= b.mag) ? (a.mag - b.mag) : (b.mag - a.mag);
+    }
+    const quint64 maxVal = std::numeric_limits<quint64>::max();
+    return (a.mag > maxVal - b.mag) ? maxVal : (a.mag + b.mag);
+}
+
+int absIntDiff(int a, int b) {
+    return (a >= b) ? (a - b) : (b - a);
+}
+
+QString fmtAddr(dc::Addr addr) {
+    return QStringLiteral("0x%1").arg(addr, 0, 16);
+}
+
+QString fmtBlockRef(const WorkspaceController::CfgGraph& g, int idx) {
+    if (idx < 0 || idx >= static_cast<int>(g.blocks.size())) {
+        return QStringLiteral("?");
+    }
+    const auto& b = g.blocks[idx];
+    if (b.external) {
+        return b.term.isEmpty() ? fmtAddr(b.start) : b.term;
+    }
+    return fmtAddr(b.start);
+}
+
+QString fmtEdgeDesc(const QString& kind, const QString& label) {
+    const QString k = kind.trimmed();
+    const QString l = label.trimmed();
+    if (l.isEmpty() || l.compare(k, Qt::CaseInsensitive) == 0) return k;
+    if (k.isEmpty()) return l;
+    return QStringLiteral("%1 (%2)").arg(k, l);
+}
+
+QString buildBlockNote(const WorkspaceController::CfgBlock& lb,
+                       const WorkspaceController::CfgBlock& rb,
+                       const QString& lt, const QString& rt,
+                       bool sameOffset) {
+    QStringList parts;
+    if (lt != rt) {
+        parts.append(QStringLiteral("term %1 -> %2")
+                         .arg(lt.isEmpty() ? QStringLiteral("none") : lt,
+                              rt.isEmpty() ? QStringLiteral("none") : rt));
+    }
+    if (lb.insnCount != rb.insnCount) {
+        parts.append(QStringLiteral("insns %1 -> %2")
+                         .arg(lb.insnCount)
+                         .arg(rb.insnCount));
+    }
+    if (!lb.external && !rb.external && !sameOffset) {
+        parts.append(QStringLiteral("shifted"));
+    }
+    return parts.join(QStringLiteral(", "));
+}
+
+QTableWidgetItem* makeCell(const QString& text, const QColor& bg,
+                           const QFont* font = nullptr) {
+    auto* item = new QTableWidgetItem(text);
+    if (bg.isValid()) item->setBackground(bg);
+    if (font) item->setFont(*font);
+    return item;
 }
 
 }  // namespace
@@ -50,6 +136,7 @@ CompareView::CompareView(QWidget* parent) : QWidget(parent) {
     modeCombo_ = new QComboBox(this);
     modeCombo_->addItem(QStringLiteral("Side by side"));
     modeCombo_->addItem(QStringLiteral("Unified diff"));
+    modeCombo_->addItem(QStringLiteral("CFG diff"));
     header->addWidget(titleLabelA_, 1);
     header->addWidget(titleLabelB_, 1);
     header->addWidget(statsLabel_);
@@ -77,6 +164,50 @@ CompareView::CompareView(QWidget* parent) : QWidget(parent) {
     unifiedPane_->setLineWrapMode(QTextEdit::NoWrap);
     unifiedPane_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     stack_->addWidget(unifiedPane_);
+
+    cfgPanel_ = new QWidget(stack_);
+    auto* cfgLayout = new QVBoxLayout(cfgPanel_);
+    cfgLayout->setContentsMargins(0, 0, 0, 0);
+    cfgSummaryLabel_ = new QLabel(cfgPanel_);
+    cfgSummaryLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    cfgLayout->addWidget(cfgSummaryLabel_);
+
+    auto* cfgSplitter = new QSplitter(Qt::Vertical, cfgPanel_);
+    cfgBlocksTable_ = new QTableWidget(0, 8, cfgSplitter);
+    cfgBlocksTable_->setHorizontalHeaderLabels({
+        QStringLiteral("Status"),
+        QStringLiteral("Left Block"),
+        QStringLiteral("Left Insns"),
+        QStringLiteral("Left Term"),
+        QStringLiteral("Right Block"),
+        QStringLiteral("Right Insns"),
+        QStringLiteral("Right Term"),
+        QStringLiteral("Note"),
+    });
+    cfgBlocksTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    cfgBlocksTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    cfgBlocksTable_->setAlternatingRowColors(false);
+    cfgBlocksTable_->horizontalHeader()->setStretchLastSection(true);
+
+    cfgEdgesTable_ = new QTableWidget(0, 5, cfgSplitter);
+    cfgEdgesTable_->setHorizontalHeaderLabels({
+        QStringLiteral("Status"),
+        QStringLiteral("Left Edge"),
+        QStringLiteral("Left Kind / Label"),
+        QStringLiteral("Right Edge"),
+        QStringLiteral("Right Kind / Label"),
+    });
+    cfgEdgesTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    cfgEdgesTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    cfgEdgesTable_->setAlternatingRowColors(false);
+    cfgEdgesTable_->horizontalHeader()->setStretchLastSection(true);
+
+    cfgSplitter->addWidget(cfgBlocksTable_);
+    cfgSplitter->addWidget(cfgEdgesTable_);
+    cfgSplitter->setStretchFactor(0, 3);
+    cfgSplitter->setStretchFactor(1, 2);
+    cfgLayout->addWidget(cfgSplitter, 1);
+    stack_->addWidget(cfgPanel_);
 
     layout->addWidget(stack_, 1);
 
@@ -110,6 +241,7 @@ void CompareView::clearComparison() {
     rows_.clear();
     leftLines_.clear();
     rightLines_.clear();
+    cfgDiff_ = {};
     differing_ = 0;
     serial_ = 0;
     titleLabelA_->clear();
@@ -118,6 +250,9 @@ void CompareView::clearComparison() {
     paneA_->clear();
     paneB_->clear();
     unifiedPane_->clear();
+    cfgSummaryLabel_->clear();
+    cfgBlocksTable_->setRowCount(0);
+    cfgEdgesTable_->setRowCount(0);
 }
 
 QString CompareView::sideTitle(dc::Addr addr) const {
@@ -155,6 +290,142 @@ void CompareView::showDocuments(
     addrA_ = addrB_ = 0;  // cross-image pair: no single-controller addrs
     present(titleA, titleB, docText(docA, errorA),
             docText(docB, errorB));
+}
+
+void CompareView::showCfgDiff(const WorkspaceController::CfgGraph& left,
+                              const WorkspaceController::CfgGraph& right) {
+    cfgDiff_ = diffCfgGraphs(left, right);
+    titleA_ = left.name.isEmpty() ? fmtAddr(left.entry) : left.name;
+    titleB_ = right.name.isEmpty() ? fmtAddr(right.entry) : right.name;
+    titleLabelA_->setText(QStringLiteral("A: %1").arg(titleA_));
+    titleLabelB_->setText(QStringLiteral("B: %1").arg(titleB_));
+    statsLabel_->setText(
+        QStringLiteral("blocks +%1/-%2/~%3, edges +%4/-%5/~%6")
+            .arg(cfgDiff_.addedBlocks)
+            .arg(cfgDiff_.removedBlocks)
+            .arg(cfgDiff_.modifiedBlocks)
+            .arg(cfgDiff_.addedEdges)
+            .arg(cfgDiff_.removedEdges)
+            .arg(cfgDiff_.changedEdges));
+    renderCfgDiff(left, right);
+    modeCombo_->setCurrentIndex(2);
+    stack_->setCurrentIndex(2);
+}
+
+void CompareView::renderCfgDiff(const WorkspaceController::CfgGraph& left,
+                                const WorkspaceController::CfgGraph& right) {
+    const QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    cfgSummaryLabel_->setText(
+        QStringLiteral(
+            "Blocks: %1 unchanged, %2 modified, %3 added, %4 removed  |  "
+            "Edges: %5 unchanged, %6 changed, %7 added, %8 removed")
+            .arg(cfgDiff_.unchangedBlocks)
+            .arg(cfgDiff_.modifiedBlocks)
+            .arg(cfgDiff_.addedBlocks)
+            .arg(cfgDiff_.removedBlocks)
+            .arg(cfgDiff_.unchangedEdges)
+            .arg(cfgDiff_.changedEdges)
+            .arg(cfgDiff_.addedEdges)
+            .arg(cfgDiff_.removedEdges));
+
+    cfgBlocksTable_->setRowCount(static_cast<int>(cfgDiff_.blocks.size()));
+    for (qsizetype i = 0; i < cfgDiff_.blocks.size(); ++i) {
+        const auto& bd = cfgDiff_.blocks[i];
+        QString status;
+        QColor bg;
+        switch (bd.kind) {
+            case CfgBlockDiff::Unchanged:
+                status = QStringLiteral("Unchanged");
+                break;
+            case CfgBlockDiff::Modified:
+                status = QStringLiteral("Modified");
+                bg = kChangedBgA;
+                break;
+            case CfgBlockDiff::Added:
+                status = QStringLiteral("Added");
+                bg = kAddedBg;
+                break;
+            case CfgBlockDiff::Removed:
+                status = QStringLiteral("Removed");
+                bg = kRemovedBg;
+                break;
+        }
+        const bool hasL = bd.leftIndex >= 0;
+        const bool hasR = bd.rightIndex >= 0;
+        const int row = static_cast<int>(i);
+        cfgBlocksTable_->setItem(row, 0, makeCell(status, bg));
+        cfgBlocksTable_->setItem(
+            row, 1,
+            makeCell(hasL ? (bd.external ? QStringLiteral("ext %1").arg(fmtAddr(bd.leftStart))
+                                         : fmtAddr(bd.leftStart))
+                          : QString(),
+                     bg, &mono));
+        cfgBlocksTable_->setItem(
+            row, 2,
+            makeCell(hasL ? QString::number(bd.leftInsnCount) : QString(), bg));
+        cfgBlocksTable_->setItem(row, 3, makeCell(bd.leftTerm, bg, &mono));
+        cfgBlocksTable_->setItem(
+            row, 4,
+            makeCell(hasR ? (bd.external ? QStringLiteral("ext %1").arg(fmtAddr(bd.rightStart))
+                                         : fmtAddr(bd.rightStart))
+                          : QString(),
+                     bg, &mono));
+        cfgBlocksTable_->setItem(
+            row, 5,
+            makeCell(hasR ? QString::number(bd.rightInsnCount) : QString(), bg));
+        cfgBlocksTable_->setItem(row, 6, makeCell(bd.rightTerm, bg, &mono));
+        cfgBlocksTable_->setItem(row, 7, makeCell(bd.note, bg));
+    }
+    cfgBlocksTable_->resizeColumnsToContents();
+
+    cfgEdgesTable_->setRowCount(static_cast<int>(cfgDiff_.edges.size()));
+    for (qsizetype i = 0; i < cfgDiff_.edges.size(); ++i) {
+        const auto& ed = cfgDiff_.edges[i];
+        QString status;
+        QColor bg;
+        switch (ed.kind) {
+            case CfgEdgeDiff::Unchanged:
+                status = QStringLiteral("Unchanged");
+                break;
+            case CfgEdgeDiff::Changed:
+                status = QStringLiteral("Changed");
+                bg = kChangedBgA;
+                break;
+            case CfgEdgeDiff::Added:
+                status = QStringLiteral("Added");
+                bg = kAddedBg;
+                break;
+            case CfgEdgeDiff::Removed:
+                status = QStringLiteral("Removed");
+                bg = kRemovedBg;
+                break;
+        }
+        const bool hasL = ed.leftFrom >= 0 && ed.leftTo >= 0;
+        const bool hasR = ed.rightFrom >= 0 && ed.rightTo >= 0;
+        const QString lEdge =
+            hasL ? QStringLiteral("%1 -> %2")
+                       .arg(fmtBlockRef(left, ed.leftFrom),
+                            fmtBlockRef(left, ed.leftTo))
+                 : QString();
+        const QString rEdge =
+            hasR ? QStringLiteral("%1 -> %2")
+                       .arg(fmtBlockRef(right, ed.rightFrom),
+                            fmtBlockRef(right, ed.rightTo))
+                 : QString();
+        const int row = static_cast<int>(i);
+        cfgEdgesTable_->setItem(row, 0, makeCell(status, bg));
+        cfgEdgesTable_->setItem(row, 1, makeCell(lEdge, bg, &mono));
+        cfgEdgesTable_->setItem(
+            row, 2,
+            makeCell(hasL ? fmtEdgeDesc(ed.leftKind, ed.leftLabel) : QString(),
+                     bg, &mono));
+        cfgEdgesTable_->setItem(row, 3, makeCell(rEdge, bg, &mono));
+        cfgEdgesTable_->setItem(
+            row, 4,
+            makeCell(hasR ? fmtEdgeDesc(ed.rightKind, ed.rightLabel) : QString(),
+                     bg, &mono));
+    }
+    cfgEdgesTable_->resizeColumnsToContents();
 }
 
 void CompareView::present(const QString& titleA, const QString& titleB,
@@ -415,4 +686,271 @@ QString CompareView::unifiedDiff(const QString& a, const QString& b,
         }
     }
     return out.join(QLatin1Char('\n'));
+}
+
+CompareView::CfgDiffResult CompareView::diffCfgGraphs(
+    const WorkspaceController::CfgGraph& left,
+    const WorkspaceController::CfgGraph& right) {
+    CfgDiffResult res;
+    res.leftName = left.name;
+    res.rightName = right.name;
+
+    const qsizetype nL = left.blocks.size();
+    const qsizetype nR = right.blocks.size();
+
+    QVector<QString> lTerms(nL), rTerms(nR);
+    QVector<RelOffset> lOffsets(nL), rOffsets(nR);
+    for (qsizetype i = 0; i < nL; ++i) {
+        lTerms[i] = normTerm(left.blocks[i].term);
+        lOffsets[i] = relOffset(left.blocks[i].start, left.entry);
+    }
+    for (qsizetype j = 0; j < nR; ++j) {
+        rTerms[j] = normTerm(right.blocks[j].term);
+        rOffsets[j] = relOffset(right.blocks[j].start, right.entry);
+    }
+
+    QVector<int> lToR(nL, -1);
+    QVector<int> rToL(nR, -1);
+    QVector<CfgBlockDiff::Kind> lKind(nL, CfgBlockDiff::Removed);
+
+    auto bind = [&](qsizetype li, qsizetype rj, CfgBlockDiff::Kind kind) {
+        lToR[li] = static_cast<int>(rj);
+        rToL[rj] = static_cast<int>(li);
+        lKind[li] = kind;
+    };
+
+    // Pass 1: external pseudo-nodes matched by normalized term + start
+    // (or start alone when non-zero and term differs).
+    for (qsizetype i = 0; i < nL; ++i) {
+        if (!left.blocks[i].external) continue;
+        for (qsizetype j = 0; j < nR; ++j) {
+            if (rToL[j] >= 0 || !right.blocks[j].external) continue;
+            if (lTerms[i] == rTerms[j] &&
+                left.blocks[i].start == right.blocks[j].start) {
+                bind(i, j, CfgBlockDiff::Unchanged);
+                break;
+            }
+        }
+    }
+    for (qsizetype i = 0; i < nL; ++i) {
+        if (lToR[i] >= 0 || !left.blocks[i].external) continue;
+        for (qsizetype j = 0; j < nR; ++j) {
+            if (rToL[j] >= 0 || !right.blocks[j].external) continue;
+            if (!lTerms[i].isEmpty() && lTerms[i] == rTerms[j]) {
+                bind(i, j, CfgBlockDiff::Unchanged);
+                break;
+            }
+        }
+    }
+
+    // Pass 2: exact internal match (same term, insnCount, entry offset).
+    for (qsizetype i = 0; i < nL; ++i) {
+        if (lToR[i] >= 0 || left.blocks[i].external) continue;
+        for (qsizetype j = 0; j < nR; ++j) {
+            if (rToL[j] >= 0 || right.blocks[j].external) continue;
+            if (lTerms[i] == rTerms[j] &&
+                left.blocks[i].insnCount == right.blocks[j].insnCount &&
+                sameRelOffset(lOffsets[i], rOffsets[j])) {
+                bind(i, j, CfgBlockDiff::Unchanged);
+                break;
+            }
+        }
+    }
+
+    // Pass 3: shifted internal match (same term & insnCount, closest offset).
+    for (qsizetype i = 0; i < nL; ++i) {
+        if (lToR[i] >= 0 || left.blocks[i].external) continue;
+        qsizetype bestJ = -1;
+        quint64 bestDist = std::numeric_limits<quint64>::max();
+        for (qsizetype j = 0; j < nR; ++j) {
+            if (rToL[j] >= 0 || right.blocks[j].external) continue;
+            if (lTerms[i] != rTerms[j] ||
+                left.blocks[i].insnCount != right.blocks[j].insnCount) {
+                continue;
+            }
+            const quint64 dist = relOffsetDist(lOffsets[i], rOffsets[j]);
+            if (bestJ < 0 || dist < bestDist) {
+                bestJ = j;
+                bestDist = dist;
+            }
+        }
+        if (bestJ >= 0) bind(i, bestJ, CfgBlockDiff::Unchanged);
+    }
+
+    // Pass 4: modified internal match by normalized term + closest insnCount/offset.
+    for (qsizetype i = 0; i < nL; ++i) {
+        if (lToR[i] >= 0 || left.blocks[i].external) continue;
+        qsizetype bestJ = -1;
+        int bestInsnDiff = std::numeric_limits<int>::max();
+        quint64 bestDist = std::numeric_limits<quint64>::max();
+        for (qsizetype j = 0; j < nR; ++j) {
+            if (rToL[j] >= 0 || right.blocks[j].external) continue;
+            if (lTerms[i] != rTerms[j]) continue;
+            const int insnDiff =
+                absIntDiff(left.blocks[i].insnCount, right.blocks[j].insnCount);
+            const quint64 dist = relOffsetDist(lOffsets[i], rOffsets[j]);
+            if (bestJ < 0 || insnDiff < bestInsnDiff ||
+                (insnDiff == bestInsnDiff && dist < bestDist)) {
+                bestJ = j;
+                bestInsnDiff = insnDiff;
+                bestDist = dist;
+            }
+        }
+        if (bestJ >= 0) bind(i, bestJ, CfgBlockDiff::Modified);
+    }
+
+    // Pass 5: modified internal match by identical entry-relative offset
+    // (captures blocks whose terminator changed in place).
+    for (qsizetype i = 0; i < nL; ++i) {
+        if (lToR[i] >= 0 || left.blocks[i].external) continue;
+        for (qsizetype j = 0; j < nR; ++j) {
+            if (rToL[j] >= 0 || right.blocks[j].external) continue;
+            if (sameRelOffset(lOffsets[i], rOffsets[j])) {
+                bind(i, j, CfgBlockDiff::Modified);
+                break;
+            }
+        }
+    }
+
+    // Collect block diff rows.
+    res.blocks.reserve(nL + nR);
+    for (qsizetype i = 0; i < nL; ++i) {
+        const auto& lb = left.blocks[i];
+        CfgBlockDiff d;
+        d.leftIndex = static_cast<int>(i);
+        d.leftStart = lb.start;
+        d.leftEnd = lb.end;
+        d.leftInsnCount = lb.insnCount;
+        d.leftTerm = lb.term;
+        d.external = lb.external;
+
+        if (lToR[i] >= 0) {
+            const qsizetype rj = lToR[i];
+            const auto& rb = right.blocks[rj];
+            d.kind = lKind[i];
+            d.rightIndex = static_cast<int>(rj);
+            d.rightStart = rb.start;
+            d.rightEnd = rb.end;
+            d.rightInsnCount = rb.insnCount;
+            d.rightTerm = rb.term;
+            d.note = buildBlockNote(lb, rb, lTerms[i], rTerms[rj],
+                                    sameRelOffset(lOffsets[i], rOffsets[rj]));
+            if (d.kind == CfgBlockDiff::Unchanged) {
+                ++res.unchangedBlocks;
+            } else {
+                ++res.modifiedBlocks;
+            }
+        } else {
+            d.kind = CfgBlockDiff::Removed;
+            ++res.removedBlocks;
+        }
+        res.blocks.append(d);
+    }
+    for (qsizetype j = 0; j < nR; ++j) {
+        if (rToL[j] >= 0) continue;
+        const auto& rb = right.blocks[j];
+        CfgBlockDiff d;
+        d.kind = CfgBlockDiff::Added;
+        d.rightIndex = static_cast<int>(j);
+        d.rightStart = rb.start;
+        d.rightEnd = rb.end;
+        d.rightInsnCount = rb.insnCount;
+        d.rightTerm = rb.term;
+        d.external = rb.external;
+        res.blocks.append(d);
+        ++res.addedBlocks;
+    }
+
+    std::sort(res.blocks.begin(), res.blocks.end(),
+              [](const CfgBlockDiff& a, const CfgBlockDiff& b) {
+                  if (a.external != b.external) return !a.external;
+                  const dc::Addr addrA =
+                      (a.leftIndex >= 0) ? a.leftStart : a.rightStart;
+                  const dc::Addr addrB =
+                      (b.leftIndex >= 0) ? b.leftStart : b.rightStart;
+                  if (addrA != addrB) return addrA < addrB;
+                  if (a.rightStart != b.rightStart) {
+                      return a.rightStart < b.rightStart;
+                  }
+                  return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+              });
+
+    // Edge diffing across matched block endpoints.
+    const qsizetype eL = left.edges.size();
+    const qsizetype eR = right.edges.size();
+    QVector<char> rightEdgeUsed(eR, 0);
+    res.edges.reserve(eL + eR);
+
+    auto validIdx = [](int idx, qsizetype n) {
+        return idx >= 0 && static_cast<qsizetype>(idx) < n;
+    };
+
+    for (qsizetype i = 0; i < eL; ++i) {
+        const auto& le = left.edges[i];
+        CfgEdgeDiff ed;
+        ed.leftFrom = le.from;
+        ed.leftTo = le.to;
+        ed.leftKind = le.kind;
+        ed.leftLabel = le.label;
+
+        const int mappedFrom =
+            validIdx(le.from, nL) ? lToR[le.from] : -1;
+        const int mappedTo =
+            validIdx(le.to, nL) ? lToR[le.to] : -1;
+
+        qsizetype matchJ = -1;
+        if (mappedFrom >= 0 && mappedTo >= 0) {
+            // Prefer exact kind+label match when parallel edges exist.
+            const QString lk = le.kind.trimmed().toLower();
+            const QString ll = le.label.trimmed().toLower();
+            for (qsizetype j = 0; j < eR; ++j) {
+                if (rightEdgeUsed[j]) continue;
+                const auto& re = right.edges[j];
+                if (re.from != mappedFrom || re.to != mappedTo) continue;
+                if (re.kind.trimmed().toLower() == lk &&
+                    re.label.trimmed().toLower() == ll) {
+                    matchJ = j;
+                    break;
+                }
+                if (matchJ < 0) matchJ = j;
+            }
+        }
+
+        if (matchJ >= 0) {
+            rightEdgeUsed[matchJ] = 1;
+            const auto& re = right.edges[matchJ];
+            ed.rightFrom = re.from;
+            ed.rightTo = re.to;
+            ed.rightKind = re.kind;
+            ed.rightLabel = re.label;
+            const bool exact =
+                (le.kind.trimmed().toLower() == re.kind.trimmed().toLower()) &&
+                (le.label.trimmed().toLower() == re.label.trimmed().toLower());
+            ed.kind = exact ? CfgEdgeDiff::Unchanged : CfgEdgeDiff::Changed;
+            if (exact) {
+                ++res.unchangedEdges;
+            } else {
+                ++res.changedEdges;
+            }
+        } else {
+            ed.kind = CfgEdgeDiff::Removed;
+            ++res.removedEdges;
+        }
+        res.edges.append(ed);
+    }
+
+    for (qsizetype j = 0; j < eR; ++j) {
+        if (rightEdgeUsed[j]) continue;
+        const auto& re = right.edges[j];
+        CfgEdgeDiff ed;
+        ed.kind = CfgEdgeDiff::Added;
+        ed.rightFrom = re.from;
+        ed.rightTo = re.to;
+        ed.rightKind = re.kind;
+        ed.rightLabel = re.label;
+        res.edges.append(ed);
+        ++res.addedEdges;
+    }
+
+    return res;
 }
