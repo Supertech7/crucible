@@ -33,8 +33,40 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
     std::unordered_map<uint32_t, std::vector<ScalarTy>> callArgDefs;
     std::unordered_map<uint32_t, unsigned> ptrArgReads;
     std::unordered_map<uint32_t, unsigned> ptrArgWidthMasks;
+    std::unordered_map<uint32_t, std::string> namedPtrHint;
+    std::unordered_set<uint32_t> namedPtrConflict;
     std::unordered_set<uint32_t> clobbered;
     std::unordered_set<uint32_t> allRegs;
+
+    const auto isNamedPtrType = [](const std::string& t) -> bool {
+        if (t.find('*') == std::string::npos) return false;
+        if (t.find("uint8_t") != std::string::npos ||
+            t.find("int8_t") != std::string::npos ||
+            t.find("char") != std::string::npos ||
+            t.find("uint16_t") != std::string::npos ||
+            t.find("int16_t") != std::string::npos ||
+            t.find("uint32_t") != std::string::npos ||
+            t.find("int32_t") != std::string::npos ||
+            t.find("uint64_t") != std::string::npos ||
+            t.find("int64_t") != std::string::npos ||
+            t.find("void") != std::string::npos)
+            return false;
+        return true;
+    };
+    const auto recordNamedPtr = [&](uint32_t r, const std::string& t) -> bool {
+        if (namedPtrConflict.count(r)) return false;
+        const auto it = namedPtrHint.find(r);
+        if (it == namedPtrHint.end()) {
+            namedPtrHint.emplace(r, t);
+            return true;
+        }
+        if (it->second != t) {
+            namedPtrHint.erase(it);
+            namedPtrConflict.insert(r);
+            return true;
+        }
+        return false;
+    };
     // Block start addresses: a CondJump targeting one is an internal branch;
     // a target outside the function is a conditional tail call.
     std::unordered_set<Addr> blockStarts;
@@ -96,6 +128,8 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                          pt.find("int64_t") != std::string::npos)
                     mask = 1u << 8;
                 ptrArgWidthMasks[src] |= mask;
+                if (isNamedPtrType(pt))
+                    recordNamedPtr(src, pt);
             }
             // Unsigned word-width params feed back their unsigned scalar:
             // "uint32_t" on RV32, "uint64_t" on RV64 (a genuinely-32-bit
@@ -1202,6 +1236,11 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         if (effMask[r] == (1u << 1)) ptrName = "uint8_t *";
         else if (effMask[r] == (1u << 2)) ptrName = "uint16_t *";
         else if (effMask[r] == (1u << 4)) ptrName = "int32_t *";
+        else if (effMask[r] == (1u << 8) && arch.addrBits >= 64) ptrName = "int64_t *";
+        if (ptrCand[r] && !namedPtrConflict.count(r)) {
+            const auto hit = namedPtrHint.find(r);
+            if (hit != namedPtrHint.end()) ptrName = hit->second;
+        }
         out[r] = ptrCand[r] ? ptrName : scalarName(ty[r], arch);
     }
     // Rust niche-enum naming (Phase 3 WS5): gated strictly on the toolchain
@@ -1333,6 +1372,364 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         }
     }
     return out;
+}
+
+namespace {
+
+enum class IpLatKind : uint8_t {
+    Bottom = 0,
+    DefaultWord = 1,
+    Scalar = 2,
+    PtrGeneric = 3,
+    PtrTyped = 4,
+    PtrNamed = 5,
+    PtrConflict = 6,
+    Top = 7,
+};
+
+struct IpLat {
+    IpLatKind kind = IpLatKind::Bottom;
+    uint16_t width = 0;   // bits for Scalar
+    bool isSigned = true; // for Scalar
+    std::string name;     // canonical C spelling for PtrTyped / PtrNamed
+
+    bool operator==(const IpLat& o) const {
+        return kind == o.kind && width == o.width && isSigned == o.isSigned &&
+               name == o.name;
+    }
+    bool operator!=(const IpLat& o) const { return !(*this == o); }
+};
+
+std::string ipWordInt(const ArchInfo& arch) {
+    return std::string(wordIntType(arch));
+}
+
+std::string ipWordPtr(const ArchInfo& arch) {
+    return ipWordInt(arch) + " *";
+}
+
+bool ipIsGenericPtr(const std::string& t, const ArchInfo& arch) {
+    return t == "void *" || t == "void*" || t == ipWordPtr(arch) ||
+           t == (ipWordInt(arch) + "*");
+}
+
+bool ipIsPrimitivePtr(const std::string& t) {
+    return t.find("uint8_t") != std::string::npos ||
+           t.find("int8_t") != std::string::npos ||
+           t.find("char") != std::string::npos ||
+           t.find("uint16_t") != std::string::npos ||
+           t.find("int16_t") != std::string::npos ||
+           t.find("uint32_t") != std::string::npos ||
+           t.find("int32_t") != std::string::npos ||
+           t.find("uint64_t") != std::string::npos ||
+           t.find("int64_t") != std::string::npos ||
+           t.find("void") != std::string::npos;
+}
+
+IpLat ipFromName(const std::string& raw, const ArchInfo& arch) {
+    IpLat l;
+    if (raw.empty()) return l;
+    const std::string word = ipWordInt(arch);
+    if (raw == word) {
+        l.kind = IpLatKind::DefaultWord;
+        l.width = arch.addrBits >= 64 ? uint16_t{64} : uint16_t{32};
+        l.isSigned = true;
+        l.name = word;
+        return l;
+    }
+    if (raw.find('*') != std::string::npos) {
+        if (ipIsGenericPtr(raw, arch)) {
+            l.kind = IpLatKind::PtrGeneric;
+            l.name = ipWordPtr(arch);
+        } else if (ipIsPrimitivePtr(raw)) {
+            l.kind = IpLatKind::PtrTyped;
+            l.name = raw;
+        } else {
+            l.kind = IpLatKind::PtrNamed;
+            l.name = raw;
+        }
+        return l;
+    }
+    if (raw == "int8_t") { l = {IpLatKind::Scalar, 8, true, raw}; return l; }
+    if (raw == "uint8_t") { l = {IpLatKind::Scalar, 8, false, raw}; return l; }
+    if (raw == "int16_t") { l = {IpLatKind::Scalar, 16, true, raw}; return l; }
+    if (raw == "uint16_t") { l = {IpLatKind::Scalar, 16, false, raw}; return l; }
+    if (raw == "int32_t") { l = {IpLatKind::Scalar, 32, true, raw}; return l; }
+    if (raw == "uint32_t") { l = {IpLatKind::Scalar, 32, false, raw}; return l; }
+    if (raw == "int64_t") { l = {IpLatKind::Scalar, 64, true, raw}; return l; }
+    if (raw == "uint64_t") { l = {IpLatKind::Scalar, 64, false, raw}; return l; }
+    l.kind = IpLatKind::DefaultWord;
+    l.width = arch.addrBits >= 64 ? uint16_t{64} : uint16_t{32};
+    l.isSigned = true;
+    l.name = word;
+    return l;
+}
+
+std::string ipScalarSpelling(uint16_t width, bool isSigned, const ArchInfo& arch) {
+    if (width <= 8) return isSigned ? "int8_t" : "uint8_t";
+    if (width <= 16) return isSigned ? "int16_t" : "uint16_t";
+    if (width <= 32) return isSigned ? "int32_t" : "uint32_t";
+    if (width <= 64 && arch.addrBits >= 64) return isSigned ? "int64_t" : "uint64_t";
+    return isSigned ? ipWordInt(arch) : ("u" + ipWordInt(arch));
+}
+
+// Monotone finite-height join: never flips back and forth across iterations.
+IpLat ipJoin(const IpLat& a, const IpLat& b, const ArchInfo& arch) {
+    if (a == b) return a;
+    if (a.kind == IpLatKind::Bottom) return b;
+    if (b.kind == IpLatKind::Bottom) return a;
+    if (a.kind == IpLatKind::Top || b.kind == IpLatKind::Top)
+        return {IpLatKind::Top, arch.addrBits >= 64 ? uint16_t{64} : uint16_t{32}, true, ipWordInt(arch)};
+    if (a.kind == IpLatKind::DefaultWord) return b;
+    if (b.kind == IpLatKind::DefaultWord) return a;
+
+    const auto isPtr = [](IpLatKind k) {
+        return k == IpLatKind::PtrGeneric || k == IpLatKind::PtrTyped ||
+               k == IpLatKind::PtrNamed || k == IpLatKind::PtrConflict;
+    };
+    const bool ap = isPtr(a.kind);
+    const bool bp = isPtr(b.kind);
+    if (ap != bp) {
+        return {IpLatKind::Top, arch.addrBits >= 64 ? uint16_t{64} : uint16_t{32}, true, ipWordInt(arch)};
+    }
+    if (ap && bp) {
+        if (a.kind == IpLatKind::PtrConflict || b.kind == IpLatKind::PtrConflict)
+            return {IpLatKind::PtrConflict, 0, true, ipWordPtr(arch)};
+        if (a.kind == IpLatKind::PtrGeneric) return b;
+        if (b.kind == IpLatKind::PtrGeneric) return a;
+        if (a.kind == IpLatKind::PtrNamed && b.kind == IpLatKind::PtrTyped) return a;
+        if (b.kind == IpLatKind::PtrNamed && a.kind == IpLatKind::PtrTyped) return b;
+        // Two distinct PtrNamed or two distinct PtrTyped: latch to PtrConflict.
+        return {IpLatKind::PtrConflict, 0, true, ipWordPtr(arch)};
+    }
+    // Both Scalar: widen width and make signed if either side is signed.
+    const uint16_t w = std::max(a.width, b.width);
+    const bool s = a.isSigned || b.isSigned;
+    return {IpLatKind::Scalar, w, s, ipScalarSpelling(w, s, arch)};
+}
+
+std::string ipToName(const IpLat& l, const ArchInfo& arch) {
+    if (l.kind == IpLatKind::Bottom || l.kind == IpLatKind::DefaultWord ||
+        l.kind == IpLatKind::Top)
+        return ipWordInt(arch);
+    if (l.kind == IpLatKind::PtrConflict || l.kind == IpLatKind::PtrGeneric)
+        return ipWordPtr(arch);
+    return l.name;
+}
+
+}  // namespace
+
+// Bounded fixed-point inter-procedural type propagation over the direct call
+// graph. Uses the monotone IpLat lattice above so every (fn, slot) pair moves
+// strictly upward and terminates cleanly even on recursive/mutually-recursive
+// cycles. Existing entries in callReturns/callParams act as initial seeds.
+void propagateInterproceduralTypes(
+    const std::vector<Function>& functions,
+    std::unordered_map<Addr, std::string>& callReturns,
+    std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>& callParams,
+    const ArchInfo& arch,
+    int maxIterations,
+    const RustFingerprint* rustFp) {
+    if (functions.empty()) return;
+    const int iterCap = std::clamp(maxIterations, 1, 32);
+
+    std::unordered_map<Addr, IpLat> retState;
+    std::unordered_map<Addr, std::unordered_map<uint32_t, IpLat>> paramState;
+
+    const auto joinRet = [&](Addr fnAddr, const std::string& tyName) -> bool {
+        if (tyName.empty()) return false;
+        const IpLat incoming = ipFromName(tyName, arch);
+        IpLat& cur = retState[fnAddr];
+        const IpLat next = ipJoin(cur, incoming, arch);
+        if (next == cur) return false;
+        cur = next;
+        return true;
+    };
+    const auto joinParam = [&](Addr fnAddr, uint32_t reg, const std::string& tyName) -> bool {
+        if (tyName.empty()) return false;
+        const IpLat incoming = ipFromName(tyName, arch);
+        IpLat& cur = paramState[fnAddr][reg];
+        const IpLat next = ipJoin(cur, incoming, arch);
+        if (next == cur) return false;
+        cur = next;
+        return true;
+    };
+
+    for (const auto& [addr, ty] : callReturns)
+        joinRet(addr, ty);
+    for (const auto& [addr, pmap] : callParams) {
+        for (const auto& [reg, ty] : pmap)
+            joinParam(addr, reg, ty);
+    }
+
+    const int maxArgs = std::min(8, static_cast<int>(arch.conv.intArgRegs.size()));
+    for (int iter = 0; iter < iterCap; ++iter) {
+        bool changed = false;
+
+        // Materialize current lattice view for inferRegTypes.
+        for (const auto& [addr, lat] : retState) {
+            if (lat.kind != IpLatKind::Bottom)
+                callReturns[addr] = ipToName(lat, arch);
+        }
+        for (const auto& [addr, pmap] : paramState) {
+            auto& outMap = callParams[addr];
+            for (const auto& [reg, lat] : pmap) {
+                if (lat.kind != IpLatKind::Bottom)
+                    outMap[reg] = ipToName(lat, arch);
+            }
+        }
+
+        for (const auto& fn : functions) {
+            const auto regTypes =
+                inferRegTypes(fn, &callReturns, &callParams, nullptr, arch, rustFp);
+
+            // Callee -> Caller: own inferred parameter types.
+            for (int i = 0; i < maxArgs; ++i) {
+                const uint32_t r = arch.conv.intArgRegAt(i);
+                const auto it = regTypes.find(r);
+                if (it != regTypes.end())
+                    changed |= joinParam(fn.address, r, it->second);
+            }
+
+            // Track registers assigned inside fn so we only forward live-in
+            // parameter lattice states when the register is not redefined.
+            std::unordered_set<uint32_t> assignedInFn;
+            std::unordered_map<uint32_t, UseInfo> directUses;
+            for (const auto& block : fn.blocks) {
+                for (const auto& stmt : block.stmts) {
+                    scanStmtUses(stmt, directUses, arch);
+                    if (stmt.kind == StmtKind::Assign && stmt.dst != arch.conv.zeroReg)
+                        assignedInFn.insert(stmt.dst);
+                }
+            }
+            const auto paramLatIfLiveIn = [&](uint32_t r) -> const IpLat* {
+                if (assignedInFn.count(r)) return nullptr;
+                const auto fit = paramState.find(fn.address);
+                if (fit == paramState.end()) return nullptr;
+                const auto pit = fit->second.find(r);
+                if (pit == fit->second.end() || pit->second.kind == IpLatKind::Bottom)
+                    return nullptr;
+                return &pit->second;
+            };
+            // Direct single-width address-use evidence on a register passed to
+            // a callee breaks the caller<->callee deadlock when a caller both
+            // dereferences `p` and forwards `p` to an untyped helper.
+            const auto directPtrTypeOf = [&](uint32_t r) -> std::string {
+                const auto uit = directUses.find(r);
+                if (uit == directUses.end() || !uit->second.addrExact) return {};
+                if (uit->second.signedUse || uit->second.idxReads > 0) return {};
+                const unsigned m = uit->second.addrWidthMask;
+                if (m == (1u << 1)) return "uint8_t *";
+                if (m == (1u << 2)) return "uint16_t *";
+                if (m == (1u << 4)) return "int32_t *";
+                if (m == (1u << 8) && arch.addrBits >= 64) return "int64_t *";
+                return {};
+            };
+            const auto propagateArgToCallee = [&](Addr calleeAddr, int argIdx, uint32_t src) {
+                const uint32_t calleeReg = arch.conv.intArgRegAt(argIdx);
+                const auto it = regTypes.find(src);
+                if (it != regTypes.end())
+                    changed |= joinParam(calleeAddr, calleeReg, it->second);
+                const std::string directPtr = directPtrTypeOf(src);
+                if (!directPtr.empty())
+                    changed |= joinParam(calleeAddr, calleeReg, directPtr);
+                if (const IpLat* p = paramLatIfLiveIn(src)) {
+                    changed |= joinParam(calleeAddr, calleeReg, ipToName(*p, arch));
+                    // Keep PtrConflict sticky when a live-in param passes
+                    // straight into a conflicting callee param slot.
+                    const auto cfit = paramState.find(calleeAddr);
+                    if (cfit != paramState.end()) {
+                        const auto cpit = cfit->second.find(calleeReg);
+                        if (cpit != cfit->second.end() &&
+                            cpit->second.kind == IpLatKind::PtrConflict) {
+                            IpLat& cur = paramState[fn.address][src];
+                            const IpLat next = ipJoin(cur, cpit->second, arch);
+                            if (next != cur) {
+                                cur = next;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            };
+
+            // Callee -> Caller: return type from non-trap Return blocks and
+            // TailCall forwarding.
+            for (const auto& block : fn.blocks) {
+                if (block.term.kind == TermKind::Return && !block.term.trap) {
+                    std::string rty;
+                    if (block.term.retVal) {
+                        if (block.term.retVal->kind == Expr::Kind::Reg) {
+                            const uint32_t r = block.term.retVal->reg;
+                            const auto it = regTypes.find(r);
+                            if (it != regTypes.end()) rty = it->second;
+                            if (const IpLat* p = paramLatIfLiveIn(r))
+                                changed |= joinRet(fn.address, ipToName(*p, arch));
+                        } else if (block.term.retVal->kind != Expr::Kind::Imm) {
+                            const auto it = regTypes.find(arch.conv.retReg);
+                            if (it != regTypes.end()) rty = it->second;
+                        }
+                    } else {
+                        const auto it = regTypes.find(arch.conv.retReg);
+                        if (it != regTypes.end()) rty = it->second;
+                    }
+                    changed |= joinRet(fn.address, rty);
+                } else if (block.term.kind == TermKind::TailCall &&
+                           block.term.target != 0) {
+                    const auto rit = retState.find(block.term.target);
+                    if (rit != retState.end() && rit->second.kind != IpLatKind::Bottom)
+                        changed |= joinRet(fn.address, ipToName(rit->second, arch));
+                }
+
+                // Caller -> Callee: explicit direct Call argument types.
+                for (const auto& stmt : block.stmts) {
+                    if (stmt.kind != StmtKind::Call || !stmt.callee ||
+                        stmt.callee->kind != Expr::Kind::Imm)
+                        continue;
+                    const Addr calleeAddr = static_cast<Addr>(stmt.callee->imm);
+                    const int n = std::min(static_cast<int>(stmt.args.size()), maxArgs);
+                    for (int i = 0; i < n; ++i) {
+                        if (!stmt.args[i] || stmt.args[i]->kind != Expr::Kind::Reg)
+                            continue;
+                        propagateArgToCallee(calleeAddr, i, stmt.args[i]->reg);
+                    }
+                }
+
+                // Caller -> Callee: TailCall argument types.
+                if (block.term.kind == TermKind::TailCall && block.term.target != 0) {
+                    const Addr calleeAddr = block.term.target;
+                    if (!block.term.tailArgs.empty()) {
+                        const int n = std::min(static_cast<int>(block.term.tailArgs.size()), maxArgs);
+                        for (int i = 0; i < n; ++i) {
+                            const auto& arg = block.term.tailArgs[i];
+                            if (!arg || arg->kind != Expr::Kind::Reg) continue;
+                            propagateArgToCallee(calleeAddr, i, arg->reg);
+                        }
+                    } else if (block.term.argCount > 0) {
+                        const int n = std::min(block.term.argCount, maxArgs);
+                        for (int i = 0; i < n; ++i) {
+                            propagateArgToCallee(calleeAddr, i, arch.conv.intArgRegAt(i));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!changed) break;
+    }
+
+    // Final materialization so caller observes converged state.
+    for (const auto& [addr, lat] : retState) {
+        if (lat.kind != IpLatKind::Bottom)
+            callReturns[addr] = ipToName(lat, arch);
+    }
+    for (const auto& [addr, pmap] : paramState) {
+        auto& outMap = callParams[addr];
+        for (const auto& [reg, lat] : pmap) {
+            if (lat.kind != IpLatKind::Bottom)
+                outMap[reg] = ipToName(lat, arch);
+        }
+    }
 }
 
 }  // namespace dc

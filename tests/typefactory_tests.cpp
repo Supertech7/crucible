@@ -3,13 +3,27 @@
 // ArchInfo), nested aggregates, member/bitfield lookup, typedef
 // resolution chains, and C-spelling type names. Pure data-structure
 // coverage — no hostile input surface.
+#include "dc/passes.hpp"
 #include "dc/typefactory.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+namespace dc {
+// Implemented in src/passes/type_inference.cpp; forward-declared here to avoid
+// touching include/dc/passes.hpp outside this slice's ownership.
+void propagateInterproceduralTypes(
+    const std::vector<Function>& functions,
+    std::unordered_map<Addr, std::string>& callReturns,
+    std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>>& callParams,
+    const ArchInfo& arch = rv32Arch(),
+    int maxIterations = 8,
+    const RustFingerprint* rustFp = nullptr);
+}  // namespace dc
 
 using namespace dc;
 
@@ -382,6 +396,151 @@ void testFuncProtoAndMisc() {
     CHECK(f.typeName(f.getOpaque()) == "opaque");
 }
 
+void testInterproceduralCallerToCallee() {
+    const ArchInfo arch = rv32Arch();
+    const uint32_t a0 = arch.conv.intArgRegAt(0);
+    const uint32_t a1 = arch.conv.intArgRegAt(1);
+    const uint32_t t0 = arch.conv.intArgRegAt(2);
+
+    // Caller dereferences a1 as a 1-byte pointer and passes a1 to callee(a0, a1).
+    Function caller;
+    caller.name = "caller";
+    caller.address = 0x1000;
+    {
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x100c;
+        b.stmts.push_back(Stmt::makeAssign(t0, Expr::makeLoad(Expr::makeReg(a1), 1, false)));
+        b.stmts.push_back(Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(a0), Expr::makeReg(a1)}));
+        b.term.kind = TermKind::Return;
+        caller.blocks.push_back(std::move(b));
+    }
+
+    // Callee is a bare passthrough stub with no direct dereference of a1.
+    Function callee;
+    callee.name = "callee";
+    callee.address = 0x2000;
+    {
+        BasicBlock b;
+        b.id = 0; b.start = 0x2000; b.end = 0x2004;
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(a1);
+        callee.blocks.push_back(std::move(b));
+    }
+
+    std::unordered_map<Addr, std::string> callReturns;
+    std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>> callParams;
+    propagateInterproceduralTypes({caller, callee}, callReturns, callParams, arch, 8);
+    CHECK(callParams[0x2000][a1] == "uint8_t *");
+    CHECK(callReturns[0x2000] == "uint8_t *");
+
+    // Named struct pointer seeded on caller propagates forward to callee.
+    std::unordered_map<Addr, std::string> sret;
+    std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>> sparams;
+    sparams[0x1000][a1] = "struct Node *";
+    propagateInterproceduralTypes({caller, callee}, sret, sparams, arch, 8);
+    CHECK(sparams[0x2000][a1] == "struct Node *");
+    CHECK(sret[0x2000] == "struct Node *");
+}
+
+void testInterproceduralCalleeToCaller() {
+    const ArchInfo arch = rv32Arch();
+    const uint32_t a0 = arch.conv.intArgRegAt(0);
+    const uint32_t a1 = arch.conv.intArgRegAt(1);
+    const uint32_t t0 = arch.conv.intArgRegAt(2);
+
+    // Callee computes unsigned divu into a0 and loads a byte from a1.
+    Function callee;
+    callee.name = "callee";
+    callee.address = 0x2000;
+    {
+        BasicBlock b;
+        b.id = 0; b.start = 0x2000; b.end = 0x200c;
+        b.stmts.push_back(Stmt::makeAssign(t0, Expr::makeLoad(Expr::makeReg(a1), 1, false)));
+        b.stmts.push_back(Stmt::makeAssign(a0, Expr::makeBin(BinOp::DivU, Expr::makeReg(a0), Expr::makeImm(4))));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(a0);
+        callee.blocks.push_back(std::move(b));
+    }
+
+    // Wrapper forwards a0/a1 to callee and returns callee's return value.
+    Function wrapper;
+    wrapper.name = "wrapper";
+    wrapper.address = 0x1000;
+    {
+        BasicBlock b;
+        b.id = 0; b.start = 0x1000; b.end = 0x1008;
+        b.stmts.push_back(Stmt::makeCall(Expr::makeImm(0x2000), {Expr::makeReg(a0), Expr::makeReg(a1)}));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(a0);
+        wrapper.blocks.push_back(std::move(b));
+    }
+
+    std::unordered_map<Addr, std::string> callReturns;
+    std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>> callParams;
+    propagateInterproceduralTypes({wrapper, callee}, callReturns, callParams, arch, 8);
+    CHECK(callReturns[0x2000] == "uint32_t");
+    CHECK(callReturns[0x1000] == "uint32_t");
+    CHECK(callParams[0x2000][a1] == "uint8_t *");
+    CHECK(callParams[0x1000][a1] == "uint8_t *");
+}
+
+void testInterproceduralCyclesAndConflicts() {
+    const ArchInfo arch = rv32Arch();
+    const uint32_t a0 = arch.conv.intArgRegAt(0);
+    const uint32_t a1 = arch.conv.intArgRegAt(1);
+
+    // Mutually recursive pair f <-> g plus self-recursion f -> f.
+    Function f;
+    f.name = "f";
+    f.address = 0x3000;
+    {
+        BasicBlock b;
+        b.id = 0; b.start = 0x3000; b.end = 0x300c;
+        b.stmts.push_back(Stmt::makeCall(Expr::makeImm(0x4000), {Expr::makeReg(a0), Expr::makeReg(a1)}));
+        b.stmts.push_back(Stmt::makeCall(Expr::makeImm(0x3000), {Expr::makeReg(a0), Expr::makeReg(a1)}));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(a0);
+        f.blocks.push_back(std::move(b));
+    }
+
+    Function g;
+    g.name = "g";
+    g.address = 0x4000;
+    {
+        BasicBlock b;
+        b.id = 0; b.start = 0x4000; b.end = 0x4008;
+        b.stmts.push_back(Stmt::makeCall(Expr::makeImm(0x3000), {Expr::makeReg(a0), Expr::makeReg(a1)}));
+        b.term.kind = TermKind::Return;
+        b.term.retVal = Expr::makeReg(a0);
+        g.blocks.push_back(std::move(b));
+    }
+
+    // Conflicting named struct pointers latch monotonically to generic int32_t *.
+    std::unordered_map<Addr, std::string> ret1;
+    std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>> params1;
+    params1[0x3000][a1] = "struct Foo *";
+    params1[0x4000][a1] = "struct Bar *";
+    propagateInterproceduralTypes({f, g}, ret1, params1, arch, 8);
+    CHECK(params1[0x3000][a1] == "int32_t *");
+    CHECK(params1[0x4000][a1] == "int32_t *");
+
+    // Conflicting pointer vs non-default scalar latches monotonically to Top (int32_t).
+    std::unordered_map<Addr, std::string> ret2;
+    std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>> params2;
+    params2[0x3000][a1] = "uint8_t *";
+    params2[0x4000][a1] = "uint32_t";
+    propagateInterproceduralTypes({f, g}, ret2, params2, arch, 8);
+    CHECK(params2[0x3000][a1] == "int32_t");
+    CHECK(params2[0x4000][a1] == "int32_t");
+
+    // maxIterations <= 0 clamps safely to 1 and terminates without crashing.
+    std::unordered_map<Addr, std::string> ret3;
+    std::unordered_map<Addr, std::unordered_map<uint32_t, std::string>> params3;
+    params3[0x3000][a1] = "uint16_t *";
+    propagateInterproceduralTypes({f, g}, ret3, params3, arch, 0);
+    CHECK(params3[0x4000][a1] == "uint16_t *");
+}
+
 }  // namespace
 
 int main() {
@@ -393,6 +552,9 @@ int main() {
     testRecursiveTypes();
     testTypedefs();
     testFuncProtoAndMisc();
+    testInterproceduralCallerToCallee();
+    testInterproceduralCalleeToCaller();
+    testInterproceduralCyclesAndConflicts();
     if (failures == 0) {
         std::printf("typefactory_tests: all checks passed\n");
         return 0;
