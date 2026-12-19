@@ -75,6 +75,8 @@ public:
     void adjustUiZoom(int direction);
     void resetCodeZoom();
     void resetUiZoom();
+    // Restore default dock placement and foreground tabs (View → Reset Layout).
+    void resetDockLayout();
     int codeZoomPercent() const { return codeZoomPercent_; }
     int uiZoomPercent() const { return uiZoomPercent_; }
 
@@ -346,6 +348,9 @@ private:
     WorkspaceController* controller_;
     DecompileView* decompileView_;
     CompareView* compareView_;
+    QDockWidget* disasmDock_ = nullptr;
+    QDockWidget* hexDock_ = nullptr;
+    QDockWidget* cfgDock_ = nullptr;
     QDockWidget* compareDock_ = nullptr;
     LinearDisasmView* disasmView_;
     HexView* hexView_;

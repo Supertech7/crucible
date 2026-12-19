@@ -6,11 +6,13 @@
 #include <QFontDatabase>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QToolButton>
 #include <QTextCursor>
 #include <QVBoxLayout>
@@ -113,6 +115,9 @@ void AiAssistDock::setCurrentFunction(dc::Addr addr) {
             ? QStringLiteral("context target: function 0x%1")
                   .arg(addr, 0, 16)
             : QStringLiteral("context target: none"));
+    const bool hasTarget = addr != 0 && controller_ != nullptr;
+    if (applyRenameBtn_) applyRenameBtn_->setEnabled(hasTarget);
+    if (applyCommentBtn_) applyCommentBtn_->setEnabled(hasTarget);
 }
 
 void AiAssistDock::buildUi() {
@@ -259,6 +264,20 @@ void AiAssistDock::buildUi() {
     inputRow->addWidget(stopBtn_);
     layout->addLayout(inputRow);
 
+    auto* actionRow = new QHBoxLayout;
+    applyRenameBtn_ = new QPushButton(QStringLiteral("Apply Rename…"), box);
+    applyRenameBtn_->setToolTip(QStringLiteral(
+        "Rename the active function using a suggested name (asks confirmation)"));
+    applyRenameBtn_->setEnabled(false);
+    applyCommentBtn_ = new QPushButton(QStringLiteral("Add Comment…"), box);
+    applyCommentBtn_->setToolTip(QStringLiteral(
+        "Save the selected AI text (or latest reply) as a comment on the active function"));
+    applyCommentBtn_->setEnabled(false);
+    actionRow->addWidget(applyRenameBtn_);
+    actionRow->addWidget(applyCommentBtn_);
+    actionRow->addStretch(1);
+    layout->addLayout(actionRow);
+
     setWidget(box);
 
     connect(providerBox_,
@@ -305,6 +324,10 @@ void AiAssistDock::buildUi() {
         // onChatFinished path logs it and re-enables the input row.
         ai_->cancelAll();
     });
+    connect(applyRenameBtn_, &QPushButton::clicked, this,
+            &AiAssistDock::applySuggestedRename);
+    connect(applyCommentBtn_, &QPushButton::clicked, this,
+            &AiAssistDock::applySuggestedComment);
     connect(saveBtn_, &QPushButton::clicked, this, [this] {
         saveConfigFromUi();
         emit statusMessage(QStringLiteral("AI Assist settings saved"));
@@ -652,6 +675,66 @@ void AiAssistDock::sendMessage() {
                            .arg(ai_->config().model));
 }
 
+void AiAssistDock::applySuggestedRename() {
+    if (!controller_ || currentAddr_ == 0) {
+        emit statusMessage(QStringLiteral("AI Assist: select a function first"));
+        return;
+    }
+    QString suggestion;
+    static const QRegularExpression kRenameRe(
+        QStringLiteral(R"((?:rename(?:\s+to)?|name\s*[:=])\s*`?([A-Za-z_][A-Za-z0-9_]*)`?)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch m = kRenameRe.match(lastReply_);
+    if (m.hasMatch()) suggestion = m.captured(1);
+
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        this, QStringLiteral("Apply AI Function Rename"),
+        QStringLiteral("New name for function 0x%1:")
+            .arg(currentAddr_, 0, 16),
+        QLineEdit::Normal, suggestion, &ok);
+    if (!ok || name.trimmed().isEmpty()) return;
+
+    QString err;
+    if (controller_->renameFunction(currentAddr_, name.trimmed(), &err)) {
+        emit statusMessage(QStringLiteral("AI Assist: renamed 0x%1 → %2")
+                               .arg(currentAddr_, 0, 16)
+                               .arg(name.trimmed()));
+    } else {
+        emit statusMessage(QStringLiteral("AI Assist rename failed: %1").arg(err));
+    }
+}
+
+void AiAssistDock::applySuggestedComment() {
+    if (!controller_ || currentAddr_ == 0) {
+        emit statusMessage(QStringLiteral("AI Assist: select a function first"));
+        return;
+    }
+    QString seed = chat_->textCursor().selectedText().trimmed();
+    seed.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+    if (seed.isEmpty()) seed = lastReply_.trimmed();
+    if (seed.size() > 500) seed = seed.left(500);
+
+    bool ok = false;
+    const QString text = QInputDialog::getMultiLineText(
+        this, QStringLiteral("Add AI Comment"),
+        QStringLiteral("Comment to attach at 0x%1:")
+            .arg(currentAddr_, 0, 16),
+        seed, &ok);
+    if (!ok || text.trimmed().isEmpty()) return;
+
+    QString err;
+    if (controller_->addComment(currentAddr_, QStringLiteral("eol"),
+                                text.trimmed(), &err)) {
+        emit statusMessage(
+            QStringLiteral("AI Assist: added comment at 0x%1")
+                .arg(currentAddr_, 0, 16));
+    } else {
+        emit statusMessage(
+            QStringLiteral("AI Assist comment failed: %1").arg(err));
+    }
+}
+
 void AiAssistDock::onChatFinished(quint64 requestId, bool ok,
                                   const QString& reply,
                                   const QString& error) {
@@ -680,6 +763,7 @@ void AiAssistDock::onChatFinished(quint64 requestId, bool ok,
                                .arg(error));
         return;
     }
+    lastReply_ = reply;
 
     if (!streamed)
         appendTranscript(QStringLiteral("Assistant (AI generated)"),

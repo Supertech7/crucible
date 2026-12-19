@@ -175,30 +175,30 @@ void MainWindow::buildUi() {
     // Linear disassembly (bottom) — the view itself is a QTableWidget,
     // so it needs a QDockWidget wrapper to live in a dock area.
     disasmView_ = new LinearDisasmView(this);
-    auto* disasmDock = new QDockWidget(QStringLiteral("Disassembly"), this);
-    disasmDock->setObjectName(QStringLiteral("DisasmDock"));
-    disasmDock->setWidget(disasmView_);
-    addDockWidget(Qt::BottomDockWidgetArea, disasmDock);
+    disasmDock_ = new QDockWidget(QStringLiteral("Disassembly"), this);
+    disasmDock_->setObjectName(QStringLiteral("DisasmDock"));
+    disasmDock_->setWidget(disasmView_);
+    addDockWidget(Qt::BottomDockWidgetArea, disasmDock_);
 
     // Hex dump (bottom, tabbed with disassembly — both are
     // address-driven views of the same bytes).
     hexView_ = new HexView(this);
     hexView_->setController(controller_);
-    auto* hexDock = new QDockWidget(QStringLiteral("Hex"), this);
-    hexDock->setObjectName(QStringLiteral("HexDock"));
-    hexDock->setWidget(hexView_);
-    addDockWidget(Qt::BottomDockWidgetArea, hexDock);
-    tabifyDockWidget(disasmDock, hexDock);
+    hexDock_ = new QDockWidget(QStringLiteral("Hex"), this);
+    hexDock_->setObjectName(QStringLiteral("HexDock"));
+    hexDock_->setWidget(hexView_);
+    addDockWidget(Qt::BottomDockWidgetArea, hexDock_);
+    tabifyDockWidget(disasmDock_, hexDock_);
 
     // CFG view (right, tabbed with xrefs — both describe the selected
     // function). Built lazily per activation via buildFunction.
     cfgView_ = new CfgView(this);
     cfgView_->setController(controller_);
-    auto* cfgDock = new QDockWidget(QStringLiteral("Control Flow"), this);
-    cfgDock->setObjectName(QStringLiteral("CfgDock"));
-    cfgDock->setWidget(cfgView_);
-    addDockWidget(Qt::RightDockWidgetArea, cfgDock);
-    tabifyDockWidget(xrefsDock_, cfgDock);
+    cfgDock_ = new QDockWidget(QStringLiteral("Control Flow"), this);
+    cfgDock_->setObjectName(QStringLiteral("CfgDock"));
+    cfgDock_->setWidget(cfgView_);
+    addDockWidget(Qt::RightDockWidgetArea, cfgDock_);
+    tabifyDockWidget(xrefsDock_, cfgDock_);
 
     // Compare dock (right, tabbed with xrefs/CFG): side-by-side or
     // unified line diff of two decompilations.
@@ -208,7 +208,7 @@ void MainWindow::buildUi() {
     compareDock_->setObjectName(QStringLiteral("CompareDock"));
     compareDock_->setWidget(compareView_);
     addDockWidget(Qt::RightDockWidgetArea, compareDock_);
-    tabifyDockWidget(cfgDock, compareDock_);
+    tabifyDockWidget(cfgDock_, compareDock_);
 
     // Phase 6 report docks (right column, tabbed with xrefs/CFG):
     // packed-region entropy scan, signature-corpus matching, and the
@@ -296,7 +296,7 @@ void MainWindow::buildUi() {
     // Clean initial foreground tabs (overridden by valid v2 windowState).
     stringsDock_->raise();
     xrefsDock_->raise();
-    disasmDock->raise();
+    disasmDock_->raise();
 
     // Debug dock (bottom, tabbed with Disassembly/Hex): drives a
     // `riscv-decomp --rpc` child process for live emu/native debugging
@@ -304,7 +304,7 @@ void MainWindow::buildUi() {
     // and honest limits).
     debugDock_ = new DebugDock(this);
     addDockWidget(Qt::BottomDockWidgetArea, debugDock_);
-    tabifyDockWidget(hexDock, debugDock_);
+    tabifyDockWidget(hexDock_, debugDock_);
     connect(debugDock_, &DebugDock::statusMessage, this,
             &MainWindow::onDiffStatus);
 
@@ -429,6 +429,9 @@ void MainWindow::buildUi() {
     auto* uiZoomResetAct = viewMenu->addAction(QStringLiteral("Reset U&I Zoom"));
     uiZoomResetAct->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_0));
     connect(uiZoomResetAct, &QAction::triggered, this, [this] { resetUiZoom(); });
+    auto* resetLayoutAct = viewMenu->addAction(QStringLiteral("Reset &Layout"));
+    connect(resetLayoutAct, &QAction::triggered, this,
+            [this] { resetDockLayout(); });
     viewMenu->addSeparator();
 
     QAction* exportCfgAct =
@@ -2111,6 +2114,59 @@ void MainWindow::resetUiZoom() {
     applyUiZoom();
     saveZoomState();
     statusBar()->showMessage(QStringLiteral("UI font zoom reset"), 2000);
+}
+
+void MainWindow::resetDockLayout() {
+    QDockWidget* const allDocks[] = {
+        functionsDock_, stringsDock_, commentsDock_, xrefsDock_,
+        disasmDock_,    hexDock_,     cfgDock_,      compareDock_,
+        entropyDock_,   sigDock_,     diffDock_,     findingsDock_,
+        projectDiffDock_, aiDock_,    collabDock_,   debugDock_,
+    };
+    for (QDockWidget* d : allDocks) {
+        if (!d) continue;
+        d->setFloating(false);
+        d->show();
+    }
+
+    addDockWidget(Qt::LeftDockWidgetArea, functionsDock_);
+    addDockWidget(Qt::BottomDockWidgetArea, disasmDock_);
+    addDockWidget(Qt::BottomDockWidgetArea, hexDock_);
+    tabifyDockWidget(disasmDock_, hexDock_);
+    addDockWidget(Qt::BottomDockWidgetArea, debugDock_);
+    tabifyDockWidget(hexDock_, debugDock_);
+
+    addDockWidget(Qt::RightDockWidgetArea, stringsDock_);
+    addDockWidget(Qt::RightDockWidgetArea, commentsDock_);
+    tabifyDockWidget(stringsDock_, commentsDock_);
+
+    addDockWidget(Qt::RightDockWidgetArea, xrefsDock_);
+    addDockWidget(Qt::RightDockWidgetArea, cfgDock_);
+    tabifyDockWidget(xrefsDock_, cfgDock_);
+    addDockWidget(Qt::RightDockWidgetArea, compareDock_);
+    tabifyDockWidget(cfgDock_, compareDock_);
+    addDockWidget(Qt::RightDockWidgetArea, entropyDock_);
+    tabifyDockWidget(compareDock_, entropyDock_);
+    addDockWidget(Qt::RightDockWidgetArea, sigDock_);
+    tabifyDockWidget(entropyDock_, sigDock_);
+    addDockWidget(Qt::RightDockWidgetArea, diffDock_);
+    tabifyDockWidget(sigDock_, diffDock_);
+    addDockWidget(Qt::RightDockWidgetArea, findingsDock_);
+    tabifyDockWidget(diffDock_, findingsDock_);
+    addDockWidget(Qt::RightDockWidgetArea, projectDiffDock_);
+    tabifyDockWidget(findingsDock_, projectDiffDock_);
+    addDockWidget(Qt::RightDockWidgetArea, aiDock_);
+    tabifyDockWidget(projectDiffDock_, aiDock_);
+    addDockWidget(Qt::RightDockWidgetArea, collabDock_);
+    tabifyDockWidget(aiDock_, collabDock_);
+
+    stringsDock_->raise();
+    xrefsDock_->raise();
+    disasmDock_->raise();
+
+    QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
+    settings.setValue(QStringLiteral("windowState"), saveState(2));
+    statusBar()->showMessage(QStringLiteral("Dock layout reset"), 2000);
 }
 
 void MainWindow::applyCodeZoom() {

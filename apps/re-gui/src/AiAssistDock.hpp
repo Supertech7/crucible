@@ -72,6 +72,8 @@ private:
     void onChatPartial(quint64 requestId, const QString& textSoFar);
     // Replaces the in-progress assistant bubble's text (streaming).
     void setStreamText(const QString& text);
+    void applySuggestedRename();
+    void applySuggestedComment();
     void onChatFinished(quint64 requestId, bool ok,
                         const QString& reply, const QString& error);
     void onTestFinished(bool ok, const QString& detail);
@@ -84,6 +86,8 @@ private:
     QLineEdit* input_ = nullptr;
     QPushButton* sendBtn_ = nullptr;
     QPushButton* stopBtn_ = nullptr;
+    QPushButton* applyRenameBtn_ = nullptr;
+    QPushButton* applyCommentBtn_ = nullptr;
     QPushButton* testBtn_ = nullptr;
     QPushButton* saveBtn_ = nullptr;
     QToolButton* settingsToggle_ = nullptr;
@@ -103,6 +107,7 @@ private:
 
     QList<QPair<QString, QString>> history_;  // (role, text) pairs
     QString pendingQuestion_;                 // user text of in-flight send
+    QString lastReply_;                       // most recent successful AI reply
     quint64 inFlight_ = 0;
     // Document position where the in-progress streamed assistant
     // reply begins; -1 when no stream bubble is open. The bubble is
