@@ -1010,6 +1010,85 @@ std::string emitExternalArmEntryMergeSwitch() {
 }
 
 // ---------------------------------------------------------------------------
+// Fixture 16: bounded multi-block acyclic DAG arm-entry tail entered from an
+// external pre-switch path.
+//
+//   b0:  if (a1 > 0) goto X else goto SW
+//   X:   t0 = 7; goto D
+//   SW:  switch (a0) { case 0: C0; default: D }
+//   C0:  t0 = 0; goto J
+//   D:   if (a2 > 0) goto DT else goto DF   (multi-block diamond head)
+//   DT:  t4 = 8; goto J  (actually Return or CondJump so it joins cleanly)
+//   DF:  t4 = 9; goto J
+//   J:   t5 = 6; return
+// ---------------------------------------------------------------------------
+Function externalDagArmEntryFn(bool multiExit) {
+    Function fn;
+    fn.name = multiExit ? "externdagsplit" : "externdagmerge";
+    fn.address = 0x6000;
+    fn.entry = 0;
+    fn.hasIndirectJump = true;
+
+    auto b0 = blk(0, 0x6000, 0x6004);  // pre-switch guard
+    b0.term.kind = TermKind::CondJump;
+    b0.term.cond = gt0(dc::rv::A1);
+    b0.term.target = 0x6010;
+    b0.term.fallthrough = 0x6020;
+    b0.succ = {1, 2};
+
+    auto b1 = blk(1, 0x6010, 0x6014);  // X external special-case path
+    b1.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(7)));
+    b1.term.kind = TermKind::Jump;
+    b1.term.target = 0x6040;
+    b1.succ = {4};
+
+    auto b2 = blk(2, 0x6020, 0x6024);  // dispatch
+    b2.term.kind = TermKind::IndirectJump;
+    b2.term.isSwitch = true;
+    b2.term.switchIndex = reg(dc::rv::A0);
+    b2.term.switchCases = {{0, 0x6030}};
+    b2.term.switchDefault = 0x6040;
+    b2.succ = {3, 4};
+
+    auto b3 = blk(3, 0x6030, 0x6034);  // C0 — bypasses D
+    b3.stmts.push_back(Stmt::makeAssign(dc::rv::T0, imm(0)));
+    b3.term.kind = TermKind::Jump;
+    b3.term.target = 0x6070;
+    b3.succ = {7};
+
+    auto b4 = blk(4, 0x6040, 0x6044);  // D — CondJump cascade head
+    b4.stmts.push_back(Stmt::makeAssign(dc::rv::T4, imm(5)));
+    b4.term.kind = TermKind::CondJump;
+    b4.term.cond = gt0(dc::rv::A2);
+    b4.term.target = 0x6050;
+    b4.term.fallthrough = 0x6060;
+    b4.succ = {5, 6};
+
+    auto b5 = blk(5, 0x6050, 0x6054);  // DT — Return so it is inside DAG
+    b5.stmts.push_back(Stmt::makeAssign(dc::rv::T4, imm(8)));
+    b5.term.kind = TermKind::Return;
+
+    auto b6 = blk(6, 0x6060, 0x6064);  // DF — CondJump to J (or J2)
+    b6.stmts.push_back(Stmt::makeAssign(dc::rv::T4, imm(9)));
+    b6.term.kind = TermKind::Jump;
+    b6.term.target = multiExit ? 0x6080 : 0x6070;
+    b6.succ = {multiExit ? 8 : 7};
+
+    auto b7 = blk(7, 0x6070, 0x6074);  // J shared continuation
+    b7.stmts.push_back(Stmt::makeAssign(dc::rv::T5, imm(6)));
+    b7.term.kind = TermKind::Return;
+
+    fn.blocks = {b0, b1, b2, b3, b4, b5, b6, b7};
+    if (multiExit) {
+        auto b8 = blk(8, 0x6080, 0x6084);  // J2 distinct exit
+        b8.stmts.push_back(Stmt::makeAssign(dc::rv::T5, imm(99)));
+        b8.term.kind = TermKind::Return;
+        fn.blocks.push_back(b8);
+    }
+    return fn;
+}
+
+// ---------------------------------------------------------------------------
 // Fixture 15: inverted guard whose guarded region leaves through a goto to
 // code that was already emitted.
 //
@@ -1336,6 +1415,43 @@ int main() {
     CHECK(countOccur(gex, "t0 = 1;") == 1);
     CHECK(countOccur(gex, "t1 = 2;") == 1);
     CHECK(countOccur(gex, "t2 = 3;") == 1);
+
+    // Fixture 16: bounded multi-block acyclic DAG arm-entry tail entered from
+    // an external pre-switch path. {D, DT} is duplicated once for X while the
+    // single shared continuation J stays single; a multi-exit cascade with two
+    // distinct external continuations is declined.
+    Function edagCfg = externalDagArmEntryFn(false);
+    dc::duplicateExternalArmEntryTails(edagCfg);
+    CHECK(countImmAssigns(edagCfg, dc::rv::T4, 5) == 2);
+    CHECK(countImmAssigns(edagCfg, dc::rv::T4, 8) == 2);
+    CHECK(countImmAssigns(edagCfg, dc::rv::T5, 6) == 1);
+    Function edagVeto = externalDagArmEntryFn(false);
+    auto edagCg = blk(8, 0x6080, 0x6084);
+    edagCg.term.kind = TermKind::IndirectJump;
+    edagCg.term.targetExpr = reg(dc::rv::A0);
+    edagVeto.blocks.push_back(edagCg);
+    dc::duplicateExternalArmEntryTails(edagVeto);
+    CHECK(countImmAssigns(edagVeto, dc::rv::T4, 5) == 1);
+    // Multi-exit veto: make DT a CondJump with two distinct external Jump
+    // continuations (b7 and b8 both Jump to b9), so {D, DT} has multiple
+    // external exits ({DF, b7, b8}) and must be declined.
+    Function edagMultiExit = externalDagArmEntryFn(true);
+    auto b9 = blk(9, 0x6090, 0x6094);
+    b9.term.kind = TermKind::Return;
+    edagMultiExit.blocks.push_back(b9);
+    edagMultiExit.blocks[5].term.kind = TermKind::CondJump;
+    edagMultiExit.blocks[5].term.cond = gt0(dc::rv::A1);
+    edagMultiExit.blocks[5].term.target = 0x6070;
+    edagMultiExit.blocks[5].term.fallthrough = 0x6080;
+    edagMultiExit.blocks[5].succ = {7, 8};
+    edagMultiExit.blocks[7].term.kind = TermKind::Jump;
+    edagMultiExit.blocks[7].term.target = 0x6090;
+    edagMultiExit.blocks[7].succ = {9};
+    edagMultiExit.blocks[8].term.kind = TermKind::Jump;
+    edagMultiExit.blocks[8].term.target = 0x6090;
+    edagMultiExit.blocks[8].succ = {9};
+    dc::duplicateExternalArmEntryTails(edagMultiExit);
+    CHECK(countImmAssigns(edagMultiExit, dc::rv::T4, 5) == 1);
 
     if (failures == 0) std::printf("dc_badedge_tests: all checks passed\n");
     return failures == 0 ? 0 : 1;

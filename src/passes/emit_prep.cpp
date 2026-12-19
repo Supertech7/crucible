@@ -1325,6 +1325,107 @@ void duplicateThreadedTails(Function& fn, const ArchInfo& arch) {
 // dispatch-reach and cycle checks exist only to avoid making structuring
 // worse. Unresolved computed gotos veto the pass because predecessorhood
 // is not provably complete in those functions.
+// Collects a small, acyclic, single-exit (or all-terminating) multi-block
+// DAG tail rooted at `root` for jump-threaded cascade duplication. Stops at
+// `stopSet` (dispatch / other switch arm entries) and refuses to cross into
+// IndirectJump blocks or cycles. Returns empty when the candidate violates
+// any bound or exits to multiple distinct continuation blocks (which would
+// trade one goto for several).
+std::set<int> collectBoundedAcyclicTail(
+    const Function& fn,
+    const std::vector<std::vector<int>>& adj,
+    int root,
+    const std::set<int>& stopSet,
+    size_t maxBlocks,
+    size_t maxStmts,
+    size_t maxDepth) {
+    const int n = static_cast<int>(fn.blocks.size());
+    if (root < 0 || root >= n || maxBlocks == 0) return {};
+
+    // First, require the root itself to be a non-trivial CondJump head (the
+    // single-block Jump/Fall straight-line tail path is handled first so its
+    // exact behavior is preserved).
+    const BasicBlock& rb = fn.blocks[root];
+    if (rb.term.kind != TermKind::CondJump) return {};
+    if (rb.stmts.size() > maxStmts) return {};
+
+    std::set<int> region;
+    std::vector<std::pair<int, size_t>> bfs;
+    region.insert(root);
+    bfs.emplace_back(root, 0);
+    size_t totalStmts = rb.stmts.size();
+
+    size_t head = 0;
+    while (head < bfs.size()) {
+        const auto [x, depth] = bfs[head++];
+        const BasicBlock& xb = fn.blocks[x];
+        if (xb.term.kind == TermKind::IndirectJump) return {};
+        if (xb.term.kind != TermKind::Jump &&
+            xb.term.kind != TermKind::Fall &&
+            xb.term.kind != TermKind::CondJump &&
+            xb.term.kind != TermKind::Return &&
+            xb.term.kind != TermKind::TailCall) {
+            return {};
+        }
+
+        // Only expand children while under maxDepth; nodes at maxDepth may
+        // still exit to a common continuation block outside `region`.
+        if (depth >= maxDepth) continue;
+
+        for (int s : adj[x]) {
+            if (s < 0 || s >= n) continue;
+            if (region.count(s)) continue;
+            if (stopSet.count(s)) continue;
+            const BasicBlock& sb = fn.blocks[s];
+            // A non-root Jump/Fall block with a single outgoing edge is a
+            // likely shared continuation candidate — leave it outside the
+            // duplicated region unless it terminates explicitly.
+            if ((sb.term.kind == TermKind::Jump ||
+                 sb.term.kind == TermKind::Fall) &&
+                sb.succ.size() == 1) {
+                continue;
+            }
+            if (sb.term.kind == TermKind::IndirectJump) continue;
+            if (region.size() >= maxBlocks) return {};
+            if (totalStmts + sb.stmts.size() > maxStmts) return {};
+            region.insert(s);
+            totalStmts += sb.stmts.size();
+            bfs.emplace_back(s, depth + 1);
+        }
+    }
+
+    if (region.size() < 2) return {};
+
+    // Verify acyclicity inside `region` (3-color DFS: 0=unseen, 1=active, 2=done).
+    std::unordered_map<int, int> color;
+    std::function<bool(int)> hasCycle = [&](int u) -> bool {
+        color[u] = 1;
+        for (int s : adj[u]) {
+            if (!region.count(s)) continue;
+            const int c = color[s];
+            if (c == 1) return true;
+            if (c == 0 && hasCycle(s)) return true;
+        }
+        color[u] = 2;
+        return false;
+    };
+    for (int node : region) {
+        if (color[node] == 0 && hasCycle(node)) return {};
+    }
+
+    // Require at most one distinct external continuation target so duplication
+    // does not trade one goto for multiple gotos to different continuations.
+    std::set<int> exits;
+    for (int node : region) {
+        for (int s : adj[node]) {
+            if (s >= 0 && s < n && !region.count(s)) exits.insert(s);
+        }
+    }
+    if (exits.size() > 1) return {};
+
+    return region;
+}
+
 void duplicateExternalArmEntryTails(Function& fn, const ArchInfo& arch) {
     (void)arch;
     if (fn.hasIndirectJump && !indirectTargetsResolved(fn)) return;
@@ -1343,6 +1444,9 @@ void duplicateExternalArmEntryTails(Function& fn, const ArchInfo& arch) {
     constexpr int kMaxRounds = 16;
     constexpr size_t kMaxTailStmts = 4;
     constexpr size_t kMaxCopies = 32;
+    constexpr size_t kMaxDagBlocks = 4;
+    constexpr size_t kMaxDagStmts = 8;
+    constexpr size_t kMaxDagDepth = 3;
 
     size_t copyTotal = 0;
     for (int round = 0; round < kMaxRounds && copyTotal < kMaxCopies;
@@ -1405,7 +1509,12 @@ void duplicateExternalArmEntryTails(Function& fn, const ArchInfo& arch) {
             return false;
         };
 
-        std::vector<std::pair<int, int>> jobs;  // (external pred, arm entry)
+        struct ExtJob {
+            int pred = -1;
+            int arm = -1;
+            std::set<int> region;
+        };
+        std::vector<ExtJob> jobs;  // (external pred, arm entry, tail region)
         for (int d = 0; d < n; ++d) {
             const Terminator& dt = fn.blocks[d].term;
             if (dt.kind != TermKind::IndirectJump || !dt.isSwitch ||
@@ -1423,30 +1532,48 @@ void duplicateExternalArmEntryTails(Function& fn, const ArchInfo& arch) {
             if (arms.empty()) continue;
 
             // Restrict the expensive dispatch reachability walk to
-            // dispatches with at least one narrow tail candidate.
-            std::vector<int> candidates;
+            // dispatches with at least one narrow single-block tail or
+            // bounded acyclic multi-block DAG tail candidate.
+            struct TailCand {
+                int arm = -1;
+                std::set<int> region;
+            };
+            std::vector<TailCand> candidates;
             for (int a : arms) {
                 if (a < 0 || a >= n || !entryReach.count(a)) continue;
                 const BasicBlock& ab = fn.blocks[a];
-                if (ab.stmts.size() > kMaxTailStmts) continue;
-                if (ab.term.kind != TermKind::Jump &&
-                    ab.term.kind != TermKind::Fall)
+                const bool singleTail =
+                    ab.stmts.size() <= kMaxTailStmts &&
+                    (ab.term.kind == TermKind::Jump ||
+                     ab.term.kind == TermKind::Fall) &&
+                    ab.succ.size() == 1 &&
+                    ab.succ[0] >= 0 && ab.succ[0] < n && ab.succ[0] != a;
+                if (singleTail) {
+                    candidates.push_back({a, std::set<int>{a}});
                     continue;
-                if (ab.succ.size() != 1) continue;
-                const int cont = ab.succ[0];
-                if (cont < 0 || cont >= n || cont == a) continue;
-                candidates.push_back(a);
+                }
+                std::set<int> stopSet = armSet;
+                stopSet.erase(a);
+                stopSet.insert(d);
+                std::set<int> dag = collectBoundedAcyclicTail(
+                    fn, adj, a, stopSet,
+                    kMaxDagBlocks, kMaxDagStmts, kMaxDagDepth);
+                if (!dag.empty()) {
+                    candidates.push_back({a, std::move(dag)});
+                }
             }
             if (candidates.empty()) continue;
 
             const std::set<int> dispatchReach = reachFrom(d);
-            for (int a : candidates) {
+            for (const TailCand& cand : candidates) {
+                const int a = cand.arm;
                 std::vector<int> external;
                 for (int p : pred[a]) {
                     if (p == d || p < 0 || p >= n) continue;
                     if (!entryReach.count(p)) continue;
                     if (dispatchReach.count(p)) continue;
                     if (switchSourceTo(p, a)) continue;
+                    if (cand.region.count(p)) continue;
                     external.push_back(p);
                 }
                 if (external.empty()) continue;
@@ -1457,20 +1584,30 @@ void duplicateExternalArmEntryTails(Function& fn, const ArchInfo& arch) {
                 const std::set<int> targetReach = reachFrom(a);
                 for (int p : external) {
                     if (targetReach.count(p)) continue;
-                    jobs.push_back({p, a});
+                    jobs.push_back({p, a, cand.region});
                 }
             }
         }
         if (jobs.empty()) break;
-        std::sort(jobs.begin(), jobs.end());
-        jobs.erase(std::unique(jobs.begin(), jobs.end()), jobs.end());
+        std::sort(jobs.begin(), jobs.end(),
+                  [](const ExtJob& lhs, const ExtJob& rhs) {
+                      if (lhs.pred != rhs.pred) return lhs.pred < rhs.pred;
+                      return lhs.arm < rhs.arm;
+                  });
+        jobs.erase(std::unique(jobs.begin(), jobs.end(),
+                               [](const ExtJob& lhs, const ExtJob& rhs) {
+                                   return lhs.pred == rhs.pred &&
+                                          lhs.arm == rhs.arm;
+                               }),
+                   jobs.end());
 
         bool progressed = false;
-        for (const auto& [p, a] : jobs) {
+        for (const ExtJob& job : jobs) {
             if (copyTotal >= kMaxCopies) break;
+            if (job.region.size() > kMaxCopies - copyTotal) continue;
             const size_t before = fn.blocks.size();
-            if (duplicateRegionForEntries(fn, std::set<int>{a},
-                                          std::set<int>{p},
+            if (duplicateRegionForEntries(fn, job.region,
+                                          std::set<int>{job.pred},
                                           kMaxCopies - copyTotal)) {
                 copyTotal += fn.blocks.size() - before;
                 progressed = true;

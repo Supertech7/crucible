@@ -3442,80 +3442,93 @@ private:
             }
         }
 
-        // Inverted-guard structuring: the fallback `if (c) goto L_T` is
-        // exactly `if (!c) { <F region> } <T code>` whenever F's whole
-        // forward region terminates at T (or explicitly). Probe it
-        // transactionally like probeRet/emitElseIf: emitSeq's return value
-        // is the authoritative continuation, so the transform commits only
-        // when every F path ends at T or terminates on its own. A cheap
-        // reach() pre-filter keeps the probe off regions that cannot
-        // possibly qualify (outer stops, oversize cones). Already-emitted
-        // blocks do not disqualify it: the region leaves to them through an
-        // ordinary `goto L_<addr>` inside the guard body.
+        // Guarded-continuation structuring: the fallback `if (c) goto L_T`
+        // is `if (!c) { <F region> } <T code>` whenever F's whole forward
+        // region terminates at T (or explicitly), and symmetrically
+        // `if (c) { <T region> } <F code>` whenever T's whole forward region
+        // terminates at F (or explicitly). Probe transactionally like
+        // probeRet/emitElseIf: emitSeq's return value is the authoritative
+        // continuation, so the transform commits only when every arm path
+        // ends at `cont` or terminates on its own. A cheap reach() pre-filter
+        // keeps the probe off regions that cannot possibly qualify (outer
+        // stops, oversize cones). Already-emitted blocks do not disqualify
+        // it: the region leaves to them through an ordinary `goto L_<addr>`
+        // inside the guard body.
         //
-        // T must be ordinary continuation code, not an edge the goto form
-        // would have reinterpreted: clauseOwner_ blocks redirect to a
+        // `cont` must be ordinary continuation code, not an edge the goto
+        // form would have reinterpreted: clauseOwner_ blocks redirect to a
         // loop's L_cont_ label (continue semantics), loopMachineryEdge
         // covers header/latch/pre-header/exit targets of loops containing
-        // cur (break/continue), and ctx_ must be able to continue into T
+        // cur (break/continue), and ctx_ must be able to continue into `cont`
         // structurally — inside a loop body or at top level — or advance()
         // would just emit the goto again.
-        if (T >= 0 && F >= 0 && T != F && T != cur && F != cur &&
-            !consumed_[T] && !consumed_[F] && !stop.count(F) &&
-            clauseOwner_.find(T) == clauseOwner_.end() &&
-            (ctx_.empty() || ctx_.back().body->count(T)) &&
-            !loopMachineryEdge(cur, T) &&
-            specBudget_ > 0 && specDepth_ < kMaxSpecDepth) {
-            constexpr size_t kMaxIfGotoRegion = 32;
-            const Region freach = reach(F, T, stop, cur, true);
-            if (freach.valid && !freach.set.empty() &&
-                freach.set.size() <= kMaxIfGotoRegion) {
-                ++ifGotoAttempts_;
-                const std::string savedOut = out_;
-                const auto savedPos = blockPos_;
-                const auto savedNeed = needLabel_;
-                const auto savedConsumed = consumed_;
-                const auto savedMerged = guardMerged_;
-                const auto savedContPos = contLabelPos_;
-                const auto savedLoopLbl = needLoopLabel_;
-                const auto savedClause = clauseOwner_;
-                const auto savedCtx = ctx_;
-                const int savedDepth = depth_;
-                const size_t savedMarks = stmtMarks_.size();
-                const auto rollback = [&]() {
-                    out_ = savedOut;
-                    blockPos_ = savedPos;
-                    needLabel_ = savedNeed;
-                    consumed_ = savedConsumed;
-                    guardMerged_ = savedMerged;
-                    contLabelPos_ = savedContPos;
-                    needLoopLabel_ = savedLoopLbl;
-                    clauseOwner_ = savedClause;
-                    ctx_ = savedCtx;
-                    depth_ = savedDepth;
-                    stmtMarks_.resize(savedMarks);
-                };
-
-                const std::set<int> innerT = stopPlus(stop, T);
-                line("if (" + ncond + ") {", term.insnAddr);
-                depth_++;
-                ++specDepth_;
-                const int r = emitSeq(F, innerT);
-                --specDepth_;
-                depth_--;
-                // Commit only when the F region's continuation is T
-                // itself (fall through into it) or nothing (-1: every
-                // path returned/goto'd/looped away). T must also still be
-                // unconsumed — a nested loop could have folded it into a
-                // for-clause during the probe.
-                if ((r == T || r == -1) && !consumed_[T]) {
-                    line("}");
-                    ++ifGotoCommits_;
-                    return advance(T, stop, term.insnAddr);
-                }
-                rollback();
+        const auto tryGuardedCont = [&](int arm, int cont,
+                                        const std::string& guardCond) -> bool {
+            if (arm < 0 || cont < 0 || arm == cont || arm == cur ||
+                cont == cur || consumed_[arm] || consumed_[cont] ||
+                stop.count(arm) ||
+                clauseOwner_.find(cont) != clauseOwner_.end() ||
+                (!ctx_.empty() && !ctx_.back().body->count(cont)) ||
+                loopMachineryEdge(cur, cont) ||
+                specBudget_ <= 0 || specDepth_ >= kMaxSpecDepth) {
+                return false;
             }
-        }
+            constexpr size_t kMaxIfGotoRegion = 32;
+            const Region areach = reach(arm, cont, stop, cur, true);
+            if (!areach.valid || areach.set.empty() ||
+                areach.set.size() > kMaxIfGotoRegion) {
+                return false;
+            }
+            ++ifGotoAttempts_;
+            const std::string savedOut = out_;
+            const auto savedPos = blockPos_;
+            const auto savedNeed = needLabel_;
+            const auto savedConsumed = consumed_;
+            const auto savedMerged = guardMerged_;
+            const auto savedContPos = contLabelPos_;
+            const auto savedLoopLbl = needLoopLabel_;
+            const auto savedClause = clauseOwner_;
+            const auto savedCtx = ctx_;
+            const int savedDepth = depth_;
+            const size_t savedMarks = stmtMarks_.size();
+            const auto rollback = [&]() {
+                out_ = savedOut;
+                blockPos_ = savedPos;
+                needLabel_ = savedNeed;
+                consumed_ = savedConsumed;
+                guardMerged_ = savedMerged;
+                contLabelPos_ = savedContPos;
+                needLoopLabel_ = savedLoopLbl;
+                clauseOwner_ = savedClause;
+                ctx_ = savedCtx;
+                depth_ = savedDepth;
+                stmtMarks_.resize(savedMarks);
+            };
+
+            const std::set<int> innerCont = stopPlus(stop, cont);
+            line("if (" + guardCond + ") {", term.insnAddr);
+            depth_++;
+            ++specDepth_;
+            const int r = emitSeq(arm, innerCont);
+            --specDepth_;
+            depth_--;
+            // Commit only when the arm region's continuation is `cont`
+            // itself (fall through into it) or nothing (-1: every path
+            // returned/goto'd/looped away). `cont` must also still be
+            // unconsumed — a nested loop could have folded it into a
+            // for-clause during the probe.
+            if ((r == cont || r == -1) && !consumed_[cont]) {
+                line("}");
+                ++ifGotoCommits_;
+                return true;
+            }
+            rollback();
+            return false;
+        };
+        if (tryGuardedCont(F, T, ncond))
+            return advance(T, stop, term.insnAddr);
+        if (tryGuardedCont(T, F, cond))
+            return advance(F, stop, term.insnAddr);
 
         // Fallback: conditional goto; the fallthrough path continues here and
         // the target is emitted (with a label) by the outer walk.
