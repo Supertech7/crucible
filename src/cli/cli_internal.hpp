@@ -71,6 +71,14 @@ bool parseAddress(const std::string& text, Addr& value);
 // "arm64"/"aarch64", case-insensitive) into an ArchId. Returns false on
 // unknown names. Defined in imagepipe.cpp.
 bool parseArchHint(const std::string& name, ArchId& out);
+// Returns true if `path` starts with an ELF64 header (\x7fELF, EI_CLASS=2).
+// Defined in imagepipe.cpp.
+bool isElf64File(const std::string& path);
+struct CliOptions;
+// Returns true when --emulate / --gdb should take the generic BinaryImage
+// engine path (explicit --image, non-RV32 --raw --arch, or ELF64 input).
+// Defined in imagepipe.cpp.
+bool shouldUseImageEmuPath(const CliOptions& opt);
 std::string trimSpaces(const std::string& s);
 
 // ---------------------------------------------------------------------------

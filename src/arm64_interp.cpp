@@ -2002,15 +2002,23 @@ bool Arm64Emu::evalWide(const ExprPtr& e, uint64_t out[4], int depth) {
                         fp::doubleToBits(static_cast<double>(
                             h2f(static_cast<uint32_t>(c[0] & 0xffff))), 4));
                     return true;
-                case UnOp::FCvtHS:
-                    out[0] = f2h(h2f(static_cast<uint32_t>(c[0])));
+                case UnOp::FCvtHS: {
+                    float f = 0.0f;
+                    const uint32_t bits = static_cast<uint32_t>(c[0]);
+                    std::memcpy(&f, &bits, sizeof(f));
+                    out[0] = f2h(f);
                     return true;
+                }
                 case UnOp::FCvtSB:
                     out[0] = (c[0] & 0xffffull) << 16;
                     return true;
-                case UnOp::FCvtBS:
-                    out[0] = f2bf(bf2f(static_cast<uint32_t>(c[0])));
+                case UnOp::FCvtBS: {
+                    float f = 0.0f;
+                    const uint32_t bits = static_cast<uint32_t>(c[0]);
+                    std::memcpy(&f, &bits, sizeof(f));
+                    out[0] = f2bf(f);
                     return true;
+                }
                 case UnOp::FCvtTO: {
                     const double d = fp::bitsToDouble(
                         static_cast<int64_t>(c[0]), 8);

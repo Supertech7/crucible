@@ -1155,6 +1155,34 @@ void testPcmpistrm() {
     }
 }
 
+// Regression test for x87 fprem (truncating quotient via fmod) vs fprem1
+// (IEEE-754 round-to-nearest-even quotient via remainder).
+void testX87Fprem1() {
+    auto runOp = [](uint8_t opByte) -> uint64_t {
+        const std::vector<uint8_t> code = {
+            0xDD, 0x07,        // fld qword ptr [rdi]   ; st(0) = 3.0
+            0xDD, 0x06,        // fld qword ptr [rsi]   ; st(0) = 5.0, st(1) = 3.0
+            0xD9, opByte,      // fprem (F8) or fprem1 (F5)
+            0xDD, 0x1A,        // fstp qword ptr [rdx]
+            0xC3,              // ret
+        };
+        X64Emu emu = makeMachine(code, kCode);
+        const uint64_t threeBits = 0x4008000000000000ull;  // 3.0
+        const uint64_t fiveBits  = 0x4014000000000000ull;  // 5.0
+        CHECK(emu.write(kData, 8, threeBits));
+        CHECK(emu.write(kData + 8, 8, fiveBits));
+        const auto res = emu.run(kCode, {kData, kData + 8, kData + 16});
+        CHECK(res.ok);
+        uint64_t outBits = 0;
+        CHECK(emu.read(kData + 16, 8, outBits));
+        return outBits;
+    };
+    // fprem(5.0, 3.0) = 2.0 (0x4000000000000000)
+    CHECK(runOp(0xF8) == 0x4000000000000000ull);
+    // fprem1(5.0, 3.0) = -1.0 (0xBFF0000000000000)
+    CHECK(runOp(0xF5) == 0xBFF0000000000000ull);
+}
+
 int main() {
     testAluBranchCall();
     testArgsAndStack();
@@ -1168,6 +1196,7 @@ int main() {
     testPcmpistrm();
     testSimdByteShiftWidth();
     testTraceRewind();
+    testX87Fprem1();
     if (failures == 0) {
         std::printf("x64_interp_tests: all checks passed\n");
         return 0;

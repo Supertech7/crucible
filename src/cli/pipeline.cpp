@@ -2459,7 +2459,8 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
     // through ImageProgramView — bypasses the ElfFile-bound
     // PipelineContext entirely (see imagepipe.cpp for the supported/
     // unsupported flag matrix).
-    if (opt.imageMode) {
+    if (opt.imageMode ||
+        (!opt.emulateWanted.empty() && shouldUseImageEmuPath(opt))) {
         return runImagePipeline(opt, started);
     }
 

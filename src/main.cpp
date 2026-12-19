@@ -92,9 +92,10 @@ int runGdbCli(CliOptions& opt, uint32_t port) {
     std::unique_ptr<dc::GdbEmu> gdbEmu;
     dc::Addr entry = 0;
 
-    if (opt.imageMode) {
-        // ---- --image: generic BinaryImage load (same chain as
-        // runImagePipeline's load step) ----
+    if (shouldUseImageEmuPath(opt)) {
+        // ---- --image (or auto-detected ELF64 / non-RV32 --raw --arch):
+        // generic BinaryImage load (same chain as runImagePipeline's load
+        // step) ----
         dc::Result<dc::BinaryImage> imgRes;
         if (opt.rawBase) {
             dc::RawImageOptions rawOpts;

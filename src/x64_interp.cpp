@@ -1864,8 +1864,14 @@ bool X64Emu::evalIntrinsic(const ExprPtr& e, Bits& out, int depth) {
                 case 2:  r = std::cos(da); break;
                 case 3:  r = da * std::pow(2.0, std::trunc(db)); break;
                 case 4:  // fprem: partial remainder — approximated by
-                         // fmod (documented; true fprem is iterative).
-                case 5:  r = std::fmod(da, db); break;
+                         // fmod (rounds quotient toward zero; true fprem
+                         // is iterative).
+                    r = std::fmod(da, db);
+                    break;
+                case 5:  // fprem1: IEEE-754 partial remainder (rounds
+                         // quotient to nearest even).
+                    r = std::remainder(da, db);
+                    break;
                 case 6:  r = db * std::log2(da); break;      // fyl2x
                 case 7:  r = std::pow(2.0, da) - 1.0; break; // f2xm1
                 case 8:  r = std::tan(da); break;            // fptan

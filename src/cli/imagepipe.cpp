@@ -868,6 +868,25 @@ bool parseArchHint(const std::string& name, ArchId& out) {
     return true;
 }
 
+bool isElf64File(const std::string& path) {
+    if (path.empty()) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    unsigned char hdr[5] = {};
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    return in.gcount() == static_cast<std::streamsize>(sizeof(hdr)) &&
+           hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' &&
+           hdr[3] == 'F' && hdr[4] == 2;  // ELFCLASS64
+}
+
+bool shouldUseImageEmuPath(const CliOptions& opt) {
+    if (opt.imageMode) return true;
+    if (opt.rawBase) {
+        return opt.archHint && *opt.archHint != ArchId::RV32;
+    }
+    return isElf64File(opt.path);
+}
+
 int runImagePipeline(const CliOptions& opt,
                      const std::chrono::steady_clock::time_point started) {
     if (const int rc = rejectUnsupportedImageFlags(opt); rc != 0) return rc;
