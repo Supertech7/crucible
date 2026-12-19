@@ -1,4 +1,5 @@
 #include "emit_internal.hpp"
+#include "dc/pdb.hpp"
 #include "dc/perf.hpp"
 
 namespace dc {
@@ -563,6 +564,337 @@ std::string dwarfTypedefDeclText(const DwarfTypes* dt,
     if (out.empty()) return "";
     out += "\n";
     return out;
+}
+
+
+namespace {
+
+constexpr int kMaxPdbTypeDepth = 8;
+constexpr size_t kMaxPdbMembers = 256;
+
+const PdbType* resolvePdbAggregate(const PdbFile& pdb, uint32_t typeIndex,
+                                   int maxDepth,
+                                   std::unordered_set<uint32_t>& visiting) {
+    uint32_t cur = typeIndex;
+    for (int depth = 0; depth < maxDepth; ++depth) {
+        if (!visiting.insert(cur).second) return nullptr;
+        const PdbType* t = pdb.findType(cur);
+        if (!t) return nullptr;
+        if (t->kind == PdbTypeKind::Modifier ||
+            t->kind == PdbTypeKind::Pointer) {
+            cur = t->referent;
+            continue;
+        }
+        if (t->kind == PdbTypeKind::Struct ||
+            t->kind == PdbTypeKind::Union ||
+            t->kind == PdbTypeKind::Enum) {
+            if (t->isForwardRef && !t->name.empty()) {
+                const PdbType* full = pdb.findTypeByName(t->name);
+                if (full && !full->isForwardRef) return full;
+            }
+            return t;
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+TypeId pdbSimpleToTypeId(TypeFactory& tf, uint32_t typeIndex) {
+    std::string s = PdbFile::simpleTypeName(typeIndex);
+    if (s.empty()) return kInvalidTypeId;
+    int stars = 0;
+    while (s.size() >= 2 && s.compare(s.size() - 2, 2, " *") == 0) {
+        s.resize(s.size() - 2);
+        ++stars;
+    }
+    TypeId base = kInvalidTypeId;
+    if (s == "void") base = tf.getVoid();
+    else if (s == "bool") base = tf.getBool();
+    else if (s == "char" || s == "signed char" || s == "int8_t") base = tf.getInt(8, true);
+    else if (s == "unsigned char" || s == "uint8_t") base = tf.getInt(8, false);
+    else if (s == "short" || s == "int16_t") base = tf.getInt(16, true);
+    else if (s == "unsigned short" || s == "uint16_t" || s == "char16_t" || s == "wchar_t")
+        base = tf.getInt(16, false);
+    else if (s == "int" || s == "int32_t" || s == "long" || s == "HRESULT")
+        base = tf.getInt(32, true);
+    else if (s == "unsigned int" || s == "uint32_t" || s == "unsigned long" || s == "char32_t")
+        base = tf.getInt(32, false);
+    else if (s == "int64_t" || s == "long long") base = tf.getInt(64, true);
+    else if (s == "uint64_t" || s == "unsigned long long") base = tf.getInt(64, false);
+    else if (s == "float") base = tf.getFloat();
+    else if (s == "double" || s == "long double") base = tf.getDouble();
+    else if (s == "__int128") base = tf.getInt(128, true);
+    else if (s == "unsigned __int128") base = tf.getInt(128, false);
+    else base = tf.getOpaque(s);
+
+    for (int i = 0; i < stars; ++i) base = tf.getPointer(base);
+    return base;
+}
+
+std::string pdbTypeSpellingImpl(const PdbFile& pdb, uint32_t typeIndex,
+                                int depth,
+                                std::unordered_set<uint32_t>& visiting) {
+    if (depth > kMaxPdbTypeDepth) return "void";
+    const PdbType* t = pdb.findType(typeIndex);
+    if (!t) {
+        std::string s = PdbFile::simpleTypeName(typeIndex);
+        if (s == "signed char" || s == "char") return "int8_t";
+        if (s == "unsigned char") return "uint8_t";
+        if (s == "short") return "int16_t";
+        if (s == "unsigned short") return "uint16_t";
+        if (s == "int" || s == "long") return "int32_t";
+        if (s == "unsigned int" || s == "unsigned long") return "uint32_t";
+        if (s == "long long") return "int64_t";
+        if (s == "unsigned long long") return "uint64_t";
+        if (s == "<untranslated>") return "";
+        return s;
+    }
+    if (!visiting.insert(typeIndex).second) return "void";
+    struct Guard {
+        std::unordered_set<uint32_t>& set;
+        uint32_t id;
+        ~Guard() { set.erase(id); }
+    } guard{visiting, typeIndex};
+
+    switch (t->kind) {
+    case PdbTypeKind::Void:
+        return "void";
+    case PdbTypeKind::Simple:
+        return PdbFile::simpleTypeName(typeIndex);
+    case PdbTypeKind::Modifier:
+        return pdbTypeSpellingImpl(pdb, t->referent, depth + 1, visiting);
+    case PdbTypeKind::Pointer: {
+        std::string inner =
+            pdbTypeSpellingImpl(pdb, t->referent, depth + 1, visiting);
+        if (inner.empty()) inner = "void";
+        if (inner.back() == '*') return inner + "*";
+        return inner + " *";
+    }
+    case PdbTypeKind::BitField: {
+        std::string inner =
+            pdbTypeSpellingImpl(pdb, t->referent, depth + 1, visiting);
+        return inner.empty() ? "uint32_t" : inner;
+    }
+    case PdbTypeKind::Array:
+        return pdbTypeSpellingImpl(pdb, t->referent, depth + 1, visiting);
+    case PdbTypeKind::Struct:
+        if (!t->name.empty()) return "struct " + sanitizeName(t->name);
+        return "";
+    case PdbTypeKind::Union:
+        if (!t->name.empty()) return "union " + sanitizeName(t->name);
+        return "";
+    case PdbTypeKind::Enum:
+        if (!t->name.empty()) return "enum " + sanitizeName(t->name);
+        return "";
+    case PdbTypeKind::Function:
+    case PdbTypeKind::MemberFunction:
+        return "void (*)(void)";
+    default:
+        return "";
+    }
+}
+
+TypeId pdbTypeToTypeId(const PdbFile& pdb, uint32_t typeIndex,
+                       DwarfTypes& out,
+                       const std::unordered_map<uint32_t, TypeId>& imported,
+                       int depth,
+                       std::unordered_set<uint32_t>& visiting) {
+    if (depth > kMaxPdbTypeDepth) return out.tf.getVoid();
+    const PdbType* t = pdb.findType(typeIndex);
+    if (!t) return pdbSimpleToTypeId(out.tf, typeIndex);
+
+    if (const auto it = imported.find(typeIndex); it != imported.end())
+        return it->second;
+
+    if (!visiting.insert(typeIndex).second) return out.tf.getVoid();
+    struct Guard {
+        std::unordered_set<uint32_t>& set;
+        uint32_t id;
+        ~Guard() { set.erase(id); }
+    } guard{visiting, typeIndex};
+
+    switch (t->kind) {
+    case PdbTypeKind::Void:
+        return out.tf.getVoid();
+    case PdbTypeKind::Simple:
+        return pdbSimpleToTypeId(out.tf, typeIndex);
+    case PdbTypeKind::Modifier:
+        return pdbTypeToTypeId(pdb, t->referent, out, imported, depth + 1,
+                               visiting);
+    case PdbTypeKind::Pointer: {
+        TypeId inner = pdbTypeToTypeId(pdb, t->referent, out, imported,
+                                       depth + 1, visiting);
+        if (!out.tf.valid(inner)) inner = out.tf.getVoid();
+        return out.tf.getPointer(inner);
+    }
+    case PdbTypeKind::BitField: {
+        TypeId inner = pdbTypeToTypeId(pdb, t->referent, out, imported,
+                                       depth + 1, visiting);
+        return out.tf.valid(inner) ? inner : out.tf.getInt(32, false);
+    }
+    case PdbTypeKind::Array: {
+        TypeId elem = pdbTypeToTypeId(pdb, t->referent, out, imported,
+                                      depth + 1, visiting);
+        if (!out.tf.valid(elem)) elem = out.tf.getInt(8, false);
+        const size_t elemSz = out.tf.sizeOf(elem, 64);
+        const uint64_t count =
+            (elemSz > 0 && t->size > 0 && t->size % elemSz == 0)
+                ? (t->size / elemSz)
+                : kUnknownArrayCount;
+        return out.tf.getArray(elem, count);
+    }
+    case PdbTypeKind::Struct:
+    case PdbTypeKind::Union:
+        if (!t->name.empty()) {
+            const std::string tag = sanitizeName(t->name);
+            if (const auto it = out.byName.find(tag); it != out.byName.end())
+                return it->second;
+            return t->kind == PdbTypeKind::Struct
+                       ? out.tf.getIncompleteStruct(tag)
+                       : out.tf.getIncompleteUnion(tag);
+        }
+        return out.tf.getOpaque("pdb_anon");
+    case PdbTypeKind::Enum: {
+        TypeId under = pdbTypeToTypeId(pdb, t->underlyingType, out, imported,
+                                       depth + 1, visiting);
+        if (!out.tf.valid(under) || !out.tf.isInteger(under))
+            under = out.tf.getInt(32, true);
+        const std::string tag =
+            t->name.empty() ? "pdb_enum" : sanitizeName(t->name);
+        return out.tf.getEnum(tag, under);
+    }
+    default:
+        return out.tf.getOpaque("pdb_type");
+    }
+}
+
+}  // namespace
+
+
+// Converts a PDB type index (simple scalar or TPI record) into the
+// emitter's canonical C spelling. Cycle-safe and depth-bounded.
+std::string pdbTypeSpelling(const PdbFile& pdb, uint32_t typeIndex,
+                            int depth = 0) {
+    if (depth < 0 || depth > kMaxPdbTypeDepth) return "void";
+    std::unordered_set<uint32_t> visiting;
+    return pdbTypeSpellingImpl(pdb, typeIndex, depth, visiting);
+}
+
+
+// Resolves the sanitized field name of the aggregate member at `offset`
+// for a PDB aggregate (or pointer/modifier to one). Returns "" when
+// unresolved or cyclic.
+std::string pdbFieldNameAtOffset(const PdbFile& pdb, uint32_t typeIndex,
+                                 uint64_t offset) {
+    std::unordered_set<uint32_t> visiting;
+    const PdbType* agg =
+        resolvePdbAggregate(pdb, typeIndex, kMaxPdbTypeDepth, visiting);
+    if (!agg || (agg->kind != PdbTypeKind::Struct &&
+                 agg->kind != PdbTypeKind::Union)) {
+        return {};
+    }
+    const PdbTypeMember* m = PdbFile::memberAtOffset(*agg, offset);
+    if (!m || m->name.empty()) return {};
+    return sanitizeName(m->name);
+}
+
+
+// Imports PDB TPI Struct/Union/Enum definitions into an existing
+// DwarfTypes lattice without overwriting entries already populated from
+// DWARF. Two-pass aggregate import handles forward references and
+// self-referential pointer cycles safely under strict count/depth caps.
+void importPdbTypes(const PdbFile& pdb, DwarfTypes& out, size_t maxTypes) {
+    if (pdb.types().empty() || maxTypes == 0) return;
+
+    struct Pending {
+        const PdbType* pdbType = nullptr;
+        TypeId id = kInvalidTypeId;
+    };
+    std::vector<Pending> pending;
+    std::unordered_map<uint32_t, TypeId> imported;
+    size_t count = 0;
+
+    // Pass 1: register incomplete aggregates and enums.
+    for (const PdbType& t : pdb.types()) {
+        if (count >= maxTypes) break;
+        if (t.name.empty() || t.isForwardRef) continue;
+        if (t.kind == PdbTypeKind::Struct || t.kind == PdbTypeKind::Union) {
+            const std::string tag = sanitizeName(t.name);
+            if (tag.empty() || out.byName.count(tag)) continue;
+            // Ensure we use the canonical full definition if duplicated.
+            const PdbType* best = pdb.findTypeByName(t.name);
+            if (best && best != &t && !best->isForwardRef) continue;
+            const TypeId id = t.kind == PdbTypeKind::Struct
+                                  ? out.tf.getIncompleteStruct(tag)
+                                  : out.tf.getIncompleteUnion(tag);
+            if (!out.tf.valid(id)) continue;
+            out.byName.emplace(tag, id);
+            imported.emplace(t.index, id);
+            pending.push_back({&t, id});
+            ++count;
+        } else if (t.kind == PdbTypeKind::Enum) {
+            const std::string tag = sanitizeName(t.name);
+            if (tag.empty() || out.enums.count(tag) || t.members.empty())
+                continue;
+            DwarfEnum de;
+            de.name = tag;
+            de.byteSize = t.size > 0 ? static_cast<int64_t>(t.size) : -1;
+            de.underlying = pdbTypeSpelling(pdb, t.underlyingType);
+            size_t mcount = 0;
+            for (const PdbTypeMember& m : t.members) {
+                if (mcount >= kMaxPdbMembers) break;
+                if (m.name.empty()) continue;
+                de.members.push_back(
+                    {sanitizeName(m.name), static_cast<int64_t>(m.value)});
+                ++mcount;
+            }
+            if (!de.members.empty()) {
+                out.enums.emplace(tag, std::move(de));
+                ++count;
+            }
+        }
+    }
+
+    // Pass 2: complete registered aggregates with bounded member lists.
+    for (const Pending& p : pending) {
+        if (!p.pdbType || p.pdbType->members.empty()) continue;
+        std::vector<StructMember> members;
+        members.reserve(
+            std::min(p.pdbType->members.size(), kMaxPdbMembers));
+        size_t mcount = 0;
+        for (const PdbTypeMember& m : p.pdbType->members) {
+            if (mcount >= kMaxPdbMembers) break;
+            if (m.isStatic || m.isMethod || m.name.empty()) continue;
+            if (m.offset > (uint64_t{1} << 20)) continue;
+            std::unordered_set<uint32_t> visiting;
+            visiting.insert(p.pdbType->index);
+            TypeId mt = pdbTypeToTypeId(pdb, m.typeIndex, out, imported, 0,
+                                        visiting);
+            if (!out.tf.valid(mt)) continue;
+            StructMember sm;
+            sm.name = sanitizeName(m.name);
+            sm.type = mt;
+            const PdbType* raw = pdb.findType(m.typeIndex);
+            if (raw && raw->kind == PdbTypeKind::BitField &&
+                raw->bitSize > 0 && raw->bitSize <= 64) {
+                sm.offsetBits = m.offset * 8 + raw->bitOffset;
+                sm.bitWidth = raw->bitSize;
+            } else {
+                sm.offsetBits = m.offset * 8;
+            }
+            members.push_back(std::move(sm));
+            ++mcount;
+        }
+        if (members.empty()) continue;
+        const TypeId completed =
+            p.pdbType->kind == PdbTypeKind::Struct
+                ? out.tf.completeStruct(p.id, std::move(members))
+                : out.tf.completeUnion(p.id, std::move(members));
+        if (out.tf.valid(completed)) {
+            const std::string tag = sanitizeName(p.pdbType->name);
+            out.byName[tag] = completed;
+        }
+    }
 }
 
 

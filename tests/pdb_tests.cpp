@@ -5,6 +5,8 @@
 // only when a PDB is present on disk. Built as its own executable
 // (dc_pdb_tests) like dc_dwarf_tests.
 
+#include "dc/dwarf.hpp"
+#include "dc/emit.hpp"
 #include "dc/pdb.hpp"
 
 // Synthetic MSF/PDB fixture builders shared with dc_pdbpipe_tests.
@@ -14,8 +16,30 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
+
+namespace dc {
+namespace detail {
+std::string pdbTypeSpelling(const PdbFile& pdb, uint32_t typeIndex,
+                            int depth = 0);
+std::string pdbFieldNameAtOffset(const PdbFile& pdb, uint32_t typeIndex,
+                                 uint64_t offset);
+void importPdbTypes(const PdbFile& pdb, DwarfTypes& out,
+                    size_t maxTypes = 4096);
+std::string dwarfTypeSpelling(const DwarfTypes* dt,
+                              const std::string& spelling);
+std::string dwarfEnumDeclText(const DwarfTypes* dt,
+                              const std::vector<std::string>& spellings);
+std::optional<StructOverride> pdbTypeToStructOverride(
+    const PdbFile& pdb, uint32_t typeIndex, size_t maxMembers = 256,
+    const ArchInfo& arch = rv32Arch());
+std::optional<StructOverride> pdbTypeToStructOverrideByName(
+    const PdbFile& pdb, const std::string& name, size_t maxMembers = 256,
+    const ArchInfo& arch = rv32Arch());
+}  // namespace detail
+}  // namespace dc
 
 using namespace pdbfixture;
 
@@ -776,11 +800,208 @@ void testMalformedTpiRecords() {
     }
 }
 
+void testPdbEmitConversion() {
+    // Build a TPI stream containing:
+    //   0x1000: LF_BITFIELD uint32_t : 5 @ 2
+    //   0x1001: LF_FIELDLIST for Inner { int32_t a; float b; }
+    //   0x1002: LF_STRUCTURE Inner (size 8)
+    //   0x1003: LF_STRUCTURE Outer (forward ref)
+    //   0x1004: LF_POINTER -> Outer (0x1003)
+    //   0x1005: LF_FIELDLIST for Outer { int32_t id; Inner sub; Outer *next; bitfield flags; static int32_t sCount; }
+    //   0x1006: LF_STRUCTURE Outer (complete, size 24)
+    //   0x1007: LF_FIELDLIST for Color { Neg = -1, Blue = 42 }
+    //   0x1008: LF_ENUM Color
+    //   0x1009: LF_FIELDLIST for Val { int32_t i; float f; }
+    //   0x100a: LF_UNION Val (size 4)
+    //   0x100b: LF_POINTER -> Outer (0x1006)
+    TpiBuilder t;
+    {
+        Buf p;
+        p.u32(0x75);  // uint32_t
+        p.u8(5);
+        p.u8(2);
+        t.record(0x1205, p);  // 0x1000
+    }
+    {
+        Buf fl;
+        fl.u16(0x150d); fl.u16(3); fl.u32(0x74); encInt(fl, 0); fl.str("a");
+        fl.u16(0x150d); fl.u16(3); fl.u32(0x40); encInt(fl, 4); fl.str("b");
+        t.record(0x1203, fl);  // 0x1001
+    }
+    {
+        Buf p;
+        p.u16(2); p.u16(0); p.u32(0x1001); p.u32(0); p.u32(0);
+        encInt(p, 8); p.str("Inner");
+        t.record(0x1505, p);  // 0x1002
+    }
+    {
+        Buf p;
+        p.u16(0); p.u16(0x0080); p.u32(0); p.u32(0); p.u32(0);
+        encInt(p, 0); p.str("Outer");
+        t.record(0x1505, p);  // 0x1003 (forward ref)
+    }
+    {
+        Buf p;
+        p.u32(0x1003); p.u32(0x00010000);  // 8-byte ptr to forward-ref Outer
+        t.record(0x1002, p);  // 0x1004
+    }
+    {
+        Buf fl;
+        fl.u16(0x150d); fl.u16(3); fl.u32(0x74); encInt(fl, 0); fl.str("id");
+        fl.u16(0x150d); fl.u16(3); fl.u32(0x1002); encInt(fl, 4); fl.str("sub");
+        fl.u16(0x150d); fl.u16(3); fl.u32(0x1004); encInt(fl, 12); fl.str("next");
+        fl.u16(0x150d); fl.u16(3); fl.u32(0x1000); encInt(fl, 20); fl.str("flags");
+        fl.u16(0x150e); fl.u16(3); fl.u32(0x74); fl.str("sCount");
+        t.record(0x1203, fl);  // 0x1005
+    }
+    {
+        Buf p;
+        p.u16(5); p.u16(0); p.u32(0x1005); p.u32(0); p.u32(0);
+        encInt(p, 24); p.str("Outer");
+        t.record(0x1505, p);  // 0x1006 (complete)
+    }
+    {
+        Buf fl;
+        fl.u16(0x1502); fl.u16(3); fl.u16(0x8000); fl.u8(0xff); fl.str("Neg");
+        fl.u16(0x1502); fl.u16(3); fl.u16(0x8002); fl.u16(42); fl.str("Blue");
+        t.record(0x1203, fl);  // 0x1007
+    }
+    {
+        Buf p;
+        p.u16(2); p.u16(0); p.u32(0x74); p.u32(0x1007); p.str("Color");
+        t.record(0x1507, p);  // 0x1008
+    }
+    {
+        Buf fl;
+        fl.u16(0x150d); fl.u16(3); fl.u32(0x74); encInt(fl, 0); fl.str("i");
+        fl.u16(0x150d); fl.u16(3); fl.u32(0x40); encInt(fl, 0); fl.str("f");
+        t.record(0x1203, fl);  // 0x1009
+    }
+    {
+        Buf p;
+        p.u16(2); p.u16(0); p.u32(0x1009); encInt(p, 4); p.str("Val");
+        t.record(0x1506, p);  // 0x100a
+    }
+    {
+        Buf p;
+        p.u32(0x1006); p.u32(0x00010000);  // 8-byte ptr to complete Outer
+        t.record(0x1002, p);  // 0x100b
+    }
+
+    auto bytes = makeTpiOnlyPdb(wrapTpiHeader(t));
+    auto res = dc::PdbFile::load(std::span<const uint8_t>(bytes));
+    CHECK(res.ok);
+    if (!res.ok) return;
+    const dc::PdbFile& pdb = res.value;
+
+    // 1. pdbTypeSpelling
+    CHECK(dc::detail::pdbTypeSpelling(pdb, 0x74) == "int32_t");
+    CHECK(dc::detail::pdbTypeSpelling(pdb, 0x40) == "float");
+    CHECK(dc::detail::pdbTypeSpelling(pdb, 0x1002) == "struct Inner");
+    CHECK(dc::detail::pdbTypeSpelling(pdb, 0x100b) == "struct Outer *");
+    CHECK(dc::detail::pdbTypeSpelling(pdb, 0x1008) == "enum Color");
+    CHECK(dc::detail::pdbTypeSpelling(pdb, 0x100a) == "union Val");
+
+    // 2. pdbFieldNameAtOffset (resolving through pointer & forward ref)
+    CHECK(dc::detail::pdbFieldNameAtOffset(pdb, 0x1004, 0) == "id");
+    CHECK(dc::detail::pdbFieldNameAtOffset(pdb, 0x1004, 4) == "sub");
+    CHECK(dc::detail::pdbFieldNameAtOffset(pdb, 0x1004, 12) == "next");
+    CHECK(dc::detail::pdbFieldNameAtOffset(pdb, 0x1004, 20) == "flags");
+    CHECK(dc::detail::pdbFieldNameAtOffset(pdb, 0x1004, 99).empty());
+    CHECK(dc::detail::pdbFieldNameAtOffset(pdb, 0x100a, 0) == "i");
+
+    // 3. importPdbTypes -> DwarfTypes (incl. DWARF-wins preservation)
+    dc::DwarfTypes dt;
+    // Pre-populate "Inner" to verify existing DWARF entry is preserved.
+    dc::TypeId dwarfInner = dt.tf.getIncompleteStruct("Inner");
+    dt.byName.emplace("Inner", dwarfInner);
+    dc::detail::importPdbTypes(pdb, dt);
+
+    CHECK(dt.byName.count("Inner") == 1 && dt.byName.at("Inner") == dwarfInner);
+    CHECK(dt.byName.count("Outer") == 1);
+    CHECK(dt.byName.count("Val") == 1);
+    CHECK(dt.enums.count("Color") == 1);
+    if (dt.byName.count("Outer")) {
+        const dc::TypeId oid = dt.byName.at("Outer");
+        CHECK(dt.tf.valid(oid));
+        CHECK(dc::detail::dwarfTypeSpelling(&dt, "Outer *") == "struct Outer *");
+        CHECK(dt.tf.memberByName(oid, "id") >= 0);
+        CHECK(dt.tf.memberByName(oid, "sub") >= 0);
+        CHECK(dt.tf.memberByName(oid, "next") >= 0);
+        CHECK(dt.tf.memberByName(oid, "flags") >= 0);
+        CHECK(dt.tf.memberByName(oid, "sCount") < 0);  // static skipped
+    }
+    const std::string enumDecl =
+        dc::detail::dwarfEnumDeclText(&dt, {"enum Color"});
+    CHECK(enumDecl.find("enum Color") != std::string::npos);
+    CHECK(enumDecl.find("Neg = -1") != std::string::npos);
+    CHECK(enumDecl.find("Blue = 42") != std::string::npos);
+
+    // 4. pdbTypeToStructOverride (forward ref upgrade + bitfield + member cap)
+    auto ov = dc::detail::pdbTypeToStructOverride(pdb, 0x1004, 256,
+                                                  dc::x64Arch());
+    CHECK(ov.has_value());
+    if (ov) {
+        CHECK(ov->name == "Outer");
+        CHECK(ov->members.size() == 4);  // static sCount skipped
+        if (ov->members.size() == 4) {
+            CHECK(ov->members[0].name == "id" && ov->members[0].offset == 0 &&
+                  ov->members[0].width == 4 &&
+                  ov->members[0].type == "int32_t");
+            CHECK(ov->members[1].name == "sub" && ov->members[1].offset == 4 &&
+                  ov->members[1].width == 8 &&
+                  ov->members[1].type == "struct Inner");
+            CHECK(ov->members[2].name == "next" &&
+                  ov->members[2].offset == 12 && ov->members[2].width == 8 &&
+                  ov->members[2].type == "struct Outer *");
+            CHECK(ov->members[3].name == "flags" &&
+                  ov->members[3].offset == 20 &&
+                  ov->members[3].bitSize == 5 &&
+                  ov->members[3].bitOffset == 20 * 8 + 2);
+        }
+    }
+    auto ovCap = dc::detail::pdbTypeToStructOverride(pdb, 0x1006, 2);
+    CHECK(ovCap.has_value() && ovCap->members.size() == 2);
+
+    auto ovByName = dc::detail::pdbTypeToStructOverrideByName(pdb, "Val");
+    CHECK(ovByName.has_value() && ovByName->name == "Val" &&
+          ovByName->members.size() == 2);
+    CHECK(!dc::detail::pdbTypeToStructOverrideByName(pdb, "Missing")
+               .has_value());
+
+    // 5. Cyclic pointer chain safety: 0x1000 -> 0x1001 -> 0x1000
+    {
+        TpiBuilder ct;
+        {
+            Buf p; p.u32(0x1001); p.u32(0x00010000);
+            ct.record(0x1002, p);  // 0x1000
+        }
+        {
+            Buf p; p.u32(0x1000); p.u32(0x00010000);
+            ct.record(0x1002, p);  // 0x1001
+        }
+        auto cbytes = makeTpiOnlyPdb(wrapTpiHeader(ct));
+        auto cres = dc::PdbFile::load(std::span<const uint8_t>(cbytes));
+        CHECK(cres.ok);
+        if (cres.ok) {
+            CHECK(!dc::detail::pdbTypeSpelling(cres.value, 0x1000).empty());
+            CHECK(dc::detail::pdbFieldNameAtOffset(cres.value, 0x1000, 0)
+                      .empty());
+            CHECK(!dc::detail::pdbTypeToStructOverride(cres.value, 0x1000)
+                       .has_value());
+            dc::DwarfTypes cdt;
+            dc::detail::importPdbTypes(cres.value, cdt);
+            CHECK(cdt.byName.empty());
+        }
+    }
+}
+
 int main() {
     testSynthetic();
     testMalformed();
     testRichTpiAggregates();
     testMalformedTpiRecords();
+    testPdbEmitConversion();
     testRealPdb();
     testRealPdbLines();
     if (failures == 0) {

@@ -1,7 +1,12 @@
 #include "emit_internal.hpp"
+#include "dc/pdb.hpp"
 
 namespace dc {
 namespace detail {
+
+// Defined in emit_types.cpp.
+std::string pdbTypeSpelling(const PdbFile& pdb, uint32_t typeIndex,
+                            int depth = 0);
 
 
 // Byte size a member's declared type occupies inside the packed struct —
@@ -640,6 +645,161 @@ void appendStructDefDecl(std::string& out, const StructDef& sd,
         }
     }
     out += indent + "};\n";
+}
+
+
+namespace {
+
+constexpr int kMaxPdbStructDepth = 8;
+constexpr size_t kMaxPdbStructMembers = 256;
+
+int pdbSimpleWidth(uint32_t typeIndex, const ArchInfo& arch) {
+    std::string s = PdbFile::simpleTypeName(typeIndex);
+    if (s.empty() || s == "void" || s == "<untranslated>") return 0;
+    if (s.size() >= 2 && s.compare(s.size() - 2, 2, " *") == 0)
+        return static_cast<int>(arch.addrBits / 8);
+    if (s == "bool" || s == "char" || s == "signed char" ||
+        s == "unsigned char" || s == "int8_t" || s == "uint8_t")
+        return 1;
+    if (s == "short" || s == "unsigned short" || s == "int16_t" ||
+        s == "uint16_t" || s == "char16_t" || s == "wchar_t")
+        return 2;
+    if (s == "int" || s == "unsigned int" || s == "long" ||
+        s == "unsigned long" || s == "int32_t" || s == "uint32_t" ||
+        s == "float" || s == "HRESULT" || s == "char32_t")
+        return 4;
+    if (s == "long long" || s == "unsigned long long" || s == "int64_t" ||
+        s == "uint64_t" || s == "double" || s == "long double")
+        return 8;
+    if (s == "__int128" || s == "unsigned __int128") return 16;
+    return 0;
+}
+
+int pdbMemberWidthImpl(const PdbFile& pdb, uint32_t typeIndex, int depth,
+                       const ArchInfo& arch,
+                       std::unordered_set<uint32_t>& visiting) {
+    if (depth > kMaxPdbStructDepth) return 0;
+    const PdbType* t = pdb.findType(typeIndex);
+    if (!t) return pdbSimpleWidth(typeIndex, arch);
+    if (!visiting.insert(typeIndex).second) return 0;
+    struct Guard {
+        std::unordered_set<uint32_t>& set;
+        uint32_t id;
+        ~Guard() { set.erase(id); }
+    } guard{visiting, typeIndex};
+
+    switch (t->kind) {
+    case PdbTypeKind::Void:
+        return 0;
+    case PdbTypeKind::Simple:
+        return pdbSimpleWidth(typeIndex, arch);
+    case PdbTypeKind::Pointer:
+        return t->size > 0 && t->size <= 16
+                   ? static_cast<int>(t->size)
+                   : static_cast<int>(arch.addrBits / 8);
+    case PdbTypeKind::Modifier:
+    case PdbTypeKind::BitField:
+        return pdbMemberWidthImpl(pdb, t->referent, depth + 1, arch, visiting);
+    case PdbTypeKind::Enum:
+        if (t->size > 0 && t->size <= 16) return static_cast<int>(t->size);
+        return pdbMemberWidthImpl(pdb, t->underlyingType, depth + 1, arch,
+                                  visiting);
+    case PdbTypeKind::Struct:
+    case PdbTypeKind::Union:
+        if (t->isForwardRef && !t->name.empty()) {
+            const PdbType* full = pdb.findTypeByName(t->name);
+            if (full && !full->isForwardRef && full->size > 0 &&
+                full->size <= 1024) {
+                return static_cast<int>(full->size);
+            }
+        }
+        return (t->size > 0 && t->size <= 1024) ? static_cast<int>(t->size)
+                                                : 0;
+    case PdbTypeKind::Array:
+        return (t->size > 0 && t->size <= 4096) ? static_cast<int>(t->size)
+                                                : 0;
+    default:
+        return 0;
+    }
+}
+
+const PdbType* unwrapPdbAggregate(const PdbFile& pdb, uint32_t typeIndex,
+                                  std::unordered_set<uint32_t>& visiting) {
+    uint32_t cur = typeIndex;
+    for (int depth = 0; depth < kMaxPdbStructDepth; ++depth) {
+        if (!visiting.insert(cur).second) return nullptr;
+        const PdbType* t = pdb.findType(cur);
+        if (!t) return nullptr;
+        if (t->kind == PdbTypeKind::Modifier ||
+            t->kind == PdbTypeKind::Pointer) {
+            cur = t->referent;
+            continue;
+        }
+        if (t->kind == PdbTypeKind::Struct || t->kind == PdbTypeKind::Union) {
+            if (t->isForwardRef && !t->name.empty()) {
+                const PdbType* full = pdb.findTypeByName(t->name);
+                if (full && !full->isForwardRef) return full;
+            }
+            return t;
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+
+// Converts a PDB TPI Struct/Union (or pointer/modifier to one) into a
+// StructOverride that recoverStructs consumes identically to DWARF
+// aggregate overrides. Forward references resolve via findTypeByName;
+// cycles and oversized member lists are strictly bounded.
+std::optional<StructOverride> pdbTypeToStructOverride(
+    const PdbFile& pdb, uint32_t typeIndex, size_t maxMembers,
+    const ArchInfo& arch) {
+    std::unordered_set<uint32_t> visiting;
+    const PdbType* agg = unwrapPdbAggregate(pdb, typeIndex, visiting);
+    if (!agg || agg->isForwardRef || agg->members.empty())
+        return std::nullopt;
+
+    StructOverride ov;
+    ov.name = agg->name.empty() ? "" : sanitizeName(agg->name);
+    const size_t cap = std::min(maxMembers, kMaxPdbStructMembers);
+    size_t count = 0;
+    for (const PdbTypeMember& m : agg->members) {
+        if (count >= cap) break;
+        if (m.isStatic || m.isMethod || m.name.empty()) continue;
+        if (m.offset > (uint64_t{1} << 20)) continue;
+
+        StructMemberOverride mo;
+        mo.name = sanitizeName(m.name);
+        mo.offset = static_cast<int64_t>(m.offset);
+        mo.type = pdbTypeSpelling(pdb, m.typeIndex);
+        std::unordered_set<uint32_t> wvisit;
+        mo.width = pdbMemberWidthImpl(pdb, m.typeIndex, 0, arch, wvisit);
+
+        const PdbType* raw = pdb.findType(m.typeIndex);
+        if (raw && raw->kind == PdbTypeKind::BitField &&
+            raw->bitSize > 0 && raw->bitSize <= 32) {
+            mo.bitOffset = static_cast<int64_t>(m.offset) * 8 + raw->bitOffset;
+            mo.bitSize = static_cast<int>(raw->bitSize);
+        }
+        ov.members.push_back(std::move(mo));
+        ++count;
+    }
+    if (ov.members.empty()) return std::nullopt;
+    return ov;
+}
+
+
+// Convenience overload: resolves an aggregate tag name via
+// PdbFile::findTypeByName and converts it to a StructOverride.
+std::optional<StructOverride> pdbTypeToStructOverrideByName(
+    const PdbFile& pdb, const std::string& name, size_t maxMembers,
+    const ArchInfo& arch) {
+    const PdbType* t = pdb.findTypeByName(name);
+    if (!t) return std::nullopt;
+    return pdbTypeToStructOverride(pdb, t->index, maxMembers, arch);
 }
 
 }  // namespace detail
