@@ -8,7 +8,7 @@
 //   - Single-line command input with Up/Down history and Run button
 //   - Toggleable multi-line script editor ("Run Script", '#' comments)
 //
-// Built-in commands: help, funcs, strings, rename, comment, xrefs, sig, clear.
+// Built-in commands: help, funcs, strings, rename, comment, xrefs, sig, deobf, clear.
 
 #include "WorkspaceController.hpp"
 
@@ -33,6 +33,8 @@ public:
     void executeCommand(const QString& line);
     // Executes a multi-line script line by line (blank and '#' lines skipped).
     void executeScript(const QString& script);
+    // Loads and executes a script file from disk.
+    bool runScriptFile(const QString& path, QString* error = nullptr);
 
     QString transcriptText() const;
 
@@ -46,6 +48,8 @@ private:
     void buildUi();
     void runInputLine();
     void runScriptEditor();
+    void loadScriptDialog();
+    void saveScriptDialog();
     void appendLine(const QString& text);
     void pushHistory(const QString& line);
 
@@ -56,6 +60,7 @@ private:
     void cmdComment(const QString& args);
     void cmdXrefs(const QString& args);
     void cmdSig(const QString& args);
+    void cmdDeobf(const QString& args);
 
     WorkspaceController* controller_ = nullptr;
 
@@ -65,6 +70,8 @@ private:
     QToolButton* scriptToggle_ = nullptr;
     QWidget* scriptPanel_ = nullptr;
     QPlainTextEdit* scriptEdit_ = nullptr;
+    QPushButton* loadScriptBtn_ = nullptr;
+    QPushButton* saveScriptBtn_ = nullptr;
     QPushButton* runScriptBtn_ = nullptr;
 
     QStringList history_;

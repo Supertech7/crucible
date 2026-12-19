@@ -12,6 +12,7 @@
 #include "DecompileView.hpp"
 #include "FunctionListDock.hpp"
 #include "LinearDisasmView.hpp"
+#include "ScriptDock.hpp"
 #include "StringsDock.hpp"
 
 #include <QAction>
@@ -2488,15 +2489,27 @@ int main(int argc, char** argv) {
 
     // Argument scan: --gui-bridge PORT (alias --mcp-bridge, also
     // --gui-bridge=PORT) opens the Phase-7 MCP->GUI JSON-lines bridge
-    // on 127.0.0.1; the first non-flag argument is the image to open
-    // (same positional convention as before).
+    // on 127.0.0.1; --script <file> (also --script=<file>) runs a
+    // ScriptDock batch file after analysis loads; the first non-flag
+    // argument is the image to open (same positional convention as before).
     quint16 bridgePort = 0;
+    QString scriptPath;
     int imageArg = -1;
     for (int i = 1; i < argc; ++i) {
         const QString a = QString::fromLocal8Bit(argv[i]);
         QString portText;
-        if (a == QLatin1String("--gui-bridge") ||
-            a == QLatin1String("--mcp-bridge")) {
+        if (a == QLatin1String("--script")) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "re-gui: --script requires a file path\n");
+                return 2;
+            }
+            scriptPath = QString::fromLocal8Bit(argv[++i]);
+            continue;
+        } else if (a.startsWith(QLatin1String("--script="))) {
+            scriptPath = a.mid(a.indexOf(QLatin1Char('=')) + 1);
+            continue;
+        } else if (a == QLatin1String("--gui-bridge") ||
+                   a == QLatin1String("--mcp-bridge")) {
             if (i + 1 >= argc) {
                 std::fprintf(stderr,
                              "re-gui: %s requires a port number\n",
@@ -2530,8 +2543,35 @@ int main(int argc, char** argv) {
 
     // Optional positional arg: binary to open immediately (handy for
     // smoke tests: `re-gui sample.elf`).
+    bool imageOpened = false;
     if (imageArg >= 0) {
-        window.openImage(QString::fromLocal8Bit(argv[imageArg]));
+        imageOpened = window.openImage(QString::fromLocal8Bit(argv[imageArg]));
+    }
+
+    // Optional --script <file>: run after analysis completes when an
+    // image is loaded, otherwise run on the next event-loop turn.
+    if (!scriptPath.isEmpty() && window.scriptDock()) {
+        if (imageOpened) {
+            QObject::connect(
+                window.controller(), &WorkspaceController::analysisFinished,
+                &window,
+                [&window, scriptPath](bool, const QString&) {
+                    if (window.scriptDock()) {
+                        window.scriptDock()->show();
+                        window.scriptDock()->raise();
+                        window.scriptDock()->runScriptFile(scriptPath);
+                    }
+                },
+                Qt::SingleShotConnection);
+        } else {
+            QTimer::singleShot(0, &window, [&window, scriptPath] {
+                if (window.scriptDock()) {
+                    window.scriptDock()->show();
+                    window.scriptDock()->raise();
+                    window.scriptDock()->runScriptFile(scriptPath);
+                }
+            });
+        }
     }
 
     if (bridgePort != 0) {

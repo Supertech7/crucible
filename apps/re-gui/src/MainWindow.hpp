@@ -50,6 +50,10 @@ public:
 
     // The session controller (read-only access for tests/tools).
     WorkspaceController* controller() const { return controller_; }
+    // The embedded scripting console dock (used by --script CLI flag).
+    ScriptDock* scriptDock() const { return scriptDock_; }
+    // Opens the keyboard-driven Command Palette (Ctrl+K / Ctrl+P).
+    void showCommandPalette();
 
     // Prompt-less rename: applies WorkspaceController::renameFunction
     // for `addr` and refreshes the docks/views. This is the code path

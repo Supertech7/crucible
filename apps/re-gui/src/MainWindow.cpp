@@ -26,6 +26,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QDialog>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -34,9 +35,11 @@
 #include <QInputDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QMenuBar>
 #include <QSettings>
@@ -45,6 +48,9 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWidget>
+
+#include <algorithm>
+#include <functional>
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     controller_ = new WorkspaceController(this);
@@ -414,6 +420,16 @@ void MainWindow::buildUi() {
 
     // View menu: graph export for the CFG dock's current function.
     QMenu* viewMenu = menuBar()->addMenu(QStringLiteral("&View"));
+
+    // Command Palette (Ctrl+K / Ctrl+P): quick fuzzy jump across
+    // functions, strings, docks, and menu actions.
+    auto* paletteAct = viewMenu->addAction(QStringLiteral("Command &Palette…"));
+    paletteAct->setObjectName(QStringLiteral("commandPalette"));
+    paletteAct->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_K),
+                              QKeySequence(Qt::CTRL | Qt::Key_P)});
+    connect(paletteAct, &QAction::triggered, this,
+            &MainWindow::showCommandPalette);
+    viewMenu->addSeparator();
 
     // Font zoom controls. Two independent zoom levels: the code/text
     // views (monospace) on Ctrl+=/Ctrl+-/Ctrl+0 — also Ctrl+wheel over
@@ -2248,4 +2264,231 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* event) {
         }
     }
     return QMainWindow::eventFilter(obj, event);
+}
+
+namespace {
+
+constexpr qsizetype kPaletteMaxStrings = 500;
+constexpr int kPaletteMaxVisible = 200;
+
+struct PaletteItem {
+    QString kind;
+    QString label;
+    QString searchText;
+    std::function<void()> run;
+};
+
+// Returns >= 0 on match (higher is better), -1 on non-match.
+int paletteFuzzyScore(const QString& query, const QString& candidate) {
+    if (query.isEmpty()) return 0;
+    const int subIdx = candidate.indexOf(query, 0, Qt::CaseInsensitive);
+    if (subIdx >= 0) {
+        return 1000 - subIdx;
+    }
+    qsizetype qi = 0;
+    int score = 0;
+    qsizetype lastMatch = -2;
+    for (qsizetype ci = 0; ci < candidate.size() && qi < query.size(); ++ci) {
+        if (candidate.at(ci).toLower() == query.at(qi).toLower()) {
+            score += (ci == lastMatch + 1) ? 10 : 3;
+            lastMatch = ci;
+            ++qi;
+        }
+    }
+    return (qi == query.size()) ? score : -1;
+}
+
+class CommandPaletteDialog final : public QDialog {
+public:
+    CommandPaletteDialog(QVector<PaletteItem> items, QWidget* parent)
+        : QDialog(parent), items_(std::move(items)) {
+        setWindowTitle(QStringLiteral("Command Palette"));
+        setModal(true);
+        resize(560, 420);
+
+        auto* layout = new QVBoxLayout(this);
+        layout->setContentsMargins(8, 8, 8, 8);
+        layout->setSpacing(6);
+
+        filter_ = new QLineEdit(this);
+        filter_->setObjectName(QStringLiteral("commandPaletteFilter"));
+        filter_->setPlaceholderText(
+            QStringLiteral("Jump to function, string, dock, or action…"));
+        filter_->installEventFilter(this);
+        layout->addWidget(filter_);
+
+        list_ = new QListWidget(this);
+        list_->setObjectName(QStringLiteral("commandPaletteList"));
+        list_->setUniformItemSizes(true);
+        layout->addWidget(list_, 1);
+
+        connect(filter_, &QLineEdit::textChanged, this,
+                [this](const QString& text) { rebuildList(text); });
+        connect(filter_, &QLineEdit::returnPressed, this,
+                [this] { activateCurrent(); });
+        connect(list_, &QListWidget::itemActivated, this,
+                [this](QListWidgetItem*) { activateCurrent(); });
+        connect(list_, &QListWidget::itemDoubleClicked, this,
+                [this](QListWidgetItem*) { activateCurrent(); });
+
+        rebuildList(QString());
+        filter_->setFocus();
+    }
+
+    std::function<void()> chosenAction() const { return chosen_; }
+
+protected:
+    bool eventFilter(QObject* obj, QEvent* event) override {
+        if (obj == filter_ && event->type() == QEvent::KeyPress) {
+            auto* keyEvent = static_cast<QKeyEvent*>(event);
+            if (keyEvent->key() == Qt::Key_Down && list_->count() > 0) {
+                const int next = qMin(list_->currentRow() + 1, list_->count() - 1);
+                list_->setCurrentRow(next);
+                return true;
+            }
+            if (keyEvent->key() == Qt::Key_Up && list_->count() > 0) {
+                const int prev = qMax(list_->currentRow() - 1, 0);
+                list_->setCurrentRow(prev);
+                return true;
+            }
+        }
+        return QDialog::eventFilter(obj, event);
+    }
+
+private:
+    void rebuildList(const QString& rawQuery) {
+        const QString query = rawQuery.trimmed();
+        struct Scored {
+            int score;
+            int index;
+        };
+        std::vector<Scored> matches;
+        matches.reserve(static_cast<size_t>(items_.size()));
+        for (int i = 0; i < items_.size(); ++i) {
+            const int sc = paletteFuzzyScore(query, items_.at(i).searchText);
+            if (sc >= 0) matches.push_back({sc, i});
+        }
+        if (!query.isEmpty()) {
+            std::stable_sort(matches.begin(), matches.end(),
+                             [](const Scored& a, const Scored& b) {
+                                 return a.score > b.score;
+                             });
+        }
+        list_->clear();
+        const int limit =
+            qMin(static_cast<int>(matches.size()), kPaletteMaxVisible);
+        for (int i = 0; i < limit; ++i) {
+            const PaletteItem& item = items_.at(matches[static_cast<size_t>(i)].index);
+            auto* row = new QListWidgetItem(
+                QStringLiteral("[%1]  %2").arg(item.kind, item.label), list_);
+            row->setData(Qt::UserRole, matches[static_cast<size_t>(i)].index);
+        }
+        if (list_->count() > 0) list_->setCurrentRow(0);
+    }
+
+    void activateCurrent() {
+        QListWidgetItem* cur = list_->currentItem();
+        if (!cur) return;
+        const int idx = cur->data(Qt::UserRole).toInt();
+        if (idx >= 0 && idx < items_.size()) {
+            chosen_ = items_.at(idx).run;
+            accept();
+        }
+    }
+
+    QVector<PaletteItem> items_;
+    QLineEdit* filter_ = nullptr;
+    QListWidget* list_ = nullptr;
+    std::function<void()> chosen_;
+};
+
+void collectMenuActions(QMenu* menu, const QString& prefix,
+                        QVector<PaletteItem>* out) {
+    if (!menu || !out) return;
+    for (QAction* act : menu->actions()) {
+        if (!act || act->isSeparator()) continue;
+        if (act->menu()) {
+            QString subTitle = act->text();
+            subTitle.remove(QLatin1Char('&'));
+            const QString nextPrefix =
+                prefix.isEmpty() ? subTitle
+                                 : QStringLiteral("%1 → %2").arg(prefix, subTitle);
+            collectMenuActions(act->menu(), nextPrefix, out);
+            continue;
+        }
+        if (!act->isEnabled() ||
+            act->objectName() == QLatin1String("commandPalette")) {
+            continue;
+        }
+        QString label = act->text();
+        label.remove(QLatin1Char('&'));
+        const QString full =
+            prefix.isEmpty() ? label : QStringLiteral("%1 → %2").arg(prefix, label);
+        const QString shortcut = act->shortcut().toString(QKeySequence::NativeText);
+        const QString display =
+            shortcut.isEmpty() ? full : QStringLiteral("%1  (%2)").arg(full, shortcut);
+        out->push_back({QStringLiteral("Action"), display, full,
+                        [act] { act->trigger(); }});
+    }
+}
+
+}  // namespace
+
+void MainWindow::showCommandPalette() {
+    QVector<PaletteItem> items;
+
+    // Menu actions.
+    if (menuBar()) {
+        for (QAction* top : menuBar()->actions()) {
+            if (!top || !top->menu()) continue;
+            QString title = top->text();
+            title.remove(QLatin1Char('&'));
+            collectMenuActions(top->menu(), title, &items);
+        }
+    }
+
+    // Docks.
+    const QList<QDockWidget*> docks = findChildren<QDockWidget*>();
+    for (QDockWidget* dock : docks) {
+        if (!dock) continue;
+        const QString title = dock->windowTitle();
+        if (title.isEmpty()) continue;
+        items.push_back({QStringLiteral("Dock"), title, title, [dock] {
+                             dock->show();
+                             dock->raise();
+                         }});
+    }
+
+    // Functions and strings (when an image is loaded).
+    if (controller_ && controller_->hasImage()) {
+        const auto funcs = controller_->functions();
+        items.reserve(items.size() + funcs.size());
+        for (const auto& f : funcs) {
+            const QString addrHex = QStringLiteral("0x%1").arg(f.addr, 0, 16);
+            const QString label = QStringLiteral("%1  %2").arg(f.name, addrHex);
+            const dc::Addr addr = f.addr;
+            items.push_back({QStringLiteral("Func"), label, label,
+                             [this, addr] { onFunctionActivated(addr); }});
+        }
+        const auto strs = controller_->strings();
+        const qsizetype cap = qMin(strs.size(), kPaletteMaxStrings);
+        for (qsizetype i = 0; i < cap; ++i) {
+            const auto& pair = strs.at(i);
+            QString preview = pair.second;
+            preview.replace(QLatin1Char('\n'), QStringLiteral("\\n"));
+            preview.replace(QLatin1Char('\r'), QStringLiteral("\\r"));
+            if (preview.size() > 80) preview = preview.left(80) + QStringLiteral("…");
+            const QString addrHex = QStringLiteral("0x%1").arg(pair.first, 0, 16);
+            const QString label =
+                QStringLiteral("%1  \"%2\"").arg(addrHex, preview);
+            const dc::Addr addr = pair.first;
+            items.push_back({QStringLiteral("Str"), label, label,
+                             [this, addr] { onStringActivated(addr); }});
+        }
+    }
+
+    CommandPaletteDialog dlg(std::move(items), this);
+    if (dlg.exec() == QDialog::Accepted) {
+        if (auto fn = dlg.chosenAction()) fn();
+    }
 }
