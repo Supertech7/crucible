@@ -40,6 +40,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -186,6 +187,37 @@ void setNoDelay(intptr_t sock) {
                sizeof(one));
 #endif
 }
+
+void setSendTimeout(intptr_t sock, int timeoutMs) {
+#ifdef _WIN32
+    const DWORD tv = static_cast<DWORD>(timeoutMs);
+    setsockopt(static_cast<SOCKET>(sock), SOL_SOCKET, SO_SNDTIMEO,
+               reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+    timeval tv{};
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    setsockopt(static_cast<int>(sock), SOL_SOCKET, SO_SNDTIMEO, &tv,
+               sizeof(tv));
+#endif
+}
+
+void setRecvTimeout(intptr_t sock, int timeoutMs) {
+#ifdef _WIN32
+    const DWORD tv = static_cast<DWORD>(timeoutMs);
+    setsockopt(static_cast<SOCKET>(sock), SOL_SOCKET, SO_RCVTIMEO,
+               reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+    timeval tv{};
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    setsockopt(static_cast<int>(sock), SOL_SOCKET, SO_RCVTIMEO, &tv,
+               sizeof(tv));
+#endif
+}
+
+constexpr int kCollabSendTimeoutMs = 10000;
+constexpr int kCollabDrainTimeoutMs = 2000;
 
 // Client-side connect (same getaddrinfo loop as GdbTcpConn::connect).
 Result<intptr_t> connectTcp(const std::string& host, uint16_t port,
@@ -736,22 +768,52 @@ bool parseOpsArray(const Json* arr, std::vector<Operation>& ops,
 // CollabServer
 // ===========================================================================
 
-struct CollabServer::Session {
+struct SessionState {
     intptr_t sock = kInvalidSock;
     // Peer identity + ephemeral presence. `author`/`presenceState`/
-    // `hasPresence` are written on this session's own thread but READ
-    // by OTHER sessions' threads while broadcasting under
-    // clientsMutex_ — every cross-thread access must hold
-    // clientsMutex_ (the session's own thread may read them
-    // lock-free since it is the only writer).
+    // `hasPresence` are written under clientsMutex_ and READ by other
+    // sessions' threads under clientsMutex_.
     std::string author;
     std::atomic<bool> helloSeen{false};
     Json presenceState;   // last {"op":"presence"} state object
     bool hasPresence = false;
     std::atomic<bool> dead{false};
+    std::atomic<bool> exited{false};
+    std::mutex exitedMu;
+    std::condition_variable exitedCv;
     std::atomic<bool> sockDone{false};  // close-once guard
     std::mutex sendMu;
 };
+
+struct CollabServer::Session {
+    std::shared_ptr<SessionState> state = std::make_shared<SessionState>();
+};
+
+namespace {
+
+void closeSessionSock(SessionState& st) {
+    std::lock_guard<std::mutex> lk(st.sendMu);
+    if (!st.sockDone.exchange(true, std::memory_order_relaxed)) {
+        shutdownSock(st.sock);
+        closeSock(st.sock);
+        st.sock = kInvalidSock;
+    }
+}
+
+void sendFrameState(SessionState& st, const std::string& jsonLine) {
+    if (st.dead.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lk(st.sendMu);
+    if (st.dead.load(std::memory_order_relaxed) ||
+        st.sockDone.load(std::memory_order_relaxed) ||
+        st.sock == kInvalidSock) {
+        return;
+    }
+    if (!writeLineRaw(st.sock, jsonLine)) {
+        st.dead.store(true, std::memory_order_relaxed);
+    }
+}
+
+}  // namespace
 
 CollabServer::CollabServer(ReprojDb db, std::string authorId,
                            CollabServerOptions options)
@@ -813,7 +875,10 @@ Result<uint16_t> CollabServer::start(uint16_t port) {
         closeSock(static_cast<intptr_t>(ls));
         return Result<uint16_t>::failure(e);
     }
-    if (::listen(ls, static_cast<int>(options_.maxClients) + 4) != 0) {
+    const uint64_t backlog =
+        std::min<uint64_t>(static_cast<uint64_t>(options_.maxClients) + 4ull,
+                           1024ull);
+    if (::listen(ls, static_cast<int>(backlog)) != 0) {
         const std::string e = sockError("listen");
         closeSock(static_cast<intptr_t>(ls));
         return Result<uint16_t>::failure(e);
@@ -857,24 +922,24 @@ void CollabServer::stop() {
         std::lock_guard<std::mutex> lk(clientsMutex_);
         toJoin = std::move(clients_);
     }
+    // Signal every session and wake blocked recv()/send() calls. Because
+    // stop() won removing these sessions from clients_, sessionMain() will
+    // NOT close their sockets — they remain valid until after exited==true.
     for (auto& s : toJoin) {
-        // shutdown()+close() exactly once (sockDone guard shared with
-        // sessionMain): shutdown unblocks a pending recv on both
-        // platforms, close releases the fd.
-        if (!s->sockDone.exchange(true)) {
-            shutdownSock(s->sock);
-            closeSock(s->sock);
-        }
-        s->dead.store(true, std::memory_order_relaxed);
+        s->state->dead.store(true, std::memory_order_relaxed);
+        if (s->state->sock != kInvalidSock) shutdownSock(s->state->sock);
     }
-    // Wait for session threads to observe the shutdown and exit. They
-    // set dead before their final clients_ erase attempt; since the
-    // vector was moved out, the erase is a no-op and `s` stays alive in
-    // toJoin until we are done here.
+    // Wait for every detached session thread to finish exiting before
+    // closing sockets and destroying Session objects (or returning to
+    // ~CollabServer).
     for (auto& s : toJoin) {
-        while (!s->dead.load(std::memory_order_relaxed)) {
-            std::this_thread::yield();
+        {
+            std::unique_lock<std::mutex> lk(s->state->exitedMu);
+            s->state->exitedCv.wait(lk, [&] {
+                return s->state->exited.load(std::memory_order_relaxed);
+            });
         }
+        closeSessionSock(*s->state);
     }
 }
 
@@ -920,25 +985,23 @@ void CollabServer::acceptLoop() {
             // clears nothing — explicitly ensure blocking anyway).
             setNonBlocking(static_cast<intptr_t>(cs), false);
             setNoDelay(static_cast<intptr_t>(cs));
+            setSendTimeout(static_cast<intptr_t>(cs), kCollabSendTimeoutMs);
             const intptr_t csock = static_cast<intptr_t>(cs);
 
-            bool overCap = false;
+            Session* raw = nullptr;
             {
                 std::lock_guard<std::mutex> lk(clientsMutex_);
-                overCap = clients_.size() >= options_.maxClients;
+                if (clients_.size() < options_.maxClients) {
+                    auto s = std::make_unique<Session>();
+                    s->state->sock = csock;
+                    raw = s.get();
+                    clients_.push_back(std::move(s));
+                }
             }
-            if (overCap) {
+            if (!raw) {
                 writeLineRaw(csock, errorFrameJson("server full"));
                 closeSock(csock);
                 continue;
-            }
-
-            auto s = std::make_unique<Session>();
-            s->sock = csock;
-            Session* raw = s.get();
-            {
-                std::lock_guard<std::mutex> lk(clientsMutex_);
-                clients_.push_back(std::move(s));
             }
             std::thread([this, raw] { sessionMain(raw); }).detach();
         }
@@ -950,41 +1013,39 @@ void CollabServer::acceptLoop() {
 }
 
 void CollabServer::sendFrame(Session* s, const std::string& jsonLine) {
-    if (s->dead.load(std::memory_order_relaxed)) return;
-    std::lock_guard<std::mutex> lk(s->sendMu);
-    if (!writeLineRaw(s->sock, jsonLine)) {
-        s->dead.store(true, std::memory_order_relaxed);
-    }
+    sendFrameState(*s->state, jsonLine);
 }
 
 void CollabServer::sessionMain(Session* s) {
+    std::shared_ptr<SessionState> selfState = s->state;
     std::string pending;
     for (;;) {
         if (stop_.load(std::memory_order_relaxed) ||
-            s->dead.load(std::memory_order_relaxed)) {
+            selfState->dead.load(std::memory_order_relaxed)) {
             break;
         }
         std::string line, err;
         const LineStatus st =
-            readProtocolLine(s->sock, pending, line, err);
+            readProtocolLine(selfState->sock, pending, line, err);
         if (st == LineStatus::kLine) {
             handleLine(s, line);
             continue;
         }
         if (st == LineStatus::kTooLong) {
-            sendFrame(s, errorFrameJson("line too long"));
+            sendFrameState(*selfState, errorFrameJson("line too long"));
             // Half-close our write side so the peer reliably receives
             // the error + FIN, then DRAIN until it closes (or a cap).
             // Closing with unread receive data would RST and could
             // truncate the error frame in flight — this avoids that.
-            shutdownWriteSock(s->sock);
-            s->dead.store(true, std::memory_order_relaxed);
+            shutdownWriteSock(selfState->sock);
+            selfState->dead.store(true, std::memory_order_relaxed);
+            setRecvTimeout(selfState->sock, kCollabDrainTimeoutMs);
             size_t drained = 0;
             constexpr size_t kDrainCap = 16u << 20;
             char buf[8192];
             while (!stop_.load(std::memory_order_relaxed) &&
                    drained < kDrainCap) {
-                const int n = recvSome(s->sock, buf, sizeof(buf));
+                const int n = recvSome(selfState->sock, buf, sizeof(buf));
                 if (n <= 0) break;
                 drained += static_cast<size_t>(n);
             }
@@ -993,43 +1054,53 @@ void CollabServer::sessionMain(Session* s) {
         }
         break;  // EOF / error / oversize: close the session
     }
-    // Ephemeral presence: a hello'd peer leaving the roster. Other
-    // clients track peers by author — tell them this one is gone.
-    // clients_ may already have been moved out by stop() (shutdown:
-    // nobody left to notify), so the broadcast is a no-op then.
-    if (s->helloSeen.load(std::memory_order_relaxed)) {
+    // Ephemeral presence: a hello'd peer leaving the roster. Snapshot
+    // recipients under clientsMutex_, then send outside the lock so a
+    // slow peer cannot block accept/disconnect/broadcast for everyone.
+    if (selfState->helloSeen.load(std::memory_order_relaxed)) {
         std::string leave = "{\"op\":\"peer_leave\",\"author\":\"";
-        appendEscaped(leave, s->author);
+        appendEscaped(leave, selfState->author);
         leave += "\"}";
-        std::lock_guard<std::mutex> lk(clientsMutex_);
-        for (auto& c : clients_) {
-            if (c.get() != s &&
-                !c->dead.load(std::memory_order_relaxed)) {
-                sendFrame(c.get(), leave);
+        std::vector<std::shared_ptr<SessionState>> targets;
+        {
+            std::lock_guard<std::mutex> lk(clientsMutex_);
+            targets.reserve(clients_.size());
+            for (const auto& c : clients_) {
+                if (c.get() != s &&
+                    !c->state->dead.load(std::memory_order_relaxed)) {
+                    targets.push_back(c->state);
+                }
             }
         }
+        for (const auto& t : targets) {
+            sendFrameState(*t, leave);
+        }
     }
-    // Remove from clients_ and close the socket exactly once. The
-    // Session object itself is owned by the clients_ vector; erase
-    // destroys it — but `s` is `this` thread's session, so we must not
-    // touch it after erase. shutdown/close happen BEFORE erase, guarded
-    // by sockDone so stop() can't double-close a reused fd.
-    if (!s->sockDone.exchange(true)) {
-        shutdownSock(s->sock);
-        closeSock(s->sock);
-    }
-    s->dead.store(true, std::memory_order_relaxed);
+    // Remove from clients_ and close the socket exactly once. Whichever
+    // of sessionMain() or stop() wins removing `s` from clients_ owns
+    // closing `s->sock` and destroying `s` — eliminating any fd-reuse or
+    // use-after-free race.
+    selfState->dead.store(true, std::memory_order_relaxed);
+    std::unique_ptr<Session> self;
     {
         std::lock_guard<std::mutex> lk(clientsMutex_);
         for (auto it = clients_.begin(); it != clients_.end(); ++it) {
             if (it->get() == s) {
-                clients_.erase(it);  // destroys Session — last use of s
+                self = std::move(*it);
+                clients_.erase(it);
                 break;
             }
         }
     }
-    // If stop() already moved the vector out, the erase above finds
-    // nothing and `s` stays alive in stop()'s toJoin until join.
+    if (self) {
+        closeSessionSock(*selfState);
+    } else {
+        // stop() moved `s` into toJoin and is waiting on `exited`.
+        // Signal exited and do not touch `s` again.
+        std::lock_guard<std::mutex> lk(selfState->exitedMu);
+        selfState->exited.store(true, std::memory_order_relaxed);
+        selfState->exitedCv.notify_all();
+    }
 }
 
 namespace {
@@ -1094,54 +1165,52 @@ void CollabServer::handleLine(Session* s, const std::string& line) {
         }
         sendFrame(s, welcome);
 
-        // Ephemeral presence roster (proto >= 1). Peer identity +
-        // presence state live OUTSIDE the engine — per-connection,
-        // never persisted, never LWW-merged. author/presenceState are
-        // read by other sessions' broadcast loops under
-        // clientsMutex_, so writes happen under the same mutex.
+        // Ephemeral presence roster (proto >= 1). Snapshot targets +
+        // roster under clientsMutex_, then send outside the lock.
+        std::string join = "{\"op\":\"peer_join\",\"author\":\"";
+        appendEscaped(join, author);
+        join += "\"}";
+        std::vector<std::shared_ptr<SessionState>> targets;
+        std::vector<std::pair<std::string, std::string>> roster;
         {
             std::lock_guard<std::mutex> clk(clientsMutex_);
-            s->author = author;
-            s->helloSeen.store(true, std::memory_order_relaxed);
-            std::string join = "{\"op\":\"peer_join\",\"author\":\"";
-            appendEscaped(join, author);
-            join += "\"}";
-            // Every hello'd peer joins the newcomer's roster (join
-            // frame always; presence frame only when the peer has
-            // reported state).
-            std::vector<std::pair<std::string, std::string>> roster;
-            for (auto& c : clients_) {
+            s->state->author = author;
+            s->state->helloSeen.store(true, std::memory_order_relaxed);
+            targets.reserve(clients_.size());
+            for (const auto& c : clients_) {
                 if (c.get() == s ||
-                    c->dead.load(std::memory_order_relaxed) ||
-                    !c->helloSeen.load(std::memory_order_relaxed)) {
+                    c->state->dead.load(std::memory_order_relaxed) ||
+                    !c->state->helloSeen.load(std::memory_order_relaxed)) {
                     continue;
                 }
-                sendFrame(c.get(), join);
+                targets.push_back(c->state);
                 roster.emplace_back(
-                    c->author,
-                    c->hasPresence ? jsonDump(c->presenceState)
-                                  : std::string());
+                    c->state->author,
+                    c->state->hasPresence ? jsonDump(c->state->presenceState)
+                                          : std::string());
             }
-            for (const auto& [peerAuthor, state] : roster) {
-                std::string f = "{\"op\":\"peer_join\",\"author\":\"";
-                appendEscaped(f, peerAuthor);
-                f += "\"}";
-                sendFrame(s, f);
-                if (!state.empty()) {
-                    std::string pf =
-                        "{\"op\":\"presence\",\"author\":\"";
-                    appendEscaped(pf, peerAuthor);
-                    pf += "\",\"state\":";
-                    pf += state;
-                    pf += "}";
-                    sendFrame(s, pf);
-                }
+        }
+        for (const auto& t : targets) {
+            sendFrameState(*t, join);
+        }
+        for (const auto& [peerAuthor, state] : roster) {
+            std::string f = "{\"op\":\"peer_join\",\"author\":\"";
+            appendEscaped(f, peerAuthor);
+            f += "\"}";
+            sendFrame(s, f);
+            if (!state.empty()) {
+                std::string pf = "{\"op\":\"presence\",\"author\":\"";
+                appendEscaped(pf, peerAuthor);
+                pf += "\",\"state\":";
+                pf += state;
+                pf += "}";
+                sendFrame(s, pf);
             }
         }
         return;
     }
 
-    if (!s->helloSeen.load(std::memory_order_relaxed)) {
+    if (!s->state->helloSeen.load(std::memory_order_relaxed)) {
         sendFrame(s, errorFrameJson("expected hello first"));
         return;
     }
@@ -1190,22 +1259,27 @@ void CollabServer::handleLine(Session* s, const std::string& line) {
             return;
         }
         std::string frame = "{\"op\":\"presence\",\"author\":\"";
-        appendEscaped(frame, s->author);
+        appendEscaped(frame, s->state->author);
         frame += "\",\"state\":";
         frame += stateText;
         frame += "}";
+        std::vector<std::shared_ptr<SessionState>> targets;
         {
             // clientsMutex_ guards presenceState/hasPresence against
-            // the roster reads in the hello branch.
+            // the roster reads in the hello branch; send outside lock.
             std::lock_guard<std::mutex> clk(clientsMutex_);
-            s->presenceState = state;
-            s->hasPresence = true;
-            for (auto& c : clients_) {
+            s->state->presenceState = state;
+            s->state->hasPresence = true;
+            targets.reserve(clients_.size());
+            for (const auto& c : clients_) {
                 if (c.get() != s &&
-                    !c->dead.load(std::memory_order_relaxed)) {
-                    sendFrame(c.get(), frame);
+                    !c->state->dead.load(std::memory_order_relaxed)) {
+                    targets.push_back(c->state);
                 }
             }
+        }
+        for (const auto& t : targets) {
+            sendFrameState(*t, frame);
         }
         return;
     }
@@ -1240,12 +1314,19 @@ void CollabServer::handleLine(Session* s, const std::string& line) {
 
         if (!m.newOps.empty()) {
             const std::string frame = opsFrameJson("ops", m.newOps);
-            std::lock_guard<std::mutex> lk(clientsMutex_);
-            for (auto& c : clients_) {
-                if (c.get() != s &&
-                    !c->dead.load(std::memory_order_relaxed)) {
-                    sendFrame(c.get(), frame);
+            std::vector<std::shared_ptr<SessionState>> targets;
+            {
+                std::lock_guard<std::mutex> lk(clientsMutex_);
+                targets.reserve(clients_.size());
+                for (const auto& c : clients_) {
+                    if (c.get() != s &&
+                        !c->state->dead.load(std::memory_order_relaxed)) {
+                        targets.push_back(c->state);
+                    }
                 }
+            }
+            for (const auto& t : targets) {
+                sendFrameState(*t, frame);
             }
         }
         return;

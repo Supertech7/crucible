@@ -170,8 +170,8 @@ int main(int argc, char** argv) {
     if (a.has("max-clients")) {
         uint64_t mc = 0;
         if (!parseU64(a.get("max-clients"), mc) || mc == 0 ||
-            mc > 0xFFFFFFFFull) {
-            std::cerr << "error: bad --max-clients\n";
+            mc > 4096ull) {
+            std::cerr << "error: bad --max-clients (expected 1..4096)\n";
             return 2;
         }
         opts.maxClients = static_cast<uint32_t>(mc);

@@ -124,6 +124,21 @@ void sockShutdown(SOCKET s, int how) {
     if (s != INVALID_SOCKET) ::shutdown(s, how);
 }
 
+void setSendTimeout(SOCKET s, int timeoutMs) {
+    const DWORD tv = static_cast<DWORD>(timeoutMs);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO,
+               reinterpret_cast<const char*>(&tv), sizeof(tv));
+}
+
+void setRecvTimeout(SOCKET s, int timeoutMs) {
+    const DWORD tv = static_cast<DWORD>(timeoutMs);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
+               reinterpret_cast<const char*>(&tv), sizeof(tv));
+}
+
+constexpr int kTlsSendTimeoutMs = 15000;
+constexpr int kTlsHandshakeTimeoutMs = 10000;
+
 // ---------------------------------------------------------------------------
 // Schannel security context wrapper. One per TLS session; all SSPI calls
 // are serialized by sspiMu (encrypt and decrypt run on different pipe
@@ -616,7 +631,7 @@ bool acquireClientCred(bool insecure, CredHandle& cred,
 // which remains internal.
 struct TlsServerImpl {
     std::shared_ptr<ServerCreds> creds;
-    SOCKET listenSock = INVALID_SOCKET;
+    std::atomic<SOCKET> listenSock{INVALID_SOCKET};
     std::string innerHost;
     uint16_t innerPort = 0;
     uint32_t maxConns = 32;
@@ -634,7 +649,7 @@ struct TlsClientRelayImpl {
     }
     std::string remoteHost;
     uint16_t remotePort = 0;
-    SOCKET listenSock = INVALID_SOCKET;
+    std::atomic<SOCKET> listenSock{INVALID_SOCKET};
     std::atomic<bool> stop{false};
     std::atomic<size_t> conns{0};
     std::mutex connsMu;
@@ -644,6 +659,10 @@ struct TlsClientRelayImpl {
 namespace {
 
 void serverConnMain(std::shared_ptr<TlsServerImpl> impl, SOCKET outer) {
+    if (impl->stop.load(std::memory_order_relaxed)) {
+        sockClose(outer);
+        return;
+    }
     if (impl->conns.fetch_add(1) >= impl->maxConns) {
         impl->conns.fetch_sub(1);
         sockClose(outer);
@@ -653,6 +672,9 @@ void serverConnMain(std::shared_ptr<TlsServerImpl> impl, SOCKET outer) {
         TlsServerImpl* i;
         ~Dec() { i->conns.fetch_sub(1); }
     } dec{impl.get()};
+
+    setSendTimeout(outer, kTlsSendTimeoutMs);
+    setRecvTimeout(outer, kTlsHandshakeTimeoutMs);
 
     TlsConn c;
     c.sock = outer;
@@ -676,6 +698,7 @@ void serverConnMain(std::shared_ptr<TlsServerImpl> impl, SOCKET outer) {
     // the client sees a clean TCP failure instead of a TLS reset.
     SOCKET inner = tcpConnect(impl->innerHost, impl->innerPort);
     if (inner == INVALID_SOCKET) return;  // ~TlsConn closes outer
+    setSendTimeout(inner, kTlsSendTimeoutMs);
 
     // The server-side handshake needs the ClientHello first.
     {
@@ -693,6 +716,8 @@ void serverConnMain(std::shared_ptr<TlsServerImpl> impl, SOCKET outer) {
         sockClose(inner);
         return;
     }
+    // Clear handshake recv timeout so idle collab sessions stay open.
+    setRecvTimeout(outer, 0);
     runPipe(c, inner);
 }
 
@@ -817,23 +842,22 @@ dc::Result<uint16_t> TlsServer::start(const std::string& host,
                       &blen) == 0) {
         port_ = ntohs(boundAddr.sin_port);
     }
-    impl_->listenSock = ls;
+    impl_->listenSock.store(ls, std::memory_order_relaxed);
     running_ = true;
 
     std::shared_ptr<TlsServerImpl> implCopy = impl_;
-    std::thread([implCopy] {
-        SOCKET ls2 = implCopy->listenSock;
+    std::thread([implCopy, ls] {
         while (!implCopy->stop.load(std::memory_order_relaxed)) {
             fd_set rfds;
             FD_ZERO(&rfds);
-            FD_SET(static_cast<SOCKET>(ls2), &rfds);
+            FD_SET(static_cast<SOCKET>(ls), &rfds);
             timeval tv{};
             tv.tv_usec = 100000;
             const int r = ::select(0, &rfds, nullptr, nullptr, &tv);
             if (r <= 0) continue;
             for (;;) {
                 SOCKET cs =
-                    ::accept(static_cast<SOCKET>(ls2), nullptr,
+                    ::accept(static_cast<SOCKET>(ls), nullptr,
                              nullptr);
                 if (cs == INVALID_SOCKET) break;
                 u_long m = 0;
@@ -847,9 +871,10 @@ dc::Result<uint16_t> TlsServer::start(const std::string& host,
                 std::thread(serverConnMain, implCopy, cs).detach();
             }
         }
-        if (implCopy->listenSock != INVALID_SOCKET) {
-            closesocket(implCopy->listenSock);
-            implCopy->listenSock = INVALID_SOCKET;
+        const SOCKET old = implCopy->listenSock.exchange(
+            INVALID_SOCKET, std::memory_order_relaxed);
+        if (old != INVALID_SOCKET) {
+            closesocket(old);
         }
     }).detach();
 
@@ -861,9 +886,10 @@ void TlsServer::stop() {
     running_ = false;
     impl_->stop.store(true, std::memory_order_relaxed);
     // Closing the listen socket wakes the accept select() within ~100 ms.
-    if (impl_->listenSock != INVALID_SOCKET) {
-        closesocket(impl_->listenSock);
-        impl_->listenSock = INVALID_SOCKET;
+    const SOCKET old = impl_->listenSock.exchange(
+        INVALID_SOCKET, std::memory_order_relaxed);
+    if (old != INVALID_SOCKET) {
+        closesocket(old);
     }
     // Wake every blocked session recv so pipe threads can exit; sessions
     // then close their sockets and free their security contexts.
@@ -929,25 +955,24 @@ dc::Result<std::unique_ptr<TlsClientRelay>> TlsClientRelay::start(
                       &blen) == 0) {
         relayPort = ntohs(bound.sin_port);
     }
-    impl->listenSock = ls;
+    impl->listenSock.store(ls, std::memory_order_relaxed);
 
     auto relay =
         std::unique_ptr<TlsClientRelay>(new TlsClientRelay(impl));
     relay->port_ = relayPort;
     std::shared_ptr<TlsClientRelayImpl> implCopy = impl;
     std::thread([implCopy, ls] {
-        SOCKET ls2 = ls;
         while (!implCopy->stop.load(std::memory_order_relaxed)) {
             fd_set rfds;
             FD_ZERO(&rfds);
-            FD_SET(static_cast<SOCKET>(ls2), &rfds);
+            FD_SET(static_cast<SOCKET>(ls), &rfds);
             timeval tv{};
             tv.tv_usec = 100000;
             const int r = ::select(0, &rfds, nullptr, nullptr, &tv);
             if (r <= 0) continue;
             for (;;) {
                 SOCKET cs =
-                    ::accept(static_cast<SOCKET>(ls2), nullptr,
+                    ::accept(static_cast<SOCKET>(ls), nullptr,
                              nullptr);
                 if (cs == INVALID_SOCKET) break;
                 u_long m = 0;
@@ -955,9 +980,10 @@ dc::Result<std::unique_ptr<TlsClientRelay>> TlsClientRelay::start(
                 std::thread(relayConnMain, implCopy, cs).detach();
             }
         }
-        if (implCopy->listenSock != INVALID_SOCKET) {
-            closesocket(implCopy->listenSock);
-            implCopy->listenSock = INVALID_SOCKET;
+        const SOCKET old = implCopy->listenSock.exchange(
+            INVALID_SOCKET, std::memory_order_relaxed);
+        if (old != INVALID_SOCKET) {
+            closesocket(old);
         }
     }).detach();
 
@@ -967,9 +993,10 @@ dc::Result<std::unique_ptr<TlsClientRelay>> TlsClientRelay::start(
 
 void TlsClientRelay::stop() {
     impl_->stop.store(true, std::memory_order_relaxed);
-    if (impl_->listenSock != INVALID_SOCKET) {
-        closesocket(impl_->listenSock);
-        impl_->listenSock = INVALID_SOCKET;
+    const SOCKET old = impl_->listenSock.exchange(
+        INVALID_SOCKET, std::memory_order_relaxed);
+    if (old != INVALID_SOCKET) {
+        closesocket(old);
     }
     {
         std::lock_guard<std::mutex> lk(impl_->connsMu);
@@ -1097,6 +1124,23 @@ void sockClose(int& s) {
 void sockShutdown(int s, int how) {
     if (s >= 0) ::shutdown(s, how);
 }
+
+void setSendTimeout(int s, int timeoutMs) {
+    timeval tv{};
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+void setRecvTimeout(int s, int timeoutMs) {
+    timeval tv{};
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+constexpr int kTlsSendTimeoutMs = 15000;
+constexpr int kTlsHandshakeTimeoutMs = 10000;
 
 // ---------------------------------------------------------------------------
 // TLS session wrapper. One per connection. runPipe() is the ONLY code that
@@ -1564,7 +1608,7 @@ void setupClientHostname(SSL* ssl, const std::string& host) {
 // internal to the anonymous namespace above.
 struct TlsServerImpl {
     std::shared_ptr<ServerCreds> creds;
-    int listenSock = -1;
+    std::atomic<int> listenSock{-1};
     std::string innerHost;
     uint16_t innerPort = 0;
     uint32_t maxConns = 32;
@@ -1582,7 +1626,7 @@ struct TlsClientRelayImpl {
     std::string remoteHost;
     uint16_t remotePort = 0;
     bool insecure = false;
-    int listenSock = -1;
+    std::atomic<int> listenSock{-1};
     std::atomic<bool> stop{false};
     std::atomic<size_t> conns{0};
     std::mutex connsMu;
@@ -1592,6 +1636,10 @@ struct TlsClientRelayImpl {
 namespace {
 
 void serverConnMain(std::shared_ptr<TlsServerImpl> impl, int outer) {
+    if (impl->stop.load(std::memory_order_relaxed)) {
+        sockClose(outer);
+        return;
+    }
     if (impl->conns.fetch_add(1) >= impl->maxConns) {
         impl->conns.fetch_sub(1);
         sockClose(outer);
@@ -1601,6 +1649,9 @@ void serverConnMain(std::shared_ptr<TlsServerImpl> impl, int outer) {
         TlsServerImpl* i;
         ~Dec() { i->conns.fetch_sub(1); }
     } dec{impl.get()};
+
+    setSendTimeout(outer, kTlsSendTimeoutMs);
+    setRecvTimeout(outer, kTlsHandshakeTimeoutMs);
 
     TlsConn c;
     c.sock = outer;
@@ -1625,6 +1676,7 @@ void serverConnMain(std::shared_ptr<TlsServerImpl> impl, int outer) {
     if (inner < 0) {
         return;  // ~TlsConn closes outer
     }
+    setSendTimeout(inner, kTlsSendTimeoutMs);
 
     c.ssl = SSL_new(impl->creds->ctx);
     if (!c.ssl || SSL_set_fd(c.ssl, outer) != 1) {
@@ -1635,6 +1687,7 @@ void serverConnMain(std::shared_ptr<TlsServerImpl> impl, int outer) {
         sockClose(inner);
         return;
     }
+    setRecvTimeout(outer, 0);
     runPipe(c, inner);
 }
 
@@ -1764,24 +1817,23 @@ dc::Result<uint16_t> TlsServer::start(const std::string& host,
                       &blen) == 0) {
         port_ = ntohs(boundAddr.sin_port);
     }
-    impl_->listenSock = ls;
+    impl_->listenSock.store(ls, std::memory_order_relaxed);
     running_ = true;
 
     std::shared_ptr<TlsServerImpl> implCopy = impl_;
-    std::thread([implCopy] {
-        int ls2 = implCopy->listenSock;
+    std::thread([implCopy, ls] {
         while (!implCopy->stop.load(std::memory_order_relaxed)) {
             fd_set rfds;
             FD_ZERO(&rfds);
-            FD_SET(ls2, &rfds);
+            FD_SET(ls, &rfds);
             timeval tv{};
             tv.tv_usec = 100000;
-            const int r = ::select(ls2 + 1, &rfds, nullptr, nullptr, &tv);
+            const int r = ::select(ls + 1, &rfds, nullptr, nullptr, &tv);
             if (r <= 0) continue;
             for (;;) {
                 sockaddr_in peer{};
                 socklen_t plen = sizeof(peer);
-                int cs = ::accept(ls2, reinterpret_cast<sockaddr*>(&peer),
+                int cs = ::accept(ls, reinterpret_cast<sockaddr*>(&peer),
                                   &plen);
                 if (cs < 0) break;  // EAGAIN/EWOULDBLOCK or error
                 const int one2 = 1;
@@ -1791,9 +1843,10 @@ dc::Result<uint16_t> TlsServer::start(const std::string& host,
                 std::thread(serverConnMain, implCopy, cs).detach();
             }
         }
-        if (implCopy->listenSock >= 0) {
-            ::close(implCopy->listenSock);
-            implCopy->listenSock = -1;
+        const int old = implCopy->listenSock.exchange(
+            -1, std::memory_order_relaxed);
+        if (old >= 0) {
+            ::close(old);
         }
     }).detach();
 
@@ -1805,9 +1858,10 @@ void TlsServer::stop() {
     running_ = false;
     impl_->stop.store(true, std::memory_order_relaxed);
     // Closing the listen socket wakes the accept select() within ~100 ms.
-    if (impl_->listenSock >= 0) {
-        ::close(impl_->listenSock);
-        impl_->listenSock = -1;
+    const int old = impl_->listenSock.exchange(
+        -1, std::memory_order_relaxed);
+    if (old >= 0) {
+        ::close(old);
     }
     // Wake every blocked session SSL_read/recv so pipe threads can exit.
     {
@@ -1871,31 +1925,31 @@ dc::Result<std::unique_ptr<TlsClientRelay>> TlsClientRelay::start(
         0) {
         relayPort = ntohs(bound.sin_port);
     }
-    impl->listenSock = ls;
+    impl->listenSock.store(ls, std::memory_order_relaxed);
 
     auto relay =
         std::unique_ptr<TlsClientRelay>(new TlsClientRelay(impl));
     relay->port_ = relayPort;
     std::shared_ptr<TlsClientRelayImpl> implCopy = impl;
     std::thread([implCopy, ls] {
-        int ls2 = ls;
         while (!implCopy->stop.load(std::memory_order_relaxed)) {
             fd_set rfds;
             FD_ZERO(&rfds);
-            FD_SET(ls2, &rfds);
+            FD_SET(ls, &rfds);
             timeval tv{};
             tv.tv_usec = 100000;
-            const int r = ::select(ls2 + 1, &rfds, nullptr, nullptr, &tv);
+            const int r = ::select(ls + 1, &rfds, nullptr, nullptr, &tv);
             if (r <= 0) continue;
             for (;;) {
-                int cs = ::accept(ls2, nullptr, nullptr);
+                int cs = ::accept(ls, nullptr, nullptr);
                 if (cs < 0) break;
                 std::thread(relayConnMain, implCopy, cs).detach();
             }
         }
-        if (implCopy->listenSock >= 0) {
-            ::close(implCopy->listenSock);
-            implCopy->listenSock = -1;
+        const int old = implCopy->listenSock.exchange(
+            -1, std::memory_order_relaxed);
+        if (old >= 0) {
+            ::close(old);
         }
     }).detach();
 
@@ -1905,9 +1959,10 @@ dc::Result<std::unique_ptr<TlsClientRelay>> TlsClientRelay::start(
 
 void TlsClientRelay::stop() {
     impl_->stop.store(true, std::memory_order_relaxed);
-    if (impl_->listenSock >= 0) {
-        ::close(impl_->listenSock);
-        impl_->listenSock = -1;
+    const int old = impl_->listenSock.exchange(
+        -1, std::memory_order_relaxed);
+    if (old >= 0) {
+        ::close(old);
     }
     {
         std::lock_guard<std::mutex> lk(impl_->connsMu);

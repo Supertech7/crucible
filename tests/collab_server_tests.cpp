@@ -37,6 +37,7 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -634,6 +635,118 @@ void testAbruptDisconnectSurvives() {
     CHECK(dbA.close());
 }
 
+// Verifies maxClients cap returns "server full" and closes excess peers,
+// and that disconnecting a client cleanly reaps its slot for reuse.
+void testMaxClientsEnforcedAndReaped() {
+    TempDir td("maxclients");
+    ReprojDb dbS = openSeededDb(td.file("s.reproj"));
+    CollabServerOptions opts;
+    opts.maxClients = 3;
+    CollabServer server(std::move(dbS), "server", opts);
+    auto started = server.start(0);
+    CHECK(started);
+    if (!started) return;
+
+    auto c1 = connectClient("c1", *started, nullptr);
+    auto c2 = connectClient("c2", *started, nullptr);
+    auto c3 = connectClient("c3", *started, nullptr);
+    CHECK(c1 && c2 && c3);
+    if (!c1 || !c2 || !c3) return;
+    CHECK(waitFor([&] { return server.clientCount() == 3; }));
+
+    // 4th connection must receive "server full" and EOF.
+    {
+        std::string err;
+        auto extra = GdbTcpConn::connect("127.0.0.1", *started, err);
+        CHECK(extra != nullptr);
+        if (extra) {
+            const std::string line = readRawLine(*extra);
+            CHECK(line.find("\"op\":\"error\"") != std::string::npos);
+            CHECK(line.find("server full") != std::string::npos);
+            uint8_t b = 0;
+            CHECK(!extra->read(&b, 1));
+        }
+    }
+
+    // Disconnect one client -> slot is reaped and reusable.
+    c1->disconnect();
+    CHECK(waitFor([&] { return server.clientCount() == 2; }));
+    auto c4 = connectClient("c4", *started, nullptr);
+    CHECK(c4 != nullptr);
+    if (c4) {
+        CHECK(c4->ping());
+        c4->disconnect();
+    }
+    c2->disconnect();
+    c3->disconnect();
+    CHECK(waitFor([&] { return server.clientCount() == 0; }));
+}
+
+// Stress-tests concurrent multi-client submits + broadcasts + stop()
+// while sessions are still connected (regression for the stop() UAF
+// where stop() waited on `dead` after setting `dead` itself).
+void testConcurrentMultiClientSyncAndStop() {
+    TempDir td("concurrent");
+    ReprojDb dbS = openSeededDb(td.file("s.reproj"));
+    CollabServerOptions opts;
+    opts.maxClients = 8;
+    CollabServer server(std::move(dbS), "server", opts);
+    auto started = server.start(0);
+    CHECK(started);
+    if (!started) return;
+
+    constexpr int kClients = 6;
+    constexpr int kOpsPerClient = 5;
+    std::vector<std::unique_ptr<CollabClient>> clients;
+    for (int i = 0; i < kClients; ++i) {
+        auto c = connectClient("peer_" + std::to_string(i), *started, nullptr);
+        CHECK(c != nullptr);
+        if (!c) return;
+        clients.push_back(std::move(c));
+    }
+
+    std::atomic<int> workerFailures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kClients);
+    for (int i = 0; i < kClients; ++i) {
+        workers.emplace_back([&, i] {
+            for (int j = 0; j < kOpsPerClient; ++j) {
+                const Addr addr = static_cast<Addr>(0x1000 + i * 0x10 + j);
+                const std::string text =
+                    "p" + std::to_string(i) + "_op" + std::to_string(j);
+                if (!clients[i]->submit(
+                        Operation::comment(addr, kCommentEol, text))) {
+                    workerFailures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (!clients[i]->ping()) {
+                workerFailures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& t : workers) t.join();
+    CHECK(workerFailures.load() == 0);
+
+    const size_t expectedOps =
+        static_cast<size_t>(kClients * kOpsPerClient);
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(server.mutex());
+        return server.engine().log().size() == expectedOps;
+    }));
+    for (int i = 0; i < kClients; ++i) {
+        CHECK(waitFor([&] {
+            std::lock_guard<std::mutex> lk(clients[i]->mutex());
+            return clients[i]->engine().log().size() == expectedOps;
+        }));
+    }
+
+    // Stop the server while all clients are still connected; must
+    // cleanly wait for every detached session thread to exit.
+    server.stop();
+    CHECK(server.clientCount() == 0);
+    for (auto& c : clients) c->disconnect();
+}
+
 }  // namespace
 
 int main() {
@@ -643,6 +756,8 @@ int main() {
     testPresenceRelay();
     testMalformedAndOversizeFrames();
     testAbruptDisconnectSurvives();
+    testMaxClientsEnforcedAndReaped();
+    testConcurrentMultiClientSyncAndStop();
 
     if (failures == 0) {
         std::printf("collab_server tests: all checks passed\n");
