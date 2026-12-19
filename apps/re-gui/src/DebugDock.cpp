@@ -173,6 +173,14 @@ void DebugDock::buildUi() {
     root->setSpacing(4);
     setWidget(box);
 
+    const auto charW = [this](int chars) {
+        return qMax(28, fontMetrics().horizontalAdvance(QChar('0')) * chars +
+                            16);
+    };
+    const auto rowH = [this](int rows) {
+        return qMax(48, fontMetrics().lineSpacing() * rows + 12);
+    };
+
     // ---- Connection row: daemon binary + target -----------------------
     auto* connRow = new QHBoxLayout;
     connRow->addWidget(new QLabel(QStringLiteral("decomp:")));
@@ -188,7 +196,7 @@ void DebugDock::buildUi() {
                        "relative to the exe."));
     connRow->addWidget(binEdit_, 1);
     auto* binBrowse = new QPushButton(QStringLiteral("…"));
-    binBrowse->setMaximumWidth(28);
+    binBrowse->setMaximumWidth(charW(3));
     connect(binBrowse, &QPushButton::clicked, this, [this] {
         const QString p = QFileDialog::getOpenFileName(
             this, QStringLiteral("Locate riscv-decomp"), binEdit_->text());
@@ -204,7 +212,7 @@ void DebugDock::buildUi() {
         QStringLiteral("ELF path (emu) or pid/exe (native)"));
     targetRow->addWidget(targetEdit_, 1);
     auto* targetBrowse = new QPushButton(QStringLiteral("…"));
-    targetBrowse->setMaximumWidth(28);
+    targetBrowse->setMaximumWidth(charW(3));
     connect(targetBrowse, &QPushButton::clicked, this, [this] {
         const QString p = QFileDialog::getOpenFileName(
             this, QStringLiteral("Select debug target"), targetEdit_->text());
@@ -219,7 +227,7 @@ void DebugDock::buildUi() {
     targetRow->addWidget(nativeCheck_);
     entryEdit_ = new QLineEdit;
     entryEdit_->setPlaceholderText(QStringLiteral("entry/func (opt)"));
-    entryEdit_->setMaximumWidth(140);
+    entryEdit_->setMaximumWidth(charW(18));
     entryEdit_->setToolTip(
         QStringLiteral("emuOpen entry: 0x…/decimal address or function "
                        "name (unique substring match). Empty = image "
@@ -255,7 +263,7 @@ void DebugDock::buildUi() {
     runMaxSpin_->setRange(1, 100000000);
     runMaxSpin_->setValue(1000000);
     runMaxSpin_->setToolTip(QStringLiteral("emuRun maxSteps budget"));
-    runMaxSpin_->setMaximumWidth(90);
+    runMaxSpin_->setMaximumWidth(charW(12));
     stopBtn_ = new QPushButton(QStringLiteral("Stop"));
     stopBtn_->setObjectName(QStringLiteral("debugStop"));
     stopBtn_->setToolTip(
@@ -280,7 +288,7 @@ void DebugDock::buildUi() {
     rewindStepsSpin_ = new QSpinBox;
     rewindStepsSpin_->setRange(1, 1000000);
     rewindStepsSpin_->setValue(16);
-    rewindStepsSpin_->setMaximumWidth(90);
+    rewindStepsSpin_->setMaximumWidth(charW(12));
     rewindStepsSpin_->setToolTip(
         QStringLiteral("emuRewind steps — reverse-execute over the "
                        "per-step undo trace (bounded by the 4096-record "
@@ -289,7 +297,7 @@ void DebugDock::buildUi() {
     rewindBtn_->setObjectName(QStringLiteral("debugRewind"));
     rewindToEdit_ = new QLineEdit;
     rewindToEdit_->setPlaceholderText(QStringLiteral("pc (opt)"));
-    rewindToEdit_->setMaximumWidth(120);
+    rewindToEdit_->setMaximumWidth(charW(16));
     rewindToEdit_->setToolTip(
         QStringLiteral("emuRewindTo target pc (0x…/decimal); empty "
                        "uses the last reported pc. Image emus only."));
@@ -316,7 +324,7 @@ void DebugDock::buildUi() {
     regsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     regsTable_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     regsTable_->setAlternatingRowColors(true);
-    regsTable_->setMaximumHeight(180);
+    regsTable_->setMaximumHeight(rowH(10));
     root->addWidget(regsTable_);
 
     // ---- Set register (emuRegWrite; "pc" routes to emuSetPc) -----------
@@ -325,7 +333,7 @@ void DebugDock::buildUi() {
     regNameEdit_ = new QLineEdit;
     regNameEdit_->setPlaceholderText(
         QStringLiteral("name (emuRegs key; 'pc' sets pc)"));
-    regNameEdit_->setMaximumWidth(180);
+    regNameEdit_->setMaximumWidth(charW(22));
     regRow->addWidget(regNameEdit_);
     regValueEdit_ = new QLineEdit;
     regValueEdit_->setPlaceholderText(QStringLiteral("value (0x…/dec)"));
@@ -337,7 +345,7 @@ void DebugDock::buildUi() {
 
     // ---- Threads + stack (emuThreads / emuStack) ------------------------
     threadsList_ = new QListWidget;
-    threadsList_->setMaximumHeight(80);
+    threadsList_->setMaximumHeight(rowH(5));
     threadsList_->setToolTip(
         QStringLiteral("emuThreads — real OS threads on native "
                        "sessions; image emus report a single "
@@ -355,7 +363,7 @@ void DebugDock::buildUi() {
     stackRow->addStretch(1);
     root->addLayout(stackRow);
     stackList_ = new QListWidget;
-    stackList_->setMaximumHeight(110);
+    stackList_->setMaximumHeight(rowH(6));
     stackList_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     stackList_->setToolTip(
         QStringLiteral("emuStack frames: pc sp fp module "
@@ -367,13 +375,13 @@ void DebugDock::buildUi() {
     memRow->addWidget(new QLabel(QStringLiteral("mem @")));
     memAddrEdit_ = new QLineEdit;
     memAddrEdit_->setPlaceholderText(QStringLiteral("0x… (blank = last pc)"));
-    memAddrEdit_->setMaximumWidth(160);
+    memAddrEdit_->setMaximumWidth(charW(20));
     memRow->addWidget(memAddrEdit_);
     memRow->addWidget(new QLabel(QStringLiteral("len")));
     memLenSpin_ = new QSpinBox;
     memLenSpin_->setRange(1, 4096);
     memLenSpin_->setValue(256);
-    memLenSpin_->setMaximumWidth(80);
+    memLenSpin_->setMaximumWidth(charW(10));
     memRow->addWidget(memLenSpin_);
     memReadBtn_ = new QPushButton(QStringLiteral("Read"));
     memReadBtn_->setObjectName(QStringLiteral("debugMemRead"));
@@ -383,7 +391,7 @@ void DebugDock::buildUi() {
     memView_ = new QPlainTextEdit;
     memView_->setReadOnly(true);
     memView_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-    memView_->setMaximumHeight(160);
+    memView_->setMaximumHeight(rowH(9));
     memView_->setPlaceholderText(QStringLiteral("memory dump appears here"));
     root->addWidget(memView_);
 
@@ -393,7 +401,7 @@ void DebugDock::buildUi() {
     disasmAddrEdit_ = new QLineEdit;
     disasmAddrEdit_->setPlaceholderText(
         QStringLiteral("0x… (blank = last pc - window)"));
-    disasmAddrEdit_->setMaximumWidth(170);
+    disasmAddrEdit_->setMaximumWidth(charW(20));
     disasmAddrEdit_->setToolTip(
         QStringLiteral("emuDisasm start address. Blank anchors the "
                        "sweep so ~half the rows precede the current "
@@ -404,7 +412,7 @@ void DebugDock::buildUi() {
     disasmCountSpin_ = new QSpinBox;
     disasmCountSpin_->setRange(8, 512);
     disasmCountSpin_->setValue(96);
-    disasmCountSpin_->setMaximumWidth(70);
+    disasmCountSpin_->setMaximumWidth(charW(9));
     disasmCountSpin_->setToolTip(
         QStringLiteral("emuDisasm count — instructions decoded per "
                        "refresh (daemon caps at 4096)."));
@@ -418,7 +426,7 @@ void DebugDock::buildUi() {
     disasmRow->addStretch(1);
     root->addLayout(disasmRow);
     disasmView_ = new LinearDisasmView;
-    disasmView_->setMaximumHeight(220);
+    disasmView_->setMaximumHeight(rowH(12));
     disasmView_->setToolTip(
         QStringLiteral("emuDisasm linear listing; the row containing "
                        "the current pc is selected and scrolled into "
@@ -432,13 +440,13 @@ void DebugDock::buildUi() {
     watchRow->addWidget(new QLabel(QStringLiteral("watch @")));
     watchAddrEdit_ = new QLineEdit;
     watchAddrEdit_->setPlaceholderText(QStringLiteral("0x…"));
-    watchAddrEdit_->setMaximumWidth(140);
+    watchAddrEdit_->setMaximumWidth(charW(18));
     watchRow->addWidget(watchAddrEdit_);
     watchRow->addWidget(new QLabel(QStringLiteral("size")));
     watchSizeSpin_ = new QSpinBox;
     watchSizeSpin_->setRange(1, 16);
     watchSizeSpin_->setValue(4);
-    watchSizeSpin_->setMaximumWidth(60);
+    watchSizeSpin_->setMaximumWidth(charW(8));
     watchRow->addWidget(watchSizeSpin_);
     watchRow->addWidget(new QLabel(QStringLiteral("kind")));
     watchKindCombo_ = new QComboBox;
@@ -462,7 +470,7 @@ void DebugDock::buildUi() {
     watchRow->addStretch(1);
     root->addLayout(watchRow);
     watchList_ = new QListWidget;
-    watchList_->setMaximumHeight(70);
+    watchList_->setMaximumHeight(rowH(4));
     watchList_->setToolTip(
         QStringLiteral("Watchpoints added this session (local list — "
                        "the RPC has no enumerate verb; Clear issues "
@@ -474,7 +482,7 @@ void DebugDock::buildUi() {
     bpRow->addWidget(new QLabel(QStringLiteral("bp @")));
     bpAddrEdit_ = new QLineEdit;
     bpAddrEdit_->setPlaceholderText(QStringLiteral("0x…"));
-    bpAddrEdit_->setMaximumWidth(160);
+    bpAddrEdit_->setMaximumWidth(charW(20));
     bpRow->addWidget(bpAddrEdit_);
     bpAddBtn_ = new QPushButton(QStringLiteral("Add"));
     bpAddBtn_->setObjectName(QStringLiteral("debugBpAdd"));
@@ -488,7 +496,7 @@ void DebugDock::buildUi() {
     bpRow->addStretch(1);
     root->addLayout(bpRow);
     bpList_ = new QListWidget;
-    bpList_->setMaximumHeight(90);
+    bpList_->setMaximumHeight(rowH(5));
     root->addWidget(bpList_);
 
     // ---- Log ------------------------------------------------------------
@@ -496,7 +504,7 @@ void DebugDock::buildUi() {
     logView_->setReadOnly(true);
     logView_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     logView_->setPlaceholderText(QStringLiteral("RPC log"));
-    logView_->setMaximumHeight(120);
+    logView_->setMaximumHeight(rowH(7));
     root->addWidget(logView_);
 }
 

@@ -50,7 +50,8 @@ CollabDock::CollabDock(QWidget* parent)
     serverLayout->addWidget(hostEdit_, 1);
     serverLayout->addWidget(new QLabel(QStringLiteral("Port:")));
     portEdit_ = new QLineEdit(QStringLiteral("4747"), serverRow);
-    portEdit_->setMaximumWidth(70);
+    portEdit_->setMaximumWidth(portEdit_->fontMetrics().horizontalAdvance(
+        QStringLiteral("655350000")));
     serverLayout->addWidget(portEdit_);
     tlsCheck_ = new QCheckBox(QStringLiteral("TLS"), serverRow);
     tlsCheck_->setToolTip(QStringLiteral(
@@ -74,7 +75,9 @@ CollabDock::CollabDock(QWidget* parent)
     fileEdit_->setPlaceholderText(QStringLiteral("path to project"));
     fileLayout->addWidget(fileEdit_, 1);
     browseButton_ = new QPushButton(QStringLiteral("…"), fileRow);
-    browseButton_->setMaximumWidth(28);
+    browseButton_->setMaximumWidth(
+        browseButton_->fontMetrics().horizontalAdvance(QStringLiteral(" … ")) +
+        12);
     fileLayout->addWidget(browseButton_);
     connLayout->addWidget(fileRow);
 
@@ -118,7 +121,8 @@ CollabDock::CollabDock(QWidget* parent)
     peersRow->addWidget(followCombo_, 1);
     layout->addLayout(peersRow);
     peersList_ = new QListWidget(box);
-    peersList_->setMaximumHeight(90);
+    peersList_->setMaximumHeight(
+        peersList_->fontMetrics().lineSpacing() * 6 + 12);
     peersList_->setToolTip(QStringLiteral(
         "Live peers from the collab protocol's ephemeral presence "
         "frames (never part of the .reops op log). State shows each "

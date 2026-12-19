@@ -21,6 +21,7 @@
 
 #include "dc/arch.hpp"
 
+#include <QAbstractScrollArea>
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
@@ -97,9 +98,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(controller_, &WorkspaceController::commentChanged,
             this, &MainWindow::onCommentChanged);
 
+    // Versioned windowState: bumping this discards old saved dock layouts
+    // (e.g. un-tabified right-column stacks that crushed and overlapped).
+    constexpr int kDockLayoutVersion = 2;
     const QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
     restoreGeometry(settings.value(QStringLiteral("geometry")).toByteArray());
-    restoreState(settings.value(QStringLiteral("windowState")).toByteArray());
+    restoreState(settings.value(QStringLiteral("windowState")).toByteArray(),
+                 kDockLayoutVersion);
 
     // Font zoom restore. baseUiFontSize_ must be captured before
     // applyUiZoom scales the application font for the first time — the
@@ -108,10 +113,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     // existence, which buildUi() guarantees (all views are constructed
     // up front; nothing creates monospace widgets lazily later).
     baseUiFontSize_ = QApplication::font().pointSizeF();
-    codeZoomPercent_ =
-        settings.value(QStringLiteral("codeFontZoom"), 100).toInt();
-    uiZoomPercent_ =
-        settings.value(QStringLiteral("uiFontZoom"), 100).toInt();
+    codeZoomPercent_ = qBound(
+        50, settings.value(QStringLiteral("codeFontZoom"), 100).toInt(), 400);
+    uiZoomPercent_ = qBound(
+        50, settings.value(QStringLiteral("uiFontZoom"), 100).toInt(), 400);
     if (uiZoomPercent_ != 100) applyUiZoom();
     if (codeZoomPercent_ != 100) applyCodeZoom();
     qApp->installEventFilter(this);
@@ -244,6 +249,7 @@ void MainWindow::buildUi() {
     // found, or explicitly via View → Load Findings Database….
     findingsDock_ = new FindingsDock(this);
     addDockWidget(Qt::RightDockWidgetArea, findingsDock_);
+    tabifyDockWidget(diffDock_, findingsDock_);
     connect(findingsDock_, &FindingsDock::findingActivated,
             this, &MainWindow::onFindingActivated);
 
@@ -269,7 +275,7 @@ void MainWindow::buildUi() {
     addDockWidget(Qt::RightDockWidgetArea, aiDock_);
     connect(aiDock_, &AiAssistDock::statusMessage, this,
             &MainWindow::onDiffStatus);
-    tabifyDockWidget(findingsDock_, aiDock_);
+    tabifyDockWidget(projectDiffDock_, aiDock_);
 
     // Collaboration dock (Phase 7): op-log conflict resolution. Owns a
     // worker-thread CollabSession — either a dc::CollabClient
@@ -286,6 +292,11 @@ void MainWindow::buildUi() {
     connect(collabDock_, &CollabDock::remoteEdits, this,
             &MainWindow::onCollabRemoteEdits);
     tabifyDockWidget(aiDock_, collabDock_);
+
+    // Clean initial foreground tabs (overridden by valid v2 windowState).
+    stringsDock_->raise();
+    xrefsDock_->raise();
+    disasmDock->raise();
 
     // Debug dock (bottom, tabbed with Disassembly/Hex): drives a
     // `riscv-decomp --rpc` child process for live emu/native debugging
@@ -2041,7 +2052,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     if (debugDock_) debugDock_->shutdown();
     QSettings settings(QStringLiteral("dc"), QStringLiteral("re-gui"));
     settings.setValue(QStringLiteral("geometry"), saveGeometry());
-    settings.setValue(QStringLiteral("windowState"), saveState());
+    settings.setValue(QStringLiteral("windowState"), saveState(2));
     QMainWindow::closeEvent(event);
 }
 
@@ -2112,6 +2123,10 @@ void MainWindow::applyCodeZoom() {
     // size on the next zoom action (base snapshot on first encounter).
     const QList<QWidget*> widgets = findChildren<QWidget*>();
     for (QWidget* w : widgets) {
+        // Skip internal scroll-area children (viewport, scrollbars);
+        // they inherit the scroll area's font naturally and would
+        // otherwise receive a separate frozen reZoomBase snapshot.
+        if (qobject_cast<QAbstractScrollArea*>(w->parentWidget())) continue;
         const QFont current = w->font();
         if (!isFixedPitchFont(current, fixedFamily)) continue;
         double base = w->property("reZoomBase").toDouble();
@@ -2125,6 +2140,7 @@ void MainWindow::applyCodeZoom() {
         scaled.setPointSizeF(base * factor);
         w->setFont(scaled);
     }
+    if (cfgView_) cfgView_->setFontZoomPercent(codeZoomPercent_);
 }
 
 void MainWindow::applyUiZoom() {

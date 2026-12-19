@@ -3,6 +3,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <cmath>
 #include <QGraphicsItem>
 #include <QGraphicsPathItem>
 #include <QGraphicsPolygonItem>
@@ -397,6 +398,24 @@ void CfgView::setController(WorkspaceController* controller) {
     }
 }
 
+QFont scaledFont(QFont f, double factor) {
+    if (factor <= 0.0) return f;
+    if (f.pointSizeF() > 0.0) {
+        f.setPointSizeF(std::max(1.0, f.pointSizeF() * factor));
+    } else if (f.pixelSize() > 0) {
+        f.setPixelSize(
+            std::max(1, static_cast<int>(std::lround(f.pixelSize() * factor))));
+    }
+    return f;
+}
+
+void CfgView::setFontZoomPercent(int percent) {
+    const int clamped = qBound(50, percent, 400);
+    if (clamped == fontZoomPercent_) return;
+    fontZoomPercent_ = clamped;
+    if (!graph_.blocks.isEmpty()) buildGraph(graph_);
+}
+
 void CfgView::clearGraph() {
     funcAddr_ = 0;
     graph_ = WorkspaceController::CfgGraph();
@@ -547,9 +566,9 @@ void CfgView::buildGraph(const WorkspaceController::CfgGraph& g) {
         // caption and labeling them doubles the text clutter.
         if (!e.label.isEmpty() && e.label != QLatin1String("fall")) {
             auto* lbl = new QGraphicsSimpleTextItem(e.label, edge);
-            QFont lf =
-                QFontDatabase::systemFont(QFontDatabase::FixedFont);
-            lf.setPointSizeF(lf.pointSizeF() * 0.8);
+            const double z = fontZoomPercent_ / 100.0;
+            QFont lf = scaledFont(
+                QFontDatabase::systemFont(QFontDatabase::FixedFont), 0.8 * z);
             lbl->setFont(lf);
             lbl->setBrush(col);
             const QPointF mid = path.pointAtPercent(0.5);
@@ -560,7 +579,9 @@ void CfgView::buildGraph(const WorkspaceController::CfgGraph& g) {
     }
 
     // ---- nodes ----
-    const QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    const QFont mono = scaledFont(
+        QFontDatabase::systemFont(QFontDatabase::FixedFont),
+        fontZoomPercent_ / 100.0);
     for (int i = 0; i < n; ++i) {
         const auto& blk = g.blocks[i];
         const QRectF r = rects[i];

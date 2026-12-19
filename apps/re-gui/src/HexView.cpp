@@ -21,7 +21,8 @@ HexView::HexView(QWidget* parent) : QWidget(parent) {
     bar->addWidget(new QLabel(QStringLiteral("Address:"), this));
     addrEdit_ = new QLineEdit(this);
     addrEdit_->setPlaceholderText(QStringLiteral("0x…"));
-    addrEdit_->setFixedWidth(170);
+    addrEdit_->setMinimumWidth(addrEdit_->fontMetrics().horizontalAdvance(
+        QStringLiteral("0xffffffffffffffff  ")));
     addrEdit_->setToolTip(QStringLiteral("Hex address to dump (0x… optional)"));
     connect(addrEdit_, &QLineEdit::returnPressed, this, &HexView::navigate);
     bar->addWidget(addrEdit_);

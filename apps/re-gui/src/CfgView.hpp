@@ -47,6 +47,8 @@ public:
     // is no longer the requested function.
     void setFunction(dc::Addr addr);
     void clearGraph();
+    // Scale node/edge label fonts for the independent Text Zoom control.
+    void setFontZoomPercent(int percent);
 
     // Layout statistics of the last buildGraph() (0 when empty/cleared).
     // Exposed for the --selftest-gui smoke path.
@@ -105,4 +107,5 @@ private:
     int edgeCount_ = 0;
     int richLabelCount_ = 0;
     int crossingCount_ = 0;
+    int fontZoomPercent_ = 100;
 };

@@ -79,9 +79,10 @@ DecompileSearchBar::DecompileSearchBar(QWidget* parent) : QWidget(parent) {
 
     results_ = new QListWidget(this);
     results_->setObjectName(QStringLiteral("decompileSearchResults"));
-    results_->setMaximumHeight(168);  // ~8 rows of fixed-font text
     results_->setFont(
         QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    results_->setMaximumHeight(
+        results_->fontMetrics().lineSpacing() * 9 + 8);  // ~8 rows of text
     results_->installEventFilter(this);
     results_->hide();
     root->addWidget(results_);
