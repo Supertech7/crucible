@@ -99,7 +99,44 @@ jobs:
         run: cmake -S . -B build-ci -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
-        run: cmake --build build-ci --parallel "$(nproc)"
+        run: cmake --build build-ci --parallel "$(nproc)" 2>&1 | tee build-gcc-warnings.log
+
+      - name: Summarize GCC warnings
+        if: ${{ !cancelled() }}
+        run: |
+          if [ ! -f build-gcc-warnings.log ]; then
+            echo "No GCC build log found."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import collections, os, pathlib, re
+
+          log = pathlib.Path("build-gcc-warnings.log").read_text(encoding="utf-8", errors="replace")
+          warn_re = re.compile(r"^(.+?):\d+:\d+:\s+warning:\s+(.*?)(?:\s+\[(-W[^\]]+)\])?\s*$")
+          counts = collections.Counter()
+          total = 0
+          for line in log.splitlines():
+              m = warn_re.match(line.strip())
+              if not m:
+                  continue
+              total += 1
+              flag = m.group(3) or "other"
+              counts[flag] += 1
+
+          lines = [f"### Linux GCC warning summary", f"Total warnings: **{total}**"]
+          if counts:
+              lines.append("")
+              lines.append("| Warning Flag | Count |")
+              lines.append("| --- | ---: |")
+              for flag, cnt in counts.most_common(20):
+                  lines.append(f"| `{flag}` | {cnt} |")
+          summary = "\n".join(lines) + "\n"
+          print(summary)
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(summary)
+          PY
 
       # Same fast subset as the windows job. Linux-only tests (e.g.
       # dc_ptrace_smoke) run here; Windows-only ones are not defined in

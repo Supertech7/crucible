@@ -25,6 +25,8 @@
 #include <QVector>
 
 class QComboBox;
+class QGraphicsScene;
+class QGraphicsView;
 class QLabel;
 class QStackedWidget;
 class QTableWidget;
@@ -185,6 +187,8 @@ private:
     QTextEdit* unifiedPane_ = nullptr;
     QWidget* cfgPanel_ = nullptr;
     QLabel* cfgSummaryLabel_ = nullptr;
+    QGraphicsScene* cfgGraphScene_ = nullptr;
+    QGraphicsView* cfgGraphView_ = nullptr;
     QTableWidget* cfgBlocksTable_ = nullptr;
     QTableWidget* cfgEdgesTable_ = nullptr;
 

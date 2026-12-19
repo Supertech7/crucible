@@ -4,9 +4,22 @@
 #include <QComboBox>
 #include <QFont>
 #include <QFontDatabase>
+#include <QFontMetricsF>
+#include <QGraphicsPathItem>
+#include <QGraphicsPolygonItem>
+#include <QGraphicsRectItem>
+#include <QGraphicsScene>
+#include <QGraphicsSimpleTextItem>
+#include <QGraphicsView>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPen>
+#include <QPointF>
+#include <QPolygonF>
+#include <QRectF>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QTableWidget>
@@ -17,10 +30,14 @@
 #include <QTextDocument>
 #include <QTextEdit>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
+#include <queue>
 #include <vector>
 
 namespace {
@@ -120,6 +137,374 @@ QTableWidgetItem* makeCell(const QString& text, const QColor& bg,
     return item;
 }
 
+// ---- side-by-side CFG diff graph rendering helpers ----
+
+struct BlockPalette {
+    QColor fill;
+    QColor border;
+    QColor text;
+};
+
+BlockPalette cfgBlockPalette(CompareView::CfgBlockDiff::Kind kind) {
+    switch (kind) {
+        case CompareView::CfgBlockDiff::Unchanged:
+            return {QColor(0xe2, 0xe8, 0xf0), QColor(0x64, 0x74, 0x8b),
+                    QColor(0x1e, 0x29, 0x3b)};  // slate
+        case CompareView::CfgBlockDiff::Modified:
+            return {QColor(0xfe, 0xf3, 0xc7), QColor(0xd9, 0x77, 0x06),
+                    QColor(0x78, 0x35, 0x0f)};  // amber
+        case CompareView::CfgBlockDiff::Added:
+            return {QColor(0xdc, 0xfc, 0xe7), QColor(0x16, 0xa3, 0x4a),
+                    QColor(0x14, 0x53, 0x2d)};  // green
+        case CompareView::CfgBlockDiff::Removed:
+            return {QColor(0xfe, 0xe2, 0xe2), QColor(0xdc, 0x26, 0x26),
+                    QColor(0x7f, 0x1d, 0x1d)};  // red
+    }
+    return {QColor(0xe2, 0xe8, 0xf0), QColor(0x64, 0x74, 0x8b),
+            QColor(0x1e, 0x29, 0x3b)};
+}
+
+QColor cfgEdgeColor(CompareView::CfgEdgeDiff::Kind kind) {
+    switch (kind) {
+        case CompareView::CfgEdgeDiff::Unchanged:
+            return QColor(0x64, 0x74, 0x8b);  // slate
+        case CompareView::CfgEdgeDiff::Changed:
+            return QColor(0xd9, 0x77, 0x06);  // amber
+        case CompareView::CfgEdgeDiff::Added:
+            return QColor(0x16, 0xa3, 0x4a);  // green
+        case CompareView::CfgEdgeDiff::Removed:
+            return QColor(0xdc, 0x26, 0x26);  // red
+    }
+    return QColor(0x64, 0x74, 0x8b);
+}
+
+QString cfgBlockKindLabel(CompareView::CfgBlockDiff::Kind kind) {
+    switch (kind) {
+        case CompareView::CfgBlockDiff::Unchanged:
+            return QStringLiteral("Unchanged");
+        case CompareView::CfgBlockDiff::Modified:
+            return QStringLiteral("Modified");
+        case CompareView::CfgBlockDiff::Added:
+            return QStringLiteral("Added");
+        case CompareView::CfgBlockDiff::Removed:
+            return QStringLiteral("Removed");
+    }
+    return QString();
+}
+
+// Zoomable/scrollable QGraphicsView for the CFG diff scene.
+class CfgDiffGraphicsView : public QGraphicsView {
+public:
+    explicit CfgDiffGraphicsView(QGraphicsScene* scene,
+                                 QWidget* parent = nullptr)
+        : QGraphicsView(scene, parent) {
+        setRenderHint(QPainter::Antialiasing);
+        setDragMode(QGraphicsView::ScrollHandDrag);
+        setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        setMinimumHeight(180);
+        setToolTip(QStringLiteral(
+            "CFG Diff Graph (drag to pan, Ctrl+wheel to zoom)\n"
+            "Slate = matched  |  Amber = modified  |  "
+            "Green = added  |  Red = removed"));
+    }
+
+protected:
+    void wheelEvent(QWheelEvent* event) override {
+        if (event->modifiers() & Qt::ControlModifier) {
+            const int delta = event->angleDelta().y();
+            if (delta != 0) {
+                const qreal factor = (delta > 0) ? 1.15 : (1.0 / 1.15);
+                const qreal cur = transform().m11();
+                const qreal next = std::clamp(cur * factor, 0.25, 4.0);
+                if (std::abs(next - cur) > 1e-4) {
+                    const qreal apply = next / cur;
+                    scale(apply, apply);
+                }
+            }
+            event->accept();
+            return;
+        }
+        QGraphicsView::wheelEvent(event);
+    }
+};
+
+struct CfgSideLayout {
+    QVector<QRectF> rects;
+    qreal width = 0.0;
+    qreal height = 0.0;
+};
+
+constexpr qreal kDiffNodeW = 190.0;
+constexpr qreal kDiffNodeH = 54.0;
+constexpr qreal kDiffColGap = 28.0;
+constexpr qreal kDiffRowGap = 44.0;
+constexpr qreal kDiffHeaderH = 30.0;
+constexpr qreal kDiffSideGap = 72.0;
+
+CfgSideLayout layoutCfgSide(const WorkspaceController::CfgGraph& g) {
+    CfgSideLayout out;
+    const qsizetype n = g.blocks.size();
+    if (n == 0) return out;
+
+    out.rects.resize(n);
+
+    int entryIdx = 0;
+    for (qsizetype i = 0; i < n; ++i) {
+        if (g.blocks[i].start == g.entry) {
+            entryIdx = static_cast<int>(i);
+            break;
+        }
+    }
+
+    QVector<QVector<int>> adj(n);
+    for (const auto& e : g.edges) {
+        if (e.from >= 0 && static_cast<qsizetype>(e.from) < n &&
+            e.to >= 0 && static_cast<qsizetype>(e.to) < n) {
+            adj[e.from].append(e.to);
+        }
+    }
+
+    QVector<int> rank(n, -1);
+    std::queue<int> q;
+    rank[entryIdx] = 0;
+    q.push(entryIdx);
+    int maxRank = 0;
+    while (!q.empty()) {
+        const int u = q.front();
+        q.pop();
+        for (int v : adj[u]) {
+            if (rank[v] >= 0) continue;
+            rank[v] = rank[u] + 1;
+            if (rank[v] > maxRank) maxRank = rank[v];
+            q.push(v);
+        }
+    }
+
+    // Place unreachable nodes after the deepest reachable layer.
+    int extraRank = maxRank + 1;
+    bool hasUnreachable = false;
+    for (qsizetype i = 0; i < n; ++i) {
+        if (rank[i] < 0) {
+            rank[i] = extraRank;
+            hasUnreachable = true;
+        }
+    }
+    if (hasUnreachable) maxRank = extraRank;
+
+    std::map<int, QVector<int>> layers;
+    for (qsizetype i = 0; i < n; ++i) {
+        layers[rank[i]].append(static_cast<int>(i));
+    }
+
+    int maxCols = 1;
+    for (auto& kv : layers) {
+        std::sort(kv.second.begin(), kv.second.end(),
+                  [&](int a, int b) {
+                      const auto& ba = g.blocks[a];
+                      const auto& bb = g.blocks[b];
+                      if (ba.external != bb.external) return !ba.external;
+                      if (ba.start != bb.start) return ba.start < bb.start;
+                      return a < b;
+                  });
+        maxCols = std::max(maxCols, static_cast<int>(kv.second.size()));
+    }
+
+    out.width = static_cast<qreal>(maxCols) * kDiffNodeW +
+                static_cast<qreal>(maxCols - 1) * kDiffColGap;
+    const int numLayers = maxRank + 1;
+    out.height = static_cast<qreal>(numLayers) * kDiffNodeH +
+                 static_cast<qreal>(numLayers - 1) * kDiffRowGap;
+
+    for (const auto& kv : layers) {
+        const int r = kv.first;
+        const auto& nodes = kv.second;
+        const int count = static_cast<int>(nodes.size());
+        const qreal layerW = static_cast<qreal>(count) * kDiffNodeW +
+                             static_cast<qreal>(count - 1) * kDiffColGap;
+        const qreal startX = (out.width - layerW) * 0.5;
+        const qreal y = static_cast<qreal>(r) * (kDiffNodeH + kDiffRowGap);
+        for (int c = 0; c < count; ++c) {
+            const qreal x =
+                startX + static_cast<qreal>(c) * (kDiffNodeW + kDiffColGap);
+            out.rects[nodes[c]] = QRectF(x, y, kDiffNodeW, kDiffNodeH);
+        }
+    }
+    return out;
+}
+
+void drawDiffArrow(QGraphicsScene* scene, const QPointF& tip,
+                   const QPointF& dir, const QColor& color) {
+    const double len = std::hypot(dir.x(), dir.y());
+    if (len < 1e-6) return;
+    const QPointF d = dir / len;
+    const QPointF n(-d.y(), d.x());
+    QPolygonF tri;
+    tri << tip
+        << tip - d * 9.0 + n * 4.0
+        << tip - d * 9.0 - n * 4.0;
+    auto* arrow = scene->addPolygon(tri, QPen(Qt::NoPen), QBrush(color));
+    arrow->setZValue(1.5);
+}
+
+void drawCfgSide(QGraphicsScene* scene, const QString& headerText,
+                 qreal originX, const WorkspaceController::CfgGraph& g,
+                 const CfgSideLayout& layout,
+                 const QVector<CompareView::CfgBlockDiff::Kind>& blockKinds,
+                 const QVector<CompareView::CfgEdgeDiff::Kind>& edgeKinds,
+                 const QFont& monoFont) {
+    QFont headerFont = monoFont;
+    headerFont.setBold(true);
+    auto* hdr = scene->addSimpleText(headerText, headerFont);
+    hdr->setBrush(QColor(0x33, 0x41, 0x55));
+    hdr->setPos(originX, 0.0);
+
+    const qreal topY = kDiffHeaderH;
+    const qsizetype n = g.blocks.size();
+    if (n == 0) {
+        auto* emptyText =
+            scene->addSimpleText(QStringLiteral("(empty CFG)"), monoFont);
+        emptyText->setBrush(QColor(0x64, 0x74, 0x8b));
+        emptyText->setPos(originX, topY + 12.0);
+        return;
+    }
+
+    QFont labelFont = monoFont;
+    if (labelFont.pointSizeF() > 1.5) {
+        labelFont.setPointSizeF(std::max(6.0, labelFont.pointSizeF() - 1.5));
+    }
+    const QFontMetricsF labelFm(labelFont);
+
+    // Draw edges first so nodes sit cleanly on top.
+    for (qsizetype i = 0; i < g.edges.size(); ++i) {
+        const auto& e = g.edges[i];
+        if (e.from < 0 || static_cast<qsizetype>(e.from) >= n ||
+            e.to < 0 || static_cast<qsizetype>(e.to) >= n) {
+            continue;
+        }
+        const QRectF rFrom = layout.rects[e.from].translated(originX, topY);
+        const QRectF rTo = layout.rects[e.to].translated(originX, topY);
+        const CompareView::CfgEdgeDiff::Kind ek =
+            (i < edgeKinds.size()) ? edgeKinds[i]
+                                   : CompareView::CfgEdgeDiff::Unchanged;
+        const QColor color = cfgEdgeColor(ek);
+        QPen pen(color, (ek == CompareView::CfgEdgeDiff::Unchanged) ? 1.5 : 2.1);
+        if (ek == CompareView::CfgEdgeDiff::Removed) {
+            pen.setStyle(Qt::DashLine);
+        }
+
+        QPainterPath path;
+        QPointF tip;
+        QPointF dir;
+        QPointF mid;
+
+        if (e.from == e.to) {
+            const QPointF p1(rFrom.right(), rFrom.top() + rFrom.height() * 0.3);
+            const QPointF p2(rFrom.right(), rFrom.bottom() - rFrom.height() * 0.3);
+            const QPointF c1(p1.x() + 38.0, p1.y() - 12.0);
+            const QPointF c2(p2.x() + 38.0, p2.y() + 12.0);
+            path.moveTo(p1);
+            path.cubicTo(c1, c2, p2);
+            tip = p2;
+            dir = p2 - c2;
+            mid = QPointF(p1.x() + 30.0, rFrom.center().y());
+        } else if (rTo.top() >= rFrom.bottom() - 1.0) {
+            const QPointF p1(rFrom.center().x(), rFrom.bottom());
+            const QPointF p2(rTo.center().x(), rTo.top());
+            const qreal dy = std::max(24.0, (p2.y() - p1.y()) * 0.48);
+            const QPointF c1(p1.x(), p1.y() + dy);
+            const QPointF c2(p2.x(), p2.y() - dy);
+            path.moveTo(p1);
+            path.cubicTo(c1, c2, p2);
+            tip = p2;
+            dir = p2 - c2;
+            mid = path.pointAtPercent(0.5);
+        } else {
+            // Back-edge or cross-edge: curve slightly to the right to avoid overlapping nodes.
+            const QPointF p1(rFrom.right(), rFrom.center().y());
+            const QPointF p2(rTo.right(), rTo.center().y());
+            const qreal offsetX = 28.0 + static_cast<qreal>(i % 3) * 14.0;
+            const QPointF c1(std::max(p1.x(), p2.x()) + offsetX, p1.y());
+            const QPointF c2(std::max(p1.x(), p2.x()) + offsetX, p2.y());
+            path.moveTo(p1);
+            path.cubicTo(c1, c2, p2);
+            tip = p2;
+            dir = p2 - c2;
+            mid = path.pointAtPercent(0.5);
+        }
+
+        auto* pathItem = scene->addPath(path, pen);
+        pathItem->setZValue(1.0);
+        drawDiffArrow(scene, tip, dir, color);
+
+        const QString desc = fmtEdgeDesc(e.kind, e.label);
+        if (!desc.isEmpty()) {
+            const QString clipped = labelFm.elidedText(desc, Qt::ElideRight, 96.0);
+            auto* textItem = scene->addSimpleText(clipped, labelFont);
+            const QRectF br = textItem->boundingRect();
+            const QRectF pillRect(mid.x() - br.width() * 0.5 - 3.0,
+                                  mid.y() - br.height() * 0.5 - 1.0,
+                                  br.width() + 6.0, br.height() + 2.0);
+            auto* pill = scene->addRect(
+                pillRect, QPen(Qt::NoPen), QBrush(QColor(255, 255, 255, 220)));
+            pill->setZValue(2.0);
+            textItem->setBrush(color.darker(115));
+            textItem->setPos(pillRect.left() + 3.0, pillRect.top() + 1.0);
+            textItem->setZValue(2.5);
+        }
+    }
+
+    // Draw block nodes.
+    const QFontMetricsF monoFm(monoFont);
+    for (qsizetype i = 0; i < n; ++i) {
+        const auto& b = g.blocks[i];
+        const QRectF rect = layout.rects[i].translated(originX, topY);
+        const CompareView::CfgBlockDiff::Kind bk =
+            (i < blockKinds.size()) ? blockKinds[i]
+                                    : CompareView::CfgBlockDiff::Unchanged;
+        const BlockPalette pal = cfgBlockPalette(bk);
+
+        QPainterPath boxPath;
+        boxPath.addRoundedRect(rect, 6.0, 6.0);
+        QPen borderPen(pal.border,
+                       (bk == CompareView::CfgBlockDiff::Unchanged) ? 1.4 : 2.2);
+        auto* box = scene->addPath(boxPath, borderPen, QBrush(pal.fill));
+        box->setZValue(3.0);
+
+        const QString title =
+            b.external ? QStringLiteral("ext %1").arg(fmtAddr(b.start))
+                       : fmtAddr(b.start);
+        const QString detail = QStringLiteral("%1 insns | %2")
+                                   .arg(b.insnCount)
+                                   .arg(b.term.isEmpty()
+                                            ? QStringLiteral("none")
+                                            : b.term);
+        const QString tip =
+            QStringLiteral("%1 — %2\n%3")
+                .arg(cfgBlockKindLabel(bk), title, detail);
+        box->setToolTip(tip);
+
+        const qreal maxTextW = rect.width() - 16.0;
+        QFont titleFont = monoFont;
+        titleFont.setBold(true);
+        const QFontMetricsF titleFm(titleFont);
+        auto* t1 = scene->addSimpleText(
+            titleFm.elidedText(title, Qt::ElideRight, maxTextW), titleFont);
+        t1->setBrush(pal.text);
+        t1->setPos(rect.left() + 8.0, rect.top() + 8.0);
+        t1->setZValue(4.0);
+        t1->setToolTip(tip);
+
+        auto* t2 = scene->addSimpleText(
+            monoFm.elidedText(detail, Qt::ElideRight, maxTextW), monoFont);
+        t2->setBrush(pal.text);
+        t2->setPos(rect.left() + 8.0, rect.top() + 28.0);
+        t2->setZValue(4.0);
+        t2->setToolTip(tip);
+    }
+}
+
 }  // namespace
 
 CompareView::CompareView(QWidget* parent) : QWidget(parent) {
@@ -173,6 +558,9 @@ CompareView::CompareView(QWidget* parent) : QWidget(parent) {
     cfgLayout->addWidget(cfgSummaryLabel_);
 
     auto* cfgSplitter = new QSplitter(Qt::Vertical, cfgPanel_);
+    cfgGraphScene_ = new QGraphicsScene(cfgPanel_);
+    cfgGraphView_ = new CfgDiffGraphicsView(cfgGraphScene_, cfgSplitter);
+
     cfgBlocksTable_ = new QTableWidget(0, 8, cfgSplitter);
     cfgBlocksTable_->setHorizontalHeaderLabels({
         QStringLiteral("Status"),
@@ -202,10 +590,12 @@ CompareView::CompareView(QWidget* parent) : QWidget(parent) {
     cfgEdgesTable_->setAlternatingRowColors(false);
     cfgEdgesTable_->horizontalHeader()->setStretchLastSection(true);
 
+    cfgSplitter->addWidget(cfgGraphView_);
     cfgSplitter->addWidget(cfgBlocksTable_);
     cfgSplitter->addWidget(cfgEdgesTable_);
-    cfgSplitter->setStretchFactor(0, 3);
+    cfgSplitter->setStretchFactor(0, 4);
     cfgSplitter->setStretchFactor(1, 2);
+    cfgSplitter->setStretchFactor(2, 2);
     cfgLayout->addWidget(cfgSplitter, 1);
     stack_->addWidget(cfgPanel_);
 
@@ -251,6 +641,8 @@ void CompareView::clearComparison() {
     paneB_->clear();
     unifiedPane_->clear();
     cfgSummaryLabel_->clear();
+    if (cfgGraphScene_) cfgGraphScene_->clear();
+    if (cfgGraphView_) cfgGraphView_->resetTransform();
     cfgBlocksTable_->setRowCount(0);
     cfgEdgesTable_->setRowCount(0);
 }
@@ -426,6 +818,92 @@ void CompareView::renderCfgDiff(const WorkspaceController::CfgGraph& left,
                      bg, &mono));
     }
     cfgEdgesTable_->resizeColumnsToContents();
+
+    // Render color-coded side-by-side CFG diff graph.
+    if (cfgGraphScene_ && cfgGraphView_) {
+        cfgGraphScene_->clear();
+        cfgGraphView_->resetTransform();
+
+        if (left.blocks.isEmpty() && right.blocks.isEmpty()) {
+            auto* msg = cfgGraphScene_->addSimpleText(
+                QStringLiteral("No CFG blocks to compare"), mono);
+            msg->setBrush(QColor(0x64, 0x74, 0x8b));
+            cfgGraphScene_->setSceneRect(
+                cfgGraphScene_->itemsBoundingRect().adjusted(-24, -24, 24, 24));
+            return;
+        }
+
+        QVector<CfgBlockDiff::Kind> leftBlockKinds(left.blocks.size(),
+                                                   CfgBlockDiff::Unchanged);
+        QVector<CfgBlockDiff::Kind> rightBlockKinds(right.blocks.size(),
+                                                    CfgBlockDiff::Unchanged);
+        for (const auto& bd : cfgDiff_.blocks) {
+            if (bd.leftIndex >= 0 &&
+                static_cast<qsizetype>(bd.leftIndex) < leftBlockKinds.size()) {
+                leftBlockKinds[bd.leftIndex] = bd.kind;
+            }
+            if (bd.rightIndex >= 0 &&
+                static_cast<qsizetype>(bd.rightIndex) < rightBlockKinds.size()) {
+                rightBlockKinds[bd.rightIndex] = bd.kind;
+            }
+        }
+
+        QVector<CfgEdgeDiff::Kind> leftEdgeKinds(left.edges.size(),
+                                                 CfgEdgeDiff::Unchanged);
+        QVector<CfgEdgeDiff::Kind> rightEdgeKinds(right.edges.size(),
+                                                  CfgEdgeDiff::Unchanged);
+        QVector<char> leftEdgeUsed(left.edges.size(), 0);
+        QVector<char> rightEdgeUsed(right.edges.size(), 0);
+        for (const auto& ed : cfgDiff_.edges) {
+            if (ed.leftFrom >= 0 && ed.leftTo >= 0) {
+                for (qsizetype i = 0; i < left.edges.size(); ++i) {
+                    if (leftEdgeUsed[i]) continue;
+                    const auto& le = left.edges[i];
+                    if (le.from == ed.leftFrom && le.to == ed.leftTo &&
+                        le.kind == ed.leftKind && le.label == ed.leftLabel) {
+                        leftEdgeKinds[i] = ed.kind;
+                        leftEdgeUsed[i] = 1;
+                        break;
+                    }
+                }
+            }
+            if (ed.rightFrom >= 0 && ed.rightTo >= 0) {
+                for (qsizetype i = 0; i < right.edges.size(); ++i) {
+                    if (rightEdgeUsed[i]) continue;
+                    const auto& re = right.edges[i];
+                    if (re.from == ed.rightFrom && re.to == ed.rightTo &&
+                        re.kind == ed.rightKind && re.label == ed.rightLabel) {
+                        rightEdgeKinds[i] = ed.kind;
+                        rightEdgeUsed[i] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const CfgSideLayout leftLayout = layoutCfgSide(left);
+        const CfgSideLayout rightLayout = layoutCfgSide(right);
+        const qreal leftSpan = std::max<qreal>(leftLayout.width, 220.0);
+        const qreal rightOriginX = leftSpan + kDiffSideGap;
+        const qreal totalH =
+            std::max<qreal>(leftLayout.height, rightLayout.height) +
+            kDiffHeaderH;
+
+        drawCfgSide(cfgGraphScene_, QStringLiteral("A: %1").arg(titleA_), 0.0,
+                    left, leftLayout, leftBlockKinds, leftEdgeKinds, mono);
+
+        // Subtle vertical divider between Left and Right graphs.
+        const qreal dividerX = leftSpan + kDiffSideGap * 0.5;
+        QPen dividerPen(QColor(0xcb, 0xd5, 0xe1), 1.5, Qt::DashLine);
+        cfgGraphScene_->addLine(dividerX, 0.0, dividerX, totalH, dividerPen);
+
+        drawCfgSide(cfgGraphScene_, QStringLiteral("B: %1").arg(titleB_),
+                    rightOriginX, right, rightLayout, rightBlockKinds,
+                    rightEdgeKinds, mono);
+
+        cfgGraphScene_->setSceneRect(
+            cfgGraphScene_->itemsBoundingRect().adjusted(-24, -24, 24, 24));
+    }
 }
 
 void CompareView::present(const QString& titleA, const QString& titleB,
