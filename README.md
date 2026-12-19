@@ -7,12 +7,13 @@ Self-contained C++20 — the engine, CLI, debugger, emulators, and agent
 interfaces have no third-party runtime dependencies beyond an auto-fetched
 z3 binary (see [Building](#building)).
 
-> **Naming note:** the project is Crucible; the CLI binary is still
-> `riscv-decomp` for historical reasons (the project started as a RISC-V-only
-> decompiler). A binary rename is planned.
+> **Naming note:** the project is Crucible; builds and dist packages now stage
+> both `crucible` and the legacy `riscv-decomp` CLI binary (the project started
+> as a RISC-V-only decompiler) for backward compatibility with existing scripts,
+> MCP configs, and tests.
 
 ```console
-$ riscv-decomp --func main program.elf
+$ crucible --func main program.elf
 /* main @ 0x10492 (main.c:12) */
 int main(int argc, char** argv) {
     ...
@@ -90,38 +91,39 @@ Everything else — SQLite, Zydis, the SLEIGH runtime — is vendored source.
 
 ```console
 # List functions in a binary
-riscv-decomp --list sample.elf
+crucible --list sample.elf
 
 # Decompile one function (by name or address)
-riscv-decomp --func add sample.elf
-riscv-decomp --func 0x1000 sample.elf
+crucible --func add sample.elf
+crucible --func 0x1000 sample.elf
 
 # Decompile everything to a file
-riscv-decomp --all --output out.c sample.elf
+crucible --all --output out.c sample.elf
 
 # Non-RISC-V input goes through the generic image loader
-riscv-decomp --image --list prog.exe        # PE x86-64
-riscv-decomp --image --func main a64.elf    # ELF64 AArch64
+crucible --image --list prog.exe        # PE x86-64
+crucible --image --func main a64.elf    # ELF64 AArch64
 
 # Raw firmware blob
-riscv-decomp --image --raw 0x1000 --arch rv64 blob.bin
+crucible --image --raw 0x1000 --arch rv64 blob.bin
 
 # Emulate a function, or attach a GDB client to the stub
-riscv-decomp --emulate --func main sample.elf
-riscv-decomp --gdb 1234 sample.elf          # target remote :1234
+crucible --emulate --func main sample.elf
+crucible --gdb 1234 sample.elf          # target remote :1234
 
 # Run as an MCP server for AI-agent-driven analysis
-riscv-decomp --mcp sample.elf
+crucible --mcp sample.elf
 ```
 
 Pseudo-C goes to stdout; diagnostics, stats, and progress go to stderr, so
-`riscv-decomp --all binary.elf > out.c` captures clean output.
+`crucible --all binary.elf > out.c` captures clean output. The legacy
+`riscv-decomp` binary accepts the exact same flags.
 
 ## Components
 
 | Component | Purpose |
 |---|---|
-| `riscv-decomp` | Command-line decompiler — the primary user-facing tool |
+| `crucible` (legacy `riscv-decomp`) | Command-line decompiler — the primary user-facing tool |
 | `re-gui` | Qt 6 desktop front-end (optional, `-DDC_GUI=ON`) with a live socket bridge for MCP `gui_*` tools |
 | `re-server` / `re-collab` | `.reproj` collaboration sync daemon and CLI client |
 | `re-headless` | CI/CD batch decompilation runner (Windows) |
@@ -139,7 +141,7 @@ Pseudo-C goes to stdout; diagnostics, stats, and progress go to stderr, so
 
 ## MCP & AI Assistant Integration
 
-Crucible's 78-tool MCP server (`riscv-decomp --mcp sample.elf`) connects directly
+Crucible's 78-tool MCP server (`crucible --mcp sample.elf`) connects directly
 to AI coding and security agents (Claude Code, Codex CLI, Cursor, Cline,
 OpenCode) backed by **OrcaRouter** (200+ models, `orcarouter/free`,
 `orcarouter/auto`, and `orca/orcacyber-ultra-1.0`), **OpenAI**, or local
@@ -151,7 +153,7 @@ OpenCode) backed by **OrcaRouter** (200+ models, `orcarouter/free`,
 
 ```bash
 export ORCAROUTER_API_KEY=sk-orca-...
-riscv-decomp --func main sample.elf | python tools/crucible_ai.py explain
+crucible --func main sample.elf | python tools/crucible_ai.py explain
 python tools/crucible_ai.py audit --binary prog.exe --image --func main --model orca/orcacyber-ultra-1.0
 ```
 

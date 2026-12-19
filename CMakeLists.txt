@@ -307,6 +307,15 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:riscv-decomp>")
 endif()
 
+# Emit the Crucible-branded CLI binary alongside the legacy riscv-decomp
+# executable so both names stay available without breaking existing scripts,
+# MCP configs, ctest suites, or DebugDock.
+add_custom_command(TARGET riscv-decomp POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:riscv-decomp>"
+        "$<TARGET_FILE_DIR:riscv-decomp>/crucible${CMAKE_EXECUTABLE_SUFFIX}"
+    COMMENT "Creating crucible CLI binary alias alongside riscv-decomp")
+
 enable_testing()
 
 add_executable(dc_tests tests/tests.cpp tests/stripped_tests.cpp tests/switch_tests.cpp tests/db_tests.cpp)

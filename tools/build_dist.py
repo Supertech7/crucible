@@ -4,7 +4,8 @@
 Layout produced:
 
     dist/
-      cli/riscv-decomp.exe   decompiler CLI
+      cli/crucible.exe       decompiler CLI
+      cli/riscv-decomp.exe   decompiler CLI (legacy alias)
       cli/re-collab.exe      collaboration op-log tool
       cli/libz3.dll          solver runtime (hard dependency)
       cli/msvcp140*.dll etc  MSVC CRT, best-effort when found
@@ -38,7 +39,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-CLI_EXES = ["riscv-decomp.exe", "re-collab.exe"]
+CLI_EXES = ["crucible.exe", "riscv-decomp.exe", "re-collab.exe"]
 GUI_EXE = "re-gui.exe"
 GUI_BUILD_SUBDIR = Path("apps") / "re-gui"
 
