@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -73,25 +74,36 @@ constexpr uint8_t STT_SECTION = 3;
 constexpr uint32_t R_RISCV_32 = 1;
 constexpr uint32_t R_RISCV_64 = 2;
 constexpr uint32_t R_RISCV_RELATIVE = 3;
+constexpr uint32_t R_RISCV_COPY = 4;
 constexpr uint32_t R_RISCV_JUMP_SLOT = 5;
 constexpr uint32_t R_RISCV_32_PCREL = 57;
+constexpr uint32_t R_RISCV_IRELATIVE = 58;
 // x86-64 (SysV psABI) dynamic relocation types.
 constexpr uint32_t R_X86_64_64 = 1;
 constexpr uint32_t R_X86_64_PC32 = 2;
 constexpr uint32_t R_X86_64_GOT32 = 3;
 constexpr uint32_t R_X86_64_PLT32 = 4;
+constexpr uint32_t R_X86_64_COPY = 5;
 constexpr uint32_t R_X86_64_GLOB_DAT = 6;
 constexpr uint32_t R_X86_64_JUMP_SLOT = 7;
 constexpr uint32_t R_X86_64_RELATIVE = 8;
+constexpr uint32_t R_X86_64_GOTPCREL = 9;
 constexpr uint32_t R_X86_64_32 = 10;
 constexpr uint32_t R_X86_64_32S = 11;
+constexpr uint32_t R_X86_64_PC64 = 24;
+constexpr uint32_t R_X86_64_IRELATIVE = 37;
+constexpr uint32_t R_X86_64_GOTPCRELX = 41;
+constexpr uint32_t R_X86_64_REX_GOTPCRELX = 42;
 // AArch64 (AAPCS64) dynamic relocation types.
 constexpr uint32_t R_AARCH64_ABS64 = 257;
 constexpr uint32_t R_AARCH64_ABS32 = 258;
+constexpr uint32_t R_AARCH64_PREL64 = 260;
 constexpr uint32_t R_AARCH64_PREL32 = 261;
+constexpr uint32_t R_AARCH64_COPY = 1024;
 constexpr uint32_t R_AARCH64_GLOB_DAT = 1025;
 constexpr uint32_t R_AARCH64_JUMP_SLOT = 1026;
 constexpr uint32_t R_AARCH64_RELATIVE = 1027;
+constexpr uint32_t R_AARCH64_IRELATIVE = 1032;
 
 // Hostile-input caps. The whole image is resident in memory, so the
 // materialized byte total is bounded well below address-space sizes;
@@ -115,6 +127,47 @@ uint64_t read64(const uint8_t* p) {
     for (int i = 0; i < 8; ++i)
         v |= static_cast<uint64_t>(p[i]) << (8 * i);
     return v;
+}
+
+void write32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+}
+
+void write64(uint8_t* p, uint64_t v) {
+    for (int i = 0; i < 8; ++i)
+        p[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xffu);
+}
+
+struct PendingSeg {
+    ImageSegment desc;
+    std::vector<uint8_t> data;
+};
+
+bool readPendingSeg(const std::vector<PendingSeg>& segs, uint64_t addr,
+                    uint8_t* out, size_t len) {
+    for (const auto& ps : segs) {
+        if (addr < ps.desc.vaddr) continue;
+        const uint64_t off = addr - ps.desc.vaddr;
+        if (off > ps.data.size() || len > ps.data.size() - off) continue;
+        std::memcpy(out, ps.data.data() + static_cast<size_t>(off), len);
+        return true;
+    }
+    return false;
+}
+
+bool writePendingSeg(std::vector<PendingSeg>& segs, uint64_t addr,
+                     const uint8_t* src, size_t len) {
+    for (auto& ps : segs) {
+        if (addr < ps.desc.vaddr) continue;
+        const uint64_t off = addr - ps.desc.vaddr;
+        if (off > ps.data.size() || len > ps.data.size() - off) continue;
+        std::memcpy(ps.data.data() + static_cast<size_t>(off), src, len);
+        return true;
+    }
+    return false;
 }
 
 // Same bounded-string discipline as elf.cpp: a malformed string table
@@ -216,7 +269,8 @@ RelocKind relocKind(uint16_t machine, uint32_t type) {
             switch (type) {
                 case R_RISCV_32: return RelocKind::Absolute32;
                 case R_RISCV_64: return RelocKind::Absolute64;
-                case R_RISCV_RELATIVE: return RelocKind::Relative;
+                case R_RISCV_RELATIVE:
+                case R_RISCV_IRELATIVE: return RelocKind::Relative;
                 case R_RISCV_JUMP_SLOT: return RelocKind::JumpSlot;
                 case R_RISCV_32_PCREL: return RelocKind::PCRelative32;
                 default: return RelocKind::Other;
@@ -228,10 +282,14 @@ RelocKind relocKind(uint16_t machine, uint32_t type) {
                 case R_X86_64_32S: return RelocKind::Absolute32;
                 case R_X86_64_PC32:
                 case R_X86_64_GOT32:
-                case R_X86_64_PLT32: return RelocKind::PCRelative32;
+                case R_X86_64_PLT32:
+                case R_X86_64_GOTPCREL:
+                case R_X86_64_GOTPCRELX:
+                case R_X86_64_REX_GOTPCRELX: return RelocKind::PCRelative32;
                 case R_X86_64_GLOB_DAT:
                 case R_X86_64_JUMP_SLOT: return RelocKind::JumpSlot;
-                case R_X86_64_RELATIVE: return RelocKind::Relative;
+                case R_X86_64_RELATIVE:
+                case R_X86_64_IRELATIVE: return RelocKind::Relative;
                 default: return RelocKind::Other;
             }
         case EM_AARCH64:
@@ -241,10 +299,37 @@ RelocKind relocKind(uint16_t machine, uint32_t type) {
                 case R_AARCH64_PREL32: return RelocKind::PCRelative32;
                 case R_AARCH64_GLOB_DAT:
                 case R_AARCH64_JUMP_SLOT: return RelocKind::JumpSlot;
-                case R_AARCH64_RELATIVE: return RelocKind::Relative;
+                case R_AARCH64_RELATIVE:
+                case R_AARCH64_IRELATIVE: return RelocKind::Relative;
                 default: return RelocKind::Other;
             }
         default: return RelocKind::Other;
+    }
+}
+
+bool isCopyReloc(uint16_t machine, uint32_t type) {
+    switch (machine) {
+        case EM_RISCV: return type == R_RISCV_COPY;
+        case EM_X86_64: return type == R_X86_64_COPY;
+        case EM_AARCH64: return type == R_AARCH64_COPY;
+        default: return false;
+    }
+}
+
+bool isPcRel64(uint16_t machine, uint32_t type) {
+    return (machine == EM_X86_64 && type == R_X86_64_PC64) ||
+           (machine == EM_AARCH64 && type == R_AARCH64_PREL64);
+}
+
+// Only direct PC-relative fixups follow S + A - P; GOT-relative forms
+// (GOT32 / GOTPCREL*) reference a GOT slot offset and must not be
+// overwritten with S + A - P directly.
+bool isDirectPcRel32(uint16_t machine, uint32_t type) {
+    switch (machine) {
+        case EM_RISCV: return type == R_RISCV_32_PCREL;
+        case EM_X86_64: return type == R_X86_64_PC32 || type == R_X86_64_PLT32;
+        case EM_AARCH64: return type == R_AARCH64_PREL32;
+        default: return false;
     }
 }
 
@@ -334,7 +419,11 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
     img.setArch(arch);
 
     // ---- PT_LOAD segments ----
+    // Buffered in `pendingSegs` so SHT_RELA/SHT_REL fixups can patch the
+    // materialized bytes in place before addSegment() without polluting
+    // BinaryImage::patchLog_ or modifying sourceBytes_.
     // imageBase follows fromElf's convention: lowest PT_LOAD vaddr.
+    std::vector<PendingSeg> pendingSegs;
     uint64_t imageBase = 0;
     bool haveBase = false;
     uint64_t totalImageBytes = 0;
@@ -362,12 +451,15 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
         ImageSegment seg;
         seg.vaddr = g.vaddr;
         seg.memsz = g.memsz;
-        seg.filesz = g.filesz;
+        seg.filesz = std::min<uint64_t>(g.filesz, g.memsz);
         seg.perms = segmentPerms(g.flags);
         seg.space = AddrSpace::Ram;
-        img.addSegment(seg,
-            std::span<const uint8_t>(d.data() + g.offset,
-                                    static_cast<size_t>(g.filesz)));
+        std::vector<uint8_t> storage(static_cast<size_t>(seg.memsz), 0);
+        const size_t copyLen = static_cast<size_t>(seg.filesz);
+        if (copyLen > 0) {
+            std::memcpy(storage.data(), d.data() + g.offset, copyLen);
+        }
+        pendingSegs.push_back(PendingSeg{seg, std::move(storage)});
     }
     img.setImageBase(imageBase);
     if (entry != 0) img.entryPoints.push_back(entry);
@@ -429,15 +521,15 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
             seg.space = AddrSpace::Ram;
             Perm p = sectionPerms(s);
             seg.perms = p & ~Perm::Nobits;
+            std::vector<uint8_t> storage(static_cast<size_t>(s.size), 0);
             if (s.type == SHT_NOBITS || !rangeInside(s.offset, s.size, fsz)) {
                 seg.filesz = 0;
-                img.addSegment(seg, std::vector<uint8_t>{});
             } else {
                 seg.filesz = s.size;
-                img.addSegment(seg,
-                    std::span<const uint8_t>(d.data() + s.offset,
-                                             static_cast<size_t>(s.size)));
+                std::memcpy(storage.data(), d.data() + s.offset,
+                            static_cast<size_t>(s.size));
             }
+            pendingSegs.push_back(PendingSeg{seg, std::move(storage)});
         }
     }
 
@@ -507,13 +599,10 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
     }
 
     // ---- relocations: SHT_RELA / SHT_REL ----
-    // Recorded but NOT applied (application deferred — the loader feeds
-    // the image/db layers which consume raw fixup metadata). RELA entries
-    // carry a signed 64-bit addend; REL entries record addend 0 (the
-    // in-place addend is not resolved back through the vaddr->file map).
-    // target = referenced symbol's st_value when defined, the RELATIVE
-    // addend for the arch's *RELATIVE kind (R_RISCV_RELATIVE /
-    // R_X86_64_RELATIVE / R_AARCH64_RELATIVE), else 0.
+    // Recorded into img.relocations AND applied (load bias 0, matching
+    // ElfFile::applyRelocations) into pendingSegs for ET_EXEC/ET_DYN
+    // before committing segments via addSegment(). sourceBytes_ stays
+    // pristine for exportPatchedBinary() and patchLog_ stays empty.
     uint64_t relocCount = 0;
     for (const auto& sec : shdrs) {
         if (sec.type != SHT_RELA && sec.type != SHT_REL) continue;
@@ -522,7 +611,7 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
         const uint64_t ent = sec.entsize >= minEnt ? sec.entsize : minEnt;
         if (!rangeInside(sec.offset, sec.size, fsz)) continue;
         const uint64_t count = sec.size / ent;
-        if (relocCount + count > kMaxRelocEntries) {
+        if (count > kMaxRelocEntries - relocCount) {
             return Result<BinaryImage>::failure(
                 "ELF64 relocation table too large");
         }
@@ -557,12 +646,28 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
             const uint8_t* p = d.data() + sec.offset + i * ent;
             const uint64_t rOffset = read64(p);
             const uint64_t rInfo = read64(p + 8);
-            const int64_t addend = isRela
+            int64_t addend = isRela
                 ? static_cast<int64_t>(read64(p + 16)) : 0;
             // Elf64_Rela(r)_Info: sym = high 32 bits, type = low 32.
             const uint32_t symIdx = static_cast<uint32_t>(rInfo >> 32);
             const uint32_t rtype = static_cast<uint32_t>(rInfo);
             const RelocKind kind = relocKind(machine, rtype);
+
+            if (!isRela && type != ET_REL && rtype != 0 &&
+                !isCopyReloc(machine, rtype)) {
+                const bool is64 = kind == RelocKind::Absolute64 ||
+                                  kind == RelocKind::Relative ||
+                                  kind == RelocKind::JumpSlot ||
+                                  isPcRel64(machine, rtype);
+                uint8_t raw[8] = {};
+                const size_t aw = is64 ? 8u : 4u;
+                if (readPendingSeg(pendingSegs, rOffset, raw, aw)) {
+                    addend = is64
+                        ? static_cast<int64_t>(read64(raw))
+                        : static_cast<int64_t>(
+                              static_cast<int32_t>(read32(raw)));
+                }
+            }
 
             RelocEntry re;
             re.offset = rOffset;
@@ -570,6 +675,7 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
             re.addend = addend;
 
             bool haveSym = false;
+            uint64_t symVal = 0;
             if (symSec && symIdx > 0 && symIdx < symCount) {
                 const uint8_t* sp =
                     d.data() + symSec->offset + symIdx * symEnt;
@@ -578,7 +684,8 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
                 // st_shndx != SHN_UNDEF marks a defined symbol whose
                 // st_value is the link-time target (load bias 0).
                 if (read16(sp + 6) != SHN_UNDEF) {
-                    re.target = read64(sp + 8);
+                    symVal = read64(sp + 8);
+                    re.target = symVal;
                     haveSym = true;
                 }
             }
@@ -586,8 +693,45 @@ Result<BinaryImage> parseImage(const std::vector<uint8_t>& d) {
                 // B + A with zero load bias resolves to the addend.
                 re.target = static_cast<uint64_t>(addend);
             }
+
+            if (type != ET_REL && rtype != 0 && !isCopyReloc(machine, rtype)) {
+                uint8_t buf[8] = {};
+                if (kind == RelocKind::Relative) {
+                    write64(buf, static_cast<uint64_t>(addend));
+                    writePendingSeg(pendingSegs, rOffset, buf, 8);
+                } else if (kind == RelocKind::JumpSlot && haveSym) {
+                    write64(buf, symVal);
+                    writePendingSeg(pendingSegs, rOffset, buf, 8);
+                } else if (kind == RelocKind::Absolute64 && haveSym) {
+                    write64(buf, symVal + static_cast<uint64_t>(addend));
+                    writePendingSeg(pendingSegs, rOffset, buf, 8);
+                } else if (kind == RelocKind::Absolute32 && haveSym) {
+                    write32(buf, static_cast<uint32_t>(
+                                     symVal + static_cast<uint64_t>(addend)));
+                    writePendingSeg(pendingSegs, rOffset, buf, 4);
+                } else if (isDirectPcRel32(machine, rtype) && haveSym) {
+                    const uint64_t deltaU =
+                        symVal + static_cast<uint64_t>(addend) - rOffset;
+                    const int64_t delta = static_cast<int64_t>(deltaU);
+                    if (delta >= std::numeric_limits<int32_t>::min() &&
+                        delta <= std::numeric_limits<int32_t>::max()) {
+                        write32(buf, static_cast<uint32_t>(
+                                         static_cast<int32_t>(delta)));
+                        writePendingSeg(pendingSegs, rOffset, buf, 4);
+                    }
+                } else if (isPcRel64(machine, rtype) && haveSym) {
+                    write64(buf,
+                            symVal + static_cast<uint64_t>(addend) - rOffset);
+                    writePendingSeg(pendingSegs, rOffset, buf, 8);
+                }
+            }
+
             img.relocations.push_back(std::move(re));
         }
+    }
+
+    for (auto& ps : pendingSegs) {
+        img.addSegment(ps.desc, std::move(ps.data));
     }
 
     return Result<BinaryImage>::success(std::move(img));

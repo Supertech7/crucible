@@ -971,6 +971,7 @@ bool ImageProgramView::isReadOnlyData(Addr addr, size_t length) const {
     bool covered = false;
     for (const auto& s : sections_) {
         if (s.type == kShtNobits || !(s.flags & kShfAlloc)) continue;
+        if (s.size > std::numeric_limits<uint64_t>::max() - s.addr) continue;
         if (!(begin >= s.addr && end <= s.addr + s.size)) continue;
         // Any writable or executable section covering the range makes the
         // bytes mutable or code — same veto as ElfFile::isReadOnlyData.
@@ -1012,8 +1013,8 @@ const ElfString* ImageProgramView::stringAt(Addr addr) const {
     // ElfFile::stringAt).
     if (it != strings_.begin()) {
         const ElfString& prev = *(it - 1);
-        const uint64_t end = prev.addr + prev.text.size();
-        if (addr >= prev.addr && addr < end) return &prev;
+        const uint64_t len = static_cast<uint64_t>(prev.text.size());
+        if (addr >= prev.addr && addr - prev.addr < len) return &prev;
     }
     return nullptr;
 }

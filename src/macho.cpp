@@ -815,9 +815,11 @@ void parseBindStream(MachoCtx& c, uint64_t off, uint64_t size,
     std::string symName;
     uint64_t ops = 0;
     const uint64_t kMaxOps = size * 4 + 64;  // generous opcode cap
+    constexpr uint64_t kMaxRelocEntries = 1ull << 22;
 
     // Emits the pending bind at the current (segIndex, segOffset).
     const auto doBind = [&]() {
+        if (c.out->relocations.size() >= kMaxRelocEntries) return;
         if (segIndex >= c.segVmaddrs.size()) return;
         const uint64_t base = c.segVmaddrs[segIndex];
         if (base > std::numeric_limits<uint64_t>::max() - segOffset) {
@@ -881,6 +883,8 @@ void parseBindStream(MachoCtx& c, uint64_t off, uint64_t size,
                 break;
             case 0x80:  // ADD_ADDR_ULEB
                 if (!readUleb(&p, end, &u)) return;
+                if (u > std::numeric_limits<uint64_t>::max() - segOffset)
+                    return;
                 segOffset += u;
                 break;
             case 0x90:  // DO_BIND / DO_REBASE_IMM_TIMES immediate part
@@ -889,23 +893,41 @@ void parseBindStream(MachoCtx& c, uint64_t off, uint64_t size,
                     // advancing segOffset by ptrSize.
                     for (uint32_t i = 0; i <= imm; ++i) {
                         doBind();
+                        if (ptrSize > std::numeric_limits<uint64_t>::max() -
+                                          segOffset) {
+                            return;
+                        }
                         segOffset += ptrSize;
                     }
                 } else {
                     doBind();
+                    if (ptrSize > std::numeric_limits<uint64_t>::max() -
+                                      segOffset) {
+                        return;
+                    }
                     segOffset += ptrSize;
                 }
                 break;
             case 0xa0: {  // DO_BIND_ADD_ADDR_ULEB / DO_REBASE_ADD_ADDR_ULEB
                 if (!readUleb(&p, end, &u)) return;
                 doBind();
+                if (ptrSize > std::numeric_limits<uint64_t>::max() -
+                                  segOffset ||
+                    u > std::numeric_limits<uint64_t>::max() -
+                            (segOffset + ptrSize)) {
+                    return;
+                }
                 segOffset += ptrSize + u;
                 break;
             }
             case 0xb0: {  // DO_BIND_ADD_ADDR_IMM_SCALED
                 if (isRebase) return;  // rebase has no scaled variant
                 doBind();
-                segOffset += ptrSize + static_cast<uint64_t>(imm) * ptrSize;
+                const uint64_t adv =
+                    ptrSize + static_cast<uint64_t>(imm) * ptrSize;
+                if (adv > std::numeric_limits<uint64_t>::max() - segOffset)
+                    return;
+                segOffset += adv;
                 break;
             }
             case 0xc0: {  // *_ULEB_TIMES_SKIPPING_ULEB
@@ -916,9 +938,20 @@ void parseBindStream(MachoCtx& c, uint64_t off, uint64_t size,
                 }
                 if (count > (1ull << 20)) return;  // hostile cap
                 for (uint64_t i = 0; i < count; ++i) {
+                    if (c.out->relocations.size() >= kMaxRelocEntries) return;
                     doBind();
+                    if (ptrSize > std::numeric_limits<uint64_t>::max() -
+                                      segOffset) {
+                        return;
+                    }
                     segOffset += ptrSize;
-                    if (i + 1 < count) segOffset += skip;
+                    if (i + 1 < count) {
+                        if (skip > std::numeric_limits<uint64_t>::max() -
+                                       segOffset) {
+                            return;
+                        }
+                        segOffset += skip;
+                    }
                 }
                 break;
             }
@@ -1190,7 +1223,14 @@ void parseChainedFixups(MachoCtx& c) {
         }
         (void)segSize;
         (void)maxValid;  // 32-bit-OS clamp; irrelevant on 64-bit hosts
-        if (ptrFormat != 2) continue;  // only DYLD_CHAINED_PTR_64 walked
+        // DYLD_CHAINED_PTR_64 (2) and DYLD_CHAINED_PTR_64_OFFSET (6).
+        if (ptrFormat != 2 && ptrFormat != 6) continue;
+        const bool isOffsetFmt = (ptrFormat == 6);
+        const uint64_t imageBase =
+            c.minVaddr == std::numeric_limits<Addr>::max()
+                ? uint64_t{0}
+                : static_cast<uint64_t>(c.minVaddr);
+        constexpr uint64_t kMaxRelocEntries = 1ull << 22;
         // Map segment_offset (vmaddr) to a file-backed segment.
         const MachoCtx::SegMap* seg = nullptr;
         for (const auto& m : c.segMaps) {
@@ -1218,7 +1258,8 @@ void parseChainedFixups(MachoCtx& c) {
             // Walk the chain: each 8-byte slot's `next` field is a
             // 4-byte-stride offset to the following fixup.
             for (uint32_t hops = 0; hops < 8192; ++hops) {
-                if (chainPos + 8 > seg->filesize) break;
+                if (c.out->relocations.size() >= kMaxRelocEntries) return;
+                if (seg->filesize < 8 || chainPos > seg->filesize - 8) break;
                 const uint64_t foff = seg->fileoff + chainPos;
                 if (!rangeInside(foff, 8, c.fsz)) break;
                 uint64_t v = 0;
@@ -1238,9 +1279,11 @@ void parseChainedFixups(MachoCtx& c) {
                     }
                 } else {
                     // Rebase: bits[0:36) target | bits[36:44) high8.
-                    const uint64_t target =
+                    const uint64_t rawTarget =
                         (v & 0xfffffffffull) |
                         (((v >> 36) & 0xff) << 36);
+                    const uint64_t target =
+                        isOffsetFmt ? (imageBase + rawTarget) : rawTarget;
                     RelocEntry re;
                     re.offset = addr;
                     re.kind = RelocKind::Absolute64;
@@ -1248,7 +1291,10 @@ void parseChainedFixups(MachoCtx& c) {
                     c.out->relocations.push_back(std::move(re));
                 }
                 if (next == 0) break;
-                chainPos += next * 4;
+                const uint64_t step = next * 4;
+                if (step > std::numeric_limits<uint64_t>::max() - chainPos)
+                    break;
+                chainPos += step;
             }
         }
     }

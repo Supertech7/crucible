@@ -1086,11 +1086,11 @@ Result<void> parseRelocs(PeImage& img, BinaryImage& out) {
         }
         const uint64_t entriesOff = cursor + 8;
         const uint64_t entriesLen = *blockSize - 8;
-        const uint64_t blockEnd = cursor + *blockSize;
-        if (blockEnd > dirEnd) {
+        if (*blockSize > dirEnd - cursor) {
             return Result<void>::failure(
                 "base relocation block exceeds directory");
         }
+        const uint64_t blockEnd = cursor + *blockSize;
         // Translate the whole entry array once; per-entry reads still
         // go through u16AtRva for uniform bounds checking.
         auto entriesFileOff = img.rvaToOff(entriesOff);
@@ -1100,7 +1100,8 @@ Result<void> parseRelocs(PeImage& img, BinaryImage& out) {
                 "base relocation entries out of bounds");
         }
         const uint64_t nEntries = entriesLen / 2;
-        if (relocCount + nEntries > kMaxRelocEntries) {
+        if (relocCount > kMaxRelocEntries ||
+            nEntries > kMaxRelocEntries - relocCount) {
             return Result<void>::failure("PE relocation table too large");
         }
         for (uint64_t i = 0; i < nEntries; ++i) {
@@ -1112,13 +1113,20 @@ Result<void> parseRelocs(PeImage& img, BinaryImage& out) {
             const uint16_t type = *ent >> 12;
             const uint16_t off12 = *ent & 0x0fff;
             if (type == kRelocAbsolute) continue;  // alignment padding
+            const uint64_t fixupRva = static_cast<uint64_t>(*pageRva) + off12;
+            if (fixupRva > std::numeric_limits<uint64_t>::max() - img.opt.imageBase) {
+                return Result<void>::failure("base relocation VA overflow");
+            }
             RelocEntry re;
             // VMA of the fixup word at the preferred base.
-            re.offset = img.opt.imageBase + *pageRva + off12;
+            re.offset = img.opt.imageBase + fixupRva;
             if (type == kRelocHighLow) {
                 re.kind = RelocKind::Absolute32;
+                if (auto w = img.u32AtRva(fixupRva)) re.target = *w;
             } else if (type == kRelocDir64) {
                 re.kind = RelocKind::Absolute64;
+                uint8_t buf[8] = {};
+                if (img.readAtRva(fixupRva, buf, 8)) re.target = read64(buf);
             } else {
                 re.kind = RelocKind::Other;
             }
