@@ -158,6 +158,10 @@ def main() -> int:
             shutil.copytree(item, dst)
         else:
             copy_file(item, dst)
+    # re-gui links libz3.dll directly (via dc); stage it beside re-gui.exe
+    # so the GUI payload runs standalone from dist/gui/.
+    if sys.platform == "win32" and (cli_out / Z3_DLL).is_file():
+        copy_file(cli_out / Z3_DLL, gui_out / Z3_DLL)
 
     for doc in DOCS:
         src = REPO_ROOT / doc
