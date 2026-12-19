@@ -1,6 +1,8 @@
 #include "MainWindow.hpp"
 #include "WorkspaceController.hpp"
 
+#include "dc/arch_backend.hpp"
+
 #include "AiAssist.hpp"
 #include "GuiBridge.hpp"
 #include "AiAssistDock.hpp"
@@ -2461,6 +2463,11 @@ int selfTestGui(int argc, char** argv, const QString& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Explicitly register x64 and AArch64 backends so static linkers retain
+    // their object files (dc_x86 / dc_arm are otherwise unreferenced by re-gui).
+    dc::registerArchBackend(dc::ArchId::X64, dc::x64Backend());
+    dc::registerArchBackend(dc::ArchId::AARCH64, dc::arm64Backend());
+
     // Hidden smoke-test entries: no visible window required for
     // --selftest; --selftest-gui instantiates MainWindow and needs a
     // QPA (QT_QPA_PLATFORM=offscreen).
