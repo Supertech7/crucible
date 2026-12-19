@@ -58,11 +58,15 @@ constexpr uint16_t kMemDataMember = 0x150d;        // LF_MEMBER
 constexpr uint16_t kMemStaticData = 0x150e;        // LF_STMEMBER
 constexpr uint16_t kMemOverloadedMethod = 0x150f;  // LF_METHOD
 constexpr uint16_t kMemNestedType = 0x1510;        // LF_NESTTYPE
+constexpr uint16_t kMemNestedTypeEx = 0x1512;      // LF_NESTTYPEEX
 constexpr uint16_t kMemOneMethod = 0x1511;         // LF_ONEMETHOD
 constexpr uint16_t kMemBaseClass = 0x1400;         // LF_BCLASS
 constexpr uint16_t kMemVirtualBase = 0x1401;       // LF_VBCLASS
+constexpr uint16_t kMemIndirectVirtualBase = 0x1402;  // LF_IVBCLASS
 constexpr uint16_t kMemVFTable = 0x1409;           // LF_VFUNCTAB
 constexpr uint16_t kMemListContinuation = 0x1404;  // LF_INDEX
+
+constexpr uint16_t kPropForwardRef = 0x0080;       // CV_PROP_FORWARD_REFERENCE
 
 // Symbol record kinds we decode.
 constexpr uint16_t kSymPub32 = 0x110e;
@@ -879,8 +883,10 @@ void PdbFile::parseTpi(uint32_t index) {
             uint32_t ref = 0, attrs = 0;
             if (rd.u32(ref) && rd.u32(attrs)) {
                 t.referent = ref;
-                const uint32_t mode = (attrs >> 5) & 0x7;
-                if (mode == 1 || mode == 2) {  // pointer-to-member
+                t.size = (attrs >> 13) & 0x3fu;
+                const uint32_t mode = (attrs >> 5) & 0x7u;
+                // PointerToDataMember (2) / PointerToMemberFunction (3).
+                if (mode == 2 || mode == 3) {
                     uint32_t cont = 0;
                     uint16_t rep = 0;
                     rd.u32(cont);
@@ -955,6 +961,8 @@ void PdbFile::parseTpi(uint32_t index) {
             if (!rd.u16(count) || !rd.u16(opts) || !rd.u32(fl) ||
                 !rd.u32(der) || !rd.u32(vs) || !rd.encInt(sz))
                 break;
+            t.options = opts;
+            t.isForwardRef = (opts & kPropForwardRef) != 0;
             t.fieldList = fl;
             t.size = sz > 0 ? static_cast<uint64_t>(sz) : 0;
             readNames();
@@ -968,6 +976,8 @@ void PdbFile::parseTpi(uint32_t index) {
             if (!rd.u16(count) || !rd.u16(opts) || !rd.u32(fl) ||
                 !rd.encInt(sz))
                 break;
+            t.options = opts;
+            t.isForwardRef = (opts & kPropForwardRef) != 0;
             t.fieldList = fl;
             t.size = sz > 0 ? static_cast<uint64_t>(sz) : 0;
             readNames();
@@ -980,6 +990,8 @@ void PdbFile::parseTpi(uint32_t index) {
             if (!rd.u16(count) || !rd.u16(opts) || !rd.u32(ut) ||
                 !rd.u32(fl))
                 break;
+            t.options = opts;
+            t.isForwardRef = (opts & kPropForwardRef) != 0;
             t.underlyingType = ut;
             t.fieldList = fl;
             readNames();
@@ -1009,9 +1021,11 @@ void PdbFile::parseTpi(uint32_t index) {
         if ((t.kind == PdbTypeKind::Struct || t.kind == PdbTypeKind::Union ||
              t.kind == PdbTypeKind::Enum) &&
             t.fieldList != 0) {
-            decodeFieldListMembers(t.fieldList, 0, t.members);
+            std::unordered_set<uint32_t> visited;
+            decodeFieldListMembers(t.fieldList, 0, visited, t.members);
         } else if (t.kind == PdbTypeKind::MethodList) {
-            decodeFieldListMembers(t.index, 0, t.members);
+            std::unordered_set<uint32_t> visited;
+            decodeFieldListMembers(t.index, 0, visited, t.members);
         } else if ((t.kind == PdbTypeKind::Function ||
                     t.kind == PdbTypeKind::MemberFunction) &&
                    t.argList != 0) {
@@ -1027,18 +1041,20 @@ void PdbFile::parseTpi(uint32_t index) {
 // Decode the member records inside an LF_FIELDLIST or LF_METHODLIST
 // type record. `fieldListTi` is the type index of that record.
 void PdbFile::decodeFieldListMembers(uint32_t fieldListTi, int depth,
+                                     std::unordered_set<uint32_t>& visited,
                                      std::vector<PdbTypeMember>& out) {
-    if (depth > 8 || fieldListTi < typeIndexBegin_) return;
-    // Locate the record.
-    const TpiRec* rec = nullptr;
-    for (const auto& r : tpiRecs_) {
-        if (r.index == fieldListTi) { rec = &r; break; }
-    }
-    if (!rec || (rec->kind != kLFFieldList && rec->kind != kLFMethodList))
+    if (depth > 64 || typeIndexBegin_ == 0 || fieldListTi < typeIndexBegin_)
         return;
+    if (!visited.insert(fieldListTi).second) return;
+    // O(1) lookup: tpiRecs_ is built in contiguous index order starting at
+    // typeIndexBegin_.
+    const uint32_t slot = fieldListTi - typeIndexBegin_;
+    if (slot >= tpiRecs_.size() || tpiRecs_[slot].index != fieldListTi) return;
+    const TpiRec* rec = &tpiRecs_[slot];
+    if (rec->kind != kLFFieldList && rec->kind != kLFMethodList) return;
     std::span<const uint8_t> s = streamData(kStreamTpi);
-    if (s.empty() || rec->offset + 4 > s.size()) return;
-    const size_t payStart = rec->offset + 4;
+    if (s.empty() || static_cast<uint64_t>(rec->offset) + 4 > s.size()) return;
+    const size_t payStart = static_cast<size_t>(rec->offset) + 4;
     const size_t payEnd = payStart + (rec->len - 2);
     if (payEnd > s.size()) return;
 
@@ -1132,11 +1148,13 @@ void PdbFile::decodeFieldListMembers(uint32_t fieldListTi, int depth,
             if (!methodList) rd.cstring(m.name);
             break;
         }
-        case kMemNestedType: {  // LF_NESTTYPE: pad u16, type u32, name
-            uint16_t pad = 0;
+        case kMemNestedType:     // LF_NESTTYPE: pad u16, type u32, name
+        case kMemNestedTypeEx: { // LF_NESTTYPEEX: attr u16, type u32, name
+            uint16_t attr = 0;
             uint32_t ty = 0;
-            if (!rd.u16(pad) || !rd.u32(ty)) { ok = false; break; }
+            if (!rd.u16(attr) || !rd.u32(ty)) { ok = false; break; }
             rd.cstring(m.name);
+            m.attributes = attr;
             m.typeIndex = ty;
             break;
         }
@@ -1155,8 +1173,8 @@ void PdbFile::decodeFieldListMembers(uint32_t fieldListTi, int depth,
             m.name = "<base>";
             break;
         }
-        case kMemVirtualBase: {  // LF_VBCLASS: attr u16, base u32,
-                                 // vbptr u32, vbptoff enc, vtidx enc
+        case kMemVirtualBase:          // LF_VBCLASS: attr u16, base u32,
+        case kMemIndirectVirtualBase: {// vbptr u32, vbptoff enc, vtidx enc
             uint16_t attr = 0;
             uint32_t bt = 0, vp = 0;
             int64_t vo = 0, vi = 0;
@@ -1197,7 +1215,7 @@ void PdbFile::decodeFieldListMembers(uint32_t fieldListTi, int depth,
         if (!ok) break;
         if (contTi) {
             // Follow the continuation into the next field list.
-            decodeFieldListMembers(contIndex, depth + 1, out);
+            decodeFieldListMembers(contIndex, depth + 1, visited, out);
             continue;
         }
         out.push_back(std::move(m));
@@ -1349,6 +1367,9 @@ std::string PdbFile::typeName(uint32_t ti, int depth) const {
         return sig;
     }
     case PdbTypeKind::ArgList: return "<arglist>";
+    case PdbTypeKind::BitField:
+        return typeName(t.referent, depth - 1) + " : " +
+               std::to_string(t.bitSize);
     default: {
         char buf[40];
         std::snprintf(buf, sizeof(buf), "<type 0x%x>", ti);
@@ -1365,6 +1386,33 @@ const PdbType* PdbFile::typeByIndex(uint32_t index) const {
     if (slot >= types_.size()) return nullptr;
     // types_ is record-order aligned with type indices; verify anyway.
     return types_[slot].index == index ? &types_[slot] : nullptr;
+}
+
+const PdbType* PdbFile::findType(uint32_t typeIndex) const {
+    return typeByIndex(typeIndex);
+}
+
+const PdbType* PdbFile::findTypeByName(const std::string& name) const {
+    if (name.empty()) return nullptr;
+    const PdbType* fwd = nullptr;
+    for (const PdbType& t : types_) {
+        if ((t.kind == PdbTypeKind::Struct || t.kind == PdbTypeKind::Union ||
+             t.kind == PdbTypeKind::Enum) &&
+            t.name == name) {
+            if (!t.isForwardRef) return &t;
+            if (!fwd) fwd = &t;
+        }
+    }
+    return fwd;
+}
+
+const PdbTypeMember* PdbFile::memberAtOffset(const PdbType& aggregate,
+                                             uint64_t offset) {
+    for (const PdbTypeMember& m : aggregate.members) {
+        if (m.isStatic || m.isMethod) continue;
+        if (m.offset == offset) return &m;
+    }
+    return nullptr;
 }
 
 namespace {

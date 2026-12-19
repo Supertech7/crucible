@@ -154,6 +154,8 @@ struct PdbType {
     std::string name;              // tag name / decorated name
     uint64_t size = 0;             // size in bytes when known
     uint32_t typeIndexBegin = 0;
+    uint16_t options = 0;          // CV_prop_t flags for aggregates/enums
+    bool isForwardRef = false;     // options & 0x0080 (forward declaration)
 
     // Kind-specific payload.
     uint32_t referent = 0;         // POINTER/MODIFIER/ARRAY element type
@@ -340,6 +342,17 @@ public:
     // Name of a simple (built-in) type index, or "" when not simple.
     static std::string simpleTypeName(uint32_t typeIndex);
 
+    // O(1) lookup of a decoded TPI record by type index (nullptr when
+    // out of range or below typeIndexBegin()).
+    const PdbType* findType(uint32_t typeIndex) const;
+    // Find a Struct/Union/Enum type by tag name, preferring a complete
+    // definition over a forward reference (nullptr if not found).
+    const PdbType* findTypeByName(const std::string& name) const;
+    // Find the first non-static data member of an aggregate at exact
+    // byte `offset` (nullptr if none matches).
+    static const PdbTypeMember* memberAtOffset(const PdbType& aggregate,
+                                               uint64_t offset);
+
     // ---- PE-image enrichment helpers ----
     // Path this PdbFile was loaded from ("" for load(span)).
     const std::string& sourcePath() const { return path_; }
@@ -418,6 +431,7 @@ private:
     void pushSymbol(std::vector<PdbSymbol>& dst, const PdbSymbol& sym);
     void parseTpi(uint32_t index);
     void decodeFieldListMembers(uint32_t fieldListTi, int depth,
+                                std::unordered_set<uint32_t>& visited,
                                 std::vector<PdbTypeMember>& out);
     const PdbSection* findSection(uint16_t section) const;
     // O(1) lookup of a decoded TPI record by type index (nullptr when
