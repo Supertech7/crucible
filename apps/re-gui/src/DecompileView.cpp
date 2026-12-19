@@ -4,15 +4,29 @@
 #include "DecompileSearchBar.hpp"
 #include "WorkspaceController.hpp"
 
+#include <QClipboard>
+#include <QComboBox>
 #include <QContextMenuEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFont>
 #include <QFontDatabase>
+#include <QFormLayout>
+#include <QGuiApplication>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QKeySequence>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMouseEvent>
+#include <QPlainTextEdit>
+#include <QRegularExpression>
 #include <QTextBlock>
 #include <QTextCursor>
+#include <QToolTip>
+#include <QVBoxLayout>
 
 namespace {
 // Match collection cap: enough for any realistic decompiled function
@@ -21,6 +35,155 @@ constexpr int kMaxSearchMatches = 5000;
 // Extra selections beyond this stay counted but unhighlighted — a
 // pathological "e;" query must not stall the GUI.
 constexpr int kMaxHighlightSelections = 3000;
+
+bool parseIntLiteral(const QString& raw, quint64* uval, qint64* sval) {
+    QString s = raw.trimmed();
+    if (s.isEmpty()) return false;
+
+    bool negative = false;
+    if (s.startsWith(QLatin1Char('-'))) {
+        negative = true;
+        s = s.mid(1).trimmed();
+    } else if (s.startsWith(QLatin1Char('+'))) {
+        s = s.mid(1).trimmed();
+    }
+    if (s.isEmpty()) return false;
+
+    static const QRegularExpression kSuffixRe(
+        QStringLiteral("([uU][lL]{0,2}|[lL]{1,2}[uU]?)$"));
+    s.remove(kSuffixRe);
+    if (s.isEmpty()) return false;
+
+    int base = 10;
+    if (s.startsWith(QLatin1String("0x"), Qt::CaseInsensitive)) {
+        base = 16;
+        s = s.mid(2);
+    } else if (s.startsWith(QLatin1String("0b"), Qt::CaseInsensitive)) {
+        base = 2;
+        s = s.mid(2);
+    } else if (s.size() > 1 && s.startsWith(QLatin1Char('0')) &&
+               !s.contains(QLatin1Char('.'))) {
+        base = 8;
+        s = s.mid(1);
+    }
+    if (s.isEmpty()) return false;
+
+    bool ok = false;
+    const quint64 mag = s.toULongLong(&ok, base);
+    if (!ok) return false;
+
+    if (negative) {
+        const quint64 neg = 0ULL - mag;
+        if (uval) *uval = neg;
+        if (sval) *sval = static_cast<qint64>(neg);
+    } else {
+        if (uval) *uval = mag;
+        if (sval) *sval = static_cast<qint64>(mag);
+    }
+    return true;
+}
+
+QString formatCharLiteral(quint64 uval) {
+    if (uval > 0x7FULL) return QString();
+    const char c = static_cast<char>(uval);
+    switch (c) {
+        case '\0': return QStringLiteral("'\\0'");
+        case '\n': return QStringLiteral("'\\n'");
+        case '\r': return QStringLiteral("'\\r'");
+        case '\t': return QStringLiteral("'\\t'");
+        case '\\': return QStringLiteral("'\\\\'");
+        case '\'': return QStringLiteral("'\\''");
+        default:
+            if (uval >= 0x20ULL && uval <= 0x7EULL) {
+                return QStringLiteral("'%1'").arg(QChar::fromLatin1(c));
+            }
+            return QString();
+    }
+}
+
+bool validateAndBuildTypeDecl(const QString& kind, const QString& rawName,
+                              const QString& rawBody, QString* outDecl,
+                              QString* outError) {
+    static const QRegularExpression kIdentRe(
+        QStringLiteral("^[A-Za-z_][A-Za-z0-9_]*$"));
+    static const QRegularExpression kEnumLineRe(
+        QStringLiteral("^[A-Za-z_][A-Za-z0-9_]*(\\s*=\\s*[^,;]+)?$"));
+    static const QRegularExpression kWsRe(QStringLiteral("\\s+"));
+
+    const QString name = rawName.trimmed();
+    if (!kIdentRe.match(name).hasMatch()) {
+        if (outError) {
+            *outError = QStringLiteral(
+                "Type name must be a valid C identifier.");
+        }
+        return false;
+    }
+
+    const QStringList rawLines = rawBody.split(QLatin1Char('\n'));
+    QStringList bodyLines;
+    const bool isEnum = (kind == QLatin1String("enum"));
+
+    for (const QString& rawLine : rawLines) {
+        const QString line = rawLine.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1String("//"))) continue;
+
+        if (isEnum) {
+            QString item = line;
+            if (item.endsWith(QLatin1Char(','))) item.chop(1);
+            item = item.trimmed();
+            if (!kEnumLineRe.match(item).hasMatch()) {
+                if (outError) {
+                    *outError = QStringLiteral(
+                                    "Invalid enum entry: '%1'")
+                                    .arg(line);
+                }
+                return false;
+            }
+            bodyLines.append(item);
+        } else {
+            if (!line.endsWith(QLatin1Char(';'))) {
+                if (outError) {
+                    *outError = QStringLiteral(
+                                    "Struct field must end with ';': '%1'")
+                                    .arg(line);
+                }
+                return false;
+            }
+            const QString withoutSemi = line.left(line.size() - 1).trimmed();
+            if (withoutSemi.split(kWsRe, Qt::SkipEmptyParts).size() < 2) {
+                if (outError) {
+                    *outError = QStringLiteral(
+                                    "Struct field needs type and name: '%1'")
+                                    .arg(line);
+                }
+                return false;
+            }
+            bodyLines.append(line);
+        }
+    }
+
+    if (bodyLines.isEmpty()) {
+        if (outError) {
+            *outError = isEnum
+                            ? QStringLiteral("Enter at least one enum entry.")
+                            : QStringLiteral(
+                                  "Enter at least one struct field.");
+        }
+        return false;
+    }
+
+    QString decl = QStringLiteral("%1 %2 {\n").arg(kind, name);
+    for (int i = 0; i < bodyLines.size(); ++i) {
+        const QString suffix =
+            (isEnum && i + 1 < bodyLines.size()) ? QStringLiteral(",")
+                                                 : QString();
+        decl += QStringLiteral("    %1%2\n").arg(bodyLines[i], suffix);
+    }
+    decl += QStringLiteral("};");
+
+    if (outDecl) *outDecl = decl;
+    return true;
+}
 }  // namespace
 
 DecompileView::DecompileView(QWidget* parent) : QTextEdit(parent) {
@@ -310,6 +473,73 @@ void DecompileView::contextMenuEvent(QContextMenuEvent* event) {
                 this, [this, tokenAddr] { emit findReferences(tokenAddr); });
         }
     }
+
+    // Retype & struct/enum quick-editor actions (via existing
+    // WorkspaceController APIs).
+    const dc::Addr funcAddr = activeFunctionAddr();
+    const dc::Addr retypeTarget = tokenAddr != 0 ? tokenAddr : funcAddr;
+    if (controller_ && controller_->hasImage() && retypeTarget != 0) {
+        if (!menu.isEmpty()) menu.addSeparator();
+        menu.addAction(
+            QStringLiteral("Retype / Set Signature\u2026"), this,
+            [this, retypeTarget] { promptRetypeFunction(retypeTarget); });
+        menu.addAction(
+            QStringLiteral("Add Struct / Enum Definition\u2026"), this,
+            [this, retypeTarget] { promptAddTypeDefinition(retypeTarget); });
+    }
+
+    // Constant formatter helper on a selected/under-cursor integer literal.
+    quint64 constUVal = 0;
+    qint64 constSVal = 0;
+    const QString constCandidate = findQuery;
+    if (!constCandidate.isEmpty() &&
+        parseIntLiteral(constCandidate, &constUVal, &constSVal)) {
+        if (!menu.isEmpty()) menu.addSeparator();
+        const QString hexStr = QStringLiteral("0x%1").arg(constUVal, 0, 16);
+        const QString decSignedStr = QString::number(constSVal);
+        const QString decUnsignedStr = QString::number(constUVal);
+        const QString charStr = formatCharLiteral(constUVal);
+
+        QMenu* fmtMenu = menu.addMenu(
+            QStringLiteral("Format Constant (%1)").arg(findText));
+        const auto copyToClipboard = [](const QString& text) {
+            if (QClipboard* cb = QGuiApplication::clipboard()) {
+                cb->setText(text);
+            }
+        };
+        fmtMenu->addAction(
+            QStringLiteral("Hex: %1 (copy)").arg(hexStr), this,
+            [copyToClipboard, hexStr] { copyToClipboard(hexStr); });
+        fmtMenu->addAction(
+            QStringLiteral("Dec (signed): %1 (copy)").arg(decSignedStr), this,
+            [copyToClipboard, decSignedStr] {
+                copyToClipboard(decSignedStr);
+            });
+        fmtMenu->addAction(
+            QStringLiteral("Dec (unsigned): %1 (copy)").arg(decUnsignedStr),
+            this, [copyToClipboard, decUnsignedStr] {
+                copyToClipboard(decUnsignedStr);
+            });
+        if (!charStr.isEmpty()) {
+            fmtMenu->addAction(
+                QStringLiteral("Char: %1 (copy)").arg(charStr), this,
+                [copyToClipboard, charStr] { copyToClipboard(charStr); });
+        }
+        fmtMenu->addSeparator();
+        const QPoint tipPos = event->globalPos();
+        QString summary = QStringLiteral("Hex: %1\nDec (signed): %2\n"
+                                         "Dec (unsigned): %3")
+                              .arg(hexStr, decSignedStr, decUnsignedStr);
+        if (!charStr.isEmpty()) {
+            summary += QStringLiteral("\nChar: %1").arg(charStr);
+        }
+        fmtMenu->addAction(
+            QStringLiteral("Show All Interpretations"), this,
+            [this, tipPos, summary] {
+                QToolTip::showText(tipPos, summary, this);
+            });
+    }
+
     if (menu.isEmpty()) return;
 
     QAction* picked = menu.exec(event->globalPos());
@@ -317,6 +547,135 @@ void DecompileView::contextMenuEvent(QContextMenuEvent* event) {
         findAll(findQuery);
         showSearchBar();
     }
+}
+
+dc::Addr DecompileView::activeFunctionAddr() const {
+    if (!controller_ || !controller_->hasImage()) return 0;
+    const QString t = title_.trimmed();
+    if (t.startsWith(QLatin1String("0x"), Qt::CaseInsensitive)) {
+        bool ok = false;
+        const quint64 raw = t.toULongLong(&ok, 16);
+        if (ok && raw != 0) {
+            const dc::Addr entry = controller_->functionEntryFor(raw);
+            return entry != 0 ? entry : static_cast<dc::Addr>(raw);
+        }
+    }
+    return 0;
+}
+
+void DecompileView::promptRetypeFunction(dc::Addr addr) {
+    if (!controller_ || !controller_->hasImage() || addr == 0) return;
+    const dc::Addr entry = controller_->functionEntryFor(addr);
+    const dc::Addr target = entry != 0 ? entry : addr;
+
+    bool ok = false;
+    const QString spec = QInputDialog::getText(
+        this, QStringLiteral("Retype / Set Function Signature"),
+        QStringLiteral("Signature for function at 0x%1\n"
+                       "(void | TYPE | TYPE(param, ...) | void(...); "
+                       "empty or 'auto' clears):")
+            .arg(target, 0, 16),
+        QLineEdit::Normal, controller_->signatureOverrideFor(target), &ok);
+    if (!ok) return;
+
+    QString error;
+    if (!controller_->setSignatureOverride(target, spec, &error)) {
+        QMessageBox::warning(
+            this, QStringLiteral("Signature Rejected"),
+            error.isEmpty() ? QStringLiteral("Invalid signature specification.")
+                            : error);
+        return;
+    }
+    controller_->requestDecompile(target);
+}
+
+void DecompileView::promptAddTypeDefinition(dc::Addr addr) {
+    if (!controller_ || !controller_->hasImage() || addr == 0) return;
+    const dc::Addr entry = controller_->functionEntryFor(addr);
+    const dc::Addr target = entry != 0 ? entry : addr;
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("Add Struct / Enum Definition"));
+    dlg.resize(460, 320);
+
+    auto* layout = new QVBoxLayout(&dlg);
+    auto* form = new QFormLayout();
+
+    auto* kindBox = new QComboBox(&dlg);
+    kindBox->addItems({QStringLiteral("struct"), QStringLiteral("enum")});
+    auto* nameEdit = new QLineEdit(&dlg);
+    nameEdit->setPlaceholderText(QStringLiteral("e.g. PacketHeader"));
+
+    form->addRow(QStringLiteral("Kind:"), kindBox);
+    form->addRow(QStringLiteral("Name:"), nameEdit);
+    layout->addLayout(form);
+
+    auto* fieldsEdit = new QPlainTextEdit(&dlg);
+    fieldsEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    fieldsEdit->setPlaceholderText(
+        QStringLiteral("uint32_t offset;\nuint16_t flags;\nconst char* name;"));
+    layout->addWidget(new QLabel(QStringLiteral("Fields / Entries:"), &dlg));
+    layout->addWidget(fieldsEdit, 1);
+
+    connect(kindBox, &QComboBox::currentTextChanged, &dlg,
+            [fieldsEdit](const QString& kind) {
+                if (kind == QLatin1String("enum")) {
+                    fieldsEdit->setPlaceholderText(
+                        QStringLiteral("STATE_IDLE = 0,\nSTATE_ACTIVE = 1"));
+                } else {
+                    fieldsEdit->setPlaceholderText(QStringLiteral(
+                        "uint32_t offset;\nuint16_t flags;\nconst char* name;"));
+                }
+            });
+
+    auto* note = new QLabel(
+        QStringLiteral("Persisted as a session 'pre' comment at 0x%1.")
+            .arg(target, 0, 16),
+        &dlg);
+    note->setWordWrap(true);
+    layout->addWidget(note);
+
+    auto* errorLabel = new QLabel(&dlg);
+    errorLabel->setStyleSheet(QStringLiteral("color: #c0392b;"));
+    errorLabel->setWordWrap(true);
+    errorLabel->hide();
+    layout->addWidget(errorLabel);
+
+    auto* buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    QString formattedDecl;
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, [&] {
+        QString validationError;
+        if (!validateAndBuildTypeDecl(kindBox->currentText(), nameEdit->text(),
+                                      fieldsEdit->toPlainText(), &formattedDecl,
+                                      &validationError)) {
+            errorLabel->setText(validationError);
+            errorLabel->show();
+            return;
+        }
+        dlg.accept();
+    });
+
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    QString err;
+    if (!controller_->addComment(target, QStringLiteral("pre"), formattedDecl,
+                                 &err)) {
+        QMessageBox::warning(
+            this, QStringLiteral("Could Not Save Definition"),
+            err.isEmpty()
+                ? QStringLiteral("Session comment database is not ready yet.")
+                : err);
+        return;
+    }
+    QMessageBox::information(
+        this, QStringLiteral("Type Definition Saved"),
+        QStringLiteral("Saved at 0x%1 as a session 'pre' comment:\n\n%2")
+            .arg(target, 0, 16)
+            .arg(formattedDecl));
 }
 
 namespace {

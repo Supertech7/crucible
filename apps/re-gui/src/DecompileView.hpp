@@ -107,6 +107,12 @@ private:
     // Returns 0 when the position is not on a resolvable token.
     dc::Addr resolveTokenAt(const QPoint& pos, QString* name) const;
 
+    // Resolves the currently displayed function's entry address from
+    // title_ ("0x<hex>"), returning 0 when unavailable.
+    dc::Addr activeFunctionAddr() const;
+    void promptRetypeFunction(dc::Addr addr);
+    void promptAddTypeDefinition(dc::Addr addr);
+
     // ---- search internals ----
     struct SearchMatch {
         int pos = 0;      // absolute QTextDocument position (UTF-16)
