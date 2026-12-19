@@ -629,7 +629,7 @@ ExprPtr normalizeUnsignedGuardCmp(const ExprPtr& cond) {
 // Comparison ops with the immediate moved to the right-hand side.
 // (Distinct from the path-facts helpers above: these also cover the
 // unsigned comparisons.)
-BinOp boundSwapCmp(BinOp op, const ArchInfo& arch) {
+BinOp boundSwapCmp(BinOp op, const ArchInfo& /*arch*/) {
     switch (op) {
         case BinOp::Lt:  return BinOp::Gt;
         case BinOp::Le:  return BinOp::Ge;
@@ -644,7 +644,7 @@ BinOp boundSwapCmp(BinOp op, const ArchInfo& arch) {
 }
 
 // Comparison that holds when the original condition is false.
-BinOp boundNegateCmp(BinOp op, const ArchInfo& arch) {
+BinOp boundNegateCmp(BinOp op, const ArchInfo& /*arch*/) {
     switch (op) {
         case BinOp::Lt:  return BinOp::Ge;
         case BinOp::Le:  return BinOp::Gt;
@@ -664,7 +664,7 @@ BinOp boundNegateCmp(BinOp op, const ArchInfo& arch) {
 // exact `expr == imm` equality; otherwise `op`/`imm` is an inclusive range
 // bound with the polarity of `cond == truth` already applied.
 
-bool isIntCompare(BinOp op, const ArchInfo& arch) {
+bool isIntCompare(BinOp op, const ArchInfo& /*arch*/) {
     switch (op) {
         case BinOp::Lt: case BinOp::Le: case BinOp::Gt: case BinOp::Ge:
         case BinOp::LtU: case BinOp::LeU: case BinOp::GtU: case BinOp::GeU:
@@ -854,7 +854,7 @@ bool boundsToIndexRange(const std::vector<RawBound>& bounds, int64_t delta,
 // Resolves `idxRaw` when it is a bare register: scans `order` (innermost
 // block first) for the last assign to that register and returns its value.
 ResolvedIndex resolveSwitchIndex(const ExprPtr& idxRaw,
-                               const std::vector<const std::vector<Stmt>*>& order, const ArchInfo& arch) {
+                               const std::vector<const std::vector<Stmt>*>& order, const ArchInfo& /*arch*/) {
     ResolvedIndex r;
     r.expr = idxRaw;
     if (!idxRaw || idxRaw->kind != Expr::Kind::Reg) return r;
@@ -890,7 +890,7 @@ ResolvedIndex resolveSwitchIndex(const ExprPtr& idxRaw,
 // guard exists or the structure is ambiguous.
 bool collectGuardChain(Function& fn, BasicBlock& dispatch,
                        const std::unordered_map<Addr, int>& blockAt,
-                       std::vector<GuardStep>& guards, Addr& defaultAddr, const ArchInfo& arch) {
+                       std::vector<GuardStep>& guards, Addr& defaultAddr, const ArchInfo& /*arch*/) {
     std::unordered_map<Addr, BasicBlock*> byStart;
     for (auto& b : fn.blocks) byStart[b.start] = &b;
 
@@ -1091,7 +1091,7 @@ ScalarTy scalarTyFromName(const std::string& name, const ArchInfo& arch) {
     return arch.addrBits >= 64 ? ScalarTy::I64 : ScalarTy::I32;
 }
 
-Cand scalarTyToCand(ScalarTy s, const ArchInfo& arch) {
+Cand scalarTyToCand(ScalarTy s, const ArchInfo& /*arch*/) {
     Cand c;
     if (s == ScalarTy::I8 || s == ScalarTy::U8 || s == ScalarTy::I16 ||
         s == ScalarTy::U16) {
@@ -1107,7 +1107,7 @@ Cand scalarTyToCand(ScalarTy s, const ArchInfo& arch) {
     return c;
 }
 
-bool immFits(ScalarTy t, int64_t v, const ArchInfo& arch) {
+bool immFits(ScalarTy t, int64_t v, const ArchInfo& /*arch*/) {
     switch (t) {
         case ScalarTy::I8: return v >= -128 && v <= 127;
         case ScalarTy::U8: return v >= 0 && v <= 255;
@@ -1309,7 +1309,7 @@ bool scanAddrExpr(const ExprPtr& e, std::vector<uint32_t>& bases,
 }
 
 void scanAddrRoot(const ExprPtr& e, std::unordered_map<uint32_t, UseInfo>& uses,
-                  int width, const ArchInfo& arch) {
+                  int width, const ArchInfo& /*arch*/) {
     std::vector<uint32_t> bases;
     const bool clean = scanAddrExpr(e, bases, uses, width);
     // Exactly one base-register occurrence makes a clean pointer offset;
@@ -1358,7 +1358,7 @@ void scanStmtUses(const Stmt& stmt, std::unordered_map<uint32_t, UseInfo>& uses,
 // read of B under B|Eq; joins keep a state only when every predecessor agrees
 // (Eq absorbs into the concrete state since it satisfies both reads).
 
-PairState pairMeet(PairState x, PairState y, const ArchInfo& arch) {
+PairState pairMeet(PairState x, PairState y, const ArchInfo& /*arch*/) {
     if (x == y) return x;
     if (x == PairState::Unk || y == PairState::Unk) return PairState::Unk;
     if (x == PairState::Eq) return y;

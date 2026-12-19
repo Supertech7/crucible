@@ -4177,7 +4177,7 @@ private:
                 return false;
             if (lane == lanes - 1)
                 imm = core->rhs->imm;
-            else if (core->rhs->imm != imm)
+            else if (static_cast<uint64_t>(core->rhs->imm) != imm)
                 return false;
         }
         if (!(va) || imm >= w) return false;
@@ -4463,7 +4463,8 @@ private:
                 bitex->lhs->loBit == lane * 8 && bitex->lhs->bits == 8) {
                 ctrlbase = bitex->lhs->lhs;
             } else if ((bitex->loBit - 7) % 8 == 0 &&
-                       bitex->loBit / 8 == static_cast<uint32_t>(lane)) {
+                       static_cast<uint32_t>(bitex->loBit / 8) ==
+                           static_cast<uint32_t>(lane)) {
                 ctrlbase = bitex->lhs;
             } else {
                 return false;

@@ -1998,6 +1998,26 @@ private:
     std::vector<const ElfSymbol*> fnPtrs_;
 };
 
+struct FuzzEnv {
+    bool set = false;
+    std::string val;
+};
+
+FuzzEnv fuzzEnv(const char* name) {
+#ifdef _MSC_VER
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return {};
+    FuzzEnv out{true, buf};
+    std::free(buf);
+    return out;
+#else
+    const char* s = std::getenv(name);
+    if (!s) return {};
+    return {true, s};
+#endif
+}
+
 // One full decompile pass over (view, sym): the same chain the CLI
 // buildOne + emitProgram run, minus program-level metadata the fuzz
 // view cannot produce. Exceptions are swallowed (parsers are total);
@@ -2005,7 +2025,7 @@ private:
 void decompileOneImpl(const ProgramView& view, const ElfSymbol& sym,
                       const ArchInfo& ai, Stats& st) {
     ++st.decompRuns;
-    const bool trace = std::getenv("FUZZ_DECOMP_TRACE") != nullptr;
+    const bool trace = fuzzEnv("FUZZ_DECOMP_TRACE").set;
     auto markStage = [&](const char* s) {
         if (trace)
             std::cerr << "    [decomp " << static_cast<int>(ai.id) << "] "
@@ -2067,8 +2087,8 @@ void decompileOneImpl(const ProgramView& view, const ElfSymbol& sym,
 void decompileOne(const ProgramView& view, const ElfSymbol& sym,
                   const ArchInfo& ai, Stats& st) {
     static const int kTimeoutMs = [] {
-        const char* e = std::getenv("FUZZ_DECOMP_TIMEOUT_MS");
-        return e ? std::atoi(e) : 5000;
+        const FuzzEnv e = fuzzEnv("FUZZ_DECOMP_TIMEOUT_MS");
+        return e.set ? std::atoi(e.val.c_str()) : 5000;
     }();
     if (kTimeoutMs <= 0) {
         decompileOneImpl(view, sym, ai, st);
@@ -2356,7 +2376,7 @@ ProjectData makeReprojSeedProject() {
 
 void feedAll(const std::vector<uint8_t>& buf, Stats& st,
              bool reprojDeepSample) {
-    const bool trace = std::getenv("FUZZ_TRACE") != nullptr;
+    const bool trace = fuzzEnv("FUZZ_TRACE").set;
     auto mark = [&](const char* tag) {
         if (trace) std::cerr << "  [" << tag << "]\n";
     };
@@ -2389,7 +2409,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st,
     // loaders, sigCorpusToText serialization, saveSigFile->loadSigFile
     // round-trips, and mergeCorpora dedup/conflict resolution.
     std::optional<SigCorpus> sigs;
-    const bool noSig = std::getenv("FUZZ_NO_SIG") != nullptr;
+    const bool noSig = fuzzEnv("FUZZ_NO_SIG").set;
     mark(".sig corpus ");
     try {
       if (!noSig) {
@@ -2479,7 +2499,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st,
             // stepped on the matching engine, with the first writable
             // segment as the data window — loader -> emu coverage the
             // raw-byte stepping below can't reach.
-            const bool noEmuImg = std::getenv("FUZZ_NO_EMU") != nullptr;
+            const bool noEmuImg = fuzzEnv("FUZZ_NO_EMU").set;
             if (!noEmuImg &&
                 (img->arch() == ArchId::X64 ||
                  img->arch() == ArchId::AARCH64)) {
@@ -2549,7 +2569,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st,
             // Sampled ~1/4: image decompiles are the most expensive
             // target (real functions -> full pass chain + structurer).
             const bool noDecImg =
-                std::getenv("FUZZ_NO_DECOMPILE") != nullptr ||
+                fuzzEnv("FUZZ_NO_DECOMPILE").set ||
                 (buf[0] & 3) != 0;
             if (!noDecImg) {
                 try {
@@ -2605,7 +2625,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st,
             // (RV32); symbol-table functions run the same bounded
             // buildFunction -> passes -> emit chain as the image path.
             const bool noDecElf =
-                std::getenv("FUZZ_NO_DECOMPILE") != nullptr ||
+                fuzzEnv("FUZZ_NO_DECOMPILE").set ||
                 buf.empty() || (buf[0] & 3) != 0;
             if (!noDecElf) {
                 try {
@@ -2945,13 +2965,14 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st,
     try {
         const IArchBackend* all[] = {
             &rv32Backend(), &rv64Backend(), &x64Backend(), &arm64Backend()};
-        const char* only = std::getenv("FUZZ_DECODE_ARCH");
+        const FuzzEnv onlyEnv = fuzzEnv("FUZZ_DECODE_ARCH");
+        const char* only = onlyEnv.set ? onlyEnv.val.c_str() : nullptr;
         std::vector<const IArchBackend*> kBackends;
         for (const IArchBackend* be : all) {
             if (!only || std::strcmp(only, be->archInfo().name.c_str()) == 0)
                 kBackends.push_back(be);
         }
-        if (std::getenv("FUZZ_NO_DECODE") != nullptr) kBackends.clear();
+        if (fuzzEnv("FUZZ_NO_DECODE").set) kBackends.clear();
         auto runStream = [&](std::span<const uint8_t> bytes, Addr base) {
             for (const IArchBackend* be : kBackends) {
                 std::span<const uint8_t> rest = bytes;
@@ -2988,7 +3009,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st,
     // on mutant bytes as an instruction stream (synthetic ProgramView,
     // arch rotated RV32/RV64/X64/AARCH64) — the post-lift pipeline the
     // decode sweep above never reaches. Bounded: <=2 KiB code, one fn.
-    const bool noDec = std::getenv("FUZZ_NO_DECOMPILE") != nullptr;
+    const bool noDec = fuzzEnv("FUZZ_NO_DECOMPILE").set;
     if (!noDec) {
         try {
             decompileSmoke(buf, st);
@@ -3006,7 +3027,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st,
     // bounded RSP packet sweep. Prime tables point the integer regs
     // and all k-mask regs into the mapped data window so loads/stores
     // — including EVEX masked Scatters — resolve rather than fault.
-    const bool noEmu = std::getenv("FUZZ_NO_EMU") != nullptr;
+    const bool noEmu = fuzzEnv("FUZZ_NO_EMU").set;
     if (!noEmu && buf.size() >= 16) {
         try {
             const size_t cap = std::min<size_t>(buf.size(), 8192);
@@ -3082,7 +3103,7 @@ void feedAll(const std::vector<uint8_t>& buf, Stats& st,
     // known function <= 4 KiB) so the pass chain sees mutant bytes
     // without unbounded runtime. openReproj() gives the image-less
     // ReprojDb-backed context over the same mutant bytes.
-    const bool noScript = std::getenv("FUZZ_NO_SCRIPT") != nullptr;
+    const bool noScript = fuzzEnv("FUZZ_NO_SCRIPT").set;
     try {
         if (!noScript) {
         if (auto ctx = ScriptContext::open(tmpBin)) {
@@ -3266,7 +3287,7 @@ void usage(const char* argv0) {
 
 int main(int argc, char** argv) {
 #if defined(_WIN32)
-    if (std::getenv("FUZZ_CRASHTRACE") != nullptr) {
+    if (fuzzEnv("FUZZ_CRASHTRACE").set) {
         SetUnhandledExceptionFilter(fuzzCrashHandler);
     }
 #endif
@@ -3308,8 +3329,9 @@ int main(int argc, char** argv) {
     // FUZZ_FEED=<file>: bypass mutation and feed the exact bytes through
     // feedAll once per iteration (repro mode for a preserved mutant).
     std::vector<uint8_t> fed;
-    if (const char* feed = std::getenv("FUZZ_FEED")) {
-        std::ifstream ff(feed, std::ios::binary);
+    const FuzzEnv feedEnv = fuzzEnv("FUZZ_FEED");
+    if (feedEnv.set) {
+        std::ifstream ff(feedEnv.val, std::ios::binary);
         fed.assign(std::istreambuf_iterator<char>(ff),
                    std::istreambuf_iterator<char>());
         iterations = 1;
@@ -3317,7 +3339,7 @@ int main(int argc, char** argv) {
     }
     for (uint64_t it = 0; it < iterations; it++) {
         std::vector<uint8_t> buf;
-        if (!fed.empty() || std::getenv("FUZZ_FEED")) {
+        if (!fed.empty() || feedEnv.set) {
             buf = fed;
         } else {
             const auto& s = corpus[static_cast<size_t>(rng.below(corpus.size()))];
