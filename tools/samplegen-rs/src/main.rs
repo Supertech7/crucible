@@ -7,6 +7,7 @@ use samplegen_core::generator::{self, GenerateOptions};
 use samplegen_core::guide;
 use samplegen_core::inventory::{self, scan_inventory, InventoryRow};
 use samplegen_core::protect::atomic_write;
+use samplegen_core::report;
 use samplegen_core::verify::{self, VerifyOptions};
 
 #[derive(Parser)]
@@ -75,6 +76,11 @@ enum Commands {
             help = "Per-process timeout for compiler and analyzer invocations"
         )]
         timeout_secs: u64,
+        #[arg(
+            long,
+            help = "Print the resolved generation plan without writing files"
+        )]
+        dry_run: bool,
     },
     Verify {
         #[arg(long, help = "Sample corpus directory")]
@@ -96,6 +102,25 @@ enum Commands {
         #[arg(long, help = "Write inventory export to this file instead of stdout")]
         output: Option<PathBuf>,
         #[arg(long, help = "Allow --output to replace an existing file")]
+        force: bool,
+    },
+    Report {
+        #[arg(long, help = "Sample corpus directory")]
+        outdir: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Write the corpus report to this JSON file instead of stdout"
+        )]
+        output: Option<PathBuf>,
+        #[arg(
+            long = "emit-detection",
+            help = "Write YARA, Sigma, and KQL fixture-detection artifacts under this directory"
+        )]
+        emit_detection: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Allow report and detection artifacts to replace existing files"
+        )]
         force: bool,
     },
     Guide {
@@ -157,8 +182,16 @@ fn run_cli() -> Result<u8, String> {
             force,
             read_only,
             timeout_secs,
+            dry_run,
         }) => {
             let options = generate_options(outdir, !skip_compilers, force, read_only, timeout_secs);
+            if dry_run {
+                print!(
+                    "{}",
+                    report::render_generation_plan(&options.outdir, !skip_compilers)
+                );
+                return Ok(0);
+            }
             let report = generator::generate(&options, &mut |line| println!("{line}"))?;
             println!("generated {} files", report.files.len());
             if verify_after {
@@ -198,6 +231,27 @@ fn run_cli() -> Result<u8, String> {
                 InventoryFormat::Csv => inventory::export_csv(&rows),
             };
             write_or_print(output.as_deref(), rendered.as_bytes(), force).map(|_| 0)
+        }
+        Some(Commands::Report {
+            outdir,
+            output,
+            emit_detection,
+            force,
+        }) => {
+            let outdir = outdir.unwrap_or_else(samplegen_core::default_outdir);
+            let corpus_report = report::build_report(&outdir)?;
+            let rendered = serde_json::to_string_pretty(&corpus_report)
+                .map_err(|e| format!("cannot serialize corpus report: {e}"))?;
+            write_or_print(output.as_deref(), rendered.as_bytes(), force)?;
+            if let Some(dir) = emit_detection {
+                let paths = report::write_detection_artifacts(&dir, force)?;
+                println!(
+                    "detection artifacts written to {} ({} files)",
+                    dir.display(),
+                    paths.len()
+                );
+            }
+            Ok(0)
         }
         Some(Commands::Guide { filter }) => {
             print!("{}", guide::render_text(filter.as_deref()));

@@ -100,6 +100,16 @@ pub fn sections() -> Vec<GuideSection> {
                 ("vtable-itanium.elf", "Stripped ELF32 Itanium vtable/typeinfo pointer chains."),
             ],
         },
+        GuideSection {
+            title: "9. Corpus reporting and detector artifacts",
+            summary: "Machine-readable coverage, entropy, diversity, manifest integrity, and emitted YARA/Sigma/KQL fixtures.",
+            body: "`samplegen report` scans the expected fixture inventory and emits a JSON corpus report with per-file SHA-256, entropy, byte-profile ratios, feature tags, manifest provenance, category/format/architecture coverage, and 4-gram Jaccard diversity. `--emit-detection` writes detector-regression artifacts for the corpus families: YARA file-shape rules plus Sigma and KQL file-inventory queries. `generate --dry-run` prints the resolved file plan without writing outputs.",
+            fixtures: &[
+                ("samplegen report --output corpus-report.json", "Machine-readable coverage and byte-metric report."),
+                ("samplegen report --emit-detection detections", "YARA/Sigma/KQL artifacts for corpus detector regression."),
+                ("samplegen generate --dry-run", "Resolved generation plan with no filesystem writes."),
+            ],
+        },
     ]
 }
 

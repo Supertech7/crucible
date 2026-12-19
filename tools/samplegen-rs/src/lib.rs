@@ -5,6 +5,7 @@ pub mod guide;
 pub mod inventory;
 pub mod process;
 pub mod protect;
+pub mod report;
 pub mod verify;
 
 use std::path::PathBuf;
