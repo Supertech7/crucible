@@ -13,6 +13,7 @@ add_library(dc
     src/elf.cpp
     src/elf64.cpp
     src/firmware.cpp
+    src/firmware_profiles.cpp
     src/image.cpp
     src/pe.cpp
     src/macho.cpp
@@ -3172,3 +3173,15 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_alias_tests>")
 endif()
 add_test(NAME dc_alias_tests COMMAND dc_alias_tests)
+
+# Embedded firmware ISA profile catalog tests (include/dc/firmware_profiles.hpp).
+add_executable(dc_firmware_profiles_tests tests/firmware_profiles_tests.cpp)
+target_link_libraries(dc_firmware_profiles_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_firmware_profiles_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_firmware_profiles_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_firmware_profiles_tests>")
+endif()
+add_test(NAME dc_firmware_profiles_tests COMMAND dc_firmware_profiles_tests)
