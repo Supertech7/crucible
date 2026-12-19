@@ -2174,6 +2174,55 @@ dc::Result<dc::CliCaptureResult> runCliInProcess(
 // the post-parse body of the old main(); `cache == nullptr` forces a fresh
 // context (plain CLI invocations).
 int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
+    if (opt.listProfiles) {
+        for (const dc::FirmwareProfile& p : dc::listFirmwareProfiles()) {
+            char baseBuf[32];
+            std::snprintf(baseBuf, sizeof(baseBuf), "0x%llx",
+                          static_cast<unsigned long long>(p.defaultLoadBase));
+            std::cout << p.name
+                      << "  " << p.endianness
+                      << "  " << static_cast<unsigned>(p.pointerBits) << "-bit"
+                      << "  base=" << baseBuf
+                      << "  " << (p.sleighRequired ? "sleigh" : "native");
+            if (p.sleighRequired && !p.sleighSpecHint.empty()) {
+                std::cout << " (" << p.sleighSpecHint << ")";
+            }
+            std::cout << "  " << p.archLabel << "\n";
+        }
+        return 0;
+    }
+
+    if (!opt.profileName.empty()) {
+        const dc::FirmwareProfile* prof =
+            dc::findFirmwareProfile(opt.profileName);
+        if (!prof) {
+            std::cerr << "error: unknown firmware profile '" << opt.profileName
+                      << "'; available profiles:";
+            for (const dc::FirmwareProfile& p : dc::listFirmwareProfiles()) {
+                std::cerr << " " << p.name;
+            }
+            std::cerr << "\n";
+            return 2;
+        }
+        if (!opt.archHint) {
+            opt.archHint = prof->archId;
+        }
+        if (!opt.rawBase) {
+            opt.rawBase = prof->defaultLoadBase;
+        }
+        if (!opt.imageMode && prof->archId != dc::ArchId::RV32) {
+            opt.imageMode = true;
+        }
+        if (prof->sleighRequired && opt.sleighPath.empty()) {
+            std::cerr << "note: profile '" << prof->name
+                      << "' is SLEIGH-backed; pass --sleigh "
+                      << (prof->sleighSpecHint.empty()
+                              ? std::string_view("<spec>.slaspec")
+                              : prof->sleighSpecHint)
+                      << " to decode/lift\n";
+        }
+    }
+
     // --sarif is a decompile-pipeline export: it cannot combine with the
     // standalone modes that return before any function is built (their
     // dispatch is below), nor with the inventory/emulate early-returns

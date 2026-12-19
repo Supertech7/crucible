@@ -189,6 +189,36 @@ bool parseMetaFlag(const std::string& arg, char** argv, int& i, int argc,
     return true;
 }
 
+// Handles --profiles and --profile NAME / --profile=NAME.
+// Extracted into a helper for the same MSVC nested-block reason as
+// parseDbOpFlag.
+bool parseProfileFlag(const std::string& arg, char** argv, int& i, int argc,
+                      bool& listProfiles, std::string& profileName,
+                      int& exitCode) {
+    if (arg == "--profiles") {
+        listProfiles = true;
+        return true;
+    }
+    std::string value;
+    if (arg.size() > 9 && arg[9] == '=') {
+        value = arg.substr(10);
+    } else {
+        if (i + 1 >= argc) {
+            std::cerr << "error: --profile requires a profile name\n";
+            exitCode = 2;
+            return false;
+        }
+        value = argv[++i];
+    }
+    if (value.empty()) {
+        std::cerr << "error: --profile requires a profile name\n";
+        exitCode = 2;
+        return false;
+    }
+    profileName = std::move(value);
+    return true;
+}
+
 }  // namespace
 
 void usage() {
@@ -241,6 +271,10 @@ void usage() {
                  "                    flat binary (rv32|rv64|x86|x64|arm|\n"
                  "                    aarch64|sleigh; default rv32). Container\n"
                  "                    formats carry their own arch\n"
+                 "  --profiles        list built-in firmware ISA profiles and exit\n"
+                 "  --profile NAME    apply a firmware profile's default arch\n"
+                 "                    and raw load base (unless overridden by\n"
+                 "                    --arch or --raw)\n"
                  "  --sleigh FILE     with --image: decode/lift the input via a\n"
                  "                    SLEIGH spec (.slaspec/.sinc source;\n"
                  "                    .include resolves relative to the spec\n"
@@ -615,10 +649,19 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     std::vector<DbOp> dbOps;
     bool mcpMode = false;
     bool rpcMode = false;
+    bool listProfiles = false;
+    std::string profileName;
 
     bool dumpDisasmFlag = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        if (arg == "--profiles" || arg == "--profile" ||
+            arg.rfind("--profile=", 0) == 0) {
+            if (!parseProfileFlag(arg, argv, i, argc, listProfiles,
+                                  profileName, exitCode))
+                return false;
+            continue;
+        }
         if (arg == "-h" || arg == "--help") {
             usage();
             exitCode = 0; return false;
@@ -1518,6 +1561,8 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.dbOps = std::move(dbOps);
     opt.mcpMode = mcpMode;
     opt.rpcMode = rpcMode;
+    opt.listProfiles = listProfiles;
+    opt.profileName = std::move(profileName);
     return true;
 }
 

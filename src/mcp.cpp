@@ -21,7 +21,10 @@
 #include "dc/mcp.hpp"
 
 #include "dc/collab.hpp"  // SyncEngine/OpLog (collab_conflicts .reops reader)
+#include "dc/firmware_profiles.hpp"
+#include "dc/image.hpp"
 #include "dc/jsonutil.hpp"
+#include "dc/string_deobf.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -3185,6 +3188,218 @@ Json collabConflicts(const Json& args, std::string& errMsg) {
     return debugTextResult(out, false);
 }
 
+bool parseU64Arg(const Json& args, const char* key, uint64_t& out) {
+    const Json* v = member(args, key);
+    if (!v) return false;
+    if (v->type == Json::Type::Num) {
+        if (!std::isfinite(v->number) || v->number < 0.0) return false;
+        out = static_cast<uint64_t>(v->number);
+        return true;
+    }
+    if (v->type == Json::Type::Str && !v->str.empty()) {
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long long val = std::strtoull(v->str.c_str(), &end, 0);
+        if (errno == 0 && end && *end == '\0' && end != v->str.c_str()) {
+            out = static_cast<uint64_t>(val);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool parseKeyBytes(const std::string& text, std::vector<uint8_t>& out) {
+    out.clear();
+    std::string hex;
+    hex.reserve(text.size());
+    for (char c : text) {
+        if (c == ' ' || c == '\t' || c == ':' || c == '-' || c == '_') continue;
+        hex.push_back(c);
+    }
+    if (hex.size() >= 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) {
+        hex.erase(0, 2);
+    }
+    if (hex.empty() || (hex.size() % 2) != 0) return false;
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        auto nibble = [](char ch) -> int {
+            if (ch >= '0' && ch <= '9') return ch - '0';
+            if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+            if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+            return -1;
+        };
+        const int hi = nibble(hex[i]);
+        const int lo = nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    return !out.empty();
+}
+
+Json mcpListFirmwareProfiles() {
+    Json arr = Json::arrayV();
+    for (const FirmwareProfile& p : listFirmwareProfiles()) {
+        Json obj = Json::objectV();
+        obj.set("name", Json::stringV(std::string(p.name)));
+        obj.set("arch_label", Json::stringV(std::string(p.archLabel)));
+        obj.set("endianness", Json::stringV(std::string(p.endianness)));
+        obj.set("pointer_bits",
+                Json::numberV(static_cast<double>(p.pointerBits)));
+        obj.set("default_load_base", Json::stringV(hex64(p.defaultLoadBase)));
+        obj.set("alignment", Json::numberV(static_cast<double>(p.alignment)));
+        obj.set("sleigh_required", Json::booleanV(p.sleighRequired));
+        obj.set("cli_arch_arg", Json::stringV(std::string(p.cliArchArg)));
+        obj.set("sleigh_spec_hint",
+                Json::stringV(std::string(p.sleighSpecHint)));
+        obj.set("notes", Json::stringV(std::string(p.notes)));
+        obj.set("cli_hint", Json::stringV(formatCliHint(p)));
+        arr.arr.push_back(std::move(obj));
+    }
+    return debugTextResult(jsonDump(arr), false);
+}
+
+Json mcpDeobfuscateStrings(const McpSession& s, const Json& args,
+                           std::string& errMsg) {
+    constexpr uint64_t kMaxDeobfLen = 4096;
+    constexpr long long kMaxDeobfStrings = 256;
+
+    std::string pathErr;
+    const std::string path = s.resolvePath(args, pathErr);
+    if (path.empty()) {
+        errMsg = pathErr;
+        return Json{};
+    }
+
+    uint64_t addr = 0;
+    if (!parseU64Arg(args, "addr", addr)) {
+        errMsg = "deobfuscate_strings requires numeric/hex \"addr\"";
+        return Json{};
+    }
+
+    uint64_t len = 0;
+    if (member(args, "len")) {
+        if (!parseU64Arg(args, "len", len) || len > kMaxDeobfLen) {
+            errMsg = "deobfuscate_strings: \"len\" must be in 0..4096";
+            return Json{};
+        }
+    }
+
+    std::string methodStr = "xor";
+    if (member(args, "method")) {
+        if (!argString(args, "method", methodStr) || methodStr.empty()) {
+            errMsg = "deobfuscate_strings: \"method\" must be a non-empty string";
+            return Json{};
+        }
+    }
+    StringDeobfMethod method = StringDeobfMethod::XorSingle;
+    if (methodStr == "xor") {
+        method = StringDeobfMethod::XorSingle;
+    } else if (methodStr == "rolling_xor" || methodStr == "rolling") {
+        method = StringDeobfMethod::XorRolling;
+    } else if (methodStr == "add") {
+        method = StringDeobfMethod::AddKey;
+    } else if (methodStr == "sub") {
+        method = StringDeobfMethod::SubKey;
+    } else {
+        errMsg = "deobfuscate_strings: \"method\" must be one of "
+                 "xor|rolling_xor|add|sub";
+        return Json{};
+    }
+
+    uint64_t keyVal = 0;
+    std::vector<uint8_t> keyBytes;
+    const Json* keyJson = member(args, "key");
+    if (!keyJson) {
+        errMsg = "deobfuscate_strings requires \"key\"";
+        return Json{};
+    }
+    if (keyJson->type == Json::Type::Num) {
+        if (!parseU64Arg(args, "key", keyVal)) {
+            errMsg = "deobfuscate_strings: invalid numeric \"key\"";
+            return Json{};
+        }
+    } else if (keyJson->type == Json::Type::Str && !keyJson->str.empty()) {
+        if (method == StringDeobfMethod::XorRolling) {
+            if (!parseKeyBytes(keyJson->str, keyBytes)) {
+                errMsg = "deobfuscate_strings: rolling_xor \"key\" must be "
+                         "even-length hex bytes";
+                return Json{};
+            }
+        } else if (!parseU64Arg(args, "key", keyVal)) {
+            if (!parseKeyBytes(keyJson->str, keyBytes) || keyBytes.empty()) {
+                errMsg = "deobfuscate_strings: invalid \"key\"";
+                return Json{};
+            }
+            keyVal = keyBytes[0];
+        }
+    } else {
+        errMsg = "deobfuscate_strings: invalid \"key\"";
+        return Json{};
+    }
+
+    long long maxStrings = 16;
+    if (member(args, "max_strings")) {
+        if (!argInt(args, "max_strings", maxStrings) || maxStrings < 1 ||
+            maxStrings > kMaxDeobfStrings) {
+            errMsg = "deobfuscate_strings: \"max_strings\" must be in 1..256";
+            return Json{};
+        }
+    }
+
+    std::optional<Addr> rawBaseOverride = s.rawBase;
+    if (member(args, "raw_base")) {
+        uint64_t rb = 0;
+        if (!parseU64Arg(args, "raw_base", rb)) {
+            errMsg = "deobfuscate_strings: invalid \"raw_base\"";
+            return Json{};
+        }
+        rawBaseOverride = static_cast<Addr>(rb);
+    }
+
+    Result<BinaryImage> imgRes =
+        rawBaseOverride
+            ? [&]() {
+                  RawImageOptions ro;
+                  ro.base = *rawBaseOverride;
+                  if (s.defaultArch) ro.arch = *s.defaultArch;
+                  return BinaryImage::loadRawImage(path, ro);
+              }()
+            : BinaryImage::load(path);
+    if (!imgRes) {
+        return debugTextResult("deobfuscate_strings: " + imgRes.error, true);
+    }
+
+    ImageProgramView view(*imgRes);
+    DecryptorCallSite site;
+    site.bufAddr = static_cast<Addr>(addr);
+    site.length = static_cast<size_t>(len);
+    site.key = keyVal;
+    site.keyBytes = std::move(keyBytes);
+    site.method = method;
+
+    StringDeobfOptions dopt;
+    dopt.maxStrings = static_cast<size_t>(maxStrings);
+    dopt.maxStringLen = 256;
+    dopt.tryEmulate = false;
+
+    const auto recovered = deobfuscateStrings(view, {site}, dopt);
+    Json items = Json::arrayV();
+    for (const DecryptedString& ds : recovered) {
+        Json o = Json::objectV();
+        o.set("call_site", Json::stringV(hex64(ds.callSite)));
+        o.set("target_addr", Json::stringV(hex64(ds.targetAddr)));
+        o.set("text", Json::stringV(ds.text));
+        o.set("method", Json::stringV(ds.method));
+        o.set("confidence", Json::numberV(static_cast<double>(ds.confidence)));
+        o.set("steps", Json::numberV(static_cast<double>(ds.steps)));
+        items.arr.push_back(std::move(o));
+    }
+
+    Json out = Json::objectV();
+    out.set("count", Json::numberV(static_cast<double>(recovered.size())));
+    out.set("strings", std::move(items));
+    return debugTextResult(jsonDump(out), false);
+}
+
 // Runs a tool: builds argv, invokes the CLI, wraps output as an MCP
 // tool result. On protocol-level problems (bad args, unknown tool)
 // returns a Null Json and sets errMsg for a JSON-RPC error instead.
@@ -3260,6 +3475,14 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
     // flag or argv exists for it.
     if (name == "collab_conflicts") {
         return collabConflicts(args, errMsg);
+    }
+
+    if (name == "list_firmware_profiles") {
+        return mcpListFirmwareProfiles();
+    }
+
+    if (name == "deobfuscate_strings") {
+        return mcpDeobfuscateStrings(s, args, errMsg);
     }
 
     if (name == "decompile") {
@@ -4418,6 +4641,27 @@ Json toolsList() {
         "clear_overrides",
         "Clear session rename/type/load overrides.",
         toolSchema({}, {})));
+
+    tools.arr.push_back(makeTool(
+        "list_firmware_profiles",
+        "List built-in embedded firmware ISA profiles (endianness, pointer "
+        "width, default load base, alignment, native vs. SLEIGH status, and "
+        "CLI invocation hint) as JSON.",
+        toolSchema({}, {})));
+
+    tools.arr.push_back(makeTool(
+        "deobfuscate_strings",
+        "Decode obfuscated strings from a bounded byte range in the loaded "
+        "binary using xor, rolling_xor, add, or sub.",
+        toolSchema({{"path", pathProp},
+                    {"addr", strProp("buffer virtual address (0xHEX or dec)")},
+                    {"len", numProp("bytes to decode (0..4096; 0 = scan to NUL)")},
+                    {"key", strProp("scalar byte key (0xHEX/dec) or hex bytes "
+                                    "for rolling_xor")},
+                    {"method", strProp("xor|rolling_xor|add|sub (default xor)")},
+                    {"max_strings", numProp("max strings to return (1..256)")},
+                    {"raw_base", strProp("optional raw load base (0xHEX/dec)")}},
+                   {"addr", "key"})));
 
     // ---- gui_* tools: live re-gui --gui-bridge session (Phase 7) ----
     //

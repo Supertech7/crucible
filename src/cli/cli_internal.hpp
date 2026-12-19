@@ -13,6 +13,7 @@
 #include "dc/dwarf.hpp"
 #include "dc/elf.hpp"
 #include "dc/emit.hpp"
+#include "dc/firmware_profiles.hpp"
 #include "dc/gopcln.hpp"
 #include "dc/image.hpp"  // BinaryImage (PluginBridge::init takes it by value)
 #include "dc/interp.hpp"
@@ -636,6 +637,8 @@ struct CliOptions {
     std::vector<DbOp> dbOps;
     bool mcpMode = false;
     bool rpcMode = false;
+    bool listProfiles = false;
+    std::string profileName;
     unsigned jobs = 0;
     int maxDepth = -1;
 };
