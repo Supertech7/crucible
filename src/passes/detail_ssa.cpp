@@ -6,7 +6,7 @@ namespace detail {
 
 // Expression size in AST nodes; used to decide whether inlining a
 // multi-use definition is cheaper than keeping its temporary.
-int exprCost(const ExprPtr& e, int depth, const ArchInfo& arch) {
+int exprCost(const ExprPtr& e, int depth, const ArchInfo& /*arch*/) {
     if (!e || depth > 16) return 1;
     switch (e->kind) {
         case Expr::Kind::Bin:
@@ -299,7 +299,7 @@ ExprPtr substituteSsa(const ExprPtr& expr, int block, int stmtIdx, const SsaForm
 // offset: `p + 4`, `4 + p`, and `p - 4` all yield (p, +/-4). Anything not
 // shaped like base +/- const keeps the whole expression as the root with
 // offset 0, which degrades to exact-expression matching.
-std::pair<ExprPtr, int64_t> addrBaseOffset(const ExprPtr& e, int depth, const ArchInfo& arch) {
+std::pair<ExprPtr, int64_t> addrBaseOffset(const ExprPtr& e, int depth, const ArchInfo& /*arch*/) {
     if (!e || depth > 16) return {e, 0};
     if (e->kind == Expr::Kind::Bin &&
         (e->binOp == BinOp::Add || e->binOp == BinOp::Sub)) {
@@ -320,12 +320,12 @@ std::pair<ExprPtr, int64_t> addrBaseOffset(const ExprPtr& e, int depth, const Ar
 // the low `width` bytes of `value`. `addr` is the offset-stripped root, so
 // facts cover constant-offset accesses into the same base.
 
-void factReads(const MemFact& f, std::unordered_set<uint32_t>& out, const ArchInfo& arch) {
+void factReads(const MemFact& f, std::unordered_set<uint32_t>& out, const ArchInfo& /*arch*/) {
     collectReads(f.addr, out);
     collectReads(f.value, out);
 }
 
-bool sameFact(const MemFact& a, const MemFact& b, const ArchInfo& arch) {
+bool sameFact(const MemFact& a, const MemFact& b, const ArchInfo& /*arch*/) {
     return a.width == b.width && a.offset == b.offset &&
            sameExpr(a.addr, b.addr) && sameExpr(a.value, b.value);
 }
@@ -341,7 +341,7 @@ bool sameFacts(const std::vector<MemFact>& a, const std::vector<MemFact>& b, con
 // extended per the load's signedness. The stored value's low bytes are the
 // bytes written to memory in little-endian order.
 ExprPtr extractStoredBytes(const ExprPtr& stored, int64_t byteOff, uint32_t width,
-                           bool signExt, const ArchInfo& arch) {
+                           bool signExt, const ArchInfo& /*arch*/) {
     ExprPtr x = stored;
     if (byteOff != 0)
         x = Expr::makeBin(BinOp::Shr, x, Expr::makeImm(byteOff * 8));
@@ -362,7 +362,7 @@ ExprPtr extractStoredBytes(const ExprPtr& stored, int64_t byteOff, uint32_t widt
 // value overlapping the load, shifted into position and OR-ed together.
 // Returns nullptr when any byte in the range is not fact-covered.
 ExprPtr concatFactsForLoad(const ExprPtr& root, int64_t loff, uint32_t lw,
-                           const std::vector<MemFact>& facts, const ArchInfo& arch) {
+                           const std::vector<MemFact>& facts, const ArchInfo& /*arch*/) {
     if (lw < 2 || lw > 4) return nullptr;
     const int64_t hi = loff + lw;
     ExprPtr result;
@@ -397,7 +397,7 @@ ExprPtr concatFactsForLoad(const ExprPtr& root, int64_t loff, uint32_t lw,
 }
 
 // Sign- or zero-extend a raw `width`-byte value per the load's signedness.
-ExprPtr extendLoadedValue(ExprPtr v, uint32_t width, bool signExt, const ArchInfo& arch) {
+ExprPtr extendLoadedValue(ExprPtr v, uint32_t width, bool signExt, const ArchInfo& /*arch*/) {
     if (width >= 4 || !signExt) return v;
     const int shift = 32 - static_cast<int>(width) * 8;
     return Expr::makeBin(BinOp::Sar,
@@ -408,7 +408,7 @@ ExprPtr extendLoadedValue(ExprPtr v, uint32_t width, bool signExt, const ArchInf
 // Replace Load nodes whose byte range is covered by fact(s) with the
 // corresponding bytes of the stored value(s).
 ExprPtr forwardLoadsWithFacts(const ExprPtr& e, const std::vector<MemFact>& facts,
-                              int depth, const ArchInfo& arch) {
+                              int depth, const ArchInfo& /*arch*/) {
     if (!e || depth > 32) return e;
     if (e->kind == Expr::Kind::Load) {
         // FP loads never forward: the fact value is an integer expression
@@ -478,7 +478,7 @@ void killFactReads(std::vector<MemFact>& facts, uint32_t dst, const ArchInfo& ar
 // Imm addresses whose byte ranges do not overlap; every other root pairing
 // may alias at runtime, so the older fact must be killed.
 bool storeFactDisjoint(const MemFact& f, const ExprPtr& root, int64_t off,
-                       int64_t width, const ArchInfo& arch) {
+                       int64_t width, const ArchInfo& /*arch*/) {
     if (f.addr->kind != Expr::Kind::Imm || root->kind != Expr::Kind::Imm)
         return false;
     const int64_t fs = f.addr->imm + f.offset;
@@ -668,7 +668,7 @@ void forwardStoresAcrossBlocks(Function& fn, const ArchInfo& arch) {
 // ---------------------------------------------------------------------------
 
 // `base`, `base + k`, `base - k` address shapes yield the constant offset.
-bool frameBaseOffset(const ExprPtr& addr, uint32_t base, int64_t& off, const ArchInfo& arch) {
+bool frameBaseOffset(const ExprPtr& addr, uint32_t base, int64_t& off, const ArchInfo& /*arch*/) {
     if (!addr) return false;
     if (addr->kind == Expr::Kind::Reg) {
         if (addr->reg != base) return false;
@@ -701,7 +701,7 @@ bool frameBaseOffset(const ExprPtr& addr, uint32_t base, int64_t& off, const Arc
 // True when `saves` holds >= 4 distinct argument registers at consecutive
 // 4-byte offsets — the shape of the ABI register save area a variadic
 // prologue writes (`sw a0..a7, 0..28(base)`, arch).
-bool hasArgSaveRun(const std::vector<ArgSave>& saves, const ArchInfo& arch) {
+bool hasArgSaveRun(const std::vector<ArgSave>& saves, const ArchInfo& /*arch*/) {
     std::map<int, int64_t> byReg;
     std::unordered_set<int> conflict;
     for (const ArgSave& s : saves) {
@@ -1192,7 +1192,7 @@ uint32_t paramUseReg(int bit, const ArchInfo& arch) {
 // address operand is address context; every other node recurses as value
 // context (a nested Load contributes its own address reads).
 void collectAddrReads(const ExprPtr& e, std::unordered_set<uint32_t>& out,
-                      int depth, const ArchInfo& arch) {
+                      int depth, const ArchInfo& /*arch*/) {
     if (!e || depth > 16) return;
     switch (e->kind) {
         case Expr::Kind::Load:
@@ -1218,7 +1218,7 @@ void collectAddrReads(const ExprPtr& e, std::unordered_set<uint32_t>& out,
 
 // Expression reads minus address-position reads — the value-position
 // remainder used for escape classification.
-void valueReadsOf(const ExprPtr& e, std::unordered_set<uint32_t>& out, const ArchInfo& arch) {
+void valueReadsOf(const ExprPtr& e, std::unordered_set<uint32_t>& out, const ArchInfo& /*arch*/) {
     std::unordered_set<uint32_t> all, addr;
     collectReads(e, all);
     collectAddrReads(e, addr);

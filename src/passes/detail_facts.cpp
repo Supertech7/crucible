@@ -23,7 +23,7 @@ namespace detail {
 // holds *p.
 
 ExprPtr dedupLoads(const ExprPtr& e, const std::vector<LoadFact>& facts,
-                   int depth, const ArchInfo& arch) {
+                   int depth, const ArchInfo& /*arch*/) {
     if (!e || depth > 32) return e;
     if (e->kind == Expr::Kind::Load) {
         for (auto it = facts.rbegin(); it != facts.rend(); ++it)
@@ -127,7 +127,7 @@ void eliminateRedundantLoads(Function& fn, const ArchInfo& arch) {
 // same continuation as the unguarded path. Only Jump/CondJump edges can be
 // retargeted (Fall successors are positional and IndirectJump arms are
 // left alone); partial merges are still sound.
-void mergeIdenticalReturns(Function& fn, const ArchInfo& arch) {
+void mergeIdenticalReturns(Function& fn, const ArchInfo& /*arch*/) {
     std::vector<int> rets;
     for (const auto& b : fn.blocks)
         if (b.term.kind == TermKind::Return && b.stmts.empty() && !b.term.trap)
@@ -179,7 +179,7 @@ void mergeIdenticalReturns(Function& fn, const ArchInfo& arch) {
 // A shift by (32-k) is NOT equivalent for k >= 2 — it extracts the top k
 // bits of x, which is nonzero for large positive x. The unmasked logical
 // `(u32)x >> 31` yields 0/1, which is only the k == 1 bias.
-bool sdivBiasMatch(const ExprPtr& bias, const ExprPtr& x, int64_t k, const ArchInfo& arch) {
+bool sdivBiasMatch(const ExprPtr& bias, const ExprPtr& x, int64_t k, const ArchInfo& /*arch*/) {
     if (!bias || !x || bias->kind != Expr::Kind::Bin) return false;
     const auto isSignX = [&](const ExprPtr& e, bool arith) {
         return e && e->kind == Expr::Kind::Bin &&
@@ -210,7 +210,7 @@ bool sdivAddMatch(const ExprPtr& e, ExprPtr& xOut, int64_t k, const ArchInfo& ar
 }
 
 // `(x + bias) >> k` (arithmetic)  ==>  `x / 2^k`  (signed, truncating).
-bool sdivPow2Match(const ExprPtr& e, ExprPtr& xOut, int64_t& kOut, const ArchInfo& arch) {
+bool sdivPow2Match(const ExprPtr& e, ExprPtr& xOut, int64_t& kOut, const ArchInfo& /*arch*/) {
     if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Sar ||
         !e->rhs || e->rhs->kind != Expr::Kind::Imm)
         return false;
@@ -224,7 +224,7 @@ bool sdivPow2Match(const ExprPtr& e, ExprPtr& xOut, int64_t& kOut, const ArchInf
 
 // Raw Div node: Expr::makeBin canonicalizes x / 2^k back into the shift
 // idiom, which is exactly what this pass is undoing.
-ExprPtr makeRawDivPow2(const ExprPtr& x, int64_t k, const ArchInfo& arch) {
+ExprPtr makeRawDivPow2(const ExprPtr& x, int64_t k, const ArchInfo& /*arch*/) {
     // Expr::intern hash-conses without canonicalizing (unlike makeBin).
     Expr e;
     e.kind = Expr::Kind::Bin;
@@ -645,7 +645,7 @@ void inlineSelfRefAssigns(Function& fn, const ArchInfo& arch) {
 // under the block's exit facts becomes an unconditional Jump.
 
 
-BinOp negateCmp(BinOp op, const ArchInfo& arch) {
+BinOp negateCmp(BinOp op, const ArchInfo& /*arch*/) {
     switch (op) {
         case BinOp::Eq: return BinOp::Ne;
         case BinOp::Ne: return BinOp::Eq;
@@ -657,7 +657,7 @@ BinOp negateCmp(BinOp op, const ArchInfo& arch) {
     }
 }
 
-BinOp swapCmp(BinOp op, const ArchInfo& arch) {  // for immediates on the left: x < k  ==  k > x
+BinOp swapCmp(BinOp op, const ArchInfo& /*arch*/) {  // for immediates on the left: x < k  ==  k > x
     switch (op) {
         case BinOp::Lt: return BinOp::Gt;
         case BinOp::Le: return BinOp::Ge;
@@ -667,7 +667,7 @@ BinOp swapCmp(BinOp op, const ArchInfo& arch) {  // for immediates on the left: 
     }
 }
 
-bool isSignedCmp(BinOp op, const ArchInfo& arch) {
+bool isSignedCmp(BinOp op, const ArchInfo& /*arch*/) {
     return op == BinOp::Eq || op == BinOp::Ne || op == BinOp::Lt ||
            op == BinOp::Le || op == BinOp::Gt || op == BinOp::Ge;
 }
@@ -792,7 +792,7 @@ std::optional<RegFacts> transferFacts(const std::optional<RegFacts>& in,
 
 // Evaluate `r <op> k` under the known facts for r. Returns 1 true, -1 false,
 // 0 unknown.
-int evalRegCmp(uint32_t r, BinOp op, int64_t k, const RegFacts& facts, const ArchInfo& arch) {
+int evalRegCmp(uint32_t r, BinOp op, int64_t k, const RegFacts& facts, const ArchInfo& /*arch*/) {
     const auto it = facts.find(r);
     if (it == facts.end()) return 0;
     const auto& set = it->second;

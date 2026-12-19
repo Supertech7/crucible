@@ -42,7 +42,7 @@ void foldConstDataLoads(
 // recovery needs the init/header/body/latch block shape; this is plain CFG
 // fission (body stmts keep their order ahead of the step), so semantics are
 // unchanged. Runs at emission time, after every analysis.
-void splitLoopSteps(Function& fn, const ArchInfo& arch) {
+void splitLoopSteps(Function& fn, const ArchInfo& /*arch*/) {
     std::unordered_map<Addr, int> at;
     at.reserve(fn.blocks.size() * 2);
     for (int i = 0; i < static_cast<int>(fn.blocks.size()); ++i)

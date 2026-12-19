@@ -732,7 +732,7 @@ uint64_t selfInverseKey(const Stmt& s, const ArchInfo& arch) {
 // Replace every Reg(reg) read in `e` with `repl`, counting occurrences.
 // Used by adjacent same-dst assign composition below.
 ExprPtr substRegReads(const ExprPtr& e, uint32_t reg, const ExprPtr& repl,
-                      int& count, int depth, const ArchInfo& arch) {
+                      int& count, int depth, const ArchInfo& /*arch*/) {
     if (!e || depth > 16) return e;
     switch (e->kind) {
         case Expr::Kind::Reg:

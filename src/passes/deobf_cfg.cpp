@@ -304,7 +304,7 @@ void pruneResolvedUnreachableBlocks(Function& fn) {
 // blocks are compacted, ids reassigned, and every succ entry remapped.
 // Terminator target/fallthrough and switch case/default fields are
 // addresses, not ids, so they need no remap.
-void resolveTrampolines(Function& fn, const ArchInfo& arch) {
+void resolveTrampolines(Function& fn, const ArchInfo& /*arch*/) {
     const int n0 = static_cast<int>(fn.blocks.size());
     if (n0 == 0) return;
     const CfgMaps maps = buildMaps(fn);

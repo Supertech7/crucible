@@ -10,7 +10,7 @@ namespace detail {
 // specification for the two overflow/divide-by-zero-adjacent cases that C
 // cannot express (INT32_MIN / -1, x / 0, x % 0 all fail the fold instead).
 bool evalConst(const ExprPtr& e, const std::unordered_map<uint32_t, uint32_t>& env,
-               uint32_t& out, const ArchInfo& arch) {
+               uint32_t& out, const ArchInfo& /*arch*/) {
     if (!e) return false;
     switch (e->kind) {
         case Expr::Kind::Imm:
@@ -274,7 +274,7 @@ bool evalLeafCall(const Function& callee, const std::vector<ExprPtr>& args,
 // expressions may legitimately read caller registers that share numbers
 // with callee argument registers.
 ExprPtr substRegEnv(const ExprPtr& e,
-                    const std::unordered_map<uint32_t, ExprPtr>& env, const ArchInfo& arch) {
+                    const std::unordered_map<uint32_t, ExprPtr>& env, const ArchInfo& /*arch*/) {
     if (!e) return e;
     if (e->kind == Expr::Kind::Reg) {
         const auto it = env.find(e->reg);
@@ -451,7 +451,7 @@ bool evalLeafExpr(const Function& callee, const std::vector<ExprPtr>& args,
 // Negates a branch condition for path-condition accumulation: comparisons
 // flip to their inverse op (cleaner than `!(a < b)`), double negation
 // cancels, everything else wraps in `!`.
-ExprPtr negatePathCond(const ExprPtr& e, const ArchInfo& arch) {
+ExprPtr negatePathCond(const ExprPtr& e, const ArchInfo& /*arch*/) {
     if (e && e->kind == Expr::Kind::Bin && isComparison(e->binOp)) {
         BinOp inv = e->binOp;
         switch (e->binOp) {
@@ -697,7 +697,7 @@ void propagateEntryConsts(Function& fn, const ArchInfo& arch) {
 
 // Unions `b` into sorted-unique `a`; false when the union would exceed
 // kMaxCallTargetSet — the caller then drops the register to unconstrained.
-bool mergeCallTargetSets(CallTargetSet& a, const CallTargetSet& b, const ArchInfo& arch) {
+bool mergeCallTargetSets(CallTargetSet& a, const CallTargetSet& b, const ArchInfo& /*arch*/) {
     CallTargetSet out;
     out.reserve(a.size() + b.size());
     std::set_union(a.begin(), a.end(), b.begin(), b.end(),
@@ -834,7 +834,7 @@ bool evalCallTargetSet(const ExprPtr& e, const CallTargetEnv& env,
 // so it can never exceed m — giving an inclusive slot range with no
 // dominating range check required. Returns the mask when `e` has that
 // shape (exactly one Imm side, 0 <= m <= 1023).
-bool callTableMaskBound(const ExprPtr& e, int64_t& m, const ArchInfo& arch) {
+bool callTableMaskBound(const ExprPtr& e, int64_t& m, const ArchInfo& /*arch*/) {
     if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::And)
         return false;
     const ExprPtr* immSide = nullptr;

@@ -12,7 +12,7 @@ namespace detail {
 
 
 
-uint32_t slotReg(int offset, const ArchInfo& arch) {
+uint32_t slotReg(int offset, const ArchInfo& /*arch*/) {
     return SLOT_REG_BASE + static_cast<uint32_t>(-offset);
 }
 
@@ -90,7 +90,7 @@ bool spOffsetOf(const ExprPtr& addr, int64_t delta, int64_t& offset, const ArchI
 // associated nesting) where fpReg is a proven frame-pointer alias holding
 // entry_sp + fpOff; yields the entry-relative offset (fpOff + const).
 bool fpOffsetOf(const ExprPtr& addr, uint32_t fpReg, int64_t fpOff,
-                int64_t& offset, const ArchInfo& arch) {
+                int64_t& offset, const ArchInfo& /*arch*/) {
     if (!addr) return false;
     int64_t k;
     if (!affineRegOffset(addr, fpReg, k)) return false;
@@ -210,7 +210,7 @@ ExprPtr stripRedundantZeroExt(const ExprPtr& e) {
 // (`x - k`, `x + k`, `k + x`). Table slot i then corresponds to switch value
 // i - delta, so offset/ranged cases keep their original labels. Non-affine or
 // negative-coefficient forms keep idx as the value with delta 0.
-void splitSwitchIndex(const ExprPtr& idx, ExprPtr& value, int64_t& delta, const ArchInfo& arch) {
+void splitSwitchIndex(const ExprPtr& idx, ExprPtr& value, int64_t& delta, const ArchInfo& /*arch*/) {
     const ExprPtr canonIdx = stripRedundantZeroExt(idx);
     value = canonIdx;
     delta = 0;

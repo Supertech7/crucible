@@ -625,13 +625,37 @@ void collectConstRegions(const Function& fn, const ConstDomInfo& dom,
 // so the default is enabled (bitmask 3). DC_SMT_SAMPLE_FILTER=0 restores
 // the original always-ask-Z3 cost model; bits 1/2 select arithmetic and
 // opaque-predicate filtering.
+inline bool parseEnvUint(const char* name, unsigned& out) {
+#ifdef _MSC_VER
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return false;
+    bool ok = false;
+    if (buf[0]) {
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(buf, &end, 10);
+        if (end && *end == '\0') {
+            out = static_cast<unsigned>(v);
+            ok = true;
+        }
+    }
+    std::free(buf);
+    return ok;
+#else
+    const char* s = std::getenv(name);
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(s, &end, 10);
+    if (!end || *end != '\0') return false;
+    out = static_cast<unsigned>(v);
+    return true;
+#endif
+}
+
 inline bool concreteSampleFilterEnabled(unsigned part) {
     static const unsigned mask = [] {
-        const char* s = std::getenv("DC_SMT_SAMPLE_FILTER");
-        if (!s || !*s) return 3u;
-        char* end = nullptr;
-        const unsigned long v = std::strtoul(s, &end, 10);
-        return (end && *end == 0) ? static_cast<unsigned>(v) : 3u;
+        unsigned v = 3u;
+        return parseEnvUint("DC_SMT_SAMPLE_FILTER", v) ? v : 3u;
     }();
     return (mask & part) != 0;
 }
@@ -655,12 +679,9 @@ bool concreteBoolBothSatisfiable(
 // no-fold path. Unset/invalid/0 keeps the pass default. Read once.
 inline unsigned solverTimeoutMs(unsigned fallbackMs) {
     static const unsigned overrideMs = [] {
-        const char* s = std::getenv("DC_SMT_TIMEOUT_MS");
-        if (!s || !*s) return 0u;
-        char* end = nullptr;
-        const unsigned long v = std::strtoul(s, &end, 10);
-        return (end && *end == '\0' && v > 0 && v <= 60000ul)
-                   ? static_cast<unsigned>(v)
+        unsigned v = 0u;
+        return (parseEnvUint("DC_SMT_TIMEOUT_MS", v) && v > 0 && v <= 60000u)
+                   ? v
                    : 0u;
     }();
     return overrideMs ? overrideMs : fallbackMs;

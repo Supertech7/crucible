@@ -89,7 +89,7 @@ bool trivialInlineShape(const Function& callee, std::set<uint32_t>& dsts, const 
 // Highest tmp_N index (CSE_REG_BASE range) already present in `fn`, plus
 // one — the next free inline temporary. CSE temps share the range, so both
 // allocators must skip occupied slots (eliminateCommonSubexprs scans too).
-uint32_t nextFreeTmpReg(const Function& fn, const ArchInfo& arch) {
+uint32_t nextFreeTmpReg(const Function& fn, const ArchInfo& /*arch*/) {
     uint32_t next = 0;
     const auto note = [&](uint32_t r) {
         if (r >= CSE_REG_BASE && r < CSE_REG_BASE + 256)
@@ -230,7 +230,7 @@ bool buildInlineBody(const Function& callee, const Stmt& call, bool keepA0,
 
 
 
-ExprPtr makeRawBin(BinOp op, ExprPtr lhs, ExprPtr rhs, const ArchInfo& arch) {
+ExprPtr makeRawBin(BinOp op, ExprPtr lhs, ExprPtr rhs, const ArchInfo& /*arch*/) {
     // Raw Bin node without makeBin's canonicalization folds; interned so
     // identical raw nodes share one canonical object.
     Expr e;
@@ -246,7 +246,7 @@ ExprPtr makeRawBin(BinOp op, ExprPtr lhs, ExprPtr rhs, const ArchInfo& arch) {
 // The (x >>s 31) & mask bias is a fingerprint only this fold produces, so
 // the match is exact even on coincidental shapes. On success returns the
 // dividend and the shift count k (1..31).
-bool matchSarDivPow2(const ExprPtr& e, ExprPtr& dividend, int& k, const ArchInfo& arch) {
+bool matchSarDivPow2(const ExprPtr& e, ExprPtr& dividend, int& k, const ArchInfo& /*arch*/) {
     if (!e || e->kind != Expr::Kind::Bin || e->binOp != BinOp::Sar) return false;
     if (!e->rhs || e->rhs->kind != Expr::Kind::Imm ||
         e->rhs->imm < 1 || e->rhs->imm > 31) return false;
@@ -280,7 +280,7 @@ bool matchSarDivPow2(const ExprPtr& e, ExprPtr& dividend, int& k, const ArchInfo
 // resolved expr and the defining stmt index (-1 when the input was not a
 // resolvable Reg).
 std::pair<ExprPtr, int> resolveDivRemDef(const ExprPtr& e,
-                                         const std::unordered_map<uint32_t, DivRemDef>& defs, const ArchInfo& arch) {
+                                         const std::unordered_map<uint32_t, DivRemDef>& defs, const ArchInfo& /*arch*/) {
     ExprPtr cur = e;
     int idx = -1;
     for (int depth = 0; cur && cur->kind == Expr::Kind::Reg && depth < 8; ++depth) {
@@ -297,7 +297,7 @@ std::pair<ExprPtr, int> resolveDivRemDef(const ExprPtr& e,
 // redefined between the quotient's def and the use, and no store/call may
 // intervene (loads inside x would otherwise observe new memory).
 bool divRemGapSafe(const ExprPtr& dividend, int defIdx, int useIdx,
-                   const std::vector<Stmt>& stmts, const ArchInfo& arch) {
+                   const std::vector<Stmt>& stmts, const ArchInfo& /*arch*/) {
     if (defIdx < 0) return true;  // inline expr: evaluated at the use point
     std::unordered_set<uint32_t> reads;
     collectReads(dividend, reads);
@@ -397,7 +397,7 @@ ExprPtr foldDivRemExpr(const ExprPtr& e,
 // Reverse postorder / immediate-dominator helpers for
 // foldGuardedElseReturn (the Structurer keeps its own private copies, arch).
 std::vector<int> geRpo(const std::vector<std::vector<int>>& adj, int entry,
-                         int n, const ArchInfo& arch) {
+                         int n, const ArchInfo& /*arch*/) {
     std::vector<bool> seen(n + 1, false);
     std::vector<int> order;
     std::vector<std::pair<int, size_t>> stack;
@@ -426,7 +426,7 @@ std::vector<int> geRpo(const std::vector<std::vector<int>>& adj, int entry,
 }
 
 std::vector<int> geDom(const std::vector<std::vector<int>>& preds, int entry,
-                         const std::vector<int>& rpo, const ArchInfo& arch) {
+                         const std::vector<int>& rpo, const ArchInfo& /*arch*/) {
     const int n = static_cast<int>(preds.size());
     std::vector<int> idom(n, -1), rpoNum(n, -1);
     for (size_t i = 0; i < rpo.size(); ++i) rpoNum[rpo[i]] = static_cast<int>(i);
@@ -468,7 +468,7 @@ std::vector<int> geDom(const std::vector<std::vector<int>>& preds, int entry,
 // 0x100 + byteDepth for byteDepth in [1, FRAME_BUDGET] (see slotReg above).
 // Only Assigns to that range can be promoted stores; CSE temps (0x1000+),
 // SSA splits (0x2000+), and FP regs (0x4000+) are excluded by the range.
-bool isFrameSlotReg(uint32_t r, const ArchInfo& arch) {
+bool isFrameSlotReg(uint32_t r, const ArchInfo& /*arch*/) {
     return r > SLOT_REG_BASE && r <= SLOT_REG_BASE + FRAME_BUDGET;
 }
 
@@ -528,7 +528,7 @@ bool classifyConstStore(const Stmt& s, ConstCand& c, const ArchInfo& arch) {
 // A candidate joins the open run only when it has the same shape; register
 // stores additionally require the identical address root so `*(p+k)` runs
 // never merge with `*(q+k)` runs (sameExpr is structural).
-bool constCandCompatible(const ConstCand& a, const ConstCand& b, const ArchInfo& arch) {
+bool constCandCompatible(const ConstCand& a, const ConstCand& b, const ArchInfo& /*arch*/) {
     if (a.group != b.group) return false;
     if (a.group == 1) return sameExpr(a.base, b.base);
     return true;
@@ -561,7 +561,7 @@ ConstDomInfo constDomInfo(const Function& fn, const ArchInfo& arch) {
     return d;
 }
 
-bool constDominates(const ConstDomInfo& d, int a, int b, const ArchInfo& arch) {
+bool constDominates(const ConstDomInfo& d, int a, int b, const ArchInfo& /*arch*/) {
     if (a == b) return true;
     if (!d.ok || a < 0 || b < 0) return false;
     const int n = static_cast<int>(d.idom.size());
@@ -581,7 +581,7 @@ void collectStmtRegReads(const Stmt& s, std::unordered_set<uint32_t>& reads, con
     collectStmtReadsAll(s, reads, arch);
 }
 
-void collectTermRegReads(const Terminator& t, std::unordered_set<uint32_t>& reads, const ArchInfo& arch) {
+void collectTermRegReads(const Terminator& t, std::unordered_set<uint32_t>& reads, const ArchInfo& /*arch*/) {
     collectReads(t.cond, reads);
     collectReads(t.targetExpr, reads);
     collectReads(t.retVal, reads);

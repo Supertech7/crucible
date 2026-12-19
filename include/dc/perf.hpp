@@ -18,8 +18,17 @@ namespace perf {
 
 inline bool enabled() {
     static const bool on = [] {
+#ifdef _MSC_VER
+        char* buf = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&buf, &len, "DC_PERF") != 0 || !buf) return false;
+        const bool set = buf[0] != 0 && buf[0] != '0';
+        std::free(buf);
+        return set;
+#else
         const char* v = std::getenv("DC_PERF");
         return v && v[0] != 0 && v[0] != '0';
+#endif
     }();
     return on;
 }

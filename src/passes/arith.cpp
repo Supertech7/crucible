@@ -380,7 +380,7 @@ ExprPtr ruleSubDivRemPow2(const ExprPtr& e, const ArchInfo& arch) {
 // self-operand folds: dropping a duplicated load would remove a read).
 // Children ops must match exactly, so at most one (outer, inner) pair can
 // apply at a node; operand-order variants are tried in a fixed order.
-ExprPtr ruleBoolFactor(const ExprPtr& e, const ArchInfo& arch) {
+ExprPtr ruleBoolFactor(const ExprPtr& e, const ArchInfo& /*arch*/) {
     static const struct { BinOp outer, inner; } kPairs[] = {
         {BinOp::Or, BinOp::And},
         {BinOp::And, BinOp::Or},
