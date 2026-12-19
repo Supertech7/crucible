@@ -50,6 +50,7 @@
 #include <QString>
 
 #include <functional>
+#include <memory>
 
 class QCheckBox;
 class QComboBox;
@@ -59,6 +60,7 @@ class QListWidget;
 class QPlainTextEdit;
 class QProcess;
 class QPushButton;
+class QSaveFile;
 class QSpinBox;
 class QTableWidget;
 class LinearDisasmView;
@@ -111,6 +113,10 @@ private:
     void onRewind();
     void onRewindTo();
     void onMemRead();
+    void onMemDump();
+    void dumpNextMemChunk();
+    void finishMemDump();
+    void cancelMemDump(const QString& reason);
     void onDisasmRefresh();
     void onBpAdd();
     void onBpRemove();
@@ -179,6 +185,7 @@ private:
     QLineEdit* memAddrEdit_ = nullptr;
     QSpinBox* memLenSpin_ = nullptr;
     QPushButton* memReadBtn_ = nullptr;
+    QPushButton* memDumpBtn_ = nullptr;
     QPlainTextEdit* memView_ = nullptr;
     QLineEdit* disasmAddrEdit_ = nullptr;
     QSpinBox* disasmCountSpin_ = nullptr;
@@ -201,6 +208,15 @@ private:
     QString sessionKind_;   // "emu" | "native" | "" (open path used)
     QString sessionArch_;   // arch tag from emuOpen*/emuRegs result
     bool sessionOpen_ = false;
+    // Bounded asynchronous memory dump state (emuMemRead -> QSaveFile).
+    bool dumpActive_ = false;
+    quint64 dumpGen_ = 0;
+    quint64 dumpStartAddr_ = 0;
+    quint64 dumpTotalLen_ = 0;
+    quint64 dumpBytesWritten_ = 0;
+    QString dumpPath_;
+    std::unique_ptr<QSaveFile> dumpFile_;
+
     // Backend capability gates computed from sessionKind_/sessionArch_
     // (see updateButtons); the RPC still reports real errors.
     bool capsWatch_ = false;    // emuWatch/emuUnwatch usable

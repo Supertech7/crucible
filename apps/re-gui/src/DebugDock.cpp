@@ -12,6 +12,7 @@
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -20,6 +21,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSettings>
 #include <QSpinBox>
 #include <QStandardPaths>
@@ -28,8 +30,12 @@
 #include <QWidget>
 
 #include <cstdio>
+#include <limits>
 
 namespace {
+
+constexpr quint64 kMaxDumpBytes = 64ULL * 1024ULL * 1024ULL;  // 64 MiB cap
+constexpr quint64 kDumpChunkBytes = 4096ULL;  // matches memLenSpin_ max
 
 QString decompExeName() {
 #ifdef Q_OS_WIN
@@ -136,6 +142,7 @@ DebugDock::DebugDock(QWidget* parent) : QDockWidget(QStringLiteral("Debug"), par
     connect(rewindToBtn_, &QPushButton::clicked, this,
             &DebugDock::onRewindTo);
     connect(memReadBtn_, &QPushButton::clicked, this, &DebugDock::onMemRead);
+    connect(memDumpBtn_, &QPushButton::clicked, this, &DebugDock::onMemDump);
     connect(disasmRefreshBtn_, &QPushButton::clicked, this,
             &DebugDock::onDisasmRefresh);
     connect(disasmCountSpin_, &QSpinBox::valueChanged, this,
@@ -160,6 +167,7 @@ DebugDock::DebugDock(QWidget* parent) : QDockWidget(QStringLiteral("Debug"), par
 DebugDock::~DebugDock() { shutdown(); }
 
 void DebugDock::shutdown() {
+    cancelMemDump(QStringLiteral("dock shutdown"));
     if (proc_ && proc_->state() != QProcess::NotRunning) {
         proc_->kill();
         proc_->waitForFinished(2000);
@@ -386,6 +394,12 @@ void DebugDock::buildUi() {
     memReadBtn_ = new QPushButton(QStringLiteral("Read"));
     memReadBtn_->setObjectName(QStringLiteral("debugMemRead"));
     memRow->addWidget(memReadBtn_);
+    memDumpBtn_ = new QPushButton(QStringLiteral("Dump Memory…"));
+    memDumpBtn_->setObjectName(QStringLiteral("debugMemDump"));
+    memDumpBtn_->setToolTip(
+        QStringLiteral("Read a bounded memory range in 4 KiB RPC chunks "
+                       "(up to 64 MiB) and write atomically via QSaveFile."));
+    memRow->addWidget(memDumpBtn_);
     memRow->addStretch(1);
     root->addLayout(memRow);
     memView_ = new QPlainTextEdit;
@@ -622,6 +636,7 @@ void DebugDock::connectDaemon() {
 }
 
 void DebugDock::disconnectDaemon() {
+    cancelMemDump(QStringLiteral("daemon disconnected"));
     if (proc_) {
         if (proc_->state() == QProcess::Running) {
             // Best-effort emuClose before killing the daemon.
@@ -748,6 +763,10 @@ void DebugDock::updateButtons() {
     regValueEdit_->setEnabled(sess);
     stackBtn_->setEnabled(sess && capsStack_);
     memReadBtn_->setEnabled(sess);
+    memDumpBtn_->setEnabled(sess || dumpActive_);
+    memDumpBtn_->setText(dumpActive_
+                             ? QStringLiteral("Cancel Dump")
+                             : QStringLiteral("Dump Memory…"));
     disasmRefreshBtn_->setEnabled(sess);
     disasmCountSpin_->setEnabled(sess);
     disasmAddrEdit_->setEnabled(sess);
@@ -877,6 +896,7 @@ void DebugDock::onProcFinished(int exitCode, int status) {
                 .arg(exitCode)
                 .arg(static_cast<int>(status)));
     // Fail every outstanding request.
+    cancelMemDump(QStringLiteral("daemon exited"));
     const auto pending = pending_;
     pending_.clear();
     for (auto it = pending.begin(); it != pending.end(); ++it)
@@ -1081,6 +1101,7 @@ void DebugDock::onStop() {
             return;
         }
         logLine(QStringLiteral("session closed (emuClose)"));
+        cancelMemDump(QStringLiteral("session stopped"));
         setSessionOpen(false);
         sessionKind_.clear();
         sessionArch_.clear();
@@ -1345,6 +1366,240 @@ void DebugDock::fillMemory(const dc::Json& r) {
         out += line + QLatin1Char('\n');
     }
     memView_->setPlainText(out);
+}
+
+void DebugDock::onMemDump() {
+    if (dumpActive_) {
+        cancelMemDump(QStringLiteral("cancelled by user"));
+        return;
+    }
+    if (!sessionOpen_ || !proc_ || proc_->state() != QProcess::Running) {
+        logLine(QStringLiteral("mem dump: no active session"));
+        emit statusMessage(QStringLiteral("Debug: dump failed — no session"));
+        return;
+    }
+    QString addrStr = memAddrEdit_->text().trimmed();
+    if (addrStr.isEmpty()) addrStr = lastPc_;
+    if (addrStr.isEmpty()) {
+        logLine(QStringLiteral("mem dump: no address and no pc yet"));
+        emit statusMessage(QStringLiteral("Debug: dump failed — no address"));
+        return;
+    }
+    bool addrOk = false;
+    const quint64 startAddr = addrStr.toULongLong(&addrOk, 0);
+    if (!addrOk) {
+        logLine(QStringLiteral("mem dump: invalid start address '%1'")
+                    .arg(addrStr));
+        emit statusMessage(
+            QStringLiteral("Debug: dump failed — invalid address"));
+        return;
+    }
+
+    bool lenOk = false;
+    const int requestedLen = QInputDialog::getInt(
+        this, QStringLiteral("Dump Memory"),
+        QStringLiteral("Bytes to dump from 0x%1 (max 64 MiB):")
+            .arg(QString::number(startAddr, 16)),
+        memLenSpin_->value(), 1, static_cast<int>(kMaxDumpBytes), 256, &lenOk);
+    if (!lenOk) return;
+
+    const quint64 totalLen = static_cast<quint64>(requestedLen);
+    if (totalLen == 0 || totalLen > kMaxDumpBytes) {
+        logLine(QStringLiteral("mem dump: length %1 out of range [1, %2]")
+                    .arg(totalLen)
+                    .arg(kMaxDumpBytes));
+        emit statusMessage(
+            QStringLiteral("Debug: dump failed — invalid length"));
+        return;
+    }
+    if (totalLen > std::numeric_limits<quint64>::max() - startAddr) {
+        logLine(QStringLiteral("mem dump: address range overflows 64-bit"));
+        emit statusMessage(
+            QStringLiteral("Debug: dump failed — address overflow"));
+        return;
+    }
+
+    const QString defaultName =
+        QStringLiteral("dump_0x%1.bin").arg(QString::number(startAddr, 16));
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Dump Memory to File"), defaultName,
+        QStringLiteral("Binary Files (*.bin);;All Files (*)"));
+    if (path.isEmpty()) return;
+
+    auto file = std::make_unique<QSaveFile>(path);
+    if (!file->open(QIODevice::WriteOnly)) {
+        const QString err = file->errorString();
+        logLine(QStringLiteral("mem dump: cannot open '%1': %2").arg(path, err));
+        emit statusMessage(
+            QStringLiteral("Debug: dump failed — %1").arg(err));
+        return;
+    }
+
+    ++dumpGen_;
+    dumpActive_ = true;
+    dumpStartAddr_ = startAddr;
+    dumpTotalLen_ = totalLen;
+    dumpBytesWritten_ = 0;
+    dumpPath_ = path;
+    dumpFile_ = std::move(file);
+    updateButtons();
+
+    logLine(QStringLiteral("mem dump started: %1 bytes from 0x%2 -> %3")
+                .arg(dumpTotalLen_)
+                .arg(QString::number(dumpStartAddr_, 16))
+                .arg(dumpPath_));
+    emit statusMessage(
+        QStringLiteral("Debug: dumping %1 bytes from 0x%2…")
+            .arg(dumpTotalLen_)
+            .arg(QString::number(dumpStartAddr_, 16)));
+    dumpNextMemChunk();
+}
+
+void DebugDock::dumpNextMemChunk() {
+    if (!dumpActive_) return;
+    if (!sessionOpen_ || !proc_ || proc_->state() != QProcess::Running) {
+        cancelMemDump(QStringLiteral("session disconnected"));
+        return;
+    }
+    const quint64 remaining = dumpTotalLen_ - dumpBytesWritten_;
+    if (remaining == 0) {
+        finishMemDump();
+        return;
+    }
+    const quint64 chunkLen = qMin(kDumpChunkBytes, remaining);
+    const quint64 chunkAddr = dumpStartAddr_ + dumpBytesWritten_;
+    const quint64 gen = dumpGen_;
+
+    dc::Json p = baseParams();
+    p.set("addr", dc::Json::stringV(
+                      QStringLiteral("0x%1")
+                          .arg(QString::number(chunkAddr, 16))
+                          .toStdString()));
+    p.set("len", dc::Json::numberV(static_cast<double>(chunkLen)));
+
+    sendRequest(QStringLiteral("emuMemRead"), p,
+                [this, gen, chunkAddr, chunkLen, remaining](
+                    bool ok, const dc::Json& r, const QString& e) {
+        if (gen != dumpGen_ || !dumpActive_) return;
+        if (!ok) {
+            cancelMemDump(QStringLiteral("emuMemRead failed at 0x%1: %2")
+                              .arg(QString::number(chunkAddr, 16), e));
+            return;
+        }
+        const dc::Json* dataJ = r.find("data");
+        if (!dataJ || dataJ->type != dc::Json::Type::Str) {
+            cancelMemDump(QStringLiteral("malformed emuMemRead result at 0x%1")
+                              .arg(QString::number(chunkAddr, 16)));
+            return;
+        }
+        const QByteArray hex = QByteArray::fromStdString(dataJ->str);
+        if (hex.size() % 2 != 0) {
+            cancelMemDump(QStringLiteral("odd hex length at 0x%1")
+                              .arg(QString::number(chunkAddr, 16)));
+            return;
+        }
+        const QByteArray raw = QByteArray::fromHex(hex);
+        if (raw.size() * 2 != hex.size()) {
+            cancelMemDump(QStringLiteral("invalid hex data at 0x%1")
+                              .arg(QString::number(chunkAddr, 16)));
+            return;
+        }
+        if (raw.isEmpty()) {
+            cancelMemDump(QStringLiteral("empty read at 0x%1 (%2/%3 bytes)")
+                              .arg(QString::number(chunkAddr, 16))
+                              .arg(dumpBytesWritten_)
+                              .arg(dumpTotalLen_));
+            return;
+        }
+        if (static_cast<quint64>(raw.size()) > remaining) {
+            cancelMemDump(QStringLiteral("unexpected extra bytes at 0x%1")
+                              .arg(QString::number(chunkAddr, 16)));
+            return;
+        }
+        const qint64 written = dumpFile_->write(raw);
+        if (written != raw.size()) {
+            cancelMemDump(QStringLiteral("write failed: %1")
+                              .arg(dumpFile_->errorString()));
+            return;
+        }
+        dumpBytesWritten_ += static_cast<quint64>(raw.size());
+        if (dumpBytesWritten_ >= dumpTotalLen_) {
+            finishMemDump();
+            return;
+        }
+        if (static_cast<quint64>(raw.size()) < chunkLen) {
+            cancelMemDump(QStringLiteral("short read at 0x%1 (%2/%3 bytes)")
+                              .arg(QString::number(chunkAddr, 16))
+                              .arg(dumpBytesWritten_)
+                              .arg(dumpTotalLen_));
+            return;
+        }
+        dumpNextMemChunk();
+    });
+}
+
+void DebugDock::finishMemDump() {
+    if (!dumpActive_) return;
+    const quint64 total = dumpBytesWritten_;
+    const quint64 startAddr = dumpStartAddr_;
+    const QString path = dumpPath_;
+    bool committed = false;
+    QString err;
+    if (dumpFile_) {
+        committed = dumpFile_->commit();
+        if (!committed) err = dumpFile_->errorString();
+    } else {
+        err = QStringLiteral("output file handle missing");
+    }
+
+    ++dumpGen_;
+    dumpActive_ = false;
+    dumpFile_.reset();
+    dumpPath_.clear();
+    dumpStartAddr_ = 0;
+    dumpTotalLen_ = 0;
+    dumpBytesWritten_ = 0;
+    updateButtons();
+
+    if (!committed) {
+        logLine(QStringLiteral("mem dump commit failed (%1): %2")
+                    .arg(path, err));
+        emit statusMessage(
+            QStringLiteral("Debug: dump failed — %1").arg(err));
+        return;
+    }
+    logLine(QStringLiteral("mem dump complete: %1 bytes from 0x%2 -> %3")
+                .arg(total)
+                .arg(QString::number(startAddr, 16))
+                .arg(path));
+    emit statusMessage(
+        QStringLiteral("Debug: dumped %1 bytes to %2").arg(total).arg(path));
+}
+
+void DebugDock::cancelMemDump(const QString& reason) {
+    if (!dumpActive_) return;
+    const quint64 written = dumpBytesWritten_;
+    const QString path = dumpPath_;
+
+    ++dumpGen_;
+    dumpActive_ = false;
+    if (dumpFile_) {
+        dumpFile_->cancelWriting();
+        dumpFile_.reset();
+    }
+    dumpPath_.clear();
+    dumpStartAddr_ = 0;
+    dumpTotalLen_ = 0;
+    dumpBytesWritten_ = 0;
+    updateButtons();
+
+    logLine(QStringLiteral(
+                "mem dump cancelled (%1; %2 bytes read, %3 discarded)")
+                .arg(reason)
+                .arg(written)
+                .arg(path));
+    emit statusMessage(
+        QStringLiteral("Debug: dump cancelled — %1").arg(reason));
 }
 
 void DebugDock::onDisasmRefresh() { refreshDisasm(); }
