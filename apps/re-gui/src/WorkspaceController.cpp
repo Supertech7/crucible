@@ -1034,10 +1034,20 @@ QVector<WorkspaceController::DisasmLine> WorkspaceController::decodeRange(
     if (!backend || end <= start) return lines;
 
     const size_t fetch = std::max<size_t>(backend->maxInsnBytes(), 1);
+    const size_t minFetch = std::max<size_t>(backend->minInsnBytes(), 1);
     dc::Addr pc = start;
     size_t guard = 0;
     while (pc < end && guard++ < maxLines) {
-        auto bytes = patchedView_->view(pc, fetch);
+        // Bound the request to [pc, end) and shrink down to minInsnBytes
+        // (matching cfg.cpp's decodeAt) so functions smaller than
+        // maxInsnBytes or at a section/segment edge still decode instead
+        // of view() failing on the over-long window.
+        size_t want = std::min<size_t>(fetch, static_cast<size_t>(end - pc));
+        std::optional<std::span<const uint8_t>> bytes;
+        for (; want >= minFetch; --want) {
+            bytes = patchedView_->view(pc, want);
+            if (bytes && !bytes->empty()) break;
+        }
         if (!bytes || bytes->empty()) break;
         const size_t avail =
             std::min<size_t>(bytes->size(), static_cast<size_t>(end - pc));
