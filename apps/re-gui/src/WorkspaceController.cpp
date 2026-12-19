@@ -8,15 +8,22 @@
 #include "dc/elf.hpp"
 #include "dc/entropy.hpp"
 #include "dc/passes.hpp"
+#include "dc/pdb.hpp"
 #include "dc/resig.hpp"
 #include "dc/rpcproto.hpp"
 #include "dc/sig.hpp"
 
+#include <QDateTime>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMetaObject>
 #include <QReadWriteLock>
 #include <QRunnable>
+#include <QSaveFile>
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
@@ -157,6 +164,26 @@ bool WorkspaceController::openImage(const QString& path, QString* error) {
         return false;
     }
 
+    // Auto-discover sibling `<dir>/<stem>.pdb` for PE images (non-fatal
+    // if missing or corrupt). Performed outside queryLock_ alongside
+    // image loading.
+    QString newPdbPath;
+    int newPdbTypeCount = 0;
+    if (newImage && newImage->sourceFormat() == "pe") {
+        const QFileInfo fi(path);
+        const QString candidate =
+            QDir(fi.absolutePath())
+                .filePath(fi.completeBaseName() + QStringLiteral(".pdb"));
+        const QFileInfo pdbFi(candidate);
+        if (pdbFi.exists() && pdbFi.isFile()) {
+            auto pdb = dc::PdbFile::load(candidate.toUtf8().toStdString());
+            if (pdb) {
+                newPdbPath = pdbFi.absoluteFilePath();
+                newPdbTypeCount = static_cast<int>(pdb->types().size());
+            }
+        }
+    }
+
     // Swap image state under the write lock: waits for in-flight query
     // jobs (they hold the read side) so view_/db_ are never freed under
     // a running query. The generation bump + pool clear drop results
@@ -176,6 +203,8 @@ bool WorkspaceController::openImage(const QString& path, QString* error) {
         patchedView_ =
             std::make_unique<dc::PatchedProgramView>(*newView);
         imagePath_ = path;
+        pdbPath_ = std::move(newPdbPath);
+        pdbTypeCount_ = newPdbTypeCount;
         // Session rename overrides, signature overrides and the collab
         // structural-op overlays are per-image.
         {
@@ -3411,4 +3440,468 @@ quint64 WorkspaceController::requestProjectDiff(const QString& pathA,
                 Qt::QueuedConnection);
         }));
     return id;
+}
+
+// ---- triage report export (JSON / self-contained dark-mode HTML) ----------
+
+namespace {
+
+constexpr int kTriageMaxFunctions = 500;
+constexpr int kTriageMaxStrings = 500;
+constexpr int kTriageMaxComments = 500;
+constexpr int kTriageMaxFindings = 500;
+
+struct TriageReportData {
+    QString generatedUtc;
+    QString imagePath;
+    QString format;
+    QString arch;
+    dc::Addr entryPoint = 0;
+    bool analysisReady = false;
+    QString pdbPath;
+    int pdbTypeCount = 0;
+
+    qsizetype totalFunctions = 0;
+    qsizetype totalStrings = 0;
+    qsizetype totalObjects = 0;
+    QList<WorkspaceController::FunctionInfo> functions;
+    QList<QPair<dc::Addr, QString>> strings;
+    QList<WorkspaceController::CommentInfo> comments;
+    QList<WorkspaceController::FindingInfo> findings;
+};
+
+QString triageHexAddr(dc::Addr addr) {
+    return QStringLiteral("0x%1").arg(static_cast<qulonglong>(addr), 0, 16);
+}
+
+bool writeAtomicReportFile(const QString& path, const QByteArray& bytes,
+                           QString* error) {
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (error) *error = file.errorString();
+        return false;
+    }
+    if (file.write(bytes) != bytes.size()) {
+        if (error) *error = file.errorString();
+        file.cancelWriting();
+        return false;
+    }
+    if (!file.commit()) {
+        if (error) *error = file.errorString();
+        return false;
+    }
+    return true;
+}
+
+QByteArray renderTriageJson(const TriageReportData& data) {
+    QJsonObject imageObj;
+    imageObj.insert(QStringLiteral("path"), data.imagePath);
+    imageObj.insert(QStringLiteral("format"), data.format);
+    imageObj.insert(QStringLiteral("arch"), data.arch);
+    imageObj.insert(QStringLiteral("entryPoint"),
+                    triageHexAddr(data.entryPoint));
+    imageObj.insert(QStringLiteral("analysisReady"), data.analysisReady);
+
+    QJsonObject pdbObj;
+    pdbObj.insert(QStringLiteral("found"), !data.pdbPath.isEmpty());
+    pdbObj.insert(QStringLiteral("path"), data.pdbPath);
+    pdbObj.insert(QStringLiteral("typeCount"), data.pdbTypeCount);
+
+    QJsonObject summaryObj;
+    summaryObj.insert(QStringLiteral("totalFunctions"),
+                      static_cast<qint64>(data.totalFunctions));
+    summaryObj.insert(QStringLiteral("exportedFunctions"),
+                      static_cast<qint64>(data.functions.size()));
+    summaryObj.insert(QStringLiteral("functionsTruncated"),
+                      data.totalFunctions > data.functions.size());
+    summaryObj.insert(QStringLiteral("totalStrings"),
+                      static_cast<qint64>(data.totalStrings));
+    summaryObj.insert(QStringLiteral("exportedStrings"),
+                      static_cast<qint64>(data.strings.size()));
+    summaryObj.insert(QStringLiteral("stringsTruncated"),
+                      data.totalStrings > data.strings.size());
+    summaryObj.insert(QStringLiteral("totalObjects"),
+                      static_cast<qint64>(data.totalObjects));
+    summaryObj.insert(QStringLiteral("exportedComments"),
+                      static_cast<qint64>(data.comments.size()));
+    summaryObj.insert(QStringLiteral("exportedFindings"),
+                      static_cast<qint64>(data.findings.size()));
+
+    QJsonArray fnArr;
+    for (const auto& f : data.functions) {
+        QJsonObject o;
+        o.insert(QStringLiteral("addr"), triageHexAddr(f.addr));
+        o.insert(QStringLiteral("name"), f.name);
+        o.insert(QStringLiteral("size"), static_cast<qint64>(f.size));
+        fnArr.append(o);
+    }
+
+    QJsonArray strArr;
+    for (const auto& s : data.strings) {
+        QJsonObject o;
+        o.insert(QStringLiteral("addr"), triageHexAddr(s.first));
+        o.insert(QStringLiteral("text"), s.second);
+        strArr.append(o);
+    }
+
+    QJsonArray cmtArr;
+    for (const auto& c : data.comments) {
+        QJsonObject o;
+        o.insert(QStringLiteral("addr"), triageHexAddr(c.addr));
+        o.insert(QStringLiteral("kind"), c.kind);
+        o.insert(QStringLiteral("text"), c.text);
+        cmtArr.append(o);
+    }
+
+    QJsonArray findArr;
+    for (const auto& f : data.findings) {
+        QJsonObject o;
+        o.insert(QStringLiteral("addr"), triageHexAddr(f.addr));
+        o.insert(QStringLiteral("ruleId"), f.ruleId);
+        o.insert(QStringLiteral("level"), f.level);
+        o.insert(QStringLiteral("message"), f.message);
+        o.insert(QStringLiteral("function"), f.function);
+        o.insert(QStringLiteral("uri"), f.uri);
+        o.insert(QStringLiteral("src"), f.src);
+        o.insert(QStringLiteral("kind"), f.kind);
+        findArr.append(o);
+    }
+
+    QJsonObject root;
+    root.insert(QStringLiteral("schema"), QStringLiteral("dc-triage-report/1"));
+    root.insert(QStringLiteral("generatedUtc"), data.generatedUtc);
+    root.insert(QStringLiteral("image"), imageObj);
+    root.insert(QStringLiteral("pdb"), pdbObj);
+    root.insert(QStringLiteral("summary"), summaryObj);
+    root.insert(QStringLiteral("functions"), fnArr);
+    root.insert(QStringLiteral("strings"), strArr);
+    root.insert(QStringLiteral("comments"), cmtArr);
+    root.insert(QStringLiteral("findings"), findArr);
+    return QJsonDocument(root).toJson(QJsonDocument::Indented);
+}
+
+QString htmlLevelBadge(const QString& level) {
+    const QString lower = level.toLower();
+    QString cls = QStringLiteral("badge");
+    if (lower == QLatin1String("error")) {
+        cls = QStringLiteral("badge badge-err");
+    } else if (lower == QLatin1String("warning")) {
+        cls = QStringLiteral("badge badge-warn");
+    } else if (lower == QLatin1String("note")) {
+        cls = QStringLiteral("badge badge-note");
+    }
+    return QStringLiteral("<span class=\"%1\">%2</span>")
+        .arg(cls, level.toHtmlEscaped());
+}
+
+QByteArray renderTriageHtml(const TriageReportData& data) {
+    QString html;
+    html.reserve(16384);
+    html += QStringLiteral(
+        "<!DOCTYPE html>\n"
+        "<html lang=\"en\">\n"
+        "<head>\n"
+        "<meta charset=\"utf-8\">\n"
+        "<title>Triage Report — ");
+    html += QFileInfo(data.imagePath).fileName().toHtmlEscaped();
+    html += QStringLiteral(
+        "</title>\n"
+        "<style>\n"
+        ":root{color-scheme:dark;}\n"
+        "body{margin:0;padding:24px;background:#121418;color:#e6eaf0;"
+        "font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;"
+        "font-size:14px;line-height:1.45;}\n"
+        "h1{margin:0 0 4px;font-size:22px;font-weight:600;}\n"
+        "h2{margin:24px 0 8px;font-size:16px;font-weight:600;"
+        "border-bottom:1px solid #2b313d;padding-bottom:6px;}\n"
+        ".meta{color:#9aa4b2;font-size:12px;margin-bottom:16px;}\n"
+        ".card{background:#1a1d24;border:1px solid #2b313d;border-radius:8px;"
+        "padding:14px 16px;margin-bottom:16px;}\n"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));"
+        "gap:10px;}\n"
+        ".kv-k{color:#9aa4b2;font-size:11px;text-transform:uppercase;"
+        "letter-spacing:.04em;}\n"
+        ".kv-v{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;"
+        "font-size:13px;word-break:break-all;}\n"
+        "table{width:100%;border-collapse:collapse;background:#1a1d24;"
+        "border:1px solid #2b313d;border-radius:6px;overflow:hidden;}\n"
+        "th,td{padding:6px 10px;border-bottom:1px solid #252a34;"
+        "text-align:left;vertical-align:top;}\n"
+        "th{background:#20242d;color:#b8c2d0;font-weight:600;font-size:12px;}\n"
+        "td.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;"
+        "white-space:nowrap;color:#8ab4f8;}\n"
+        "td.wrap{word-break:break-word;}\n"
+        ".empty{color:#8c96a6;font-style:italic;margin:6px 0;}\n"
+        ".note{color:#9aa4b2;font-size:12px;margin:4px 0 8px;}\n"
+        ".badge{display:inline-block;padding:1px 7px;border-radius:10px;"
+        "font-size:11px;font-weight:600;background:#2f3644;color:#d6dce5;}\n"
+        ".badge-err{background:#5a1f24;color:#ffb4b8;}\n"
+        ".badge-warn{background:#544019;color:#ffe099;}\n"
+        ".badge-note{background:#1b3b55;color:#a8d4ff;}\n"
+        "</style>\n"
+        "</head>\n"
+        "<body>\n"
+        "<h1>Binary Triage Report</h1>\n");
+    html += QStringLiteral("<div class=\"meta\">Generated %1</div>\n")
+                .arg(data.generatedUtc.toHtmlEscaped());
+
+    // Image summary card
+    html += QStringLiteral("<div class=\"card\"><div class=\"grid\">\n");
+    auto addKv = [&](const QString& k, const QString& v) {
+        html += QStringLiteral(
+                    "<div><div class=\"kv-k\">%1</div>"
+                    "<div class=\"kv-v\">%2</div></div>\n")
+                    .arg(k.toHtmlEscaped(), v.toHtmlEscaped());
+    };
+    addKv(QStringLiteral("Image"), data.imagePath);
+    addKv(QStringLiteral("Format"),
+          data.format.isEmpty() ? QStringLiteral("unknown") : data.format);
+    addKv(QStringLiteral("Architecture"), data.arch);
+    addKv(QStringLiteral("Entry Point"), triageHexAddr(data.entryPoint));
+    addKv(QStringLiteral("Functions"),
+          QString::number(data.totalFunctions));
+    addKv(QStringLiteral("Strings"), QString::number(data.totalStrings));
+    addKv(QStringLiteral("Objects"), QString::number(data.totalObjects));
+    addKv(QStringLiteral("Comments"),
+          QString::number(data.comments.size()));
+    addKv(QStringLiteral("Findings"),
+          QString::number(data.findings.size()));
+    if (!data.pdbPath.isEmpty()) {
+        addKv(QStringLiteral("Sibling PDB"), data.pdbPath);
+        addKv(QStringLiteral("PDB Types"),
+              QString::number(data.pdbTypeCount));
+    }
+    html += QStringLiteral("</div></div>\n");
+
+    // Findings section
+    html += QStringLiteral("<h2>SARIF Findings (%1)</h2>\n")
+                .arg(data.findings.size());
+    if (data.findings.isEmpty()) {
+        html += QStringLiteral("<p class=\"empty\">No findings recorded.</p>\n");
+    } else {
+        html += QStringLiteral(
+            "<table><thead><tr>"
+            "<th>Address</th><th>Level</th><th>Rule</th>"
+            "<th>Function</th><th>Message</th>"
+            "</tr></thead><tbody>\n");
+        for (const auto& f : data.findings) {
+            html += QStringLiteral(
+                        "<tr><td class=\"mono\">%1</td><td>%2</td>"
+                        "<td class=\"wrap\">%3</td><td class=\"wrap\">%4</td>"
+                        "<td class=\"wrap\">%5</td></tr>\n")
+                        .arg(triageHexAddr(f.addr).toHtmlEscaped(),
+                             htmlLevelBadge(f.level),
+                             f.ruleId.toHtmlEscaped(),
+                             f.function.toHtmlEscaped(),
+                             f.message.toHtmlEscaped());
+        }
+        html += QStringLiteral("</tbody></table>\n");
+    }
+
+    // Functions section
+    html += QStringLiteral("<h2>Functions (%1 of %2)</h2>\n")
+                .arg(data.functions.size())
+                .arg(data.totalFunctions);
+    if (data.totalFunctions > data.functions.size()) {
+        html += QStringLiteral(
+                    "<p class=\"note\">Capped at first %1 entries.</p>\n")
+                    .arg(data.functions.size());
+    }
+    if (data.functions.isEmpty()) {
+        html += QStringLiteral("<p class=\"empty\">No functions found.</p>\n");
+    } else {
+        html += QStringLiteral(
+            "<table><thead><tr>"
+            "<th>Address</th><th>Size</th><th>Name</th>"
+            "</tr></thead><tbody>\n");
+        for (const auto& f : data.functions) {
+            html += QStringLiteral(
+                        "<tr><td class=\"mono\">%1</td>"
+                        "<td class=\"mono\">%2</td>"
+                        "<td class=\"wrap\">%3</td></tr>\n")
+                        .arg(triageHexAddr(f.addr).toHtmlEscaped(),
+                             QString::number(f.size).toHtmlEscaped(),
+                             f.name.toHtmlEscaped());
+        }
+        html += QStringLiteral("</tbody></table>\n");
+    }
+
+    // Strings section
+    html += QStringLiteral("<h2>Strings (%1 of %2)</h2>\n")
+                .arg(data.strings.size())
+                .arg(data.totalStrings);
+    if (data.totalStrings > data.strings.size()) {
+        html += QStringLiteral(
+                    "<p class=\"note\">Capped at first %1 entries.</p>\n")
+                    .arg(data.strings.size());
+    }
+    if (data.strings.isEmpty()) {
+        html += QStringLiteral("<p class=\"empty\">No strings found.</p>\n");
+    } else {
+        html += QStringLiteral(
+            "<table><thead><tr>"
+            "<th>Address</th><th>Text</th>"
+            "</tr></thead><tbody>\n");
+        for (const auto& s : data.strings) {
+            html += QStringLiteral(
+                        "<tr><td class=\"mono\">%1</td>"
+                        "<td class=\"wrap\">%2</td></tr>\n")
+                        .arg(triageHexAddr(s.first).toHtmlEscaped(),
+                             s.second.toHtmlEscaped());
+        }
+        html += QStringLiteral("</tbody></table>\n");
+    }
+
+    // Comments section
+    html += QStringLiteral("<h2>Comments (%1)</h2>\n")
+                .arg(data.comments.size());
+    if (data.comments.isEmpty()) {
+        html += QStringLiteral("<p class=\"empty\">No comments recorded.</p>\n");
+    } else {
+        html += QStringLiteral(
+            "<table><thead><tr>"
+            "<th>Address</th><th>Kind</th><th>Text</th>"
+            "</tr></thead><tbody>\n");
+        for (const auto& c : data.comments) {
+            html += QStringLiteral(
+                        "<tr><td class=\"mono\">%1</td>"
+                        "<td>%2</td><td class=\"wrap\">%3</td></tr>\n")
+                        .arg(triageHexAddr(c.addr).toHtmlEscaped(),
+                             c.kind.toHtmlEscaped(),
+                             c.text.toHtmlEscaped());
+        }
+        html += QStringLiteral("</tbody></table>\n");
+    }
+
+    html += QStringLiteral("</body>\n</html>\n");
+    return html.toUtf8();
+}
+
+TriageReportData collectTriageData(
+    const QString& imagePath, const QString& format, const QString& arch,
+    dc::Addr entryPoint, bool analysisReady, const QString& pdbPath,
+    int pdbTypeCount, QList<WorkspaceController::FunctionInfo> allFns,
+    QList<QPair<dc::Addr, QString>> allStrs, qsizetype totalObjects,
+    QList<WorkspaceController::CommentInfo> comments, dc::ReprojDb* db) {
+    TriageReportData data;
+    data.generatedUtc =
+        QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    data.imagePath = imagePath;
+    data.format = format;
+    data.arch = arch;
+    data.entryPoint = entryPoint;
+    data.analysisReady = analysisReady;
+    data.pdbPath = pdbPath;
+    data.pdbTypeCount = pdbTypeCount;
+
+    data.totalFunctions = allFns.size();
+    if (allFns.size() > kTriageMaxFunctions) {
+        allFns.resize(kTriageMaxFunctions);
+    }
+    data.functions = std::move(allFns);
+
+    data.totalStrings = allStrs.size();
+    if (allStrs.size() > kTriageMaxStrings) {
+        allStrs.resize(kTriageMaxStrings);
+    }
+    data.strings = std::move(allStrs);
+
+    data.totalObjects = totalObjects;
+    data.comments = std::move(comments);
+
+    if (db && analysisReady) {
+        auto fnName = [&](dc::Addr addr) -> QString {
+            for (const auto& f : data.functions) {
+                if (f.addr == addr) return f.name;
+            }
+            return addr != 0 ? triageHexAddr(addr) : QString();
+        };
+        std::set<std::tuple<QString, QString, QString, dc::Addr>> seen;
+        if (auto fnd = db->findings(); fnd) {
+            for (const dc::Finding& f : *fnd) {
+                if (data.findings.size() >= kTriageMaxFindings) break;
+                WorkspaceController::FindingInfo fi;
+                fi.addr = f.addr;
+                fi.ruleId = QString::fromUtf8(f.ruleId.c_str());
+                fi.level = QString::fromUtf8(f.level.c_str());
+                fi.message = QString::fromUtf8(f.message.c_str());
+                if (fi.message.isEmpty())
+                    fi.message = QStringLiteral("(no message)");
+                fi.uri = QString::fromUtf8(f.uri.c_str());
+                fi.props = QString::fromUtf8(f.propsJson.c_str());
+                fi.src = QString::fromUtf8(f.src.c_str());
+                fi.kind = QStringLiteral("table");
+                fi.function = fnName(f.addr);
+                seen.emplace(fi.ruleId, fi.level,
+                             findingKeyMessage(fi.message), f.addr);
+                data.findings.append(fi);
+            }
+        }
+        for (const auto& c : data.comments) {
+            if (data.findings.size() >= kTriageMaxFindings) break;
+            if (!c.text.startsWith(QLatin1String("[sarif:"))) continue;
+            WorkspaceController::FindingInfo fi;
+            fi.addr = c.addr;
+            fi.function = fnName(c.addr);
+            if (parseSarifCommentText(c.text, fi)) {
+                fi.kind = QStringLiteral("sarif");
+            } else {
+                fi.kind = QStringLiteral("sarif (raw)");
+                fi.level = QStringLiteral("(raw)");
+                fi.message = c.text;
+            }
+            const auto key = std::make_tuple(
+                fi.ruleId, fi.level, findingKeyMessage(fi.message), c.addr);
+            if (seen.find(key) != seen.end()) continue;
+            data.findings.append(fi);
+        }
+    }
+
+    return data;
+}
+
+}  // namespace
+
+bool WorkspaceController::exportTriageReportJson(const QString& path,
+                                                 QString* error) const {
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return false;
+    }
+    if (path.isEmpty()) {
+        if (error) *error = QStringLiteral("empty output path");
+        return false;
+    }
+
+    const QString format = image_
+                               ? QString::fromStdString(image_->sourceFormat())
+                               : (elf_ ? QStringLiteral("elf32") : QString());
+    const TriageReportData data = collectTriageData(
+        imagePath_, format, QString::fromStdString(archInfo().name),
+        entryPoint(), analysisReady_, pdbPath_, pdbTypeCount_, functions(),
+        strings(), objects().size(),
+        allComments(static_cast<quint64>(kTriageMaxComments)), db_.get());
+    return writeAtomicReportFile(path, renderTriageJson(data), error);
+}
+
+bool WorkspaceController::exportTriageReportHtml(const QString& path,
+                                                 QString* error) const {
+    if (!view_) {
+        if (error) *error = QStringLiteral("no image loaded");
+        return false;
+    }
+    if (path.isEmpty()) {
+        if (error) *error = QStringLiteral("empty output path");
+        return false;
+    }
+
+    const QString format = image_
+                               ? QString::fromStdString(image_->sourceFormat())
+                               : (elf_ ? QStringLiteral("elf32") : QString());
+    const TriageReportData data = collectTriageData(
+        imagePath_, format, QString::fromStdString(archInfo().name),
+        entryPoint(), analysisReady_, pdbPath_, pdbTypeCount_, functions(),
+        strings(), objects().size(),
+        allComments(static_cast<quint64>(kTriageMaxComments)), db_.get());
+    return writeAtomicReportFile(path, renderTriageHtml(data), error);
 }

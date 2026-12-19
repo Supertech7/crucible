@@ -89,6 +89,10 @@ public:
     bool hasImage() const { return view_ != nullptr; }
     const QString& imagePath() const { return imagePath_; }
     dc::Addr entryPoint() const;
+    // Sibling `.pdb` discovered beside a loaded PE image (<dir>/<stem>.pdb).
+    // Empty / 0 when the image is not PE or no valid sibling PDB was found.
+    QString pdbPath() const { return pdbPath_; }
+    int pdbTypeCount() const { return pdbTypeCount_; }
 
     // Loads `path` through the format-agnostic engine: ElfFile first
     // (the decompiler's native ELF32 path), then BinaryImage::load +
@@ -302,6 +306,17 @@ public:
     // functions table first, then the loaded image's inventory.
     QList<FindingInfo> sarifFindings(const QString& dbPath,
                                      QString* error = nullptr) const;
+
+    // ---- triage report export ----
+    // Writes a self-contained triage report (image summary incl. sibling
+    // PDB info when found, functions capped cleanly, strings, comments,
+    // and session SARIF findings) atomically via QSaveFile. Returns false
+    // with `error` filled when no image is loaded, `path` is empty, or
+    // the file cannot be written/committed.
+    bool exportTriageReportJson(const QString& path,
+                                QString* error = nullptr) const;
+    bool exportTriageReportHtml(const QString& path,
+                                QString* error = nullptr) const;
 
     // BSim feature set for cross-image diffing: one FuncFeature per
     // inventoried function plus the parallel entry-address vector
@@ -741,6 +756,8 @@ signals:
 
 private:
     QString imagePath_;
+    QString pdbPath_;
+    int pdbTypeCount_ = 0;
 
     // Ownership order matters: imageView_ borrows *image_, so image_ is
     // declared (and destroyed) after it — members are destroyed in
