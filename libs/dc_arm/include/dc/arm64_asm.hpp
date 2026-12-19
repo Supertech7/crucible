@@ -1411,9 +1411,7 @@ inline Result<std::vector<uint8_t>> vecSimd10Asm(
         // Only claim when an operand is actually vector-shaped; otherwise a
         // scalar mnemonic that shares the name (e.g. `mov x0, x1`) must fall
         // through to the scalar assembler.
-        VIdxOp g1idx; VArr g1arr;
-        const bool g1vec = ops.size() >= 2 &&
-            (parseVIdx(ops[1], g1idx) || parseVArr(ops[1], g1arr));
+        VIdxOp g1idx;
         const bool copyPlausible =
             o0arr || o0idx || (o0gpr && ops.size() >= 2 &&
                                parseVIdx(ops[1], g1idx));
@@ -1422,8 +1420,9 @@ inline Result<std::vector<uint8_t>> vecSimd10Asm(
             auto imm5Of = [](char e, int64_t idx) -> int64_t {
                 const uint32_t es = e == 'b' ? 0 : e == 'h' ? 1 :
                     e == 's' ? 2 : 3;
-                return static_cast<int64_t>(((idx & 0x1f) << (es + 1)) |
-                                            (1u << es));
+                return static_cast<int64_t>(
+                    (static_cast<uint64_t>(idx & 0x1f) << (es + 1)) |
+                    (uint64_t{1} << es));
             };
             auto eszOf = [](char e) -> uint32_t {
                 return e == 'b' ? 0 : e == 'h' ? 1 : e == 's' ? 2 : 3;
@@ -1469,7 +1468,6 @@ inline Result<std::vector<uint8_t>> vecSimd10Asm(
                         if (ops.size() == 2 && o0idx && parseVIdx(ops[1], sidx) &&
                             didx.e == sidx.e) {
                             const int64_t im = imm5Of(didx.e, didx.idx);
-                            const uint32_t es = eszOf(didx.e);
                             const uint32_t wantO6 =
                                 (static_cast<uint32_t>(sidx.idx) << 2) | 1u;
                             if (im > 0 && im <= 31 && wantO6 < 64 &&

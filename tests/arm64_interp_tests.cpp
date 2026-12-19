@@ -765,31 +765,38 @@ void testExclusiveAcquireRelease() {
 }
 
 // ---------------------------------------------------------------------------
-// FP16 narrow/widen conversion regression test:
+// FP16/BF16 narrow/widen conversion regression test:
 //   fcvtn  v1.4h, v0.4s  (UnOp::FCvtHS: fp32 -> fp16)
 //   fcvtl  v2.4s, v1.4h  (UnOp::FCvtSH: fp16 -> fp32)
+//   bfcvtn v3.4h, v0.4s  (UnOp::FCvtBS: fp32 -> bf16, ARMv8.6-A U=0)
+//   fcvt   h4, s0        (UnOp::FCvtHS: scalar fp32 -> fp16)
+//   fcvt   s5, h4        (UnOp::FCvtSH: scalar fp16 -> fp32)
 // Catches the bug where FCvtHS ran h2f() on raw fp32 bits.
 // ---------------------------------------------------------------------------
 void testFp16Cvt() {
-    constexpr uint32_t fcvtn_v1_4h_v0_4s = 0x0E216801u;
-    constexpr uint32_t fcvtl_v2_4s_v1_4h = 0x0E217822u;
+    constexpr uint32_t fcvtn_v1_4h_v0_4s  = 0x0E216801u;
+    constexpr uint32_t fcvtl_v2_4s_v1_4h  = 0x0E217822u;
+    constexpr uint32_t bfcvtn_v3_4h_v0_4s = 0x0EA16803u;
+    constexpr uint32_t fcvt_h4_s0         = 0x1E23C004u;
+    constexpr uint32_t fcvt_s5_h4         = 0x1EE24085u;
     const Addr pc = 0x26000;
     const auto head = assembleOrDie("dup v0.4s, w0", pc);
     const auto tail = assembleOrDie(
         "movz x30, #0x7fff, lsl #16; ret",
-        pc + 12);
+        pc + 24);
     CHECK(head.size() == 4);
     CHECK(tail.size() == 8);
     if (head.size() != 4 || tail.size() != 8) return;
 
     std::vector<uint8_t> code = head;
-    for (uint32_t raw : {fcvtn_v1_4h_v0_4s, fcvtl_v2_4s_v1_4h}) {
+    for (uint32_t raw : {fcvtn_v1_4h_v0_4s, fcvtl_v2_4s_v1_4h,
+                         bfcvtn_v3_4h_v0_4s, fcvt_h4_s0, fcvt_s5_h4}) {
         for (int i = 0; i < 4; ++i)
             code.push_back(static_cast<uint8_t>(raw >> (8 * i)));
     }
     code.insert(code.end(), tail.begin(), tail.end());
 
-    // 1.5f (0x3FC00000) -> fp16 0x3E00 -> 1.5f (0x3FC00000)
+    // 1.5f (0x3FC00000) -> fp16 0x3E00 -> 1.5f (0x3FC00000), bf16 0x3FC0
     {
         Arm64Emu emu = makeMachine(code, pc);
         const auto res = emu.run(pc, {0x3FC00000u});
@@ -801,8 +808,11 @@ void testFp16Cvt() {
         }
         CHECK((emu.vlo(1) & 0xffffu) == 0x3E00u);
         CHECK((emu.vlo(2) & 0xffffffffu) == 0x3FC00000u);
+        CHECK((emu.vlo(3) & 0xffffu) == 0x3FC0u);
+        CHECK((emu.vlo(4) & 0xffffu) == 0x3E00u);
+        CHECK((emu.vlo(5) & 0xffffffffu) == 0x3FC00000u);
     }
-    // -2.25f (0xC0100000) -> fp16 0xC080 -> -2.25f (0xC0100000)
+    // -2.25f (0xC0100000) -> fp16 0xC080 -> -2.25f (0xC0100000), bf16 0xC010
     {
         Arm64Emu emu = makeMachine(code, pc);
         const auto res = emu.run(pc, {0xC0100000u});
@@ -814,6 +824,9 @@ void testFp16Cvt() {
         }
         CHECK((emu.vlo(1) & 0xffffu) == 0xC080u);
         CHECK((emu.vlo(2) & 0xffffffffu) == 0xC0100000u);
+        CHECK((emu.vlo(3) & 0xffffu) == 0xC010u);
+        CHECK((emu.vlo(4) & 0xffffu) == 0xC080u);
+        CHECK((emu.vlo(5) & 0xffffffffu) == 0xC0100000u);
     }
 }
 

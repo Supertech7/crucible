@@ -1161,6 +1161,17 @@ Result<void> decodeFpDataProc(Addr pc, uint32_t word, Insn& out) {
     if (bits(word, 28, 24) != 0b11110 || bit(word, 30))
         return failFp(pc);
     const uint32_t ftype = bits(word, 23, 22);
+    if (ftype == 3 && !bit(word, 31) && bit(word, 21) &&
+        bits(word, 20, 16) == 2 && bits(word, 15, 10) == 0b010000) {
+        // fcvt s<d>, h<n> (half -> single)
+        out.op = Op::FpUnary;
+        out.opc = 19;
+        out.invert = false;
+        out.rd = bits(word, 4, 0);
+        out.rn = bits(word, 9, 5);
+        out.rm = bits(word, 20, 16);
+        return Result<void>::success();
+    }
     if (ftype > 1) return failFp(pc);   // 2/3 = half/reserved
     out.invert = (ftype == 1);          // 0=S, 1=D
     const bool sf = bit(word, 31) != 0;
@@ -1281,6 +1292,7 @@ Result<void> decodeFpDataProc(Addr pc, uint32_t word, Insn& out) {
                 if (o == 0) { out.op = Op::FpUnary; out.opc = 2; }
                 else if (o == 1) { out.op = Op::FpUnary; out.opc = 3; }
                 else if (o == 2 && ftype == 0) { out.op = Op::FpUnary; out.opc = 5; }
+                else if (o == 3 && ftype == 0) { out.op = Op::FpUnary; out.opc = 18; }
                 else if (o == 4) { out.op = Op::FpUnary; out.opc = 8; }
                 else if (o == 5) { out.op = Op::FpUnary; out.opc = 10; }
                 else if (o == 7) { out.op = Op::FpUnary; out.opc = 13; }
@@ -2843,6 +2855,8 @@ std::string disasmText(const Insn& in) {
                          << freg(in.rn, true); break;    // d -> s
                 case 5: o << "fcvt " << freg(in.rd, true) << ", "
                          << freg(in.rn, false); break;   // s -> d
+                case 18: o << "fcvt h" << in.rd << ", s" << in.rn; break;  // s -> h
+                case 19: o << "fcvt s" << in.rd << ", h" << in.rn; break;  // h -> s
                 default: o << ".word " << std::hex << in.word; break;
             }
             break;

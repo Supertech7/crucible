@@ -2294,6 +2294,12 @@ LiftedInsn liftInsn(const Insn& in) {
                 case 4:  // fcvt s <- d
                     res = Expr::makeUn(UnOp::FCvtSD, src);
                     break;
+                case 18: // fcvt h <- s
+                    res = Expr::makeUn(UnOp::FCvtHS, src);
+                    break;
+                case 19: // fcvt s <- h
+                    res = Expr::makeUn(UnOp::FCvtSH, src);
+                    break;
                 default: // case 5: fcvt d <- s
                     res = Expr::makeUn(UnOp::FCvtDS, src);
                     break;
