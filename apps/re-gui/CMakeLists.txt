@@ -143,3 +143,7 @@ if(WIN32)
     target_sources(re-gui PRIVATE ../re-server/tls.cpp)
     target_link_libraries(re-gui PRIVATE secur32 ws2_32 crypt32)
 endif()
+
+# Embedded interactive scripting console dock (WorkspaceController-backed,
+# no external Python runtime required).
+target_sources(re-gui PRIVATE src/ScriptDock.cpp)

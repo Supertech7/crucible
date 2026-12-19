@@ -14,6 +14,7 @@
 #include "HexView.hpp"
 #include "LinearDisasmView.hpp"
 #include "ProjectDiffDock.hpp"
+#include "ScriptDock.hpp"
 #include "SigDock.hpp"
 #include "StringsDock.hpp"
 #include "WorkspaceController.hpp"
@@ -292,6 +293,15 @@ void MainWindow::buildUi() {
     connect(collabDock_, &CollabDock::remoteEdits, this,
             &MainWindow::onCollabRemoteEdits);
     tabifyDockWidget(aiDock_, collabDock_);
+
+    // Embedded interactive scripting console (right column, tabbed
+    // with Collab): built-in commands backed by WorkspaceController.
+    scriptDock_ = new ScriptDock(this);
+    scriptDock_->setController(controller_);
+    addDockWidget(Qt::RightDockWidgetArea, scriptDock_);
+    connect(scriptDock_, &ScriptDock::statusMessage, this,
+            &MainWindow::onDiffStatus);
+    tabifyDockWidget(collabDock_, scriptDock_);
 
     // Clean initial foreground tabs (overridden by valid v2 windowState).
     stringsDock_->raise();
@@ -2121,7 +2131,8 @@ void MainWindow::resetDockLayout() {
         functionsDock_, stringsDock_, commentsDock_, xrefsDock_,
         disasmDock_,    hexDock_,     cfgDock_,      compareDock_,
         entropyDock_,   sigDock_,     diffDock_,     findingsDock_,
-        projectDiffDock_, aiDock_,    collabDock_,   debugDock_,
+        projectDiffDock_, aiDock_,    collabDock_,   scriptDock_,
+        debugDock_,
     };
     for (QDockWidget* d : allDocks) {
         if (!d) continue;
@@ -2159,6 +2170,8 @@ void MainWindow::resetDockLayout() {
     tabifyDockWidget(projectDiffDock_, aiDock_);
     addDockWidget(Qt::RightDockWidgetArea, collabDock_);
     tabifyDockWidget(aiDock_, collabDock_);
+    addDockWidget(Qt::RightDockWidgetArea, scriptDock_);
+    tabifyDockWidget(collabDock_, scriptDock_);
 
     stringsDock_->raise();
     xrefsDock_->raise();

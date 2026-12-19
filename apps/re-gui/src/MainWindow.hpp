@@ -34,6 +34,7 @@ class ProjectDiffDock;
 class DebugDock;
 class AiAssistDock;
 class CollabDock;
+class ScriptDock;
 class QDockWidget;
 
 class MainWindow : public QMainWindow {
@@ -367,6 +368,7 @@ private:
     DebugDock* debugDock_ = nullptr;
     AiAssistDock* aiDock_ = nullptr;
     CollabDock* collabDock_ = nullptr;
+    ScriptDock* scriptDock_ = nullptr;
     QString findingsDbPath_;  // .reproj the Findings dock shows
     dc::Addr lastXrefAddr_ = 0;  // function the xrefs panel shows
     dc::Addr activeAddr_ = 0;    // function the async query slots reflect
