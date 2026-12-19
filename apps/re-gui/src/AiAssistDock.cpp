@@ -2,12 +2,14 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
 #include <QToolButton>
 #include <QTextCursor>
@@ -15,6 +17,53 @@
 #include <QWidget>
 
 namespace {
+
+QString resolveModelWorkbookPath() {
+    return qEnvironmentVariable("CRUCIBLE_MODEL_WORKBOOK").trimmed();
+}
+
+const char* workbookReaderScript() {
+    static const char* kScript =
+        "import sys, zipfile, xml.etree.ElementTree as ET\n"
+        "ns = {'m': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}\n"
+        "with zipfile.ZipFile(sys.argv[1]) as z:\n"
+        "    ss = []\n"
+        "    if 'xl/sharedStrings.xml' in z.namelist():\n"
+        "        for si in ET.fromstring(z.read('xl/sharedStrings.xml')).findall('m:si', ns):\n"
+        "            ss.append(''.join(t.text or '' for t in si.iter('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t')))\n"
+        "    wb = ET.fromstring(z.read('xl/workbook.xml'))\n"
+        "    rels = {r.attrib['Id']: r.attrib['Target'] for r in ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))}\n"
+        "    sheets = []\n"
+        "    for s in wb.findall('.//m:sheet', ns):\n"
+        "        rel = rels[s.attrib['{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id']].lstrip('/')\n"
+        "        target = rel if rel.startswith('xl/') else 'xl/' + rel\n"
+        "        sheets.append((s.attrib['name'], target))\n"
+        "    sheets.sort(key=lambda x: (0 if x[0] == 'Cyber Models' else 1))\n"
+        "    seen = set()\n"
+        "    for name, target in sheets:\n"
+        "        if target not in z.namelist(): continue\n"
+        "        col_id = None\n"
+        "        for row in ET.fromstring(z.read(target)).findall('.//m:sheetData/m:row', ns):\n"
+        "            cells = {}\n"
+        "            for c in row.findall('m:c', ns):\n"
+        "                ref = ''.join(ch for ch in c.attrib.get('r','') if ch.isalpha())\n"
+        "                t = c.attrib.get('t')\n"
+        "                v = c.find('m:v', ns)\n"
+        "                if t == 's' and v is not None: val = ss[int(v.text)]\n"
+        "                elif t == 'inlineStr': val = ''.join(x.text or '' for x in c.iter('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t'))\n"
+        "                elif v is not None and v.text is not None: val = v.text\n"
+        "                else: val = ''\n"
+        "                cells[ref] = val.strip()\n"
+        "            if col_id is None:\n"
+        "                for ref, val in cells.items():\n"
+        "                    if val == 'Full Model ID': col_id = ref; break\n"
+        "            elif col_id in cells and cells[col_id]:\n"
+        "                m = cells[col_id]\n"
+        "                if m not in seen:\n"
+        "                    seen.add(m)\n"
+        "                    print(m)\n";
+    return kScript;
+}
 
 // Bounds on attached context: ~3k tokens of C, ~200 disasm lines.
 // Oversized functions are truncated with a visible "[...]" marker.
@@ -44,6 +93,10 @@ AiAssistDock::AiAssistDock(QWidget* parent)
     connect(settingsToggle_, &QToolButton::toggled, this,
             [this](bool open) {
                 settingsOpen_ = open;
+                if (open && !workbookLoadedOnce_) {
+                    workbookLoadedOnce_ = true;
+                    loadWorkbookModels(false);
+                }
                 updateReadyState();
             });
     updateReadyState();
@@ -96,6 +149,8 @@ void AiAssistDock::buildUi() {
     providerBox_->addItem(QStringLiteral("OpenAI-compatible "
                                          "(/chat/completions)"));
     providerBox_->addItem(QStringLiteral("Anthropic (/v1/messages)"));
+    providerBox_->addItem(QStringLiteral("OrcaRouter "
+                                         "(https://api.orcarouter.ai/v1)"));
     grid->addWidget(providerBox_, row++, 1);
 
     grid->addWidget(new QLabel(QStringLiteral("Base URL"),
@@ -111,9 +166,23 @@ void AiAssistDock::buildUi() {
     grid->addWidget(new QLabel(QStringLiteral("Model"),
                                settingsWidget_),
                     row, 0);
-    modelEdit_ = new QLineEdit(settingsWidget_);
-    modelEdit_->setPlaceholderText(QStringLiteral("e.g. gpt-4o-mini"));
-    grid->addWidget(modelEdit_, row++, 1);
+    auto* modelRow = new QHBoxLayout;
+    modelRow->setContentsMargins(0, 0, 0, 0);
+    modelRow->setSpacing(4);
+    modelBox_ = new QComboBox(settingsWidget_);
+    modelBox_->setEditable(true);
+    modelBox_->setInsertPolicy(QComboBox::NoInsert);
+    modelBox_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    if (auto* le = modelBox_->lineEdit()) {
+        le->setPlaceholderText(QStringLiteral("e.g. orcarouter/free, orca/orcacyber-ultra-1.0"));
+    }
+    reloadModelsBtn_ = new QToolButton(settingsWidget_);
+    reloadModelsBtn_->setText(QStringLiteral("↻"));
+    reloadModelsBtn_->setToolTip(
+        QStringLiteral("Reload models from %1").arg(resolveModelWorkbookPath()));
+    modelRow->addWidget(modelBox_, 1);
+    modelRow->addWidget(reloadModelsBtn_);
+    grid->addLayout(modelRow, row++, 1);
 
     grid->addWidget(new QLabel(QStringLiteral("API key"),
                                settingsWidget_),
@@ -192,6 +261,41 @@ void AiAssistDock::buildUi() {
 
     setWidget(box);
 
+    connect(providerBox_,
+            QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int idx) {
+                if (idx == 2) {
+                    const QString curUrl = urlEdit_->text().trimmed();
+                    if (curUrl.isEmpty() ||
+                        curUrl == QLatin1String("https://api.openai.com/v1") ||
+                        curUrl == QLatin1String("https://api.anthropic.com")) {
+                        urlEdit_->setText(
+                            QString::fromLatin1(AiAssist::kOrcaRouterBaseUrl));
+                    }
+                    if (modelBox_->currentText().trimmed().isEmpty()) {
+                        modelBox_->setCurrentText(QString::fromLatin1(
+                            AiAssist::kOrcaRouterDefaultModel));
+                    }
+                    urlEdit_->setPlaceholderText(
+                        QString::fromLatin1(AiAssist::kOrcaRouterBaseUrl));
+                    if (auto* le = modelBox_->lineEdit()) {
+                        le->setPlaceholderText(QStringLiteral(
+                            "e.g. orcarouter/free, orcarouter/auto, "
+                            "orca/orcacyber-ultra-1.0"));
+                    }
+                } else {
+                    urlEdit_->setPlaceholderText(
+                        QStringLiteral("https://api.openai.com/v1  or  "
+                                       "http://localhost:11434/v1  or  "
+                                       "https://api.anthropic.com"));
+                    if (auto* le = modelBox_->lineEdit()) {
+                        le->setPlaceholderText(
+                            QStringLiteral("e.g. gpt-4o-mini"));
+                    }
+                }
+            });
+    connect(reloadModelsBtn_, &QToolButton::clicked, this,
+            [this]() { loadWorkbookModels(true); });
     connect(input_, &QLineEdit::returnPressed, this,
             &AiAssistDock::sendMessage);
     connect(sendBtn_, &QPushButton::clicked, this,
@@ -215,13 +319,125 @@ void AiAssistDock::buildUi() {
     });
 }
 
+void AiAssistDock::loadWorkbookModels(bool notifyStatus) {
+    const QString path = resolveModelWorkbookPath();
+    if (path.isEmpty()) {
+        reloadModelsBtn_->setToolTip(QStringLiteral(
+            "Set CRUCIBLE_MODEL_WORKBOOK to load model IDs from an .xlsx workbook"));
+        if (notifyStatus) {
+            emit statusMessage(QStringLiteral(
+                "AI Assist: CRUCIBLE_MODEL_WORKBOOK is not set"));
+        }
+        return;
+    }
+    if (!QFileInfo::exists(path)) {
+        reloadModelsBtn_->setToolTip(
+            QStringLiteral("Model workbook not found: %1").arg(path));
+        if (notifyStatus) {
+            emit statusMessage(
+                QStringLiteral("AI Assist: workbook not found: %1").arg(path));
+        }
+        return;
+    }
+    if (modelLoaderProc_) {
+        return;  // Load already in flight.
+    }
+    reloadModelsBtn_->setEnabled(false);
+    reloadModelsBtn_->setToolTip(
+        QStringLiteral("Loading models from %1...").arg(path));
+    startWorkbookLoader(path,
+                        {QStringLiteral("python"), QStringLiteral("python3")},
+                        notifyStatus);
+}
+
+void AiAssistDock::startWorkbookLoader(const QString& workbookPath,
+                                       const QStringList& candidates,
+                                       bool notifyStatus) {
+    if (candidates.isEmpty()) {
+        applyWorkbookModels(workbookPath, {}, notifyStatus);
+        return;
+    }
+    const QString py = candidates.first();
+    const QStringList rest = candidates.mid(1);
+    auto* proc = new QProcess(this);
+    modelLoaderProc_ = proc;
+
+    connect(proc, &QProcess::errorOccurred, this,
+            [this, proc, workbookPath, rest, notifyStatus](
+                QProcess::ProcessError err) {
+                if (err != QProcess::FailedToStart || modelLoaderProc_ != proc)
+                    return;
+                modelLoaderProc_ = nullptr;
+                proc->deleteLater();
+                startWorkbookLoader(workbookPath, rest, notifyStatus);
+            });
+
+    connect(proc,
+            qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [this, proc, workbookPath, rest, notifyStatus](
+                int exitCode, QProcess::ExitStatus exitStatus) {
+                if (modelLoaderProc_ != proc) return;
+                modelLoaderProc_ = nullptr;
+                const QString stdoutText =
+                    QString::fromUtf8(proc->readAllStandardOutput());
+                proc->deleteLater();
+                if (exitStatus != QProcess::NormalExit || exitCode != 0) {
+                    startWorkbookLoader(workbookPath, rest, notifyStatus);
+                    return;
+                }
+                QStringList out;
+                for (const QString& line :
+                     stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                    const QString trimmed = line.trimmed();
+                    if (!trimmed.isEmpty()) out << trimmed;
+                }
+                applyWorkbookModels(workbookPath, out, notifyStatus);
+            });
+
+    proc->start(py, {QStringLiteral("-c"),
+                     QString::fromLatin1(workbookReaderScript()),
+                     workbookPath});
+}
+
+void AiAssistDock::applyWorkbookModels(const QString& workbookPath,
+                                       const QStringList& models,
+                                       bool notifyStatus) {
+    const QString current = modelBox_->currentText();
+    modelBox_->blockSignals(true);
+    modelBox_->clear();
+    if (!models.isEmpty()) {
+        modelBox_->addItems(models);
+    }
+    modelBox_->setCurrentText(current);
+    modelBox_->blockSignals(false);
+    reloadModelsBtn_->setEnabled(true);
+    reloadModelsBtn_->setToolTip(
+        models.isEmpty()
+            ? QStringLiteral("Reload models from %1 (no models loaded)")
+                  .arg(workbookPath)
+            : QStringLiteral("Reload models from %1 (%2 loaded)")
+                  .arg(workbookPath)
+                  .arg(models.size()));
+    if (notifyStatus) {
+        emit statusMessage(
+            models.isEmpty()
+                ? QStringLiteral("AI Assist: no models found in %1")
+                      .arg(workbookPath)
+                : QStringLiteral("AI Assist: loaded %1 model(s) from %2")
+                      .arg(models.size())
+                      .arg(workbookPath));
+    }
+}
+
 void AiAssistDock::loadConfigIntoUi() {
     const AiAssist::Config& c = ai_->config();
     enabledBox_->setChecked(c.enabled);
-    providerBox_->setCurrentIndex(
-        c.provider == AiAssist::Provider::Anthropic ? 1 : 0);
+    const int idx = c.provider == AiAssist::Provider::Anthropic    ? 1
+                    : c.provider == AiAssist::Provider::OrcaRouter ? 2
+                                                                   : 0;
+    providerBox_->setCurrentIndex(idx);
     urlEdit_->setText(c.baseUrl);
-    modelEdit_->setText(c.model);
+    modelBox_->setCurrentText(c.model);
     keyEdit_->setText(c.apiKey);
     sysPromptEdit_->setText(c.systemPrompt);
     streamBox_->setChecked(c.streaming);
@@ -230,11 +446,12 @@ void AiAssistDock::loadConfigIntoUi() {
 void AiAssistDock::saveConfigFromUi() {
     AiAssist::Config c = ai_->config();
     c.enabled = enabledBox_->isChecked();
-    c.provider = providerBox_->currentIndex() == 1
-                     ? AiAssist::Provider::Anthropic
-                     : AiAssist::Provider::OpenAiCompatible;
+    const int idx = providerBox_->currentIndex();
+    c.provider = idx == 1   ? AiAssist::Provider::Anthropic
+                 : idx == 2 ? AiAssist::Provider::OrcaRouter
+                            : AiAssist::Provider::OpenAiCompatible;
     c.baseUrl = urlEdit_->text().trimmed();
-    c.model = modelEdit_->text().trimmed();
+    c.model = modelBox_->currentText().trimmed();
     c.apiKey = keyEdit_->text();  // password field; stored via QSettings
     c.systemPrompt = sysPromptEdit_->text().trimmed();
     c.streaming = streamBox_->isChecked();
@@ -247,12 +464,15 @@ void AiAssistDock::updateReadyState() {
     const bool ready = ai_->isReady();
     const AiAssist::Config& c = ai_->config();
     if (ready) {
+        const QString provLabel =
+            c.provider == AiAssist::Provider::Anthropic
+                ? QStringLiteral("anthropic")
+                : c.provider == AiAssist::Provider::OrcaRouter
+                      ? QStringLiteral("orcarouter")
+                      : QStringLiteral("openai-compatible");
         stateLabel_->setText(
             QStringLiteral("Ready — %1 @ %2 (%3)")
-                .arg(c.model, c.baseUrl,
-                     c.provider == AiAssist::Provider::Anthropic
-                         ? QStringLiteral("anthropic")
-                         : QStringLiteral("openai-compatible")));
+                .arg(c.model, c.baseUrl, provLabel));
     } else {
         stateLabel_->setText(QStringLiteral(
             "AI Assist is disabled. Expand Provider settings, pick a "

@@ -29,6 +29,7 @@ class QComboBox;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
+class QProcess;
 class QPushButton;
 class QToolButton;
 
@@ -56,6 +57,13 @@ private:
     void buildUi();
     void loadConfigIntoUi();
     void saveConfigFromUi();
+    void loadWorkbookModels(bool notifyStatus = false);
+    void startWorkbookLoader(const QString& workbookPath,
+                             const QStringList& candidates,
+                             bool notifyStatus);
+    void applyWorkbookModels(const QString& workbookPath,
+                             const QStringList& models,
+                             bool notifyStatus);
     void updateReadyState();
     // Fresh context block for the current function, or empty.
     QString buildContext(QString* note) const;
@@ -84,7 +92,8 @@ private:
     QCheckBox* streamBox_ = nullptr;
     QComboBox* providerBox_ = nullptr;
     QLineEdit* urlEdit_ = nullptr;
-    QLineEdit* modelEdit_ = nullptr;
+    QComboBox* modelBox_ = nullptr;
+    QToolButton* reloadModelsBtn_ = nullptr;
     QLineEdit* keyEdit_ = nullptr;
     QLineEdit* sysPromptEdit_ = nullptr;
     QCheckBox* attachDecompBox_ = nullptr;
@@ -100,4 +109,6 @@ private:
     // rewritten in place on every chatPartial (cumulative text).
     int streamPos_ = -1;
     bool settingsOpen_ = false;
+    bool workbookLoadedOnce_ = false;
+    QProcess* modelLoaderProc_ = nullptr;
 };

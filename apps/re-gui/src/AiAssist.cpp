@@ -13,9 +13,15 @@ namespace {
 
 // Human-facing provider label used in error strings.
 QString providerName(AiAssist::Provider p) {
-    return p == AiAssist::Provider::Anthropic
-               ? QStringLiteral("anthropic")
-               : QStringLiteral("openai-compatible");
+    switch (p) {
+    case AiAssist::Provider::Anthropic:
+        return QStringLiteral("anthropic");
+    case AiAssist::Provider::OrcaRouter:
+        return QStringLiteral("orcarouter");
+    case AiAssist::Provider::OpenAiCompatible:
+    default:
+        return QStringLiteral("openai-compatible");
+    }
 }
 
 // Trims an HTTP error body down to something safe to show in the chat
@@ -132,7 +138,8 @@ bool AiAssist::isReady() const {
 QString AiAssist::endpointFor(const QString& leaf) const {
     QString base = config_.baseUrl.trimmed();
     while (base.endsWith(QLatin1Char('/'))) base.chop(1);
-    if (config_.provider == Provider::Anthropic &&
+    if ((config_.provider == Provider::Anthropic ||
+         config_.provider == Provider::OrcaRouter) &&
         !base.endsWith(QLatin1String("/v1")))
         base += QStringLiteral("/v1");
     return base + leaf;
@@ -592,10 +599,10 @@ void AiAssist::loadSettings(QSettings* settings) {
     s->beginGroup(QStringLiteral("aiAssist"));
     Config c;
     c.enabled = s->value(QStringLiteral("enabled"), false).toBool();
-    c.provider =
-        s->value(QStringLiteral("provider"), 0).toInt() == 1
-            ? Provider::Anthropic
-            : Provider::OpenAiCompatible;
+    const int p = s->value(QStringLiteral("provider"), 0).toInt();
+    c.provider = p == 1   ? Provider::Anthropic
+                 : p == 2 ? Provider::OrcaRouter
+                          : Provider::OpenAiCompatible;
     c.baseUrl = s->value(QStringLiteral("baseUrl")).toString();
     c.model = s->value(QStringLiteral("model")).toString();
     c.apiKey = s->value(QStringLiteral("apiKey")).toString();
@@ -614,8 +621,10 @@ void AiAssist::saveSettings(QSettings* settings) {
     QSettings* s = settings ? settings : &local;
     s->beginGroup(QStringLiteral("aiAssist"));
     s->setValue(QStringLiteral("enabled"), config_.enabled);
-    s->setValue(QStringLiteral("provider"),
-                config_.provider == Provider::Anthropic ? 1 : 0);
+    const int p = config_.provider == Provider::Anthropic    ? 1
+                  : config_.provider == Provider::OrcaRouter ? 2
+                                                             : 0;
+    s->setValue(QStringLiteral("provider"), p);
     s->setValue(QStringLiteral("baseUrl"), config_.baseUrl);
     s->setValue(QStringLiteral("model"), config_.model);
     s->setValue(QStringLiteral("apiKey"), config_.apiKey);

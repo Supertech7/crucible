@@ -32,7 +32,12 @@ class AiAssist : public QObject {
     Q_OBJECT
 
 public:
-    enum class Provider { OpenAiCompatible, Anthropic };
+    enum class Provider { OpenAiCompatible, Anthropic, OrcaRouter };
+
+    static constexpr const char* kOrcaRouterBaseUrl =
+        "https://api.orcarouter.ai/v1";
+    static constexpr const char* kOrcaRouterDefaultModel =
+        "orcarouter/free";
 
     // One chat turn. `role` is "user" or "assistant" for OpenAI-style
     // payloads; "system" entries are folded into the Anthropic `system`
