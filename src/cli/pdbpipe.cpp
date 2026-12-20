@@ -21,10 +21,10 @@
 //   * DBI section contributions are the only address->module map line
 //     info has; pdbLineInfo() relies on them, so functions outside all
 //     contributions (hand-written asm, gaps) get no file:line marks.
-//   * TPI types have no TypeFactory/StructOverrides consumer in the
-//     image pipeline (StructOverrides is keyed per-function-parameter-
-//     register from DWARF); only function signatures are consumed, via
-//     the canonical --type vocabulary.
+//   * TPI Struct/Union/Enum records are imported into the image
+//     pipeline's DwarfTypes lattice via mergePdbTypes() (DWARF entries
+//     still win on tag collisions); function signatures are consumed
+//     separately via the canonical --type vocabulary.
 //   * On symbolized PE images (exports present) traversal discovery
 //     does not run, so PDB names reach only the signature-override map;
 //     unexported functions are not added to the function list.
@@ -36,6 +36,9 @@
 #include <cstdio>
 
 namespace dc {
+namespace detail {
+void importPdbTypes(const PdbFile& pdb, DwarfTypes& out, size_t maxTypes);
+}  // namespace detail
 namespace clidetail {
 
 namespace {
@@ -174,6 +177,11 @@ void pdbLineInfo(const PdbFile& pdb, const BinaryImage& img,
     if (!lineMarks.count(fn.address)) {
         lineMarks[fn.address] = std::move(marks);
     }
+}
+
+void mergePdbTypes(const PdbFile& pdb, DwarfTypes& out, size_t maxTypes) {
+    if (pdb.types().empty() || maxTypes == 0) return;
+    dc::detail::importPdbTypes(pdb, out, maxTypes);
 }
 
 }  // namespace clidetail

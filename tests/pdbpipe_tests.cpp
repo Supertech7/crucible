@@ -205,12 +205,32 @@ void testPdbLineInfoPrecedence() {
     CHECK(lineMarks[fn.address][0].file == "dummy.c");
 }
 
+void testMergePdbTypes() {
+    dc::PdbFile pdb = loadFixturePdb(false);
+    dc::DwarfTypes dt;
+    const size_t beforeCount = dt.tf.count();
+    // maxTypes=0 is an explicit no-op.
+    mergePdbTypes(pdb, dt, 0);
+    CHECK(dt.tf.count() == beforeCount);
+    CHECK(dt.byName.empty());
+    CHECK(dt.enums.empty());
+    // Fixture PDB carries TPI aggregates/enums -> imported into DwarfTypes.
+    mergePdbTypes(pdb, dt);
+    const size_t afterCount = dt.tf.count();
+    CHECK(afterCount > beforeCount);
+    CHECK(!dt.byName.empty() || !dt.enums.empty());
+    // Subsequent maxTypes=0 call does not mutate existing entries.
+    mergePdbTypes(pdb, dt, 0);
+    CHECK(dt.tf.count() == afterCount);
+}
+
 }  // namespace
 
 int main() {
     testSectionVa();
     testPdbLineInfo();
     testPdbLineInfoPrecedence();
+    testMergePdbTypes();
     if (failures == 0) {
         std::printf("dc_pdbpipe_tests: all checks passed\n");
         return 0;

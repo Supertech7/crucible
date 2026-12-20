@@ -4,11 +4,6 @@
 namespace dc {
 namespace detail {
 
-// Defined in emit_types.cpp.
-std::string pdbTypeSpelling(const PdbFile& pdb, uint32_t typeIndex,
-                            int depth = 0);
-
-
 // Byte size a member's declared type occupies inside the packed struct —
 // used only for padding so offsetof() stays honest for narrow field types.
 // Pointers occupy the arch word size (4 on RV32, 8 on 64-bit targets);
@@ -182,7 +177,8 @@ StructMap recoverStructs(const Function& fn, const TypeMap* types,
                         if (a->binOp == BinOp::Sub && a->lhs && a->rhs &&
                             a->lhs->kind == Expr::Kind::Reg &&
                             a->lhs->reg == arch.conv.framePointer &&
-                            a->rhs->kind == Expr::Kind::Imm) {
+                            a->rhs->kind == Expr::Kind::Imm &&
+                            a->rhs->imm != INT64_MIN) {
                             fb = -a->rhs->imm;
                             isSlot = true;
                         } else if (a->binOp == BinOp::Add && a->lhs &&
@@ -723,30 +719,6 @@ int pdbMemberWidthImpl(const PdbFile& pdb, uint32_t typeIndex, int depth,
     }
 }
 
-const PdbType* unwrapPdbAggregate(const PdbFile& pdb, uint32_t typeIndex,
-                                  std::unordered_set<uint32_t>& visiting) {
-    uint32_t cur = typeIndex;
-    for (int depth = 0; depth < kMaxPdbStructDepth; ++depth) {
-        if (!visiting.insert(cur).second) return nullptr;
-        const PdbType* t = pdb.findType(cur);
-        if (!t) return nullptr;
-        if (t->kind == PdbTypeKind::Modifier ||
-            t->kind == PdbTypeKind::Pointer) {
-            cur = t->referent;
-            continue;
-        }
-        if (t->kind == PdbTypeKind::Struct || t->kind == PdbTypeKind::Union) {
-            if (t->isForwardRef && !t->name.empty()) {
-                const PdbType* full = pdb.findTypeByName(t->name);
-                if (full && !full->isForwardRef) return full;
-            }
-            return t;
-        }
-        return nullptr;
-    }
-    return nullptr;
-}
-
 }  // namespace
 
 
@@ -758,8 +730,11 @@ std::optional<StructOverride> pdbTypeToStructOverride(
     const PdbFile& pdb, uint32_t typeIndex, size_t maxMembers,
     const ArchInfo& arch) {
     std::unordered_set<uint32_t> visiting;
-    const PdbType* agg = unwrapPdbAggregate(pdb, typeIndex, visiting);
-    if (!agg || agg->isForwardRef || agg->members.empty())
+    const PdbType* agg =
+        resolvePdbAggregate(pdb, typeIndex, kMaxPdbStructDepth, visiting);
+    if (!agg ||
+        (agg->kind != PdbTypeKind::Struct && agg->kind != PdbTypeKind::Union) ||
+        agg->isForwardRef || agg->members.empty())
         return std::nullopt;
 
     StructOverride ov;

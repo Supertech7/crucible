@@ -31,7 +31,26 @@
 #include <unordered_set>
 
 namespace dc {
+class PdbFile;
+struct PdbType;
 namespace detail {
+
+// PDB TPI type/aggregate helpers (defined in emit_types.cpp / emit_structs.cpp).
+const PdbType* resolvePdbAggregate(const PdbFile& pdb, uint32_t typeIndex,
+                                   int maxDepth,
+                                   std::unordered_set<uint32_t>& visiting);
+std::string pdbTypeSpelling(const PdbFile& pdb, uint32_t typeIndex,
+                            int depth = 0);
+std::string pdbFieldNameAtOffset(const PdbFile& pdb, uint32_t typeIndex,
+                                 uint64_t offset);
+void importPdbTypes(const PdbFile& pdb, DwarfTypes& out,
+                    size_t maxTypes = 4096);
+std::optional<StructOverride> pdbTypeToStructOverride(
+    const PdbFile& pdb, uint32_t typeIndex, size_t maxMembers = 256,
+    const ArchInfo& arch = rv32Arch());
+std::optional<StructOverride> pdbTypeToStructOverrideByName(
+    const PdbFile& pdb, const std::string& name, size_t maxMembers = 256,
+    const ArchInfo& arch = rv32Arch());
 
 std::string hexDigits(Addr value);
 std::string nameOfReg(uint32_t reg, const RegNames* names,

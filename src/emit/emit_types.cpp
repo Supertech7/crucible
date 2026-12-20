@@ -572,6 +572,8 @@ namespace {
 constexpr int kMaxPdbTypeDepth = 8;
 constexpr size_t kMaxPdbMembers = 256;
 
+}  // namespace
+
 const PdbType* resolvePdbAggregate(const PdbFile& pdb, uint32_t typeIndex,
                                    int maxDepth,
                                    std::unordered_set<uint32_t>& visiting) {
@@ -598,6 +600,8 @@ const PdbType* resolvePdbAggregate(const PdbFile& pdb, uint32_t typeIndex,
     }
     return nullptr;
 }
+
+namespace {
 
 TypeId pdbSimpleToTypeId(TypeFactory& tf, uint32_t typeIndex) {
     std::string s = PdbFile::simpleTypeName(typeIndex);
@@ -774,7 +778,7 @@ TypeId pdbTypeToTypeId(const PdbFile& pdb, uint32_t typeIndex,
 // Converts a PDB type index (simple scalar or TPI record) into the
 // emitter's canonical C spelling. Cycle-safe and depth-bounded.
 std::string pdbTypeSpelling(const PdbFile& pdb, uint32_t typeIndex,
-                            int depth = 0) {
+                            int depth) {
     if (depth < 0 || depth > kMaxPdbTypeDepth) return "void";
     std::unordered_set<uint32_t> visiting;
     return pdbTypeSpellingImpl(pdb, typeIndex, depth, visiting);
