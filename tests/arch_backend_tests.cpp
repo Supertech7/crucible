@@ -5,7 +5,9 @@
 // not disturb the shared dc_tests harness.
 
 #include "dc/arch_backend.hpp"
+#include "dc/ebpf.hpp"
 #include "dc/riscv_asm.hpp"
+#include "dc/wasm.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -562,6 +564,135 @@ int main() {
             const dc::LiftedInsn l = be64.lift(d2->insn);
             CHECK(l.stmts.size() == 1);
             CHECK(l.term.kind == dc::TermKind::Fall);
+        }
+    }
+
+    // ---- Standalone header-only eBPF decode / format / lift slice ----------
+    {
+        auto encode = [](uint8_t code, uint8_t dst, uint8_t src, int16_t off,
+                         int32_t imm, std::vector<uint8_t>& out) {
+            out.push_back(code);
+            out.push_back(static_cast<uint8_t>((dst & 0x0fu) | ((src & 0x0fu) << 4u)));
+            const uint16_t uoff = static_cast<uint16_t>(off);
+            out.push_back(static_cast<uint8_t>(uoff & 0xffu));
+            out.push_back(static_cast<uint8_t>((uoff >> 8u) & 0xffu));
+            const uint32_t uimm = static_cast<uint32_t>(imm);
+            out.push_back(static_cast<uint8_t>(uimm & 0xffu));
+            out.push_back(static_cast<uint8_t>((uimm >> 8u) & 0xffu));
+            out.push_back(static_cast<uint8_t>((uimm >> 16u) & 0xffu));
+            out.push_back(static_cast<uint8_t>((uimm >> 24u) & 0xffu));
+        };
+
+        // Program:
+        //   0x00: lddw r1, 0x0000000100000002 (16 bytes)
+        //   0x10: mov64 r0, r1
+        //   0x18: add32 r0, 5
+        //   0x20: stx dw [r10-8], r0
+        //   0x28: ldx dw r2, [r10-8]
+        //   0x30: jeq r2, 0, +1  (skip call -> 0x40)
+        //   0x38: call 1
+        //   0x40: exit
+        std::vector<uint8_t> prog;
+        encode(dc::ebpf::kOpLdImm64, 1, 0, 0, 2, prog);
+        encode(0x00, 0, 0, 0, 1, prog);
+        encode(dc::ebpf::kClassAlu64 | dc::ebpf::kAluMov | dc::ebpf::kSrcX, 0, 1, 0, 0, prog);
+        encode(dc::ebpf::kClassAlu | dc::ebpf::kAluAdd | dc::ebpf::kSrcK, 0, 0, 0, 5, prog);
+        encode(dc::ebpf::kClassStx | dc::ebpf::kSizeDw | dc::ebpf::kModeMem, 10, 0, -8, 0, prog);
+        encode(dc::ebpf::kClassLdx | dc::ebpf::kSizeDw | dc::ebpf::kModeMem, 2, 10, -8, 0, prog);
+        encode(dc::ebpf::kClassJmp | dc::ebpf::kJmpJeq | dc::ebpf::kSrcK, 2, 0, 1, 0, prog);
+        encode(dc::ebpf::kClassJmp | dc::ebpf::kJmpCall, 0, 0, 0, 1, prog);
+        encode(dc::ebpf::kClassJmp | dc::ebpf::kJmpExit, 0, 0, 0, 0, prog);
+
+        auto d0 = dc::ebpf::decodeEbpf(prog.data(), prog.size());
+        CHECK(d0.valid && d0.length == 16 && d0.dst == 1 &&
+              d0.imm64 == 0x0000000100000002ull);
+        CHECK(dc::ebpf::formatInsn(d0) == "lddw r1, 0x100000002");
+
+        auto dCall = dc::ebpf::decodeEbpf(prog.data() + 0x38, prog.size() - 0x38);
+        CHECK(dCall.valid && dc::ebpf::formatInsn(dCall) == "call 1");
+
+        auto dExit = dc::ebpf::decodeEbpf(prog.data() + 0x40, prog.size() - 0x40);
+        CHECK(dExit.valid && dc::ebpf::formatInsn(dExit) == "exit");
+
+        dc::Function fn = dc::ebpf::liftEbpf(prog.data(), prog.size(), 0x1000, "test_bpf");
+        CHECK(fn.name == "test_bpf");
+        CHECK(fn.blocks.size() == 3);
+        if (fn.blocks.size() == 3) {
+            CHECK(fn.blocks[0].stmts.size() == 5);
+            CHECK(fn.blocks[0].term.kind == dc::TermKind::CondJump);
+            CHECK(fn.blocks[0].term.target == 0x1040);
+            CHECK(fn.blocks[0].term.fallthrough == 0x1038);
+            CHECK(fn.blocks[1].stmts.size() == 1 &&
+                  fn.blocks[1].stmts[0].kind == dc::StmtKind::Call);
+            CHECK(fn.blocks[2].term.kind == dc::TermKind::Return);
+        }
+    }
+
+    // ---- Standalone header-only WebAssembly decode / format / lift slice ---
+    {
+        // LEB128 helpers: u32 (624485 = E5 8E 26), i32 (-123456 = C0 BB 78), i64 (-1 = 7F).
+        const uint8_t u32Bytes[] = {0xe5, 0x8e, 0x26};
+        uint32_t uv = 0;
+        size_t n = 0;
+        CHECK(dc::wasm::readLeb128U32(u32Bytes, sizeof(u32Bytes), uv, n) &&
+              uv == 624485u && n == 3);
+
+        const uint8_t i32Bytes[] = {0xc0, 0xbb, 0x78};
+        int32_t iv = 0;
+        CHECK(dc::wasm::readLeb128I32(i32Bytes, sizeof(i32Bytes), iv, n) &&
+              iv == -123456 && n == 3);
+
+        const uint8_t i64Bytes[] = {0x7f};
+        int64_t lv = 0;
+        CHECK(dc::wasm::readLeb128I64(i64Bytes, sizeof(i64Bytes), lv, n) &&
+              lv == -1 && n == 1);
+
+        // Function body:
+        //   local.get 0         (20 00)
+        //   local.get 0         (20 00)
+        //   i32.const 42        (41 2a)
+        //   i32.add             (6a)
+        //   i32.store align=2 offset=4  (36 02 04)
+        //   call 3              (10 03)
+        //   return              (0f)
+        //   end                 (0b)
+        const uint8_t body[] = {
+            0x20, 0x00,
+            0x20, 0x00,
+            0x41, 0x2a,
+            0x6a,
+            0x36, 0x02, 0x04,
+            0x10, 0x03,
+            0x0f,
+            0x0b,
+        };
+
+        auto dGet = dc::wasm::decodeWasm(body, sizeof(body));
+        CHECK(dGet.valid && dGet.op == dc::wasm::Op::LocalGet && dGet.index == 0);
+        CHECK(dc::wasm::formatInsn(dGet) == "local.get 0");
+
+        auto dConst = dc::wasm::decodeWasm(body + 4, sizeof(body) - 4);
+        CHECK(dConst.valid && dConst.op == dc::wasm::Op::I32Const && dConst.imm64 == 42);
+        CHECK(dc::wasm::formatInsn(dConst) == "i32.const 42");
+
+        auto dStore = dc::wasm::decodeWasm(body + 7, sizeof(body) - 7);
+        CHECK(dStore.valid && dStore.op == dc::wasm::Op::I32Store &&
+              dStore.align == 2 && dStore.offset == 4);
+        CHECK(dc::wasm::formatInsn(dStore) == "i32.store offset=4 align=2");
+
+        auto dCall = dc::wasm::decodeWasm(body + 10, sizeof(body) - 10);
+        CHECK(dCall.valid && dCall.op == dc::wasm::Op::Call && dCall.index == 3);
+        CHECK(dc::wasm::formatInsn(dCall) == "call 3");
+
+        dc::Function wfn = dc::wasm::liftWasm(body, sizeof(body), 0x2000, "test_wasm");
+        CHECK(wfn.name == "test_wasm");
+        CHECK(wfn.blocks.size() == 1);
+        if (wfn.blocks.size() == 1) {
+            CHECK(wfn.blocks[0].stmts.size() == 2);
+            CHECK(wfn.blocks[0].stmts[0].kind == dc::StmtKind::Store);
+            CHECK(wfn.blocks[0].stmts[1].kind == dc::StmtKind::Call);
+            CHECK(wfn.blocks[0].term.kind == dc::TermKind::Return);
+            CHECK(wfn.blocks[0].term.retVal != nullptr);
         }
     }
 
