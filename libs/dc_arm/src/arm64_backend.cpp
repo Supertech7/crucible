@@ -590,6 +590,34 @@ Result<Insn> decodeThumb(std::span<const uint8_t> bytes, Addr pc) {
         return Result<Insn>::failure("unsupported 32-bit Thumb-2 instruction");
     }
 
+    // Thumb-2 32-bit unsigned-immediate STR.W (T3) / LDR.W (T3):
+    // hw1 = 11111000 110L Rn, hw2 = Rt imm12
+    if ((hw1 & 0xffe0u) == 0xf8c0u) {
+        if (bytes.size() < 4) {
+            return Result<Insn>::failure("truncated 32-bit Thumb-2 instruction");
+        }
+        const uint16_t hw2 = static_cast<uint16_t>(
+            static_cast<uint16_t>(bytes[2]) |
+            (static_cast<uint16_t>(bytes[3]) << 8u));
+        const bool isLoad = ((hw1 >> 4u) & 1u) != 0;
+        Insn insn;
+        insn.pc = pc;
+        insn.raw = static_cast<uint32_t>(hw1) |
+                   (static_cast<uint32_t>(hw2) << 16u);
+        insn.length = 4;
+        insn.isThumb = true;
+        insn.cond = Cond::AL;
+        insn.op = isLoad ? Op::Ldr : Op::Str;
+        insn.hasImm = true;
+        insn.preIndex = true;
+        insn.addOffset = true;
+        insn.writeBack = false;
+        insn.rn = static_cast<uint8_t>(hw1 & 0xfu);
+        insn.rd = static_cast<uint8_t>((hw2 >> 12u) & 0xfu);
+        insn.imm = static_cast<int32_t>(hw2 & 0xfffu);
+        return Result<Insn>::success(insn);
+    }
+
     // Thumb-2 32-bit BL (T1 encoding):
     // hw1 = 11110 S imm10, hw2 = 11 J1 1 J2 imm11
     if ((hw1 & 0xf800u) == 0xf000u) {

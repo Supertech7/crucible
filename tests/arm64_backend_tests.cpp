@@ -3768,6 +3768,33 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
         std::vector<uint8_t> tmem(256, 0);
         CHECK(dc::arm32::emulateThumb(tprog.data(), tprog.size(), 0x2000, tst, tmem));
         CHECK(tst.halted && tst.regs[0] == 0x12345678u && tst.regs[1] == 0);
+
+        // Thumb-2 32-bit str.w / ldr.w unsigned-immediate round-trip:
+        // str.w r0, [sp, #0x10] (f8cd 0010); movs r0, #0 (2000);
+        // ldr.w r0, [sp, #0x10] (f8dd 0010); bx lr (4770)
+        std::vector<uint8_t> lsprog;
+        emitH(lsprog, 0xf8cdu); emitH(lsprog, 0x0010u);
+        emitH(lsprog, 0x2000u);
+        emitH(lsprog, 0xf8ddu); emitH(lsprog, 0x0010u);
+        emitH(lsprog, 0x4770u);
+
+        auto dStrW = dc::arm32::decodeThumb(lsprog, 0x3000);
+        CHECK(dStrW && dStrW->op == dc::arm32::Op::Str && dStrW->length == 4 &&
+              dStrW->rn == 13 && dStrW->rd == 0 && dStrW->imm == 0x10);
+        CHECK(dc::arm32::formatInsn(*dStrW) == "str r0, [sp, #16]");
+
+        auto dLdrW = dc::arm32::decodeThumb(
+            std::span<const uint8_t>(lsprog.data() + 6, 4), 0x3006);
+        CHECK(dLdrW && dLdrW->op == dc::arm32::Op::Ldr && dLdrW->length == 4 &&
+              dLdrW->rn == 13 && dLdrW->rd == 0 && dLdrW->imm == 0x10);
+        CHECK(dc::arm32::formatInsn(*dLdrW) == "ldr r0, [sp, #16]");
+
+        dc::arm32::EmuState lsst;
+        lsst.regs[0] = 0xdeadbeefu;
+        lsst.regs[13] = 0x30c0u;
+        std::vector<uint8_t> lsmem(256, 0);
+        CHECK(dc::arm32::emulateThumb(lsprog.data(), lsprog.size(), 0x3000, lsst, lsmem));
+        CHECK(lsst.halted && lsst.regs[0] == 0xdeadbeefu && lsst.steps == 4);
     }
 
     if (failures == 0) {
