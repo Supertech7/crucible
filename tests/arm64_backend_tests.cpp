@@ -3685,6 +3685,44 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
               tblL.stmts[0].kind == dc::StmtKind::Call);
     }
 
+    // ---- Bounded native ARM32 (A32) emulator slice ---------------------------
+    {
+        auto emitW = [](std::vector<uint8_t>& buf, uint32_t w) {
+            buf.push_back(static_cast<uint8_t>(w & 0xffu));
+            buf.push_back(static_cast<uint8_t>((w >> 8u) & 0xffu));
+            buf.push_back(static_cast<uint8_t>((w >> 16u) & 0xffu));
+            buf.push_back(static_cast<uint8_t>((w >> 24u) & 0xffu));
+        };
+
+        // Test 1: mov r0, #10; add r0, r0, #32; bx lr -> r0 == 42
+        std::vector<uint8_t> prog1;
+        emitW(prog1, 0xe3a0000au);  // mov r0, #10
+        emitW(prog1, 0xe2800020u);  // add r0, r0, #32
+        emitW(prog1, 0xe12fff1eu);  // bx lr
+        dc::arm32::EmuState st1;
+        std::vector<uint8_t> mem1(256, 0);
+        CHECK(dc::arm32::emulateArm32(prog1.data(), prog1.size(), 0x1000, st1, mem1));
+        CHECK(st1.halted && st1.steps == 3 && st1.regs[0] == 42);
+
+        // Test 2: cmp + beq skip, str/ldr and push/pop round-trip
+        std::vector<uint8_t> prog2;
+        emitW(prog2, 0xe3a00005u);  // 0x1000: mov r0, #5
+        emitW(prog2, 0xe3500005u);  // 0x1004: cmp r0, #5
+        emitW(prog2, 0x0a000000u);  // 0x1008: beq +0 -> 0x1008+8+0 = 0x1010
+        emitW(prog2, 0xe3a00063u);  // 0x100c: mov r0, #99 (skipped)
+        emitW(prog2, 0xe58d0000u);  // 0x1010: str r0, [sp]
+        emitW(prog2, 0xe59d1000u);  // 0x1014: ldr r1, [sp]
+        emitW(prog2, 0xe92d0003u);  // 0x1018: push {r0, r1}
+        emitW(prog2, 0xe8bd000cu);  // 0x101c: pop {r2, r3}
+        emitW(prog2, 0xe12fff1eu);  // 0x1020: bx lr
+        dc::arm32::EmuState st2;
+        st2.regs[13] = 0x10c0;  // sp inside mem2 ([0x1000, 0x1100))
+        std::vector<uint8_t> mem2(256, 0);
+        CHECK(dc::arm32::emulateArm32(prog2.data(), prog2.size(), 0x1000, st2, mem2));
+        CHECK(st2.halted && st2.regs[0] == 5 && st2.regs[1] == 5 &&
+              st2.regs[2] == 5 && st2.regs[3] == 5 && st2.regs[13] == 0x10c0);
+    }
+
     if (failures == 0) {
         std::printf("dc_arm_tests: all checks passed\n");
         return 0;

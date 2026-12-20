@@ -795,6 +795,247 @@ LiftedInsn liftArm32(const Insn& insn) {
     return out;
 }
 
+namespace {
+
+bool condPassed(Cond c, const EmuState& st) {
+    switch (c) {
+        case Cond::EQ: return st.z;
+        case Cond::NE: return !st.z;
+        case Cond::CS: return st.c;
+        case Cond::CC: return !st.c;
+        case Cond::MI: return st.n;
+        case Cond::PL: return !st.n;
+        case Cond::VS: return st.v;
+        case Cond::VC: return !st.v;
+        case Cond::HI: return st.c && !st.z;
+        case Cond::LS: return !st.c || st.z;
+        case Cond::GE: return st.n == st.v;
+        case Cond::LT: return st.n != st.v;
+        case Cond::GT: return !st.z && (st.n == st.v);
+        case Cond::LE: return st.z || (st.n != st.v);
+        case Cond::AL:
+        case Cond::NV: return true;
+    }
+    return true;
+}
+
+void setNZ(EmuState& st, uint32_t val) {
+    st.n = (val & 0x80000000u) != 0;
+    st.z = (val == 0);
+}
+
+uint32_t emuAddFlags(EmuState& st, uint32_t a, uint32_t b, bool update) {
+    const uint64_t sum64 = static_cast<uint64_t>(a) + static_cast<uint64_t>(b);
+    const uint32_t res = static_cast<uint32_t>(sum64);
+    if (update) {
+        setNZ(st, res);
+        st.c = sum64 > 0xffffffffull;
+        st.v = (((~(a ^ b)) & (a ^ res)) & 0x80000000u) != 0;
+    }
+    return res;
+}
+
+uint32_t emuSubFlags(EmuState& st, uint32_t a, uint32_t b, bool update) {
+    const uint32_t res = a - b;
+    if (update) {
+        setNZ(st, res);
+        st.c = (a >= b);
+        st.v = (((a ^ b) & (a ^ res)) & 0x80000000u) != 0;
+    }
+    return res;
+}
+
+bool emuReadU32(const std::vector<uint8_t>& mem, uint32_t baseAddr,
+                uint32_t addr, uint32_t& out) {
+    if (addr < baseAddr) return false;
+    const size_t off = static_cast<size_t>(addr - baseAddr);
+    if (off > mem.size() || mem.size() - off < 4) return false;
+    out = static_cast<uint32_t>(mem[off]) |
+          (static_cast<uint32_t>(mem[off + 1]) << 8u) |
+          (static_cast<uint32_t>(mem[off + 2]) << 16u) |
+          (static_cast<uint32_t>(mem[off + 3]) << 24u);
+    return true;
+}
+
+bool emuWriteU32(std::vector<uint8_t>& mem, uint32_t baseAddr,
+                 uint32_t addr, uint32_t val) {
+    if (addr < baseAddr) return false;
+    const size_t off = static_cast<size_t>(addr - baseAddr);
+    if (off > mem.size() || mem.size() - off < 4) return false;
+    mem[off]     = static_cast<uint8_t>(val & 0xffu);
+    mem[off + 1] = static_cast<uint8_t>((val >> 8u) & 0xffu);
+    mem[off + 2] = static_cast<uint8_t>((val >> 16u) & 0xffu);
+    mem[off + 3] = static_cast<uint8_t>((val >> 24u) & 0xffu);
+    return true;
+}
+
+}  // namespace
+
+bool emulateArm32(const uint8_t* code, size_t codeLen, uint32_t baseAddr,
+                  EmuState& state, std::vector<uint8_t>& mem,
+                  uint32_t maxSteps) {
+    if (!code || codeLen < 4) return false;
+    if (state.regs[15] == 0) state.regs[15] = baseAddr;
+
+    const auto inCode = [&](uint32_t pc) -> bool {
+        if (pc < baseAddr) return false;
+        const size_t off = static_cast<size_t>(pc - baseAddr);
+        return off + 4 <= codeLen;
+    };
+
+    while (!state.halted && state.steps < maxSteps) {
+        const uint32_t pc = state.regs[15];
+        if (!inCode(pc)) {
+            state.halted = true;
+            return true;
+        }
+        const size_t off = static_cast<size_t>(pc - baseAddr);
+        const uint32_t word = static_cast<uint32_t>(code[off]) |
+                              (static_cast<uint32_t>(code[off + 1]) << 8u) |
+                              (static_cast<uint32_t>(code[off + 2]) << 16u) |
+                              (static_cast<uint32_t>(code[off + 3]) << 24u);
+        auto dec = decodeArm32(word, pc);
+        if (!dec.ok) return false;
+        const Insn& insn = *dec;
+        ++state.steps;
+
+        uint32_t nextPc = pc + 4;
+        if (!condPassed(insn.cond, state)) {
+            state.regs[15] = nextPc;
+            continue;
+        }
+
+        const uint32_t rhs = insn.hasImm
+                                 ? static_cast<uint32_t>(insn.imm)
+                                 : state.regs[insn.rm & 15u];
+        const uint32_t rnVal = state.regs[insn.rn & 15u];
+
+        switch (insn.op) {
+            case Op::Nop:
+                break;
+            case Op::Mov:
+                state.regs[insn.rd & 15u] = rhs;
+                if (insn.setFlags) setNZ(state, rhs);
+                break;
+            case Op::Mvn: {
+                const uint32_t v = ~rhs;
+                state.regs[insn.rd & 15u] = v;
+                if (insn.setFlags) setNZ(state, v);
+                break;
+            }
+            case Op::Add:
+                state.regs[insn.rd & 15u] =
+                    emuAddFlags(state, rnVal, rhs, insn.setFlags);
+                break;
+            case Op::Sub:
+                state.regs[insn.rd & 15u] =
+                    emuSubFlags(state, rnVal, rhs, insn.setFlags);
+                break;
+            case Op::Rsb:
+                state.regs[insn.rd & 15u] =
+                    emuSubFlags(state, rhs, rnVal, insn.setFlags);
+                break;
+            case Op::And: {
+                const uint32_t v = rnVal & rhs;
+                state.regs[insn.rd & 15u] = v;
+                if (insn.setFlags) setNZ(state, v);
+                break;
+            }
+            case Op::Orr: {
+                const uint32_t v = rnVal | rhs;
+                state.regs[insn.rd & 15u] = v;
+                if (insn.setFlags) setNZ(state, v);
+                break;
+            }
+            case Op::Eor: {
+                const uint32_t v = rnVal ^ rhs;
+                state.regs[insn.rd & 15u] = v;
+                if (insn.setFlags) setNZ(state, v);
+                break;
+            }
+            case Op::Cmp:
+                (void)emuSubFlags(state, rnVal, rhs, true);
+                break;
+            case Op::Tst:
+                setNZ(state, rnVal & rhs);
+                break;
+            case Op::Ldr:
+            case Op::Str: {
+                const uint32_t delta = static_cast<uint32_t>(insn.imm);
+                const uint32_t eff = insn.addOffset ? (rnVal + delta)
+                                                    : (rnVal - delta);
+                const uint32_t addr = insn.preIndex ? eff : rnVal;
+                if (insn.op == Op::Ldr) {
+                    uint32_t v = 0;
+                    if (!emuReadU32(mem, baseAddr, addr, v)) return false;
+                    state.regs[insn.rd & 15u] = v;
+                } else {
+                    if (!emuWriteU32(mem, baseAddr, addr,
+                                     state.regs[insn.rd & 15u])) {
+                        return false;
+                    }
+                }
+                if (!insn.preIndex || insn.writeBack) {
+                    state.regs[insn.rn & 15u] = eff;
+                }
+                break;
+            }
+            case Op::Push: {
+                const int n = popcount16(insn.regMask);
+                uint32_t sp = state.regs[13] - static_cast<uint32_t>(n * 4);
+                state.regs[13] = sp;
+                uint32_t curAddr = sp;
+                for (uint8_t r = 0; r < 16; ++r) {
+                    if ((insn.regMask & (1u << r)) == 0) continue;
+                    if (!emuWriteU32(mem, baseAddr, curAddr, state.regs[r])) {
+                        return false;
+                    }
+                    curAddr += 4;
+                }
+                break;
+            }
+            case Op::Pop: {
+                uint32_t curAddr = state.regs[13];
+                bool branchedPc = false;
+                for (uint8_t r = 0; r < 16; ++r) {
+                    if ((insn.regMask & (1u << r)) == 0) continue;
+                    uint32_t v = 0;
+                    if (!emuReadU32(mem, baseAddr, curAddr, v)) return false;
+                    if (r == 15) {
+                        nextPc = v;
+                        branchedPc = true;
+                        if (v == 0 || !inCode(v)) state.halted = true;
+                    } else {
+                        state.regs[r] = v;
+                    }
+                    curAddr += 4;
+                }
+                state.regs[13] = curAddr;
+                (void)branchedPc;
+                break;
+            }
+            case Op::B:
+                nextPc = static_cast<uint32_t>(insn.target);
+                break;
+            case Op::Bl:
+                state.regs[14] = pc + 4;
+                nextPc = static_cast<uint32_t>(insn.target);
+                break;
+            case Op::Bx: {
+                const uint32_t tgt = state.regs[insn.rn & 15u] & ~1u;
+                nextPc = tgt;
+                if (tgt == 0 || !inCode(tgt)) state.halted = true;
+                break;
+            }
+            case Op::Invalid:
+                return false;
+        }
+        state.regs[15] = nextPc;
+    }
+
+    return true;
+}
+
 }  // namespace arm32
 
 }  // namespace dc

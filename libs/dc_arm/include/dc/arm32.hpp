@@ -16,9 +16,11 @@
 #include "dc/result.hpp"
 #include "dc/riscv.hpp"  // LiftedInsn
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace dc {
 namespace arm32 {
@@ -103,6 +105,26 @@ std::string formatInsn(const Insn& insn);
 
 // Lift a decoded ARM32/Thumb instruction into Crucible IR.
 LiftedInsn liftArm32(const Insn& insn);
+
+// Bounded native ARM32 (A32) interpreter state.
+struct EmuState {
+    std::array<uint32_t, 16> regs{};
+    bool n = false;
+    bool z = false;
+    bool c = false;
+    bool v = false;
+    bool halted = false;
+    uint32_t steps = 0;
+};
+
+// Execute A32 machine code in `[baseAddr, baseAddr + codeLen)` for at most
+// `maxSteps` instructions, using `mem` (also mapped at `baseAddr`) for
+// bounds-checked LDR/STR/PUSH/POP accesses. Returns true if execution stayed
+// valid (halting cleanly on `bx`/pop-pc to 0 or outside code, or hitting
+// `maxSteps` with no decode/memory error).
+bool emulateArm32(const uint8_t* code, size_t codeLen, uint32_t baseAddr,
+                  EmuState& state, std::vector<uint8_t>& mem,
+                  uint32_t maxSteps = 256);
 
 }  // namespace arm32
 }  // namespace dc
