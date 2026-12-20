@@ -6,8 +6,10 @@
 
 #include "dc/arch_backend.hpp"
 #include "dc/cfg.hpp"
+#include "dc/dalvik.hpp"
 #include "dc/ebpf_helpers.hpp"
 #include "dc/image.hpp"
+#include "dc/lua_vm.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -2364,6 +2366,68 @@ int main() {
         CHECK(thisc.intArgRegs.size() == 1 && thisc.intArgRegs[0] == 2);
         CHECK(thisc.retReg == 1);
         CHECK(thisc.calleeCleansStack);
+    }
+
+    // ---- Dalvik DEX + Lua 5.4 VM slices -------------------------------
+    {
+        // Dalvik:
+        //   0x00: const/4 v0, #3           (12 30)
+        //   0x02: const/16 v1, #4          (13 01 04 00)
+        //   0x06: add-int v2, v0, v1       (90 02 00 01)
+        //   0x0A: if-eq v2, v0, +3 units   (32 02 03 00) -> 0x10
+        //   0x0E: return v2                (0F 02)
+        //   0x10: invoke-static {v2}, m@7  (71 10 07 00 02 00)
+        //   0x16: return-void              (0E 00)
+        const std::vector<uint8_t> dex = {
+            0x12, 0x30,
+            0x13, 0x01, 0x04, 0x00,
+            0x90, 0x02, 0x00, 0x01,
+            0x32, 0x02, 0x03, 0x00,
+            0x0F, 0x02,
+            0x71, 0x10, 0x07, 0x00, 0x02, 0x00,
+            0x0E, 0x00,
+        };
+        const auto d0 = dc::dalvik::decodeDalvik(dex.data(), dex.size());
+        CHECK(d0.op == dc::dalvik::Op::Const4 && d0.dst == 0 && d0.imm == 3);
+        CHECK(dc::dalvik::formatInsn(d0) == "const/4 v0, #3");
+        const dc::Function dfn = dc::dalvik::liftDalvik(dex.data(), dex.size(), 0x100);
+        CHECK(dfn.blocks.size() == 3);
+        CHECK(!dfn.blocks.empty() && dfn.blocks[0].term.kind == TermKind::CondJump);
+        CHECK(dfn.blocks[0].term.target == 0x110);
+        CHECK(dfn.blocks[1].term.kind == TermKind::Return);
+        CHECK(dfn.blocks[2].stmts.size() == 1 &&
+              dfn.blocks[2].stmts[0].kind == StmtKind::Call);
+        CHECK(dfn.blocks[2].term.kind == TermKind::Return);
+
+        // Lua 5.4:
+        //   0x00: LOADI R0 10
+        //   0x04: LOADI R1 20
+        //   0x08: ADD R2 R0 R1
+        //   0x0C: CALL R2 2 2
+        //   0x10: RETURN R2 2 0
+        std::vector<uint8_t> lua;
+        auto pushU32 = [&](uint32_t w) {
+            lua.push_back(static_cast<uint8_t>(w & 0xFFu));
+            lua.push_back(static_cast<uint8_t>((w >> 8) & 0xFFu));
+            lua.push_back(static_cast<uint8_t>((w >> 16) & 0xFFu));
+            lua.push_back(static_cast<uint8_t>((w >> 24) & 0xFFu));
+        };
+        pushU32(dc::luavm::encodeAsBx(1, 0, 10));      // LOADI R0 10
+        pushU32(dc::luavm::encodeAsBx(1, 1, 20));      // LOADI R1 20
+        pushU32(dc::luavm::encodeABC(34, 2, 0, 1));    // ADD R2 R0 R1
+        pushU32(dc::luavm::encodeABC(68, 2, 2, 2));    // CALL R2 2 2
+        pushU32(dc::luavm::encodeABC(70, 2, 2, 0));    // RETURN R2 2 0
+        const auto l0 = dc::luavm::decodeLua54(lua.data(), 4);
+        CHECK(l0.op == dc::luavm::Op::LoadI && l0.a == 0 && l0.sBx == 10);
+        CHECK(dc::luavm::formatInsn(l0) == "LOADI R0 10");
+        const dc::Function lfn = dc::luavm::liftLua54(lua.data(), lua.size(), 0x200);
+        CHECK(lfn.blocks.size() == 1);
+        CHECK(lfn.blocks[0].stmts.size() == 4);
+        CHECK(lfn.blocks[0].stmts[3].kind == StmtKind::Call);
+        CHECK(lfn.blocks[0].term.kind == TermKind::Return);
+        CHECK(lfn.blocks[0].term.retVal &&
+              lfn.blocks[0].term.retVal->kind == dc::Expr::Kind::Reg &&
+              lfn.blocks[0].term.retVal->reg == dc::luavm::regId(2));
     }
 
     if (failures == 0) {

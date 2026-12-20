@@ -6,6 +6,8 @@
 
 #include "dc/arch_backend.hpp"
 #include "dc/ebpf.hpp"
+#include "dc/evm.hpp"
+#include "dc/jvm.hpp"
 #include "dc/riscv_asm.hpp"
 #include "dc/wasm.hpp"
 
@@ -693,6 +695,100 @@ int main() {
             CHECK(wfn.blocks[0].stmts[1].kind == dc::StmtKind::Call);
             CHECK(wfn.blocks[0].term.kind == dc::TermKind::Return);
             CHECK(wfn.blocks[0].term.retVal != nullptr);
+        }
+    }
+
+    // ---- Standalone header-only EVM decode / format / lift slice -----------
+    {
+        // 0x00: PUSH1 0x03  (60 03)
+        // 0x02: PUSH1 0x04  (60 04)
+        // 0x04: ADD         (01)
+        // 0x05: PUSH1 0x00  (60 00)
+        // 0x07: MSTORE      (52)
+        // 0x08: PUSH1 0x0b  (60 0b)  -> jump to JUMPDEST at +0x0b
+        // 0x0a: JUMP        (56)
+        // 0x0b: JUMPDEST    (5b)
+        // 0x0c: STOP        (00)
+        const uint8_t evmCode[] = {
+            0x60, 0x03,
+            0x60, 0x04,
+            0x01,
+            0x60, 0x00,
+            0x52,
+            0x60, 0x0b,
+            0x56,
+            0x5b,
+            0x00,
+        };
+        auto dp = dc::evm::decodeEvm(evmCode, sizeof(evmCode));
+        CHECK(dp.valid && dp.op == dc::evm::Op::Push && dp.pushWidth == 1 &&
+              dp.imm64 == 3 && dp.length == 2);
+        CHECK(dc::evm::formatInsn(dp) == "PUSH1 0x3");
+
+        auto dd = dc::evm::decodeEvm(evmCode + 11, sizeof(evmCode) - 11);
+        CHECK(dd.valid && dd.op == dc::evm::Op::Jumpdest &&
+              dc::evm::formatInsn(dd) == "JUMPDEST");
+
+        const uint8_t dupSwap[] = {0x80, 0x91};
+        CHECK(dc::evm::formatInsn(dc::evm::decodeEvm(dupSwap, 2)) == "DUP1");
+        CHECK(dc::evm::formatInsn(dc::evm::decodeEvm(dupSwap + 1, 1)) == "SWAP2");
+
+        dc::Function efn = dc::evm::liftEvm(evmCode, sizeof(evmCode), 0x0, "test_evm");
+        CHECK(efn.name == "test_evm");
+        CHECK(efn.blocks.size() == 2);
+        if (efn.blocks.size() == 2) {
+            CHECK(efn.blocks[0].stmts.size() == 1 &&
+                  efn.blocks[0].stmts[0].kind == dc::StmtKind::Store);
+            CHECK(efn.blocks[0].term.kind == dc::TermKind::Jump &&
+                  efn.blocks[0].term.target == 0x0b);
+            CHECK(efn.blocks[1].term.kind == dc::TermKind::Return);
+        }
+    }
+
+    // ---- Standalone header-only JVM decode / format / lift slice -----------
+    {
+        // 0: iload_0         (1a)
+        // 1: bipush 10       (10 0a)
+        // 3: iadd            (60)
+        // 4: istore_1        (3c)
+        // 5: iload_1         (1b)
+        // 6: ifeq +7         (99 00 07 -> target 13)
+        // 9: invokestatic #5 (b8 00 05)
+        // 12: ireturn        (ac)
+        // 13: iconst_0       (03)
+        // 14: ireturn        (ac)
+        const uint8_t jvmCode[] = {
+            0x1a,
+            0x10, 0x0a,
+            0x60,
+            0x3c,
+            0x1b,
+            0x99, 0x00, 0x07,
+            0xb8, 0x00, 0x05,
+            0xac,
+            0x03,
+            0xac,
+        };
+        auto dbip = dc::jvm::decodeJvm(jvmCode + 1, sizeof(jvmCode) - 1);
+        CHECK(dbip.valid && dbip.op == dc::jvm::Op::Bipush && dbip.imm == 10 &&
+              dc::jvm::formatInsn(dbip) == "bipush 10");
+
+        auto dinv = dc::jvm::decodeJvm(jvmCode + 9, sizeof(jvmCode) - 9);
+        CHECK(dinv.valid && dinv.op == dc::jvm::Op::InvokeStatic &&
+              dinv.index == 5 && dc::jvm::formatInsn(dinv) == "invokestatic #5");
+
+        dc::Function jfn = dc::jvm::liftJvm(jvmCode, sizeof(jvmCode), 0x100, "test_jvm");
+        CHECK(jfn.name == "test_jvm");
+        CHECK(jfn.blocks.size() == 3);
+        if (jfn.blocks.size() == 3) {
+            CHECK(jfn.blocks[0].stmts.size() == 1 &&
+                  jfn.blocks[0].stmts[0].kind == dc::StmtKind::Assign);
+            CHECK(jfn.blocks[0].term.kind == dc::TermKind::CondJump &&
+                  jfn.blocks[0].term.target == 0x10d);
+            CHECK(jfn.blocks[1].stmts.size() == 1 &&
+                  jfn.blocks[1].stmts[0].kind == dc::StmtKind::Call);
+            CHECK(jfn.blocks[1].term.kind == dc::TermKind::Return);
+            CHECK(jfn.blocks[2].term.kind == dc::TermKind::Return);
         }
     }
 
