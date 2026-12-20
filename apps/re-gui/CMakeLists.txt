@@ -147,3 +147,14 @@ endif()
 # Embedded interactive scripting console dock (WorkspaceController-backed,
 # no external Python runtime required).
 target_sources(re-gui PRIVATE src/ScriptDock.cpp)
+
+# Stage the supported-architectures reference PDF beside re-gui.exe so
+# Help -> Supported Architectures (PDF)... works directly from the app dir.
+if(EXISTS "${CMAKE_SOURCE_DIR}/docs/crucible-architectures.pdf")
+    add_custom_command(TARGET re-gui POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_SOURCE_DIR}/docs/crucible-architectures.pdf"
+                "$<TARGET_FILE_DIR:re-gui>/crucible-architectures.pdf"
+        COMMENT "Staging crucible-architectures.pdf beside re-gui.exe"
+        VERBATIM)
+endif()

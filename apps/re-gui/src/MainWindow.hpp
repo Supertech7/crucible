@@ -284,6 +284,7 @@ private slots:
     void onExportMetaDb();
     void onExportTriageReportJson();
     void onExportTriageReportHtml();
+    void onOpenArchitecturesPdf();
     void onMetaExportFinished(const QString& outPath, bool ok,
                               const QString& error, int entries);
     void onDiffComparePair(dc::Addr a, dc::Addr b);

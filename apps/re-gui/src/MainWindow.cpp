@@ -26,6 +26,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QFile>
 #include <QFileDialog>
@@ -45,6 +46,7 @@
 #include <QSettings>
 #include <QStatusBar>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWidget>
@@ -506,6 +508,13 @@ void MainWindow::buildUi() {
         collabDock_->show();
         collabDock_->raise();
     });
+
+    QMenu* helpMenu = menuBar()->addMenu(QStringLiteral("&Help"));
+    QAction* archPdfAct =
+        helpMenu->addAction(QStringLiteral("Supported &Architectures (PDF)…"));
+    archPdfAct->setObjectName(QStringLiteral("openArchitecturesPdf"));
+    connect(archPdfAct, &QAction::triggered, this,
+            &MainWindow::onOpenArchitecturesPdf);
 
     statusBar()->showMessage(QStringLiteral("No image loaded — File → Open"));
 }
@@ -1954,6 +1963,33 @@ void MainWindow::onExportTriageReportHtml() {
     statusBar()->showMessage(
         QStringLiteral("Exported triage report to %1")
             .arg(QFileInfo(path).fileName()),
+        8000);
+}
+
+void MainWindow::onOpenArchitecturesPdf() {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QStringList candidates = {
+        appDir + QStringLiteral("/crucible-architectures.pdf"),
+        appDir + QStringLiteral("/../crucible-architectures.pdf"),
+        appDir + QStringLiteral("/../docs/crucible-architectures.pdf"),
+        appDir + QStringLiteral("/../../docs/crucible-architectures.pdf"),
+    };
+    for (const QString& candidate : candidates) {
+        const QFileInfo info(candidate);
+        if (info.exists() && info.isFile()) {
+            const QString canonical = info.canonicalFilePath();
+            if (QDesktopServices::openUrl(QUrl::fromLocalFile(canonical))) {
+                statusBar()->showMessage(
+                    QStringLiteral("Opened %1").arg(info.fileName()), 5000);
+            } else {
+                statusBar()->showMessage(
+                    QStringLiteral("Failed to open %1").arg(canonical), 8000);
+            }
+            return;
+        }
+    }
+    statusBar()->showMessage(
+        QStringLiteral("crucible-architectures.pdf not found beside application"),
         8000);
 }
 

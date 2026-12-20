@@ -52,7 +52,7 @@ GUI_EXCLUDES = {
     "CTestTestfile.cmake",
 }
 
-DOCS = ["docs/USER_MANUAL.md"]
+DOCS = ["docs/USER_MANUAL.md", "docs/crucible-architectures.pdf"]
 
 # Runtime dependencies the CLI executables need beside them on Windows.
 # libz3.dll is a hard DLL dependency (the build tree stages it next to
