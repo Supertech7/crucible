@@ -1464,8 +1464,7 @@ void duplicateExternalArmEntryTails(Function& fn, const ArchInfo& arch) {
         std::vector<std::vector<int>> adj(n), pred(n);
         const auto addAdj = [&](int u, int v) {
             if (v < 0 || v >= n) return;
-            if (std::find(adj[u].begin(), adj[u].end(), v) == adj[u].end())
-                adj[u].push_back(v);
+            adj[u].push_back(v);
         };
         const auto addAddr = [&](int u, Addr a) {
             const auto it = byStart.find(a);
@@ -1479,6 +1478,9 @@ void duplicateExternalArmEntryTails(Function& fn, const ArchInfo& arch) {
                 for (const auto& c : t.switchCases) addAddr(u, c.second);
                 if (t.switchDefault != 0) addAddr(u, t.switchDefault);
             }
+            auto& edges = adj[u];
+            std::sort(edges.begin(), edges.end());
+            edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
         }
         for (int u = 0; u < n; ++u)
             for (int v : adj[u]) pred[v].push_back(u);

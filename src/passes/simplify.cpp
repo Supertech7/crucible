@@ -333,9 +333,14 @@ static void simplifyFunctionOnce(Function& fn, const ArchInfo& arch) {
                     // Register redefinition between stores invalidates covers:
                     // the earlier store writes to a different value of the
                     // address register.
-                    std::unordered_set<uint32_t> addrReads;
-                    for (const auto& addr : coverAddrs) collectReads(addr, addrReads);
-                    if (addrReads.count(stmt.dst)) {
+                    bool invalidated = false;
+                    for (const auto& addr : coverAddrs) {
+                        if (exprReadsReg(addr, stmt.dst)) {
+                            invalidated = true;
+                            break;
+                        }
+                    }
+                    if (invalidated) {
                         coverAddrs.clear();
                         coverWidths.clear();
                     }

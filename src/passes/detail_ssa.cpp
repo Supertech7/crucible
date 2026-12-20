@@ -809,17 +809,33 @@ bool detectVarArgs(const Function& fn, const ArchInfo& arch) {
                containsLoad(e->rhs, depth + 1) ||
                containsLoad(e->selElse, depth + 1);
     };
+    // Precompute per-def reads and load presence once for the fixpoints below.
+    struct DefInfo {
+        std::unordered_set<uint32_t> reads;
+        bool hasLoad = false;
+    };
+    std::unordered_map<uint32_t, std::vector<DefInfo>> defInfos;
+    defInfos.reserve(defs.size());
+    for (const auto& [d, es] : defs) {
+        auto& vec = defInfos[d];
+        vec.reserve(es.size());
+        for (const ExprPtr& e : es) {
+            DefInfo info;
+            collectReads(e, info.reads);
+            info.hasLoad = containsLoad(e, 0);
+            vec.push_back(std::move(info));
+        }
+    }
+
     std::unordered_set<uint32_t> loadRegs;
     for (bool changed = true; changed;) {
         changed = false;
-        for (const auto& [d, es] : defs) {
+        for (const auto& [d, infos] : defInfos) {
             if (loadRegs.count(d)) continue;
-            for (const ExprPtr& e : es) {
-                std::unordered_set<uint32_t> r;
-                collectReads(e, r);
-                bool hit = containsLoad(e, 0);
+            for (const DefInfo& info : infos) {
+                bool hit = info.hasLoad;
                 if (!hit)
-                    for (uint32_t q : r)
+                    for (uint32_t q : info.reads)
                         if (loadRegs.count(q)) { hit = true; break; }
                 if (hit) { loadRegs.insert(d); changed = true; break; }
             }
@@ -839,14 +855,12 @@ bool detectVarArgs(const Function& fn, const ArchInfo& arch) {
     std::unordered_set<uint32_t> frameRegs;
     for (bool changed = true; changed;) {
         changed = false;
-        for (const auto& [d, es] : defs) {
+        for (const auto& [d, infos] : defInfos) {
             if (frameRegs.count(d)) continue;
-            for (const ExprPtr& e : es) {
-                std::unordered_set<uint32_t> r;
-                collectReads(e, r);
-                bool hit = r.count(arch.conv.stackPointer) != 0;
+            for (const DefInfo& info : infos) {
+                bool hit = info.reads.count(arch.conv.stackPointer) != 0;
                 if (!hit)
-                    for (uint32_t q : r)
+                    for (uint32_t q : info.reads)
                         if (frameRegs.count(q)) { hit = true; break; }
                 if (hit) {
                     frameRegs.insert(d);

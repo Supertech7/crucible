@@ -101,15 +101,16 @@ void cseForest(std::vector<ExprPtr>& forest, std::vector<Stmt>& temps, uint32_t&
 
         ExprPtr best;
         int bestCost = CSE_MIN_COST - 1;
-        std::vector<ExprPtr> tried;
+        // Count all collected occurrences in O(N) using hash-consed pointer identity.
+        // Preserves `nodes` order for deterministic tie-breaking (strict `>`).
+        std::unordered_map<const Expr*, int> counts;
+        counts.reserve(nodes.size() * 2);
+        for (const auto& u : nodes) ++counts[u.get()];
         for (const auto& u : nodes) {
-            bool dup = false;
-            for (const auto& t : tried)
-                if (sameExpr(u, t)) { dup = true; break; }
-            if (dup) continue;
-            tried.push_back(u);
-            int total = 0;
-            for (const auto& e : forest) total += cseCount(e, u);
+            auto it = counts.find(u.get());
+            if (it == counts.end()) continue;
+            const int total = it->second;
+            counts.erase(it);  // evaluate each unique candidate once
             const int cost = exprCost(u);
             if (total >= 2 && cost > bestCost) {
                 best = u;
@@ -162,15 +163,15 @@ std::vector<ExprPtr> xcseCandidates(const Function& fn, const ArchInfo& arch) {
     xcseCollectForests(fn, nodes, arch);
     std::vector<ExprPtr> uniq;
     std::vector<int> counts;
+    std::unordered_map<const Expr*, size_t> uniqIdx;
+    uniqIdx.reserve(nodes.size() * 2);
     for (const auto& e : nodes) {
-        size_t i = 0;
-        for (; i < uniq.size(); ++i)
-            if (sameExpr(uniq[i], e)) break;
-        if (i == uniq.size()) {
+        auto [it, inserted] = uniqIdx.emplace(e.get(), uniq.size());
+        if (inserted) {
             uniq.push_back(e);
             counts.push_back(1);
         } else {
-            ++counts[i];
+            ++counts[it->second];
         }
     }
     std::vector<size_t> order(uniq.size());
@@ -246,42 +247,54 @@ XcseAvail xcseTransfer(const BasicBlock& block, const XcseAvail& in,
     return out;
 }
 
-ExprPtr xcseRewrite(const ExprPtr& e, const XcseAvail& avail,
-                    const std::vector<ExprPtr>& cand, int depth, const ArchInfo& /*arch*/) {
+static ExprPtr xcseRewriteIndexed(
+    const ExprPtr& e, const XcseAvail& avail,
+    const std::unordered_map<const Expr*, size_t>& candIdx, int depth) {
     if (!e || depth > 16) return e;
     if (e->kind == Expr::Kind::Load) return e;  // addresses keep their shape
-    for (size_t i = 0; i < cand.size(); ++i) {
-        if (avail[i] >= 0 && sameExpr(e, cand[i])) return Expr::makeReg(static_cast<uint32_t>(avail[i]));
-    }
+    auto it = candIdx.find(e.get());
+    if (it != candIdx.end() && avail[it->second] >= 0)
+        return Expr::makeReg(static_cast<uint32_t>(avail[it->second]));
     switch (e->kind) {
         case Expr::Kind::Bin: {
-            ExprPtr l = xcseRewrite(e->lhs, avail, cand, depth + 1);
-            ExprPtr r = xcseRewrite(e->rhs, avail, cand, depth + 1);
+            ExprPtr l = xcseRewriteIndexed(e->lhs, avail, candIdx, depth + 1);
+            ExprPtr r = xcseRewriteIndexed(e->rhs, avail, candIdx, depth + 1);
             if (l == e->lhs && r == e->rhs) return e;
             return Expr::makeBin(e->binOp, l, r);
         }
         case Expr::Kind::Un: {
-            ExprPtr l = xcseRewrite(e->lhs, avail, cand, depth + 1);
+            ExprPtr l = xcseRewriteIndexed(e->lhs, avail, candIdx, depth + 1);
             if (l == e->lhs) return e;
             return remakeUn(e, l);
         }
         case Expr::Kind::Select: {
-            ExprPtr c = xcseRewrite(e->lhs, avail, cand, depth + 1);
-            ExprPtr t = xcseRewrite(e->rhs, avail, cand, depth + 1);
-            ExprPtr el = xcseRewrite(e->selElse, avail, cand, depth + 1);
+            ExprPtr c = xcseRewriteIndexed(e->lhs, avail, candIdx, depth + 1);
+            ExprPtr t = xcseRewriteIndexed(e->rhs, avail, candIdx, depth + 1);
+            ExprPtr el = xcseRewriteIndexed(e->selElse, avail, candIdx, depth + 1);
             if (c == e->lhs && t == e->rhs && el == e->selElse) return e;
             return Expr::makeSelect(c, t, el);
         }
         case Expr::Kind::Fma: {
-            ExprPtr a = xcseRewrite(e->lhs, avail, cand, depth + 1);
-            ExprPtr b = xcseRewrite(e->rhs, avail, cand, depth + 1);
-            ExprPtr c = xcseRewrite(e->selElse, avail, cand, depth + 1);
+            ExprPtr a = xcseRewriteIndexed(e->lhs, avail, candIdx, depth + 1);
+            ExprPtr b = xcseRewriteIndexed(e->rhs, avail, candIdx, depth + 1);
+            ExprPtr c = xcseRewriteIndexed(e->selElse, avail, candIdx, depth + 1);
             if (a == e->lhs && b == e->rhs && c == e->selElse) return e;
             return Expr::makeFma(e->fmaOp, e->width, a, b, c);
         }
         default:
             return e;
     }
+}
+
+ExprPtr xcseRewrite(const ExprPtr& e, const XcseAvail& avail,
+                    const std::vector<ExprPtr>& cand, int depth, const ArchInfo& /*arch*/) {
+    if (!e || depth > 16 || cand.empty()) return e;
+    if (e->kind == Expr::Kind::Load) return e;  // addresses keep their shape
+    std::unordered_map<const Expr*, size_t> candIdx;
+    candIdx.reserve(cand.size() * 2);
+    for (size_t i = 0; i < cand.size(); ++i)
+        candIdx.emplace(cand[i].get(), i);  // keep first index on duplicates
+    return xcseRewriteIndexed(e, avail, candIdx, depth);
 }
 
 

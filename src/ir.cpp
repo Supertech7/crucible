@@ -686,13 +686,18 @@ constexpr size_t kExprArenaShards = 64;
 constexpr size_t kExprArenaSweepAt = 4096;
 
 struct ExprArena {
+    struct Bucket {
+        // Inline slot avoids a heap-allocated std::vector buffer for the
+        // common 1-entry bucket.
+        std::weak_ptr<const Expr> first;
+        std::vector<std::weak_ptr<const Expr>> extra;
+    };
     struct Shard {
         std::mutex mu;
         // hash -> candidate canonical exprs (usually size 0 or 1).
         // weak_ptr: the arena must index exprs, not own them — see the
         // design notes above.
-        std::unordered_map<uint64_t, std::vector<std::weak_ptr<const Expr>>>
-            buckets;
+        std::unordered_map<uint64_t, Bucket> buckets;
         // Sweep when buckets.size() reaches this; reset to ~2x the
         // post-sweep live count so sweeps don't run on every intern when
         // the live set legitimately exceeds the threshold.
@@ -706,17 +711,24 @@ struct ExprArena {
 // count so the next sweep only fires after the map has (roughly) doubled.
 void sweepExprShard(ExprArena::Shard& shard) {
     for (auto it = shard.buckets.begin(); it != shard.buckets.end();) {
-        auto& v = it->second;
-        v.erase(std::remove_if(v.begin(), v.end(),
-                              [](const std::weak_ptr<const Expr>& w) {
-                                  return w.expired();
-                              }),
-                v.end());
-        if (v.empty()) {
-            it = shard.buckets.erase(it);
-        } else {
-            ++it;
+        auto& b = it->second;
+        if (!b.extra.empty()) {
+            b.extra.erase(std::remove_if(b.extra.begin(), b.extra.end(),
+                                         [](const std::weak_ptr<const Expr>& w) {
+                                             return w.expired();
+                                         }),
+                          b.extra.end());
         }
+        if (b.first.expired()) {
+            if (!b.extra.empty()) {
+                b.first = std::move(b.extra.back());
+                b.extra.pop_back();
+            } else {
+                it = shard.buckets.erase(it);
+                continue;
+            }
+        }
+        ++it;
     }
     shard.sweepAt = shard.buckets.size() * 2 + 64;
 }
@@ -942,21 +954,31 @@ ExprPtr Expr::intern(Expr e) {
     std::lock_guard<std::mutex> lock(shard.mu);
     if (shard.buckets.size() >= shard.sweepAt) sweepExprShard(shard);
     auto& bucket = shard.buckets[h];
-    // Probe the bucket, dropping expired weak entries in place. A live
-    // candidate that compares equal is still the canonical object — the
-    // weak lock succeeds for every expr anyone still references.
-    for (size_t i = 0; i < bucket.size();) {
-        ExprPtr cand = bucket[i].lock();
+    // Probe the inline slot first, then overflow entries, dropping expired
+    // weak entries in place. A live candidate that compares equal is still
+    // the canonical object — the weak lock succeeds for every expr anyone
+    // still references.
+    bool firstEmpty = true;
+    if (ExprPtr cand = bucket.first.lock()) {
+        if (exprFieldsEqual(*cand, e)) return cand;
+        firstEmpty = false;
+    }
+    for (size_t i = 0; i < bucket.extra.size();) {
+        ExprPtr cand = bucket.extra[i].lock();
         if (!cand) {
-            bucket[i] = bucket.back();
-            bucket.pop_back();
+            bucket.extra[i] = std::move(bucket.extra.back());
+            bucket.extra.pop_back();
             continue;
         }
         if (exprFieldsEqual(*cand, e)) return cand;
         ++i;
     }
     auto stored = std::make_shared<Expr>(std::move(e));
-    bucket.push_back(stored);
+    if (firstEmpty) {
+        bucket.first = stored;
+    } else {
+        bucket.extra.push_back(stored);
+    }
     return stored;
 }
 
@@ -1873,40 +1895,69 @@ bool isPure(const ExprPtr& expr) {
     return result;
 }
 
-bool exprReadsReg(const ExprPtr& expr, uint32_t reg) {
+namespace {
+
+bool exprReadsRegImpl(const ExprPtr& expr, uint32_t reg,
+                      std::unordered_set<const Expr*>& visited) {
     if (!expr) return false;
     switch (expr->kind) {
         case Expr::Kind::Reg:
             return expr->reg == reg;
-        case Expr::Kind::Bin:
-            return exprReadsReg(expr->lhs, reg) || exprReadsReg(expr->rhs, reg);
-        case Expr::Kind::Un:
-            return exprReadsReg(expr->lhs, reg);
-        case Expr::Kind::Select:
-            return exprReadsReg(expr->lhs, reg) || exprReadsReg(expr->rhs, reg) ||
-                   exprReadsReg(expr->selElse, reg);
-        case Expr::Kind::Fma:
-            return exprReadsReg(expr->lhs, reg) || exprReadsReg(expr->rhs, reg) ||
-                   exprReadsReg(expr->selElse, reg);
-        case Expr::Kind::Load:
-        case Expr::Kind::Extract:
-        case Expr::Kind::ZeroExt:
-        case Expr::Kind::SignExt:
-            return exprReadsReg(expr->lhs, reg);
-        case Expr::Kind::Concat:
-        case Expr::Kind::Flag:
-            return exprReadsReg(expr->lhs, reg) || exprReadsReg(expr->rhs, reg);
-        case Expr::Kind::Intrinsic:
-            for (const auto& arg : expr->args)
-                if (exprReadsReg(arg, reg)) return true;
-            return false;
         case Expr::Kind::Imm:
         case Expr::Kind::Ssa:
         case Expr::Kind::Opaque:
         case Expr::Kind::FImm:
             return false;
+        default:
+            break;
     }
-    return false;
+    if (!visited.insert(expr.get()).second) return false;
+    switch (expr->kind) {
+        case Expr::Kind::Bin:
+            return exprReadsRegImpl(expr->lhs, reg, visited) ||
+                   exprReadsRegImpl(expr->rhs, reg, visited);
+        case Expr::Kind::Un:
+            return exprReadsRegImpl(expr->lhs, reg, visited);
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            return exprReadsRegImpl(expr->lhs, reg, visited) ||
+                   exprReadsRegImpl(expr->rhs, reg, visited) ||
+                   exprReadsRegImpl(expr->selElse, reg, visited);
+        case Expr::Kind::Load:
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            return exprReadsRegImpl(expr->lhs, reg, visited);
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            return exprReadsRegImpl(expr->lhs, reg, visited) ||
+                   exprReadsRegImpl(expr->rhs, reg, visited);
+        case Expr::Kind::Intrinsic:
+            for (const auto& arg : expr->args)
+                if (exprReadsRegImpl(arg, reg, visited)) return true;
+            return false;
+        default:
+            return false;
+    }
+}
+
+}  // namespace
+
+bool exprReadsReg(const ExprPtr& expr, uint32_t reg) {
+    if (!expr) return false;
+    switch (expr->kind) {
+        case Expr::Kind::Reg:
+            return expr->reg == reg;
+        case Expr::Kind::Imm:
+        case Expr::Kind::Ssa:
+        case Expr::Kind::Opaque:
+        case Expr::Kind::FImm:
+            return false;
+        default:
+            break;
+    }
+    std::unordered_set<const Expr*> visited;
+    return exprReadsRegImpl(expr, reg, visited);
 }
 
 bool sameExpr(const ExprPtr& a, const ExprPtr& b) {
@@ -2011,51 +2062,71 @@ ExprPtr resolveRegExprs(const ExprPtr& e,
     return resolveRegExprsImpl(e, defs, depth, budget);
 }
 
+namespace {
+
+void collectReadsImpl(const ExprPtr& expr, std::unordered_set<uint32_t>& reads,
+                      std::unordered_set<const Expr*>& visited) {
+    if (!expr) return;
+    switch (expr->kind) {
+        case Expr::Kind::Reg:
+            reads.insert(expr->reg);
+            return;
+        case Expr::Kind::Imm:
+        case Expr::Kind::Ssa:
+        case Expr::Kind::Opaque:
+        case Expr::Kind::FImm:
+            return;
+        default:
+            break;
+    }
+    if (!visited.insert(expr.get()).second) return;
+    switch (expr->kind) {
+        case Expr::Kind::Bin:
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            collectReadsImpl(expr->lhs, reads, visited);
+            collectReadsImpl(expr->rhs, reads, visited);
+            break;
+        case Expr::Kind::Un:
+        case Expr::Kind::Load:
+        case Expr::Kind::Extract:
+        case Expr::Kind::ZeroExt:
+        case Expr::Kind::SignExt:
+            collectReadsImpl(expr->lhs, reads, visited);
+            break;
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            collectReadsImpl(expr->lhs, reads, visited);
+            collectReadsImpl(expr->rhs, reads, visited);
+            collectReadsImpl(expr->selElse, reads, visited);
+            break;
+        case Expr::Kind::Intrinsic:
+            for (const auto& arg : expr->args)
+                collectReadsImpl(arg, reads, visited);
+            break;
+        default:
+            break;
+    }
+}
+
+}  // namespace
+
 void collectReads(const ExprPtr& expr, std::unordered_set<uint32_t>& reads) {
     if (!expr) return;
     switch (expr->kind) {
         case Expr::Kind::Reg:
             reads.insert(expr->reg);
-            break;
-        case Expr::Kind::Bin:
-            collectReads(expr->lhs, reads);
-            collectReads(expr->rhs, reads);
-            break;
-        case Expr::Kind::Un:
-            collectReads(expr->lhs, reads);
-            break;
-        case Expr::Kind::Load:
-            collectReads(expr->lhs, reads);
-            break;
-        case Expr::Kind::Select:
-            collectReads(expr->lhs, reads);
-            collectReads(expr->rhs, reads);
-            collectReads(expr->selElse, reads);
-            break;
-        case Expr::Kind::Fma:
-            collectReads(expr->lhs, reads);
-            collectReads(expr->rhs, reads);
-            collectReads(expr->selElse, reads);
-            break;
-        case Expr::Kind::Extract:
-        case Expr::Kind::ZeroExt:
-        case Expr::Kind::SignExt:
-            collectReads(expr->lhs, reads);
-            break;
-        case Expr::Kind::Concat:
-        case Expr::Kind::Flag:
-            collectReads(expr->lhs, reads);
-            collectReads(expr->rhs, reads);
-            break;
-        case Expr::Kind::Intrinsic:
-            for (const auto& arg : expr->args) collectReads(arg, reads);
-            break;
+            return;
         case Expr::Kind::Imm:
         case Expr::Kind::Ssa:
         case Expr::Kind::Opaque:
         case Expr::Kind::FImm:
+            return;
+        default:
             break;
     }
+    std::unordered_set<const Expr*> visited;
+    collectReadsImpl(expr, reads, visited);
 }
 
 void collectStmtReads(const Stmt& stmt, std::unordered_set<uint32_t>& reads) {
@@ -2338,55 +2409,77 @@ void collectTermReadsAll(const Terminator& term, std::unordered_set<uint32_t>& r
     }
 }
 
-void collectExprImms(const ExprPtr& expr, std::unordered_set<Addr>& imms) {
+namespace {
+
+void collectExprImmsImpl(const ExprPtr& expr, std::unordered_set<Addr>& imms,
+                         std::unordered_set<const Expr*>& visited) {
     if (!expr) return;
     switch (expr->kind) {
         case Expr::Kind::Imm:
             imms.insert(static_cast<Addr>(static_cast<uint32_t>(expr->imm)));
+            return;
+        case Expr::Kind::Reg:
+        case Expr::Kind::Ssa:
+        case Expr::Kind::Opaque:
+        case Expr::Kind::FImm:
+            return;
+        default:
             break;
+    }
+    if (!visited.insert(expr.get()).second) return;
+    switch (expr->kind) {
         case Expr::Kind::Bin:
-            collectExprImms(expr->lhs, imms);
-            collectExprImms(expr->rhs, imms);
+        case Expr::Kind::Concat:
+        case Expr::Kind::Flag:
+            collectExprImmsImpl(expr->lhs, imms, visited);
+            collectExprImmsImpl(expr->rhs, imms, visited);
             break;
         case Expr::Kind::Un:
             // CsrRead/CsrAddr carry Imm(csr number) — a CSR index is not a
             // data address and must not leak into --xrefs imm collection.
             if (expr->unOp == UnOp::CsrRead || expr->unOp == UnOp::CsrAddr)
                 return;
-            collectExprImms(expr->lhs, imms);
+            collectExprImmsImpl(expr->lhs, imms, visited);
             break;
         case Expr::Kind::Load:
-            collectExprImms(expr->lhs, imms);
-            break;
-        case Expr::Kind::Select:
-            collectExprImms(expr->lhs, imms);
-            collectExprImms(expr->rhs, imms);
-            collectExprImms(expr->selElse, imms);
-            break;
-        case Expr::Kind::Fma:
-            collectExprImms(expr->lhs, imms);
-            collectExprImms(expr->rhs, imms);
-            collectExprImms(expr->selElse, imms);
-            break;
         case Expr::Kind::Extract:
         case Expr::Kind::ZeroExt:
         case Expr::Kind::SignExt:
-            collectExprImms(expr->lhs, imms);
+            collectExprImmsImpl(expr->lhs, imms, visited);
             break;
-        case Expr::Kind::Concat:
-        case Expr::Kind::Flag:
-            collectExprImms(expr->lhs, imms);
-            collectExprImms(expr->rhs, imms);
+        case Expr::Kind::Select:
+        case Expr::Kind::Fma:
+            collectExprImmsImpl(expr->lhs, imms, visited);
+            collectExprImmsImpl(expr->rhs, imms, visited);
+            collectExprImmsImpl(expr->selElse, imms, visited);
             break;
         case Expr::Kind::Intrinsic:
-            for (const auto& arg : expr->args) collectExprImms(arg, imms);
+            for (const auto& arg : expr->args)
+                collectExprImmsImpl(arg, imms, visited);
             break;
+        default:
+            break;
+    }
+}
+
+}  // namespace
+
+void collectExprImms(const ExprPtr& expr, std::unordered_set<Addr>& imms) {
+    if (!expr) return;
+    switch (expr->kind) {
+        case Expr::Kind::Imm:
+            imms.insert(static_cast<Addr>(static_cast<uint32_t>(expr->imm)));
+            return;
         case Expr::Kind::Reg:
         case Expr::Kind::Ssa:
         case Expr::Kind::Opaque:
         case Expr::Kind::FImm:
+            return;
+        default:
             break;
     }
+    std::unordered_set<const Expr*> visited;
+    collectExprImmsImpl(expr, imms, visited);
 }
 
 void collectStmtImms(const Stmt& stmt, std::unordered_set<Addr>& imms) {

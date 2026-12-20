@@ -21,7 +21,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
     // `a0 = expr; return a0`). They feed scalar `combine` but must not
     // disqualify pointer candidacy: the def happens at exit and says nothing
     // about how the register is used as an address inside the body.
-    std::unordered_map<uint32_t, std::vector<ExprPtr>> retValDefs;
+    std::unordered_map<uint32_t, std::unordered_set<const Expr*>> retValDefs;
     // a0 definitions contributed by direct calls with known callee return
     // types (interprocedural feedback); merged into `combine` like assignDefs.
     std::unordered_map<uint32_t, std::vector<ScalarTy>> callRetDefs;
@@ -40,18 +40,56 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
 
     const auto isNamedPtrType = [](const std::string& t) -> bool {
         if (t.find('*') == std::string::npos) return false;
-        if (t.find("uint8_t") != std::string::npos ||
-            t.find("int8_t") != std::string::npos ||
-            t.find("char") != std::string::npos ||
-            t.find("uint16_t") != std::string::npos ||
-            t.find("int16_t") != std::string::npos ||
-            t.find("uint32_t") != std::string::npos ||
-            t.find("int32_t") != std::string::npos ||
-            t.find("uint64_t") != std::string::npos ||
-            t.find("int64_t") != std::string::npos ||
-            t.find("void") != std::string::npos)
+        std::string base = t;
+        // Strip trailing pointer stars, qualifiers, and whitespace.
+        while (!base.empty()) {
+            while (!base.empty() &&
+                   (base.back() == ' ' || base.back() == '\t' || base.back() == '*'))
+                base.pop_back();
+            bool stripped = false;
+            for (const char* q : {"const", "volatile", "restrict"}) {
+                const size_t qlen = std::char_traits<char>::length(q);
+                if (base.size() >= qlen &&
+                    base.compare(base.size() - qlen, qlen, q) == 0 &&
+                    (base.size() == qlen ||
+                     base[base.size() - qlen - 1] == ' ' ||
+                     base[base.size() - qlen - 1] == '\t' ||
+                     base[base.size() - qlen - 1] == '*')) {
+                    base.resize(base.size() - qlen);
+                    stripped = true;
+                    break;
+                }
+            }
+            if (!stripped) break;
+        }
+        // Strip leading whitespace and qualifiers.
+        size_t start = 0;
+        while (start < base.size()) {
+            while (start < base.size() &&
+                   (base[start] == ' ' || base[start] == '\t'))
+                ++start;
+            bool stripped = false;
+            for (const char* q : {"const", "volatile", "restrict"}) {
+                const size_t qlen = std::char_traits<char>::length(q);
+                if (base.size() - start >= qlen &&
+                    base.compare(start, qlen, q) == 0 &&
+                    (base.size() - start == qlen ||
+                     base[start + qlen] == ' ' ||
+                     base[start + qlen] == '\t')) {
+                    start += qlen;
+                    stripped = true;
+                    break;
+                }
+            }
+            if (!stripped) break;
+        }
+        const std::string_view sv(base.data() + start, base.size() - start);
+        if (sv == "uint8_t" || sv == "int8_t" || sv == "char" ||
+            sv == "uint16_t" || sv == "int16_t" || sv == "uint32_t" ||
+            sv == "int32_t" || sv == "uint64_t" || sv == "int64_t" ||
+            sv == "void")
             return false;
-        return true;
+        return !sv.empty();
     };
     const auto recordNamedPtr = [&](uint32_t r, const std::string& t) -> bool {
         if (namedPtrConflict.count(r)) return false;
@@ -191,7 +229,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                 // `return expr` is `a0 = expr; return a0`: the folded value
                 // is still a definition of the return register.
                 assignDefs[arch.conv.retReg].push_back(block.term.retVal);
-                retValDefs[arch.conv.retReg].push_back(block.term.retVal);
+                retValDefs[arch.conv.retReg].insert(block.term.retVal.get());
                 allRegs.insert(arch.conv.retReg);
             } else {
                 uses[arch.conv.retReg].other = true;
@@ -792,7 +830,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
             for (const auto& v : dit->second) {
                 // Skip return-value pseudo-defs (see retValDefs above).
                 if (rit != retValDefs.end() &&
-                    std::find(rit->second.begin(), rit->second.end(), v) != rit->second.end())
+                    rit->second.count(v.get()) != 0)
                     continue;
                 if (v && v->kind == Expr::Kind::Reg && v->reg != arch.conv.zeroReg) {
                     // Copy def — the source's candidacy is checked in the
@@ -867,7 +905,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         const auto rit = retValDefs.find(kv.first);
         for (const auto& v : kv.second) {
             if (rit != retValDefs.end() &&
-                std::find(rit->second.begin(), rit->second.end(), v) != rit->second.end())
+                rit->second.count(v.get()) != 0)
                 continue;
             if (v && v->kind == Expr::Kind::Imm) {
                 int64_t& m = immDef[kv.first];
@@ -893,7 +931,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
         const auto rit = retValDefs.find(r);
         for (const auto& v : dit->second) {
             if (rit != retValDefs.end() &&
-                std::find(rit->second.begin(), rit->second.end(), v) != rit->second.end())
+                rit->second.count(v.get()) != 0)
                 continue;
             if (v && v->kind == Expr::Kind::Reg && v->reg != arch.conv.zeroReg) {
                 const auto sit = ptrCand.find(v->reg);
@@ -925,7 +963,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                         // split pseudo source (`return a0_0`) must not
                         // veto the architectural register's candidacy.
                         if (rit != retValDefs.end() &&
-                            std::find(rit->second.begin(), rit->second.end(), v) != rit->second.end())
+                            rit->second.count(v.get()) != 0)
                             continue;
                         if (v && v->kind == Expr::Kind::Reg) {
                             const auto sit = ptrCand.find(v->reg);
@@ -952,7 +990,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                         const auto rit = retValDefs.find(r);
                         for (const auto& v : adit->second) {
                             if (rit != retValDefs.end() &&
-                                std::find(rit->second.begin(), rit->second.end(), v) != rit->second.end())
+                                rit->second.count(v.get()) != 0)
                                 continue;
                             const auto dit2 = derivedDefs.find(v.get());
                             if (dit2 == derivedDefs.end()) continue;
@@ -1182,7 +1220,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                     const auto rit = retValDefs.find(r);
                     for (const auto& v : dit->second) {
                         if (rit != retValDefs.end() &&
-                            std::find(rit->second.begin(), rit->second.end(), v) != rit->second.end())
+                            rit->second.count(v.get()) != 0)
                             continue;
                         const auto dit2 = derivedDefs.find(v.get());
                         if (dit2 == derivedDefs.end()) continue;
@@ -1210,7 +1248,7 @@ std::unordered_map<uint32_t, std::string> inferRegTypes(
                     const auto rit = retValDefs.find(r);
                     for (const auto& v : dit->second) {
                         if (rit != retValDefs.end() &&
-                            std::find(rit->second.begin(), rit->second.end(), v) != rit->second.end())
+                            rit->second.count(v.get()) != 0)
                             continue;
                         if (derivedDefs.count(v.get())) { hasArith = true; break; }
                     }
