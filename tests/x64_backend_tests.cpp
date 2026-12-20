@@ -11,6 +11,7 @@
 #include "dc/image.hpp"
 #include "dc/lua_vm.hpp"
 #include "dc/vm_dispatch.hpp"
+#include "dc/vm_sections.hpp"
 
 #include <array>
 #include <cstdint>
@@ -2586,6 +2587,79 @@ int main() {
         bad.gprs[4] = 0x1000;  // push decrements below baseAddr
         const std::vector<uint8_t> pushOnly = {0x50};
         CHECK(!dc::x86::emulateX86_32(pushOnly.data(), pushOnly.size(), 0x1000, bad, tinyMem));
+    }
+
+    // ---- VM container section extractors (dc::vm::extractVmCode) ------
+    {
+        // Minimal valid .wasm with Code section (id=10), 1 function, 0 locals,
+        // body = i32.const 42; end (41 2A 0B).
+        const std::vector<uint8_t> wasmMod = {
+            0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00,  // header
+            10, 6,                                        // Code section, size 6
+            1,                                            // 1 function body
+            4,                                            // body size = 4
+            0,                                            // 0 local groups
+            0x41, 0x2A, 0x0B,                             // i32.const 42; end
+        };
+        const auto wex = dc::vm::extractVmCode("wasm", wasmMod.data(), wasmMod.size());
+        CHECK(wex.extracted);
+        CHECK(wex.label == "wasm.code[0]");
+        CHECK(wex.bytes.size() == 3 &&
+              wex.bytes[0] == 0x41 && wex.bytes[1] == 0x2A && wex.bytes[2] == 0x0B);
+        CHECK(wex.baseOffset == 13);
+
+        // Minimal ELF64 LE EM_BPF object with SHN_UNDEF + .text + .shstrtab.
+        const char shstr[] = "\0.text\0.shstrtab\0";
+        const size_t codeOff = 64;
+        const std::vector<uint8_t> bpfCode = {
+            0xB7, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00,  // mov64 r0, 42
+            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // exit
+        };
+        const size_t shstrOff = codeOff + bpfCode.size();
+        const size_t shoff = shstrOff + sizeof(shstr);
+        std::vector<uint8_t> elf(shoff + 3 * 64, 0);
+        auto put16 = [&](size_t o, uint16_t v) {
+            elf[o] = static_cast<uint8_t>(v & 0xFFu);
+            elf[o + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        };
+        auto put32 = [&](size_t o, uint32_t v) {
+            for (size_t i = 0; i < 4; ++i)
+                elf[o + i] = static_cast<uint8_t>((v >> (8u * i)) & 0xFFu);
+        };
+        auto put64 = [&](size_t o, uint64_t v) {
+            for (size_t i = 0; i < 8; ++i)
+                elf[o + i] = static_cast<uint8_t>((v >> (8u * i)) & 0xFFu);
+        };
+        elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+        elf[4] = 2; elf[5] = 1;  // ELF64 LE
+        put16(18, 247);          // EM_BPF
+        put64(40, shoff);        // e_shoff
+        put16(58, 64);           // e_shentsize
+        put16(60, 3);            // e_shnum
+        put16(62, 2);            // e_shstrndx
+        std::memcpy(elf.data() + codeOff, bpfCode.data(), bpfCode.size());
+        std::memcpy(elf.data() + shstrOff, shstr, sizeof(shstr));
+        // Section 1: .text (SHT_PROGBITS, SHF_EXECINSTR | SHF_ALLOC)
+        put32(shoff + 64 + 0, 1);           // sh_name = ".text"
+        put32(shoff + 64 + 4, 1);           // sh_type = SHT_PROGBITS
+        put64(shoff + 64 + 8, 6);           // sh_flags = SHF_ALLOC | SHF_EXECINSTR
+        put64(shoff + 64 + 24, codeOff);    // sh_offset
+        put64(shoff + 64 + 32, bpfCode.size());
+        // Section 2: .shstrtab (SHT_STRTAB)
+        put32(shoff + 128 + 0, 7);          // sh_name = ".shstrtab"
+        put32(shoff + 128 + 4, 3);          // sh_type = SHT_STRTAB
+        put64(shoff + 128 + 24, shstrOff);
+        put64(shoff + 128 + 32, sizeof(shstr));
+
+        const auto bex = dc::vm::extractVmCode("ebpf", elf.data(), elf.size());
+        CHECK(bex.extracted);
+        CHECK(bex.label == ".text");
+        CHECK(bex.baseOffset == codeOff);
+        CHECK(bex.bytes == bpfCode);
+
+        // Raw buffer fallback returns extracted == false.
+        const auto raw = dc::vm::extractVmCode("ebpf", bpfCode.data(), bpfCode.size());
+        CHECK(!raw.extracted);
     }
 
     if (failures == 0) {

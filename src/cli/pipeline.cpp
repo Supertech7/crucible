@@ -5,6 +5,7 @@
 #include "dc/image.hpp"  // BinaryImage::fromElf (--rtti on the ELF32 path)
 #include "dc/rtti.hpp"   // formatRttiMethodReport (--rtti vtable->fn section)
 #include "dc/vm_dispatch.hpp"  // --vm <arch> standalone VM dispatcher
+#include "dc/vm_sections.hpp"  // container code-section extractors
 #include <fstream>
 #include <iterator>
 
@@ -2218,7 +2219,6 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
         const std::vector<uint8_t> bytes(
             (std::istreambuf_iterator<char>(ifs)),
             std::istreambuf_iterator<char>());
-        const dc::Addr base = opt.rawBase.value_or(0);
         std::string vmTarget = opt.vmArch;
         if (vmTarget == "auto") {
             const std::string_view sniffed =
@@ -2230,9 +2230,16 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
             }
             vmTarget = std::string(sniffed);
         }
+        const dc::vm::ExtractedCode extracted =
+            dc::vm::extractVmCode(vmTarget, bytes.data(), bytes.size());
+        const uint8_t* codePtr = extracted.extracted ? extracted.bytes.data() : bytes.data();
+        const size_t codeLen = extracted.extracted ? extracted.bytes.size() : bytes.size();
+        const dc::Addr codeBase = opt.rawBase.has_value()
+                                      ? *opt.rawBase
+                                      : (extracted.extracted ? extracted.baseOffset : 0);
         std::string disasm;
-        if (!dc::vm::disassembleVm(vmTarget, bytes.data(), bytes.size(),
-                                   base, disasm)) {
+        if (!dc::vm::disassembleVm(vmTarget, codePtr, codeLen,
+                                   codeBase, disasm)) {
             std::cerr << "error: unknown --vm arch '" << vmTarget
                       << "'; available: auto";
             for (const std::string_view t : dc::vm::listVmTargets()) {
@@ -2242,15 +2249,22 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
             return 2;
         }
         dc::Function fn;
-        dc::vm::liftVm(vmTarget, bytes.data(), bytes.size(), base,
+        dc::vm::liftVm(vmTarget, codePtr, codeLen, codeBase,
                        vmTarget + "_entry", fn);
         size_t totalStmts = 0;
         for (const auto& bb : fn.blocks) totalStmts += bb.stmts.size();
         std::cout << "; vm=" << vmTarget
-                  << " bytes=" << bytes.size()
+                  << " bytes=" << codeLen
                   << " blocks=" << fn.blocks.size()
-                  << " stmts=" << totalStmts << "\n"
-                  << disasm;
+                  << " stmts=" << totalStmts << "\n";
+        if (extracted.extracted) {
+            char offBuf[32];
+            std::snprintf(offBuf, sizeof(offBuf), "0x%llx",
+                          static_cast<unsigned long long>(extracted.baseOffset));
+            std::cout << "; section=" << extracted.label
+                      << " offset=" << offBuf << "\n";
+        }
+        std::cout << disasm;
         if (opt.dumpIr) dumpIR(fn);
         return 0;
     }
