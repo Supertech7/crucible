@@ -33,6 +33,7 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontInfo>
+#include <QGuiApplication>
 #include <QInputDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -43,6 +44,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMenuBar>
+#include <QScreen>
 #include <QSettings>
 #include <QStatusBar>
 #include <QTimer>
@@ -114,6 +116,25 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     restoreGeometry(settings.value(QStringLiteral("geometry")).toByteArray());
     restoreState(settings.value(QStringLiteral("windowState")).toByteArray(),
                  kDockLayoutVersion);
+    // Keep the entire window (including the status bar and bottom dock) inside
+    // the screen's usable area above the OS taskbar, even after DPI changes or
+    // restoring geometry from a larger monitor.
+    if (QScreen* scr = screen() ? screen() : QGuiApplication::primaryScreen()) {
+        const QRect avail = scr->availableGeometry();
+        // Reserve ~40 logical px for Windows frame/titlebar decorations before show().
+        const int maxW = qMax(640, avail.width() - 16);
+        const int maxH = qMax(480, avail.height() - 48);
+        const int newW = qMin(width(), maxW);
+        const int newH = qMin(height(), maxH);
+        if (newW != width() || newH != height()) {
+            resize(newW, newH);
+        }
+        int nx = qBound(avail.left(), x(), avail.right() - newW + 1);
+        int ny = qBound(avail.top(), y(), qMax(avail.top(), avail.bottom() - newH - 36));
+        if (nx != x() || ny != y()) {
+            move(nx, ny);
+        }
+    }
 
     // Font zoom restore. baseUiFontSize_ must be captured before
     // applyUiZoom scales the application font for the first time — the
@@ -135,7 +156,13 @@ MainWindow::~MainWindow() = default;
 
 void MainWindow::buildUi() {
     setWindowTitle(QStringLiteral("re-gui — decompiler workbench"));
-    resize(1280, 800);
+    if (QScreen* scr = QGuiApplication::primaryScreen()) {
+        const QRect avail = scr->availableGeometry();
+        resize(qMin(1280, qMax(640, avail.width() - 16)),
+               qMin(800, qMax(480, avail.height() - 48)));
+    } else {
+        resize(1280, 720);
+    }
 
     // Central decompiler view. Ctrl+click on a call/name token is
     // goto-definition: the view resolves it and asks us to navigate.
