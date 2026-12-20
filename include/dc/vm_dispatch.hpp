@@ -54,9 +54,11 @@ inline std::string_view detectVmContainer(const uint8_t* bytes, size_t len) {
         if (major >= 45 && major <= 70) return "jvm";
         return {};
     }
-    // CPython 3.11 / 3.12 / 3.13 .pyc magic headers.
-    if (bytes[1] == 0x0D && bytes[2] == 0x0D && bytes[3] == 0x0A) {
-        if (bytes[0] == 0xA7 || bytes[0] == 0xCB || bytes[0] == 0xF3) {
+    // CPython 3.11 / 3.12 / 3.13 / 3.14 .pyc magic headers.
+    if (bytes[2] == 0x0D && bytes[3] == 0x0A) {
+        if ((bytes[1] == 0x0D &&
+             (bytes[0] == 0xA7 || bytes[0] == 0xCB || bytes[0] == 0xF3)) ||
+            (bytes[1] == 0x0E && bytes[0] == 0x2B)) {
             return "pyc";
         }
     }

@@ -410,8 +410,12 @@ inline ExtractedCode extractDexCodeItem(const uint8_t* bytes, size_t len) {
 inline ExtractedCode extractPycCode(const uint8_t* bytes, size_t len) {
     ExtractedCode out;
     if (!bytes || len < 16) return out;
-    if (bytes[1] != 0x0D || bytes[2] != 0x0D || bytes[3] != 0x0A) return out;
-    if (bytes[0] != 0xA7 && bytes[0] != 0xCB && bytes[0] != 0xF3) return out;
+    if (bytes[2] != 0x0D || bytes[3] != 0x0A) return out;
+    const bool py311to313 =
+        bytes[1] == 0x0D &&
+        (bytes[0] == 0xA7 || bytes[0] == 0xCB || bytes[0] == 0xF3);
+    const bool py314 = bytes[1] == 0x0E && bytes[0] == 0x2B;
+    if (!py311to313 && !py314) return out;
 
     size_t pos = 16;  // skip 16-byte CPython 3.7+ .pyc header
     if (pos >= len) return out;

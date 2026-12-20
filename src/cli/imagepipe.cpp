@@ -49,6 +49,7 @@
 #include "cli_internal.hpp"
 
 #include "dc/arch_backend.hpp"
+#include "dc/arm32.hpp"
 #include "dc/arm64_interp.hpp"
 #include "dc/ehframe.hpp"
 #include "dc/image.hpp"
@@ -703,9 +704,45 @@ int runImageEmulate(const CliOptions& opt, const BinaryImage& img,
                   << " after " << res.steps << " steps\n";
         return 1;
     }
+    if (img.arch() == ArchId::ARM) {
+        const bool isThumb = (entry & 1u) != 0;
+        const Addr alignedEntry = entry & ~Addr{1};
+        const Addr secEnd = view.sectionEnd(alignedEntry);
+        const size_t codeLen =
+            (secEnd > alignedEntry && secEnd - alignedEntry <= 0x100000)
+                ? static_cast<size_t>(secEnd - alignedEntry)
+                : 0x1000;
+        auto codeSpan = img.view(alignedEntry, codeLen);
+        if (!codeSpan || codeSpan->empty()) {
+            codeSpan = img.view(alignedEntry, 0x100);
+        }
+        if (!codeSpan || codeSpan->empty()) {
+            std::cerr << "error: --emulate: unreadable ARM32 entry 0x"
+                      << std::hex << entry << std::dec << "\n";
+            return 1;
+        }
+        const uint32_t base = static_cast<uint32_t>(alignedEntry);
+        dc::arm32::EmuState st;
+        for (size_t i = 0; i < opt.emuArgs.size() && i < 4; ++i) {
+            st.regs[i] = static_cast<uint32_t>(opt.emuArgs[i]);
+        }
+        constexpr size_t kStackSize = 0x1000;
+        std::vector<uint8_t> mem(codeSpan->size() + kStackSize, 0);
+        std::copy(codeSpan->begin(), codeSpan->end(), mem.begin());
+        st.regs[13] = base + static_cast<uint32_t>(mem.size() - 16);
+        st.regs[14] = 0;  // return sentinel
+        st.regs[15] = base;
+        const bool ok = isThumb
+            ? dc::arm32::emulateThumb(codeSpan->data(), codeSpan->size(), base, st, mem)
+            : dc::arm32::emulateArm32(codeSpan->data(), codeSpan->size(), base, st, mem);
+        return reportImageEmuResult(ok && st.halted, !ok, false, false,
+                                    st.regs[15], st.steps,
+                                    ok ? "" : "arm32 emulation did not halt",
+                                    st.regs[0], "r0");
+    }
     std::cerr << "error: --emulate: no execution engine for architecture '"
               << arch.name << "' on the --image path (supported: rv32 "
-                 "ELF/raw, rv64, aarch64, x86-64)\n";
+                 "ELF/raw, rv64, arm32/thumb, aarch64, x86-64)\n";
     return 1;
 }
 
