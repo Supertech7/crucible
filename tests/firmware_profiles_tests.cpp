@@ -31,11 +31,13 @@ void testRequiredProfilesPresent() {
         "rl78",     "sh2",    "pic18",    "h8",      "hexagon",
         "alpha",    "hppa",   "ia64",     "sparc32", "vax",
         "sm83",     "65816",  "r5900",    "arm7tdmi",
+        "cr16",     "tms320c6x", "68hc11", "6809",   "pic16",
+        "cris",     "nios2",  "microblaze", "or1k",  "kvx",
     };
     for (const char* name : kExpected) {
         CHECK(dc::findFirmwareProfile(name) != nullptr);
     }
-    CHECK(dc::listFirmwareProfiles().size() == 44);
+    CHECK(dc::listFirmwareProfiles().size() == 54);
 }
 
 void testFieldsAndUniqueness() {
@@ -49,7 +51,9 @@ void testFieldsAndUniqueness() {
         if (p.name != "m68k" && p.name != "avr" && p.name != "8051" &&
             p.name != "arc" && p.name != "v850" && p.name != "z80" &&
             p.name != "rl78" && p.name != "pic18" && p.name != "h8" &&
-            p.name != "hexagon" && p.name != "hppa" && p.name != "vax") {
+            p.name != "hexagon" && p.name != "hppa" && p.name != "vax" &&
+            p.name != "cr16" && p.name != "pic16" && p.name != "cris" &&
+            p.name != "nios2" && p.name != "microblaze") {
             CHECK(p.defaultLoadBase != 0);
         }
         CHECK(p.alignment == 1 || p.alignment == 2 || p.alignment == 4 ||
@@ -247,6 +251,16 @@ void testCliHintFormatting() {
         {"65816", "crucible --image --raw 0x8000 --sleigh 65816_le.slaspec fw.bin"},
         {"r5900", "crucible --image --raw 0x100000 --sleigh r5900_le.slaspec fw.bin"},
         {"arm7tdmi", "crucible --image --raw 0x8000000 --sleigh arm7tdmi_le.slaspec fw.bin"},
+        {"cr16", "crucible --image --raw 0x0 --sleigh cr16_le.slaspec fw.bin"},
+        {"tms320c6x", "crucible --image --raw 0x800000 --sleigh tms320c6x_le.slaspec fw.bin"},
+        {"68hc11", "crucible --image --raw 0xe000 --sleigh 68hc11_be.slaspec fw.bin"},
+        {"6809", "crucible --image --raw 0xc000 --sleigh 6809_be.slaspec fw.bin"},
+        {"pic16", "crucible --image --raw 0x0 --sleigh pic16_le.slaspec fw.bin"},
+        {"cris", "crucible --image --raw 0x0 --sleigh cris_le.slaspec fw.bin"},
+        {"nios2", "crucible --image --raw 0x0 --sleigh nios2_le.slaspec fw.bin"},
+        {"microblaze", "crucible --image --raw 0x0 --sleigh microblaze_be.slaspec fw.bin"},
+        {"or1k", "crucible --image --raw 0x100 --sleigh or1k_be.slaspec fw.bin"},
+        {"kvx", "crucible --image --raw 0x10000 --sleigh kvx_le.slaspec fw.bin"},
     };
     for (const auto& entry : kWave5) {
         const auto* p = dc::findFirmwareProfile(entry.name);

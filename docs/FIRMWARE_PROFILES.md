@@ -56,6 +56,16 @@ canonical load-base hints, alignment, endianness, pointer width, backend status
 | `65816` | WDC 65C816 (LE) | little | 32 | `0x00008000` | 1 | SLEIGH (`--sleigh`) | SNES / Apple IIgs LoROM |
 | `r5900` | MIPS R5900 PS2 Emotion Engine (LE) | little | 64 | `0x00100000` | 4 | SLEIGH (`--sleigh`) | PS2 Emotion Engine |
 | `arm7tdmi` | ARM7TDMI / ARMv4T GBA (LE) | little | 32 | `0x08000000` | 2 | SLEIGH (`--sleigh`) | Game Boy Advance ROM |
+| `cr16` | NS CompactRISC 16-bit (LE) | little | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | CompactRISC 16-bit MCU |
+| `tms320c6x` | TI TMS320C6000 VLIW DSP (LE) | little | 32 | `0x00800000` | 4 | SLEIGH (`--sleigh`) | TI C6000 L2 SRAM base |
+| `68hc11` | Motorola 68HC11 (BE) | big | 32 | `0x0000E000` | 1 | SLEIGH (`--sleigh`) | Motorola 68HC11 MCU |
+| `6809` | Motorola 6809 (BE) | big | 32 | `0x0000C000` | 1 | SLEIGH (`--sleigh`) | Motorola 6809 8-bit CPU |
+| `pic16` | Microchip PIC16 (LE) | little | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | Microchip PIC16 8-bit MCU |
+| `cris` | Axis CRIS 32-bit (LE) | little | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | Axis CRIS embedded RISC |
+| `nios2` | Altera/Intel Nios II (LE) | little | 32 | `0x00000000` | 4 | SLEIGH (`--sleigh`) | FPGA soft-core |
+| `microblaze` | Xilinx MicroBlaze (BE) | big | 32 | `0x00000000` | 4 | SLEIGH (`--sleigh`) | FPGA soft-core |
+| `or1k` | OpenRISC 1000 (BE) | big | 32 | `0x00000100` | 4 | SLEIGH (`--sleigh`) | OpenRISC 1000 |
+| `kvx` | Kalray MPPA VLIW (LE) | little | 64 | `0x0000000000010000` | 4 | SLEIGH (`--sleigh`) | 64-bit VLIW |
 
 ## Raw firmware examples (native backends)
 
