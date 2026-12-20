@@ -28,11 +28,14 @@ void testRequiredProfilesPresent() {
         "tricore",  "loongarch64", "sparc64",
         "arc",      "v850",   "rx",       "blackfin", "s390x",
         "6502",     "z80",    "pic32",
+        "rl78",     "sh2",    "pic18",    "h8",      "hexagon",
+        "alpha",    "hppa",   "ia64",     "sparc32", "vax",
+        "sm83",     "65816",  "r5900",    "arm7tdmi",
     };
     for (const char* name : kExpected) {
         CHECK(dc::findFirmwareProfile(name) != nullptr);
     }
-    CHECK(dc::listFirmwareProfiles().size() == 30);
+    CHECK(dc::listFirmwareProfiles().size() == 44);
 }
 
 void testFieldsAndUniqueness() {
@@ -44,10 +47,13 @@ void testFieldsAndUniqueness() {
         CHECK(p.endianness == "little" || p.endianness == "big");
         CHECK(p.pointerBits == 32 || p.pointerBits == 64);
         if (p.name != "m68k" && p.name != "avr" && p.name != "8051" &&
-            p.name != "arc" && p.name != "v850" && p.name != "z80") {
+            p.name != "arc" && p.name != "v850" && p.name != "z80" &&
+            p.name != "rl78" && p.name != "pic18" && p.name != "h8" &&
+            p.name != "hexagon" && p.name != "hppa" && p.name != "vax") {
             CHECK(p.defaultLoadBase != 0);
         }
-        CHECK(p.alignment == 1 || p.alignment == 2 || p.alignment == 4);
+        CHECK(p.alignment == 1 || p.alignment == 2 || p.alignment == 4 ||
+              p.alignment == 16);
         if (p.sleighRequired) {
             CHECK(!p.sleighSpecHint.empty());
         } else {
@@ -222,6 +228,34 @@ void testCliHintFormatting() {
     CHECK(pic32->sleighRequired && pic32->endianness == "little" && pic32->alignment == 4);
     CHECK(dc::formatCliHint(*pic32, "fw.bin") ==
           "crucible --image --raw 0x9d000000 --sleigh pic32_le.slaspec fw.bin");
+
+    const struct {
+        const char* name;
+        const char* expectedHint;
+    } kWave5[] = {
+        {"rl78", "crucible --image --raw 0x0 --sleigh rl78_le.slaspec fw.bin"},
+        {"sh2", "crucible --image --raw 0x6000000 --sleigh sh2_be.slaspec fw.bin"},
+        {"pic18", "crucible --image --raw 0x0 --sleigh pic18_le.slaspec fw.bin"},
+        {"h8", "crucible --image --raw 0x0 --sleigh h8_be.slaspec fw.bin"},
+        {"hexagon", "crucible --image --raw 0x0 --sleigh hexagon_le.slaspec fw.bin"},
+        {"alpha", "crucible --image --raw 0x120000000 --sleigh alpha_le.slaspec fw.bin"},
+        {"hppa", "crucible --image --raw 0x0 --sleigh hppa_be.slaspec fw.bin"},
+        {"ia64", "crucible --image --raw 0x4000000000000000 --sleigh ia64_le.slaspec fw.bin"},
+        {"sparc32", "crucible --image --raw 0x10000 --sleigh sparc32_be.slaspec fw.bin"},
+        {"vax", "crucible --image --raw 0x0 --sleigh vax_le.slaspec fw.bin"},
+        {"sm83", "crucible --image --raw 0x100 --sleigh sm83_le.slaspec fw.bin"},
+        {"65816", "crucible --image --raw 0x8000 --sleigh 65816_le.slaspec fw.bin"},
+        {"r5900", "crucible --image --raw 0x100000 --sleigh r5900_le.slaspec fw.bin"},
+        {"arm7tdmi", "crucible --image --raw 0x8000000 --sleigh arm7tdmi_le.slaspec fw.bin"},
+    };
+    for (const auto& entry : kWave5) {
+        const auto* p = dc::findFirmwareProfile(entry.name);
+        CHECK(p != nullptr);
+        if (p) {
+            CHECK(p->sleighRequired);
+            CHECK(dc::formatCliHint(*p, "fw.bin") == entry.expectedHint);
+        }
+    }
 }
 
 }  // namespace

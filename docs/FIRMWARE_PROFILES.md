@@ -42,6 +42,20 @@ canonical load-base hints, alignment, endianness, pointer width, backend status
 | `6502` | MOS 6502 (LE) | little | 32 | `0x00008000` | 1 | SLEIGH (`--sleigh`) | Retro/embedded 6502 ROM |
 | `z80` | Zilog Z80 (LE) | little | 32 | `0x00000000` | 1 | SLEIGH (`--sleigh`) | Retro/embedded Z80 |
 | `pic32` | Microchip PIC32 (LE) | little | 32 | `0x9D000000` | 4 | SLEIGH (`--sleigh`) | MIPS-based PIC32 flash base |
+| `rl78` | Renesas RL78 (LE) | little | 32 | `0x00000000` | 1 | SLEIGH (`--sleigh`) | 16-bit Renesas RL78 MCU |
+| `sh2` | SuperH SH-2 (BE) | big | 32 | `0x06000000` | 2 | SLEIGH (`--sleigh`) | Big-endian SuperH SH-2 |
+| `pic18` | Microchip PIC18 (LE) | little | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | 8-bit Harvard MCU |
+| `h8` | Renesas/Hitachi H8/300 & H8S (BE) | big | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | Big-endian H8/300 & H8S |
+| `hexagon` | Qualcomm Hexagon DSP (LE) | little | 32 | `0x00000000` | 4 | SLEIGH (`--sleigh`) | Qualcomm Hexagon VLIW DSP |
+| `alpha` | DEC Alpha 64-bit RISC (LE) | little | 64 | `0x0000000120000000` | 4 | SLEIGH (`--sleigh`) | Legacy 64-bit RISC |
+| `hppa` | HP PA-RISC (BE) | big | 32 | `0x00000000` | 4 | SLEIGH (`--sleigh`) | Legacy HP PA-RISC |
+| `ia64` | Intel Itanium EPIC 64-bit (LE) | little | 64 | `0x4000000000000000` | 16 | SLEIGH (`--sleigh`) | 16-byte instruction bundles |
+| `sparc32` | SPARC V8 32-bit (BE) | big | 32 | `0x00010000` | 4 | SLEIGH (`--sleigh`) | Legacy SPARC V8 |
+| `vax` | DEC VAX (LE) | little | 32 | `0x00000000` | 1 | SLEIGH (`--sleigh`) | Legacy DEC VAX CISC |
+| `sm83` | Game Boy SM83 (LE) | little | 32 | `0x00000100` | 1 | SLEIGH (`--sleigh`) | Game Boy CPU, entry at 0x100 |
+| `65816` | WDC 65C816 (LE) | little | 32 | `0x00008000` | 1 | SLEIGH (`--sleigh`) | SNES / Apple IIgs LoROM |
+| `r5900` | MIPS R5900 PS2 Emotion Engine (LE) | little | 64 | `0x00100000` | 4 | SLEIGH (`--sleigh`) | PS2 Emotion Engine |
+| `arm7tdmi` | ARM7TDMI / ARMv4T GBA (LE) | little | 32 | `0x08000000` | 2 | SLEIGH (`--sleigh`) | Game Boy Advance ROM |
 
 ## Raw firmware examples (native backends)
 
