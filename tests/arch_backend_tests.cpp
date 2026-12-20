@@ -5,9 +5,11 @@
 // not disturb the shared dc_tests harness.
 
 #include "dc/arch_backend.hpp"
+#include "dc/cil.hpp"
 #include "dc/ebpf.hpp"
 #include "dc/evm.hpp"
 #include "dc/jvm.hpp"
+#include "dc/pyc.hpp"
 #include "dc/riscv_asm.hpp"
 #include "dc/wasm.hpp"
 
@@ -789,6 +791,98 @@ int main() {
                   jfn.blocks[1].stmts[0].kind == dc::StmtKind::Call);
             CHECK(jfn.blocks[1].term.kind == dc::TermKind::Return);
             CHECK(jfn.blocks[2].term.kind == dc::TermKind::Return);
+        }
+    }
+
+    // ---- Standalone header-only .NET CIL decode / format / lift slice ------
+    {
+        // 0: ldarg.0            (02)
+        // 1: ldc.i4.s 10        (1f 0a)
+        // 3: add                (58)
+        // 4: stloc.0            (0a)
+        // 5: ldloc.0            (06)
+        // 6: brfalse.s +6       (2c 06 -> target 14)
+        // 8: call 0x06000001    (28 01 00 00 06)
+        // 13: ret               (2a)
+        // 14: ldc.i4.0          (16)
+        // 15: ret               (2a)
+        const uint8_t cilCode[] = {
+            0x02,
+            0x1f, 0x0a,
+            0x58,
+            0x0a,
+            0x06,
+            0x2c, 0x06,
+            0x28, 0x01, 0x00, 0x00, 0x06,
+            0x2a,
+            0x16,
+            0x2a,
+        };
+        auto dCeq = dc::cil::decodeCil(std::vector<uint8_t>{0xfe, 0x01}.data(), 2);
+        CHECK(dCeq.valid && dCeq.op == dc::cil::Op::Ceq &&
+              dc::cil::formatInsn(dCeq) == "ceq");
+
+        auto dCall = dc::cil::decodeCil(cilCode + 8, sizeof(cilCode) - 8);
+        CHECK(dCall.valid && dCall.op == dc::cil::Op::Call &&
+              dCall.index == 0x06000001u && dCall.length == 5);
+
+        dc::Function cfn = dc::cil::liftCil(cilCode, sizeof(cilCode), 0x400, "test_cil");
+        CHECK(cfn.name == "test_cil");
+        CHECK(cfn.blocks.size() == 3);
+        if (cfn.blocks.size() == 3) {
+            CHECK(cfn.blocks[0].stmts.size() == 1 &&
+                  cfn.blocks[0].stmts[0].kind == dc::StmtKind::Assign);
+            CHECK(cfn.blocks[0].term.kind == dc::TermKind::CondJump &&
+                  cfn.blocks[0].term.target == 0x40e);
+            CHECK(cfn.blocks[1].stmts.size() == 1 &&
+                  cfn.blocks[1].stmts[0].kind == dc::StmtKind::Call);
+            CHECK(cfn.blocks[1].term.kind == dc::TermKind::Return);
+            CHECK(cfn.blocks[2].term.kind == dc::TermKind::Return);
+        }
+    }
+
+    // ---- Standalone header-only Python .pyc (3.11-3.13) slice --------------
+    {
+        // 0:  RESUME 0             (97 00)
+        // 2:  LOAD_FAST 0          (7c 00)
+        // 4:  LOAD_CONST 1         (64 01)
+        // 6:  BINARY_OP 0 (+)      (7a 00)
+        // 8:  STORE_FAST 1         (7d 01)
+        // 10: LOAD_FAST 1          (7c 01)
+        // 12: POP_JUMP_IF_FALSE 3  (72 03 -> fall=14, target=20)
+        // 14: LOAD_GLOBAL 0        (74 00)
+        // 16: CALL 0               (ab 00)
+        // 18: RETURN_VALUE         (53 00)
+        // 20: RETURN_CONST 0       (79 00)
+        const uint8_t pycCode[] = {
+            151, 0,
+            124, 0,
+            100, 1,
+            122, 0,
+            125, 1,
+            124, 1,
+            114, 3,
+            116, 0,
+            171, 0,
+            83,  0,
+            121, 0,
+        };
+        auto dBin = dc::pyc::decodePyc(pycCode + 6, 2);
+        CHECK(dBin.valid && dBin.op == dc::pyc::Op::BinaryOp &&
+              dc::pyc::formatInsn(dBin) == "BINARY_OP 0 (+)");
+
+        dc::Function pfn = dc::pyc::liftPyc(pycCode, sizeof(pycCode), 0x800, "test_pyc");
+        CHECK(pfn.name == "test_pyc");
+        CHECK(pfn.blocks.size() == 3);
+        if (pfn.blocks.size() == 3) {
+            CHECK(pfn.blocks[0].stmts.size() == 1 &&
+                  pfn.blocks[0].stmts[0].kind == dc::StmtKind::Assign);
+            CHECK(pfn.blocks[0].term.kind == dc::TermKind::CondJump &&
+                  pfn.blocks[0].term.target == 0x814);
+            CHECK(pfn.blocks[1].stmts.size() == 1 &&
+                  pfn.blocks[1].stmts[0].kind == dc::StmtKind::Call);
+            CHECK(pfn.blocks[1].term.kind == dc::TermKind::Return);
+            CHECK(pfn.blocks[2].term.kind == dc::TermKind::Return);
         }
     }
 
