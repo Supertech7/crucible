@@ -233,6 +233,8 @@ private slots:
                          const QList<WorkspaceController::XrefRow>& rows);
     void onExportCfg();
     void onCompareFunction();
+    void onInspectVmBytecode();
+    void onShowFunctionSummary();
     void onDecompileOptionToggled();
     void syncDecompileOptionActions();
     void onRenameFunction();

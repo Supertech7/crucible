@@ -21,6 +21,8 @@
 #include "XrefsDock.hpp"
 
 #include "dc/arch.hpp"
+#include "dc/vm_dispatch.hpp"
+#include "dc/vm_sections.hpp"
 
 #include <QAbstractScrollArea>
 #include <QAction>
@@ -34,6 +36,7 @@
 #include <QFontDatabase>
 #include <QFontInfo>
 #include <QGuiApplication>
+#include <QHeaderView>
 #include <QInputDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -44,9 +47,12 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMenuBar>
+#include <QPlainTextEdit>
 #include <QScreen>
 #include <QSettings>
 #include <QStatusBar>
+#include <QTableWidget>
+#include <QTableWidgetItem>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -509,6 +515,16 @@ void MainWindow::buildUi() {
     compareAct->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C));
     connect(compareAct, &QAction::triggered, this,
             &MainWindow::onCompareFunction);
+    QAction* vmInspectAct = viewMenu->addAction(
+        QStringLiteral("Inspect &VM / Bytecode…"));
+    vmInspectAct->setObjectName(QStringLiteral("inspectVmBytecode"));
+    connect(vmInspectAct, &QAction::triggered, this,
+            &MainWindow::onInspectVmBytecode);
+    QAction* fnSummaryAct = viewMenu->addAction(
+        QStringLiteral("&Function Inventory Summary…"));
+    fnSummaryAct->setObjectName(QStringLiteral("showFunctionSummary"));
+    connect(fnSummaryAct, &QAction::triggered, this,
+            &MainWindow::onShowFunctionSummary);
     viewMenu->addSeparator();
     // Findings come from a .reproj database (CLI --sarif-in target);
     // there is no fixed naming convention, so the user picks the file.
@@ -1991,6 +2007,169 @@ void MainWindow::onExportTriageReportHtml() {
         QStringLiteral("Exported triage report to %1")
             .arg(QFileInfo(path).fileName()),
         8000);
+}
+
+void MainWindow::onInspectVmBytecode() {
+    constexpr qint64 kMaxVmBytes = 2 * 1024 * 1024;
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Inspect VM / Bytecode File"), QString(),
+        QStringLiteral(
+            "VM / Bytecode (*.wasm *.class *.dex *.pyc *.o *.bpf *.bin);;"
+            "All files (*)"));
+    if (path.isEmpty()) return;
+
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        statusBar()->showMessage(
+            QStringLiteral("Failed to open %1: %2")
+                .arg(QFileInfo(path).fileName(), f.errorString()),
+            8000);
+        return;
+    }
+    const QByteArray data = f.read(kMaxVmBytes);
+    f.close();
+    if (data.isEmpty()) {
+        statusBar()->showMessage(
+            QStringLiteral("%1 is empty").arg(QFileInfo(path).fileName()),
+            5000);
+        return;
+    }
+
+    const auto* rawPtr = reinterpret_cast<const uint8_t*>(data.constData());
+    const size_t rawLen = static_cast<size_t>(data.size());
+    std::string target(dc::vm::detectVmContainer(rawPtr, rawLen));
+    if (target.empty()) {
+        QStringList items;
+        for (const std::string_view t : dc::vm::listVmTargets()) {
+            items.push_back(QString::fromUtf8(t.data(), static_cast<qsizetype>(t.size())));
+        }
+        bool ok = false;
+        const QString picked = QInputDialog::getItem(
+            this, QStringLiteral("Select VM / Bytecode Target"),
+            QStringLiteral("Could not auto-detect container format. Target:"),
+            items, 0, false, &ok);
+        if (!ok || picked.isEmpty()) return;
+        target = picked.toStdString();
+    }
+
+    const dc::vm::ExtractedCode extracted =
+        dc::vm::extractVmCode(target, rawPtr, rawLen);
+    const uint8_t* codePtr = extracted.extracted ? extracted.bytes.data() : rawPtr;
+    const size_t codeLen = extracted.extracted ? extracted.bytes.size() : rawLen;
+    const dc::Addr baseAddr = extracted.extracted ? extracted.baseOffset : 0;
+
+    std::string disasm;
+    if (!dc::vm::disassembleVm(target, codePtr, codeLen, baseAddr, disasm)) {
+        statusBar()->showMessage(
+            QStringLiteral("VM target '%1' failed to disassemble")
+                .arg(QString::fromStdString(target)),
+            8000);
+        return;
+    }
+    dc::Function lifted;
+    const bool liftOk = dc::vm::liftVm(
+        target, codePtr, codeLen, baseAddr,
+        QFileInfo(path).completeBaseName().toStdString(), lifted);
+    size_t stmtCount = 0;
+    if (liftOk) {
+        for (const auto& bb : lifted.blocks) stmtCount += bb.stmts.size();
+    }
+
+    auto* dlg = new QDialog(this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowTitle(QStringLiteral("VM / Bytecode — %1")
+                            .arg(QFileInfo(path).fileName()));
+    dlg->resize(760, 520);
+
+    auto* layout = new QVBoxLayout(dlg);
+    const QString sectionLabel =
+        extracted.extracted ? QString::fromStdString(extracted.label)
+                            : QStringLiteral("(raw buffer)");
+    auto* summary = new QLabel(
+        QStringLiteral("Target: <b>%1</b> &nbsp;|&nbsp; Section: <b>%2</b> "
+                       "&nbsp;|&nbsp; Bytes: %3 &nbsp;|&nbsp; Blocks: %4 "
+                       "&nbsp;|&nbsp; Statements: %5")
+            .arg(QString::fromStdString(target), sectionLabel)
+            .arg(static_cast<qulonglong>(codeLen))
+            .arg(static_cast<qulonglong>(liftOk ? lifted.blocks.size() : 0))
+            .arg(static_cast<qulonglong>(stmtCount)),
+        dlg);
+    layout->addWidget(summary);
+
+    auto* editor = new QPlainTextEdit(dlg);
+    editor->setReadOnly(true);
+    editor->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    editor->setPlainText(
+        QString::fromUtf8(disasm.data(), static_cast<qsizetype>(disasm.size())));
+    layout->addWidget(editor, 1);
+
+    dlg->show();
+}
+
+void MainWindow::onShowFunctionSummary() {
+    if (!controller_->hasImage()) {
+        statusBar()->showMessage(
+            QStringLiteral("Function inventory summary needs a loaded image"),
+            5000);
+        return;
+    }
+
+    QList<WorkspaceController::FunctionInfo> funcs = controller_->functions();
+    std::sort(funcs.begin(), funcs.end(),
+              [](const WorkspaceController::FunctionInfo& a,
+                 const WorkspaceController::FunctionInfo& b) {
+                  return a.size > b.size;
+              });
+
+    quint64 totalBytes = 0;
+    for (const auto& f : funcs) totalBytes += f.size;
+
+    auto* dlg = new QDialog(this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowTitle(QStringLiteral("Function Inventory Summary — %1")
+                            .arg(QFileInfo(controller_->imagePath()).fileName()));
+    dlg->resize(680, 480);
+
+    auto* layout = new QVBoxLayout(dlg);
+    const QString largestName = funcs.isEmpty() ? QStringLiteral("—")
+                                                : funcs.first().name;
+    const quint64 largestSize = funcs.isEmpty() ? 0 : funcs.first().size;
+    auto* summary = new QLabel(
+        QStringLiteral("Functions: <b>%1</b> &nbsp;|&nbsp; Total code bytes: "
+                       "<b>%2</b> &nbsp;|&nbsp; Largest: <b>%3</b> (%4 bytes)")
+            .arg(funcs.size())
+            .arg(totalBytes)
+            .arg(largestName.toHtmlEscaped())
+            .arg(largestSize),
+        dlg);
+    layout->addWidget(summary);
+
+    auto* table = new QTableWidget(static_cast<int>(funcs.size()), 3, dlg);
+    table->setHorizontalHeaderLabels(
+        {QStringLiteral("Name"), QStringLiteral("Address"),
+         QStringLiteral("Size (bytes)")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(
+        1, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(
+        2, QHeaderView::ResizeToContents);
+
+    for (qsizetype i = 0; i < funcs.size(); ++i) {
+        const auto& f = funcs[i];
+        table->setItem(static_cast<int>(i), 0, new QTableWidgetItem(f.name));
+        table->setItem(
+            static_cast<int>(i), 1,
+            new QTableWidgetItem(
+                QStringLiteral("0x%1").arg(static_cast<qulonglong>(f.addr), 0, 16)));
+        table->setItem(static_cast<int>(i), 2,
+                       new QTableWidgetItem(QString::number(f.size)));
+    }
+    layout->addWidget(table, 1);
+
+    dlg->show();
 }
 
 void MainWindow::onOpenArchitecturesPdf() {
