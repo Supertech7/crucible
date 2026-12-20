@@ -484,6 +484,7 @@ void usage() {
                  "  --all             decompile every function symbol\n"
                  "  --dump-ir         print the lifted IR before the C output\n"
                  "  --dump-cfg        print the control-flow graph before the C output\n"
+                 "  --dump-cfg-dot    print the control-flow graph as Graphviz DOT\n"
                  "  --dump-disasm     print the disassembly before the C output\n"
                  "  --no-structure    emit labels/gotos instead of if/else and loops\n"
                  "  --with-callees    include direct callees recursively (--func)\n"
@@ -574,6 +575,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool all = false;
     bool dumpIr = false;
     bool dumpCfg = false;
+    bool dumpCfgDot = false;
     bool structure = true;
     bool withCallees = false;
     std::string outputPath;
@@ -655,6 +657,10 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool dumpDisasmFlag = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        if (arg == "--dump-cfg-dot") {
+            dumpCfgDot = true;
+            continue;
+        }
         if (arg == "--profiles" || arg == "--profile" ||
             arg.rfind("--profile=", 0) == 0) {
             if (!parseProfileFlag(arg, argv, i, argc, listProfiles,
@@ -1460,6 +1466,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.all = all;
     opt.dumpIr = dumpIr;
     opt.dumpCfg = dumpCfg;
+    opt.dumpCfgDot = dumpCfgDot;
     opt.dumpDisasmFlag = dumpDisasmFlag;
     opt.structure = structure;
     opt.withCallees = withCallees;

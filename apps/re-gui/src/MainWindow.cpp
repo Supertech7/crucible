@@ -338,6 +338,16 @@ void MainWindow::buildUi() {
     metaExportAct->setObjectName(QStringLiteral("exportFunctionMetadata"));
     connect(metaExportAct, &QAction::triggered, this,
             &MainWindow::onExportMetaDb);
+    QAction* triageJsonAct = fileMenu->addAction(
+        QStringLiteral("Export Triage Report (&JSON)…"));
+    triageJsonAct->setObjectName(QStringLiteral("exportTriageReportJson"));
+    connect(triageJsonAct, &QAction::triggered, this,
+            &MainWindow::onExportTriageReportJson);
+    QAction* triageHtmlAct = fileMenu->addAction(
+        QStringLiteral("Export Triage Report (&HTML)…"));
+    triageHtmlAct->setObjectName(QStringLiteral("exportTriageReportHtml"));
+    connect(triageHtmlAct, &QAction::triggered, this,
+            &MainWindow::onExportTriageReportHtml);
     fileMenu->addSeparator();
     QAction* exitAct = fileMenu->addAction(QStringLiteral("E&xit"));
     exitAct->setShortcut(QKeySequence::Quit);
@@ -1891,6 +1901,60 @@ void MainWindow::onExportMetaDb() {
         statusBar()->showMessage(
             QStringLiteral("Metadata export rejected"), 5000);
     }
+}
+
+void MainWindow::onExportTriageReportJson() {
+    if (!controller_->hasImage()) {
+        statusBar()->showMessage(
+            QStringLiteral("Triage report export needs a loaded image"),
+            5000);
+        return;
+    }
+    const QString suggested =
+        QFileInfo(controller_->imagePath()).completeBaseName() +
+        QStringLiteral(".triage.json");
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Export triage report (JSON)"), suggested,
+        QStringLiteral("JSON files (*.json);;All files (*)"));
+    if (path.isEmpty()) return;
+    QString error;
+    if (!controller_->exportTriageReportJson(path, &error)) {
+        statusBar()->showMessage(
+            QStringLiteral("Triage JSON export failed: %1").arg(error),
+            10000);
+        return;
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Exported triage report to %1")
+            .arg(QFileInfo(path).fileName()),
+        8000);
+}
+
+void MainWindow::onExportTriageReportHtml() {
+    if (!controller_->hasImage()) {
+        statusBar()->showMessage(
+            QStringLiteral("Triage report export needs a loaded image"),
+            5000);
+        return;
+    }
+    const QString suggested =
+        QFileInfo(controller_->imagePath()).completeBaseName() +
+        QStringLiteral(".triage.html");
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Export triage report (HTML)"), suggested,
+        QStringLiteral("HTML files (*.html *.htm);;All files (*)"));
+    if (path.isEmpty()) return;
+    QString error;
+    if (!controller_->exportTriageReportHtml(path, &error)) {
+        statusBar()->showMessage(
+            QStringLiteral("Triage HTML export failed: %1").arg(error),
+            10000);
+        return;
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Exported triage report to %1")
+            .arg(QFileInfo(path).fileName()),
+        8000);
 }
 
 void MainWindow::onMetaExportFinished(const QString& outPath, bool ok,

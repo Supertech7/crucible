@@ -72,6 +72,69 @@ void dumpCFG(const dc::Function& fn) {
     std::cout << "\n";
 }
 
+void dumpCfgDot(const dc::Function& fn) {
+    std::unordered_map<Addr, int> blockByStart;
+    for (size_t i = 0; i < fn.blocks.size(); ++i) {
+        blockByStart[fn.blocks[i].start] = static_cast<int>(i);
+    }
+    std::cout << "digraph \"cfg_" << dotEscape(fn.name) << "\" {\n";
+    std::cout << "  node [shape=box, fontname=\"monospace\"];\n";
+    for (const auto& block : fn.blocks) {
+        std::string label = "b" + std::to_string(block.id) + " [" +
+                            hexAddr(block.start) + ".." + hexAddr(block.end) +
+                            "]\n" + std::to_string(block.stmts.size()) +
+                            " stmts, " + termName(block.term.kind);
+        std::cout << "  b" << block.id << " [label=\"" << dotEscape(label)
+                  << "\"];\n";
+    }
+    for (const auto& block : fn.blocks) {
+        const dc::Terminator& term = block.term;
+        if (term.kind == dc::TermKind::CondJump) {
+            const auto tIt = blockByStart.find(term.target);
+            const auto fIt = blockByStart.find(term.fallthrough);
+            if (tIt != blockByStart.end()) {
+                std::cout << "  b" << block.id << " -> b"
+                          << fn.blocks[static_cast<size_t>(tIt->second)].id
+                          << " [color=\"green\", label=\"T\"];\n";
+            }
+            if (fIt != blockByStart.end()) {
+                std::cout << "  b" << block.id << " -> b"
+                          << fn.blocks[static_cast<size_t>(fIt->second)].id
+                          << " [color=\"red\", label=\"F\"];\n";
+            }
+            continue;
+        }
+        if (term.kind == dc::TermKind::IndirectJump && term.isSwitch) {
+            std::unordered_set<int> emitted;
+            for (const auto& [val, addr] : term.switchCases) {
+                (void)val;
+                const auto it = blockByStart.find(addr);
+                if (it != blockByStart.end() && emitted.insert(it->second).second) {
+                    std::cout << "  b" << block.id << " -> b"
+                              << fn.blocks[static_cast<size_t>(it->second)].id
+                              << " [color=\"blue\", label=\"case\"];\n";
+                }
+            }
+            if (term.switchDefault != 0) {
+                const auto it = blockByStart.find(term.switchDefault);
+                if (it != blockByStart.end() && emitted.insert(it->second).second) {
+                    std::cout << "  b" << block.id << " -> b"
+                              << fn.blocks[static_cast<size_t>(it->second)].id
+                              << " [color=\"blue\", style=\"dashed\", label=\"default\"];\n";
+                }
+            }
+            continue;
+        }
+        for (int succ : block.succ) {
+            if (succ >= 0 && static_cast<size_t>(succ) < fn.blocks.size()) {
+                std::cout << "  b" << block.id << " -> b"
+                          << fn.blocks[static_cast<size_t>(succ)].id << ";\n";
+            }
+        }
+    }
+    std::cout << "}\n";
+}
+
 void dumpDisasm(const dc::Function& fn) {
     std::cout << "DISASM " << fn.name << " @ 0x" << std::hex << fn.address << std::dec
               << " (" << fn.size << " bytes, " << fn.blocks.size() << " blocks)\n";

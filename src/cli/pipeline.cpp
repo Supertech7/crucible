@@ -1614,6 +1614,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             if (dumpIr) dumpIR(fn);
             if (dumpDisasmFlag) dumpDisasm(fn);
             if (dumpCfg) dumpCFG(fn);
+            if (opt.dumpCfgDot) dumpCfgDot(fn);
             built.push_back(std::move(fn));
         }
     } else {
@@ -1676,6 +1677,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
             if (dumpIr) dumpIR(fn);
             if (dumpDisasmFlag) dumpDisasm(fn);
             if (dumpCfg) dumpCFG(fn);
+            if (opt.dumpCfgDot) dumpCfgDot(fn);
             built.push_back(std::move(fn));
         }
     }
@@ -1688,7 +1690,7 @@ int runPipeline(const CliOptions& opt, PipelineContext& ctx,
     if (!opt.sarifPath.empty()) {
         const int sarifRc = writeSarifReport(
             opt.sarifPath, *elf, opt.path, sarifFailures, queue.size(),
-            built.size());
+            built.size(), built);
         if (sarifRc != 0) return sarifRc;
     }
 
@@ -2057,8 +2059,9 @@ static std::string contextKey(const CliOptions& opt) {
     std::string key;
     contextKeyAdd(key, opt.path);
     if (opt.rawBase) {
-        char buf[16];
-        std::snprintf(buf, sizeof(buf), "0x%08x", static_cast<uint32_t>(*opt.rawBase));
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "0x%016llx",
+                      static_cast<unsigned long long>(*opt.rawBase));
         contextKeyAdd(key, buf);
     }
     contextKeyStamp(key, opt.path);
@@ -2173,6 +2176,35 @@ dc::Result<dc::CliCaptureResult> runCliInProcess(
 // Validation + jobs/depth resolution + context caching + pipeline. This is
 // the post-parse body of the old main(); `cache == nullptr` forces a fresh
 // context (plain CLI invocations).
+static bool isKnownContainerFile(const std::string& path) {
+    if (path.empty()) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    unsigned char hdr[4] = {};
+    in.read(reinterpret_cast<char*>(hdr), 4);
+    const auto n = in.gcount();
+    if (n >= 4 && hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' &&
+        hdr[3] == 'F') {
+        return true;  // ELF32 / ELF64
+    }
+    if (n >= 2 && hdr[0] == 'M' && hdr[1] == 'Z') {
+        return true;  // PE / MZ
+    }
+    if (n >= 4) {
+        const uint32_t m =
+            (static_cast<uint32_t>(hdr[0]) << 24) |
+            (static_cast<uint32_t>(hdr[1]) << 16) |
+            (static_cast<uint32_t>(hdr[2]) << 8) |
+            static_cast<uint32_t>(hdr[3]);
+        if (m == 0xfeedfaceu || m == 0xfeedfacfu ||
+            m == 0xcefaedfeu || m == 0xcffaedfeu ||
+            m == 0xcafebabeu || m == 0xbebafecau) {
+            return true;  // Mach-O / fat
+        }
+    }
+    return false;
+}
+
 int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
     if (opt.listProfiles) {
         for (const dc::FirmwareProfile& p : dc::listFirmwareProfiles()) {
@@ -2207,7 +2239,7 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
         if (!opt.archHint) {
             opt.archHint = prof->archId;
         }
-        if (!opt.rawBase) {
+        if (!opt.rawBase && !isKnownContainerFile(opt.path)) {
             opt.rawBase = prof->defaultLoadBase;
         }
         if (!opt.imageMode && prof->archId != dc::ArchId::RV32) {

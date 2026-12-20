@@ -282,6 +282,8 @@ private slots:
     void onApplyMetaNames();
     void onMatchApplyRequested(dc::Addr addr, const QString& dbName);
     void onExportMetaDb();
+    void onExportTriageReportJson();
+    void onExportTriageReportHtml();
     void onMetaExportFinished(const QString& outPath, bool ok,
                               const QString& error, int entries);
     void onDiffComparePair(dc::Addr a, dc::Addr b);

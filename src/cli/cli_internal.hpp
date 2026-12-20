@@ -189,6 +189,7 @@ int runReprojSearch(const CliOptions& opt);
 
 void dumpIR(const dc::Function& fn);
 void dumpCFG(const dc::Function& fn);
+void dumpCfgDot(const dc::Function& fn);
 void dumpDisasm(const dc::Function& fn);
 
 std::string jsonEscape(const std::string& s);
@@ -241,6 +242,11 @@ std::vector<SarifFinding> sarifDecompileFindings(
 // Runs dc::scanEntropy over the view and converts each region into a
 // "high-entropy-region" warning finding (same scan --entropy prints).
 std::vector<SarifFinding> sarifEntropyFindings(const dc::ProgramView& view);
+// Structural / indirect-control-flow findings extracted from lifted IR:
+// unresolved-indirect-jump (warning), unresolved-indirect-call (note),
+// and syscall-site (note).
+std::vector<SarifFinding> sarifFunctionFindings(
+    const std::vector<dc::Function>& built);
 // Writes the SARIF 2.1.0 log: $schema/version, one run whose
 // tool.driver is "riscv-decomp" with rules[] metadata, run.properties
 // carrying inventory stats (attempted/decompiled/failure counts — meta
@@ -253,6 +259,13 @@ int writeSarifReport(const std::string& path, const dc::ProgramView& view,
                      const std::string& artifactPath,
                      const std::vector<SarifDecompileFailure>& failures,
                      size_t functionsAttempted, size_t functionsBuilt);
+// Extended overload that also includes structural/indirect-flow findings
+// from already-built Function IRs.
+int writeSarifReport(const std::string& path, const dc::ProgramView& view,
+                     const std::string& artifactPath,
+                     const std::vector<SarifDecompileFailure>& failures,
+                     size_t functionsAttempted, size_t functionsBuilt,
+                     const std::vector<dc::Function>& built);
 
 // ---------------------------------------------------------------------------
 // Heuristic symbol naming for stripped binaries (heuristics.cpp)
@@ -368,6 +381,13 @@ void pdbLineInfo(const dc::PdbFile& pdb, const dc::BinaryImage& img,
                  const dc::Function& fn,
                  dc::FnSourceLocs& sourceLocs, dc::FnLineMarks& lineMarks);
 
+// Merges PDB TPI Struct/Union/Enum definitions into an existing
+// DwarfTypes lattice (via dc::detail::importPdbTypes) without
+// overwriting entries already populated from DWARF. No-op when the PDB
+// carries no TPI records.
+void mergePdbTypes(const dc::PdbFile& pdb, dc::DwarfTypes& out,
+                   size_t maxTypes = 4096);
+
 // ---------------------------------------------------------------------------
 // CLI options, pipeline context, and session glue
 // ---------------------------------------------------------------------------
@@ -432,6 +452,7 @@ struct CliOptions {
     bool all = false;
     bool dumpIr = false;
     bool dumpCfg = false;
+    bool dumpCfgDot = false;
     bool dumpDisasmFlag = false;
     bool structure = true;
     bool withCallees = false;

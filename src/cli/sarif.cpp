@@ -41,6 +41,9 @@ namespace {
 // Rule ids emitted in tool.driver.rules[] and referenced by results.
 constexpr const char* kRuleDecompileFailed = "decompile-failed";
 constexpr const char* kRuleHighEntropy = "high-entropy-region";
+constexpr const char* kRuleUnresolvedIndirectJump = "unresolved-indirect-jump";
+constexpr const char* kRuleUnresolvedIndirectCall = "unresolved-indirect-call";
+constexpr const char* kRuleSyscallSite = "syscall-site";
 
 Json jstr(std::string s) { return Json::stringV(std::move(s)); }
 Json jnum(double n) {
@@ -146,10 +149,70 @@ std::vector<SarifFinding> sarifEntropyFindings(const ProgramView& view) {
     return out;
 }
 
+std::vector<SarifFinding> sarifFunctionFindings(
+    const std::vector<dc::Function>& built) {
+    std::vector<SarifFinding> out;
+    for (const dc::Function& fn : built) {
+        size_t syscalls = 0;
+        for (const dc::BasicBlock& bb : fn.blocks) {
+            if (bb.term.kind == dc::TermKind::IndirectJump &&
+                !bb.term.isSwitch) {
+                SarifFinding s;
+                s.ruleId = kRuleUnresolvedIndirectJump;
+                s.level = "warning";
+                s.message = "function '" + fn.name + "' @ " +
+                            sarifHex(fn.address) +
+                            " has unresolved indirect jump at " +
+                            sarifHex(bb.term.insnAddr != 0 ? bb.term.insnAddr
+                                                           : bb.end);
+                s.addr = bb.term.insnAddr != 0 ? bb.term.insnAddr : fn.address;
+                out.push_back(std::move(s));
+            }
+            for (const dc::Stmt& stmt : bb.stmts) {
+                if (stmt.kind == dc::StmtKind::Call && stmt.callee &&
+                    stmt.callee->kind != dc::Expr::Kind::Imm) {
+                    SarifFinding s;
+                    s.ruleId = kRuleUnresolvedIndirectCall;
+                    s.level = "note";
+                    s.message = "function '" + fn.name + "' @ " +
+                                sarifHex(fn.address) +
+                                " has unresolved indirect call in block " +
+                                sarifHex(bb.start);
+                    s.addr = bb.start != 0 ? bb.start : fn.address;
+                    out.push_back(std::move(s));
+                } else if (stmt.kind == dc::StmtKind::Syscall) {
+                    ++syscalls;
+                }
+            }
+        }
+        if (syscalls > 0) {
+            SarifFinding s;
+            s.ruleId = kRuleSyscallSite;
+            s.level = "note";
+            s.message = "function '" + fn.name + "' @ " +
+                        sarifHex(fn.address) + " contains " +
+                        std::to_string(syscalls) + " syscall instruction(s)";
+            s.addr = fn.address;
+            out.push_back(std::move(s));
+        }
+    }
+    return out;
+}
+
 int writeSarifReport(const std::string& path, const ProgramView& view,
                      const std::string& artifactPath,
                      const std::vector<SarifDecompileFailure>& failures,
                      size_t functionsAttempted, size_t functionsBuilt) {
+    static const std::vector<dc::Function> kEmptyBuilt;
+    return writeSarifReport(path, view, artifactPath, failures,
+                            functionsAttempted, functionsBuilt, kEmptyBuilt);
+}
+
+int writeSarifReport(const std::string& path, const ProgramView& view,
+                     const std::string& artifactPath,
+                     const std::vector<SarifDecompileFailure>& failures,
+                     size_t functionsAttempted, size_t functionsBuilt,
+                     const std::vector<dc::Function>& built) {
     // artifactLocation.uri: keep the caller's spelling (relative paths
     // are legal SARIF) but normalize Windows separators to '/'.
     std::string uri = artifactPath.empty() ? "input" : artifactPath;
@@ -164,6 +227,12 @@ int writeSarifReport(const std::string& path, const ProgramView& view,
                         std::make_move_iterator(entropy.begin()),
                         std::make_move_iterator(entropy.end()));
     }
+    if (!built.empty()) {
+        std::vector<SarifFinding> fnFindings = sarifFunctionFindings(built);
+        findings.insert(findings.end(),
+                        std::make_move_iterator(fnFindings.begin()),
+                        std::make_move_iterator(fnFindings.end()));
+    }
 
     Json driver = Json::objectV();
     driver.set("name", jstr("riscv-decomp"));
@@ -175,6 +244,18 @@ int writeSarifReport(const std::string& path, const ProgramView& view,
                                  "HighEntropyRegion",
                                  "Possible packed/encrypted region "
                                  "(high Shannon entropy)"));
+    rules.arr.push_back(makeRule(kRuleUnresolvedIndirectJump,
+                                 "UnresolvedIndirectJump",
+                                 "Indirect branch target could not be "
+                                 "resolved to a jump table"));
+    rules.arr.push_back(makeRule(kRuleUnresolvedIndirectCall,
+                                 "UnresolvedIndirectCall",
+                                 "Indirect call target could not be "
+                                 "resolved statically"));
+    rules.arr.push_back(makeRule(kRuleSyscallSite,
+                                 "SyscallSite",
+                                 "Function issues one or more direct "
+                                 "system calls"));
     driver.set("rules", std::move(rules));
     Json tool = Json::objectV();
     tool.set("driver", std::move(driver));

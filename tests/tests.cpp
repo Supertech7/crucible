@@ -4592,9 +4592,11 @@ void testBinaryImageElf64() {
         CHECK(img.relocations[2].kind == dc::RelocKind::JumpSlot);
         CHECK(img.relocations[2].symbol == "extfn");
     }
-    // Relocation application deferred: .data bytes are the file bytes,
-    // not fixup results.
-    CHECK(img.readU32(0x2008).value_or(0) == 0);
+    // ET_EXEC/ET_DYN relocations are applied (load bias 0, matching
+    // ElfFile::applyRelocations) into pendingSegs before commit; 0x2008
+    // carries the Absolute64 fixup for add (0x1000) while sourceBytes_
+    // stays pristine.
+    CHECK(img.readU32(0x2008).value_or(0) == 0x1000);
 
     // sectionBytes(): file-backed non-alloc .debug_info slices the
     // retained source image; alloc .text does too (fileOffset path);

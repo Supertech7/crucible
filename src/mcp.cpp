@@ -3378,7 +3378,9 @@ Json mcpDeobfuscateStrings(const McpSession& s, const Json& args,
 
     StringDeobfOptions dopt;
     dopt.maxStrings = static_cast<size_t>(maxStrings);
-    dopt.maxStringLen = 256;
+    dopt.maxStringLen =
+        (len > 0) ? static_cast<size_t>(std::min<long long>(len, kMaxDeobfLen))
+                  : 256;
     dopt.tryEmulate = false;
 
     const auto recovered = deobfuscateStrings(view, {site}, dopt);
@@ -3647,7 +3649,7 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
         std::string f;
         argv = s.argvFor(args, err);
         if (argv.empty()) { errMsg = err; return Json{}; }
-        argv.push_back("--dump-cfg");
+        argv.push_back(flag("dot") ? "--dump-cfg-dot" : "--dump-cfg");
         if (argString(args, "function", f) && !f.empty()) {
             argv.push_back("--func");
             argv.push_back(f);
@@ -4029,12 +4031,11 @@ Json toolsList() {
     tools.arr.push_back(makeTool(
         "decompile",
         "Decompile a function (or all with \"all\": true) to pseudo-C. "
-        "The default target is the legacy RV32 ELF/raw surface; pass "
-        "\"image\": true to use the generic --image loader for ELF64, "
-        "PE, Mach-O, firmware, and explicit-architecture raw input. "
-        "\"arch\" selects the raw-input architecture and is valid only "
-        "in image mode. Optional dump_ir/dump_cfg/dump_disasm, "
-        "with_callees recursive export, depth limit, no_structure.",
+        "Supports RV32, RV64, x86-64, and AArch64 binaries (pass "
+        "\"image\": true for ELF64, PE, Mach-O, firmware, and "
+        "explicit-architecture raw input via \"arch\"). Optional "
+        "dump_ir/dump_cfg/dump_disasm, with_callees recursive export, "
+        "depth limit, no_structure.",
         toolSchema({{"path", pathProp}, {"image", imageProp},
                     {"arch", archProp}, {"function", funcProp},
                     {"all", boolProp("decompile every function")},
@@ -4119,8 +4120,9 @@ Json toolsList() {
                     Json::stringV("numeric args for a0..a7"));
         tools.arr.push_back(makeTool(
             "emulate",
-            "Run a function in the target instruction emulator (legacy "
-            "RV32IMC by default, or the --image engines with image:true); "
+            "Run a function in the target instruction emulator "
+            "(RV32, RV64, x86-64, or AArch64 — pass image:true for "
+            "ELF64/PE/Mach-O/raw --image engines); "
             "optional numeric args go to a0..a7/x0..x7/the SysV integer "
             "argument registers. Returns the integer return register on "
             "success. Optional "
@@ -4329,7 +4331,8 @@ Json toolsList() {
             "debug_watch",
             "Set a data watchpoint at \"address\" (\"size\" bytes, "
             "default 4, max 16; \"kind\" write|read|readwrite, default "
-            "write). RV32 sessions only — other arches return an error. "
+            "write). Currently implemented on RV32 emulation sessions — "
+            "other architectures return an error. "
             "A hit stops debug_step/debug_step_out/debug_continue "
             "with rc=-5 and a "
             "\"watch\" detail object.",
@@ -4413,11 +4416,12 @@ Json toolsList() {
     tools.arr.push_back(makeTool(
         "get_cfg",
         "Print the lifted control-flow graph for one function "
-        "(\"function\") or every function (\"all\": true); the pseudo-C "
-        "output follows the CFG listing.",
+        "(\"function\") or every function (\"all\": true); set "
+        "\"dot\": true for Graphviz DOT output.",
         toolSchema({{"path", pathProp}, {"image", imageProp},
                     {"arch", archProp}, {"function", funcProp},
-                    {"all", boolProp("dump every function's CFG")}}, {})));
+                    {"all", boolProp("dump every function's CFG")},
+                    {"dot", boolProp("emit Graphviz DOT instead of plain text")}}, {})));
 
     tools.arr.push_back(makeTool(
         "entropy",

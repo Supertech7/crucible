@@ -2168,6 +2168,7 @@ int runImagePipeline(const CliOptions& opt,
             if (dumpIr) dumpIR(fn);
             if (dumpDisasmFlag) dumpDisasm(fn);
             if (dumpCfg) dumpCFG(fn);
+            if (opt.dumpCfgDot) dumpCfgDot(fn);
             built.push_back(std::move(fn));
         }
     } else {
@@ -2229,6 +2230,7 @@ int runImagePipeline(const CliOptions& opt,
             if (dumpIr) dumpIR(fn);
             if (dumpDisasmFlag) dumpDisasm(fn);
             if (dumpCfg) dumpCFG(fn);
+            if (opt.dumpCfgDot) dumpCfgDot(fn);
             built.push_back(std::move(fn));
         }
     }
@@ -2238,7 +2240,7 @@ int runImagePipeline(const CliOptions& opt,
     if (!opt.sarifPath.empty()) {
         const int sarifRc = writeSarifReport(
             opt.sarifPath, view, opt.path, sarifFailures, queue.size(),
-            built.size());
+            built.size(), built);
         if (sarifRc != 0) return sarifRc;
     }
 
@@ -2595,6 +2597,18 @@ int runImagePipeline(const CliOptions& opt,
             }
             if (df.variadic) ov.variadic = true;
         }
+    }
+    // PDB TPI types -> DwarfTypes lattice: DWARF entries (merged above)
+    // keep precedence on tag collisions. Populating emitTypes before the
+    // spelling-seeding loop below also lets PDB struct/union tags seed
+    // parameter StructOverrides automatically.
+    if (pdb.pdbFile && !pdb.pdbFile->types().empty()) {
+        mergePdbTypes(*pdb.pdbFile, emitTypes);
+        haveEmitTypes = haveEmitTypes ||
+                        emitTypes.tf.count() > 1 ||
+                        !emitTypes.byName.empty() ||
+                        !emitTypes.enums.empty() ||
+                        !emitTypes.typedefs.empty();
     }
     // DWARF-lattice spelling seeding: recovered parameter spellings that
     // name a DWARF struct/union tag (`struct Point *`) but whose function

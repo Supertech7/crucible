@@ -20,6 +20,7 @@ add_library(dc
     src/riscv.cpp
     src/riscv_asm.cpp
     src/cfg.cpp
+    src/metrics.cpp
     src/passes.cpp
     src/passes/detail_ssa.cpp
     src/passes/detail_facts.cpp
@@ -3185,3 +3186,15 @@ if(MINGW)
             "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_firmware_profiles_tests>")
 endif()
 add_test(NAME dc_firmware_profiles_tests COMMAND dc_firmware_profiles_tests)
+
+# Per-function IR / CFG complexity metrics tests (include/dc/metrics.hpp).
+add_executable(dc_metrics_tests tests/metrics_tests.cpp)
+target_link_libraries(dc_metrics_tests PRIVATE dc)
+if(MINGW)
+    target_link_options(dc_metrics_tests PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(DC_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET dc_metrics_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DC_MINGW_BIN}/libwinpthread-1.dll" "$<TARGET_FILE_DIR:dc_metrics_tests>")
+endif()
+add_test(NAME dc_metrics_tests COMMAND dc_metrics_tests)
