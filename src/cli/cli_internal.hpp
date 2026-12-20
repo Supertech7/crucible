@@ -453,6 +453,7 @@ struct CliOptions {
     bool dumpIr = false;
     bool dumpCfg = false;
     bool dumpCfgDot = false;
+    std::string vmArch;
     bool dumpDisasmFlag = false;
     bool structure = true;
     bool withCallees = false;

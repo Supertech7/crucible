@@ -10,6 +10,7 @@
 #include "dc/ebpf_helpers.hpp"
 #include "dc/image.hpp"
 #include "dc/lua_vm.hpp"
+#include "dc/vm_dispatch.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -2428,6 +2429,68 @@ int main() {
         CHECK(lfn.blocks[0].term.retVal &&
               lfn.blocks[0].term.retVal->kind == dc::Expr::Kind::Reg &&
               lfn.blocks[0].term.retVal->reg == dc::luavm::regId(2));
+    }
+
+    // ---- Unified VM dispatcher (dc::vm) -------------------------------
+    {
+        const auto targets = dc::vm::listVmTargets();
+        CHECK(targets.size() == 6);
+        std::string dis;
+        dc::Function fn;
+
+        // Unknown target returns false.
+        CHECK(!dc::vm::disassembleVm("unknown", nullptr, 0, 0, dis));
+        CHECK(!dc::vm::liftVm("unknown", nullptr, 0, 0, "fn", fn));
+
+        // eBPF exit (0x95 00 00 00 00 00 00 00)
+        const std::vector<uint8_t> bpfBytes = {0x95, 0, 0, 0, 0, 0, 0, 0};
+        CHECK(dc::vm::disassembleVm("ebpf", bpfBytes.data(), bpfBytes.size(), 0, dis));
+        CHECK(dis.find("exit") != std::string::npos);
+        CHECK(dc::vm::liftVm("ebpf", bpfBytes.data(), bpfBytes.size(), 0, "bpf_fn", fn));
+        CHECK(fn.blocks.size() == 1 && fn.blocks[0].term.kind == TermKind::Return);
+
+        // Wasm i32.const 7; end (41 07 0B)
+        const std::vector<uint8_t> wasmBytes = {0x41, 0x07, 0x0B};
+        CHECK(dc::vm::disassembleVm("wasm", wasmBytes.data(), wasmBytes.size(), 0, dis));
+        CHECK(dis.find("i32.const") != std::string::npos);
+        CHECK(dc::vm::liftVm("wasm", wasmBytes.data(), wasmBytes.size(), 0, "wasm_fn", fn));
+        CHECK(!fn.blocks.empty());
+
+        // EVM PUSH1 0x2A; STOP (60 2A 00)
+        const std::vector<uint8_t> evmBytes = {0x60, 0x2A, 0x00};
+        CHECK(dc::vm::disassembleVm("evm", evmBytes.data(), evmBytes.size(), 0, dis));
+        CHECK(dis.find("PUSH1") != std::string::npos);
+        CHECK(dc::vm::liftVm("evm", evmBytes.data(), evmBytes.size(), 0, "evm_fn", fn));
+        CHECK(!fn.blocks.empty());
+
+        // JVM iconst_1; ireturn (04 AC)
+        const std::vector<uint8_t> jvmBytes = {0x04, 0xAC};
+        CHECK(dc::vm::disassembleVm("jvm", jvmBytes.data(), jvmBytes.size(), 0, dis));
+        CHECK(dis.find("iconst_1") != std::string::npos);
+        CHECK(dc::vm::liftVm("jvm", jvmBytes.data(), jvmBytes.size(), 0, "jvm_fn", fn));
+        CHECK(!fn.blocks.empty() && fn.blocks[0].term.kind == TermKind::Return);
+
+        // Dalvik const/4 v0, #1; return v0 (12 10 0F 00)
+        const std::vector<uint8_t> dexBytes = {0x12, 0x10, 0x0F, 0x00};
+        CHECK(dc::vm::disassembleVm("dalvik", dexBytes.data(), dexBytes.size(), 0, dis));
+        CHECK(dis.find("const/4") != std::string::npos);
+        CHECK(dc::vm::liftVm("dalvik", dexBytes.data(), dexBytes.size(), 0, "dex_fn", fn));
+        CHECK(!fn.blocks.empty() && fn.blocks[0].term.kind == TermKind::Return);
+
+        // Lua 5.4 LOADI R0 5; RETURN R0 2 0
+        std::vector<uint8_t> luaBytes;
+        auto pushW = [&](uint32_t w) {
+            luaBytes.push_back(static_cast<uint8_t>(w & 0xFFu));
+            luaBytes.push_back(static_cast<uint8_t>((w >> 8) & 0xFFu));
+            luaBytes.push_back(static_cast<uint8_t>((w >> 16) & 0xFFu));
+            luaBytes.push_back(static_cast<uint8_t>((w >> 24) & 0xFFu));
+        };
+        pushW(dc::luavm::encodeAsBx(1, 0, 5));
+        pushW(dc::luavm::encodeABC(70, 0, 2, 0));
+        CHECK(dc::vm::disassembleVm("luavm", luaBytes.data(), luaBytes.size(), 0, dis));
+        CHECK(dis.find("LOADI") != std::string::npos);
+        CHECK(dc::vm::liftVm("luavm", luaBytes.data(), luaBytes.size(), 0, "lua_fn", fn));
+        CHECK(!fn.blocks.empty() && fn.blocks[0].term.kind == TermKind::Return);
     }
 
     if (failures == 0) {

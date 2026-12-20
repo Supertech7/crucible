@@ -485,6 +485,7 @@ void usage() {
                  "  --dump-ir         print the lifted IR before the C output\n"
                  "  --dump-cfg        print the control-flow graph before the C output\n"
                  "  --dump-cfg-dot    print the control-flow graph as Graphviz DOT\n"
+                 "  --vm <arch>       disassemble and lift standalone VM bytecode (ebpf|wasm|evm|jvm|dalvik|luavm)\n"
                  "  --dump-disasm     print the disassembly before the C output\n"
                  "  --no-structure    emit labels/gotos instead of if/else and loops\n"
                  "  --with-callees    include direct callees recursively (--func)\n"
@@ -576,6 +577,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     bool dumpIr = false;
     bool dumpCfg = false;
     bool dumpCfgDot = false;
+    std::string vmArch;
     bool structure = true;
     bool withCallees = false;
     std::string outputPath;
@@ -659,6 +661,23 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
         const std::string arg = argv[i];
         if (arg == "--dump-cfg-dot") {
             dumpCfgDot = true;
+            continue;
+        }
+        if (arg == "--vm" || arg.rfind("--vm=", 0) == 0) {
+            if (arg.rfind("--vm=", 0) == 0) {
+                vmArch = arg.substr(5);
+            } else if (i + 1 < argc) {
+                vmArch = argv[++i];
+            } else {
+                std::cerr << "error: --vm requires an architecture name\n";
+                exitCode = 2;
+                return false;
+            }
+            if (vmArch.empty()) {
+                std::cerr << "error: --vm requires a non-empty architecture name\n";
+                exitCode = 2;
+                return false;
+            }
             continue;
         }
         if (arg == "--profiles" || arg == "--profile" ||
@@ -1467,6 +1486,7 @@ bool parseCliArgs(int argc, char** argv, CliOptions& opt,
     opt.dumpIr = dumpIr;
     opt.dumpCfg = dumpCfg;
     opt.dumpCfgDot = dumpCfgDot;
+    opt.vmArch = std::move(vmArch);
     opt.dumpDisasmFlag = dumpDisasmFlag;
     opt.structure = structure;
     opt.withCallees = withCallees;

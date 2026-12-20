@@ -4,6 +4,9 @@
 #include "dc/ehframe.hpp"  // .eh_frame/.gcc_except_table LSDA landing pads
 #include "dc/image.hpp"  // BinaryImage::fromElf (--rtti on the ELF32 path)
 #include "dc/rtti.hpp"   // formatRttiMethodReport (--rtti vtable->fn section)
+#include "dc/vm_dispatch.hpp"  // --vm <arch> standalone VM dispatcher
+#include <fstream>
+#include <iterator>
 
 namespace dc {
 namespace clidetail {
@@ -2206,6 +2209,41 @@ static bool isKnownContainerFile(const std::string& path) {
 }
 
 int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
+    if (!opt.vmArch.empty()) {
+        std::ifstream ifs(opt.path, std::ios::binary);
+        if (!ifs) {
+            std::cerr << "error: cannot open '" << opt.path << "'\n";
+            return 1;
+        }
+        const std::vector<uint8_t> bytes(
+            (std::istreambuf_iterator<char>(ifs)),
+            std::istreambuf_iterator<char>());
+        const dc::Addr base = opt.rawBase.value_or(0);
+        std::string disasm;
+        if (!dc::vm::disassembleVm(opt.vmArch, bytes.data(), bytes.size(),
+                                   base, disasm)) {
+            std::cerr << "error: unknown --vm arch '" << opt.vmArch
+                      << "'; available:";
+            for (const std::string_view t : dc::vm::listVmTargets()) {
+                std::cerr << " " << t;
+            }
+            std::cerr << "\n";
+            return 2;
+        }
+        dc::Function fn;
+        dc::vm::liftVm(opt.vmArch, bytes.data(), bytes.size(), base,
+                       opt.vmArch + "_entry", fn);
+        size_t totalStmts = 0;
+        for (const auto& bb : fn.blocks) totalStmts += bb.stmts.size();
+        std::cout << "; vm=" << opt.vmArch
+                  << " bytes=" << bytes.size()
+                  << " blocks=" << fn.blocks.size()
+                  << " stmts=" << totalStmts << "\n"
+                  << disasm;
+        if (opt.dumpIr) dumpIR(fn);
+        return 0;
+    }
+
     if (opt.listProfiles) {
         for (const dc::FirmwareProfile& p : dc::listFirmwareProfiles()) {
             char baseBuf[32];
