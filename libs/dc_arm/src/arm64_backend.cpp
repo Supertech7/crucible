@@ -294,6 +294,10 @@ const char* opName(Op op) {
         case Op::B:    return "b";
         case Op::Bl:   return "bl";
         case Op::Bx:   return "bx";
+        case Op::Cbz:  return "cbz";
+        case Op::Cbnz: return "cbnz";
+        case Op::Movw: return "movw";
+        case Op::Movt: return "movt";
     }
     return "invalid";
 }
@@ -505,6 +509,21 @@ Result<Insn> decodeThumb16(uint16_t hw, Addr pc) {
         return Result<Insn>::success(insn);
     }
 
+    // CBZ / CBNZ: 1011 op 0 i 1 imm5 Rn
+    if ((hw & 0xf500u) == 0xb100u) {
+        const bool isNz = ((hw >> 11u) & 1u) != 0;
+        const uint32_t i = (hw >> 9u) & 1u;
+        const uint32_t imm5 = (hw >> 3u) & 0x1fu;
+        const uint32_t off = ((i << 5u) | imm5) * 2u;
+        insn.op = isNz ? Op::Cbnz : Op::Cbz;
+        insn.rn = static_cast<uint8_t>(hw & 0x7u);
+        insn.hasImm = true;
+        insn.imm = static_cast<int32_t>(off);
+        insn.target = static_cast<Addr>(
+            static_cast<uint32_t>(static_cast<int64_t>(pc) + 4 + off));
+        return Result<Insn>::success(insn);
+    }
+
     // B<cc>: 1101 cond imm8 (cond < 14)
     if ((hw >> 12u) == 0xd && ((hw >> 8u) & 0xfu) < 14u) {
         insn.op = Op::B;
@@ -537,6 +556,39 @@ Result<Insn> decodeThumb(std::span<const uint8_t> bytes, Addr pc) {
     const uint16_t hw1 = static_cast<uint16_t>(
         static_cast<uint16_t>(bytes[0]) |
         (static_cast<uint16_t>(bytes[1]) << 8u));
+
+    // Thumb-2 32-bit MOVW (T3) / MOVT (T1):
+    // hw1 = 11110 i 10 op1 100 imm4, hw2 = 0 imm3 Rd imm8
+    if ((hw1 & 0xfb70u) == 0xf240u) {
+        if (bytes.size() < 4) {
+            return Result<Insn>::failure("truncated 32-bit Thumb-2 instruction");
+        }
+        const uint16_t hw2 = static_cast<uint16_t>(
+            static_cast<uint16_t>(bytes[2]) |
+            (static_cast<uint16_t>(bytes[3]) << 8u));
+        if ((hw2 & 0x8000u) == 0) {
+            const bool isTop = ((hw1 >> 7u) & 1u) != 0;
+            const uint32_t i = (hw1 >> 10u) & 1u;
+            const uint32_t imm4 = hw1 & 0xfu;
+            const uint32_t imm3 = (hw2 >> 12u) & 0x7u;
+            const uint32_t imm8 = hw2 & 0xffu;
+            const uint32_t imm16 =
+                (imm4 << 12u) | (i << 11u) | (imm3 << 8u) | imm8;
+            Insn insn;
+            insn.pc = pc;
+            insn.raw = static_cast<uint32_t>(hw1) |
+                       (static_cast<uint32_t>(hw2) << 16u);
+            insn.length = 4;
+            insn.isThumb = true;
+            insn.cond = Cond::AL;
+            insn.op = isTop ? Op::Movt : Op::Movw;
+            insn.rd = static_cast<uint8_t>((hw2 >> 8u) & 0xfu);
+            insn.hasImm = true;
+            insn.imm = static_cast<int32_t>(imm16);
+            return Result<Insn>::success(insn);
+        }
+        return Result<Insn>::failure("unsupported 32-bit Thumb-2 instruction");
+    }
 
     // Thumb-2 32-bit BL (T1 encoding):
     // hw1 = 11110 S imm10, hw2 = 11 J1 1 J2 imm11
@@ -594,6 +646,13 @@ std::string formatInsn(const Insn& insn) {
         case Op::B:
         case Op::Bl:
             return mnem + " " + hex32(insn.target);
+        case Op::Cbz:
+        case Op::Cbnz:
+            return mnem + " " + regText(insn.rn) + ", " + hex32(insn.target);
+        case Op::Movw:
+        case Op::Movt:
+            return mnem + " " + regText(insn.rd) + ", #" +
+                   std::to_string(static_cast<uint32_t>(insn.imm));
         case Op::Push:
         case Op::Pop:
             return mnem + " " + formatRegList(insn.regMask);
@@ -786,6 +845,30 @@ LiftedInsn liftArm32(const Insn& insn) {
                 out.term.kind = TermKind::IndirectJump;
                 out.term.targetExpr = Expr::makeReg(gprId(insn.rn));
             }
+            return out;
+        }
+        case Op::Cbz:
+        case Op::Cbnz: {
+            out.term.kind = TermKind::CondJump;
+            out.term.cond = Expr::makeBin(
+                insn.op == Op::Cbz ? BinOp::Eq : BinOp::Ne,
+                Expr::makeReg(gprId(insn.rn)), Expr::makeImm(0));
+            out.term.target = insn.target;
+            out.term.fallthrough = insn.pc + insn.length;
+            return out;
+        }
+        case Op::Movw:
+            out.stmts.push_back(Stmt::makeAssign(
+                gprId(insn.rd),
+                Expr::makeImm(static_cast<uint32_t>(insn.imm) & 0xffffu)));
+            return out;
+        case Op::Movt: {
+            ExprPtr cur = Expr::makeReg(gprId(insn.rd));
+            ExprPtr lo = Expr::makeBin(BinOp::And, cur, Expr::makeImm(0xffff));
+            ExprPtr hi = Expr::makeImm(
+                (static_cast<uint32_t>(insn.imm) & 0xffffu) << 16u);
+            out.stmts.push_back(Stmt::makeAssign(
+                gprId(insn.rd), Expr::makeBin(BinOp::Or, lo, hi)));
             return out;
         }
         case Op::Invalid:
@@ -1027,7 +1110,165 @@ bool emulateArm32(const uint8_t* code, size_t codeLen, uint32_t baseAddr,
                 if (tgt == 0 || !inCode(tgt)) state.halted = true;
                 break;
             }
+            case Op::Cbz:
+                if (state.regs[insn.rn & 15u] == 0) {
+                    nextPc = static_cast<uint32_t>(insn.target);
+                }
+                break;
+            case Op::Cbnz:
+                if (state.regs[insn.rn & 15u] != 0) {
+                    nextPc = static_cast<uint32_t>(insn.target);
+                }
+                break;
+            case Op::Movw:
+                state.regs[insn.rd & 15u] =
+                    static_cast<uint32_t>(insn.imm) & 0xffffu;
+                break;
+            case Op::Movt:
+                state.regs[insn.rd & 15u] =
+                    (state.regs[insn.rd & 15u] & 0xffffu) |
+                    ((static_cast<uint32_t>(insn.imm) & 0xffffu) << 16u);
+                break;
             case Op::Invalid:
+                return false;
+        }
+        state.regs[15] = nextPc;
+    }
+
+    return true;
+}
+
+bool emulateThumb(const uint8_t* code, size_t codeLen, uint32_t baseAddr,
+                  EmuState& state, std::vector<uint8_t>& mem,
+                  uint32_t maxSteps) {
+    if (!code || codeLen < 2) return false;
+    if (state.regs[15] == 0) state.regs[15] = baseAddr;
+
+    const auto inCode = [&](uint32_t pc) -> bool {
+        if (pc < baseAddr) return false;
+        const size_t off = static_cast<size_t>(pc - baseAddr);
+        return off + 2 <= codeLen;
+    };
+
+    while (!state.halted && state.steps < maxSteps) {
+        const uint32_t pc = state.regs[15] & ~1u;
+        if (!inCode(pc)) {
+            state.halted = true;
+            return true;
+        }
+        const size_t off = static_cast<size_t>(pc - baseAddr);
+        const std::span<const uint8_t> avail(code + off, codeLen - off);
+        auto dec = decodeThumb(avail, pc);
+        if (!dec.ok) return false;
+        const Insn& insn = *dec;
+        ++state.steps;
+
+        uint32_t nextPc = pc + insn.length;
+        if (!condPassed(insn.cond, state)) {
+            state.regs[15] = nextPc;
+            continue;
+        }
+
+        const uint32_t rhs = insn.hasImm
+                                 ? static_cast<uint32_t>(insn.imm)
+                                 : state.regs[insn.rm & 15u];
+        const uint32_t rnVal = state.regs[insn.rn & 15u];
+
+        switch (insn.op) {
+            case Op::Nop:
+                break;
+            case Op::Mov:
+                state.regs[insn.rd & 15u] = rhs;
+                if (insn.setFlags) setNZ(state, rhs);
+                break;
+            case Op::Movw:
+                state.regs[insn.rd & 15u] =
+                    static_cast<uint32_t>(insn.imm) & 0xffffu;
+                break;
+            case Op::Movt:
+                state.regs[insn.rd & 15u] =
+                    (state.regs[insn.rd & 15u] & 0xffffu) |
+                    ((static_cast<uint32_t>(insn.imm) & 0xffffu) << 16u);
+                break;
+            case Op::Add:
+                state.regs[insn.rd & 15u] =
+                    emuAddFlags(state, rnVal, rhs, insn.setFlags);
+                break;
+            case Op::Sub:
+                state.regs[insn.rd & 15u] =
+                    emuSubFlags(state, rnVal, rhs, insn.setFlags);
+                break;
+            case Op::Cmp:
+                (void)emuSubFlags(state, rnVal, rhs, true);
+                break;
+            case Op::Ldr: {
+                const uint32_t addr = rnVal + static_cast<uint32_t>(insn.imm);
+                uint32_t v = 0;
+                if (!emuReadU32(mem, baseAddr, addr, v)) return false;
+                state.regs[insn.rd & 15u] = v;
+                break;
+            }
+            case Op::Str: {
+                const uint32_t addr = rnVal + static_cast<uint32_t>(insn.imm);
+                if (!emuWriteU32(mem, baseAddr, addr,
+                                 state.regs[insn.rd & 15u])) {
+                    return false;
+                }
+                break;
+            }
+            case Op::Push: {
+                const int n = popcount16(insn.regMask);
+                uint32_t sp = state.regs[13] - static_cast<uint32_t>(n * 4);
+                state.regs[13] = sp;
+                uint32_t curAddr = sp;
+                for (uint8_t r = 0; r < 16; ++r) {
+                    if ((insn.regMask & (1u << r)) == 0) continue;
+                    if (!emuWriteU32(mem, baseAddr, curAddr, state.regs[r])) {
+                        return false;
+                    }
+                    curAddr += 4;
+                }
+                break;
+            }
+            case Op::Pop: {
+                uint32_t curAddr = state.regs[13];
+                for (uint8_t r = 0; r < 16; ++r) {
+                    if ((insn.regMask & (1u << r)) == 0) continue;
+                    uint32_t v = 0;
+                    if (!emuReadU32(mem, baseAddr, curAddr, v)) return false;
+                    if (r == 15) {
+                        nextPc = v & ~1u;
+                        if (nextPc == 0 || !inCode(nextPc)) state.halted = true;
+                    } else {
+                        state.regs[r] = v;
+                    }
+                    curAddr += 4;
+                }
+                state.regs[13] = curAddr;
+                break;
+            }
+            case Op::B:
+                nextPc = static_cast<uint32_t>(insn.target) & ~1u;
+                break;
+            case Op::Bl:
+                state.regs[14] = (pc + insn.length) | 1u;
+                nextPc = static_cast<uint32_t>(insn.target) & ~1u;
+                break;
+            case Op::Bx:
+                nextPc = state.regs[insn.rn & 15u] & ~1u;
+                if (nextPc == 0 || !inCode(nextPc)) state.halted = true;
+                break;
+            case Op::Cbz:
+                if (state.regs[insn.rn & 15u] == 0) {
+                    nextPc = static_cast<uint32_t>(insn.target) & ~1u;
+                }
+                break;
+            case Op::Cbnz:
+                if (state.regs[insn.rn & 15u] != 0) {
+                    nextPc = static_cast<uint32_t>(insn.target) & ~1u;
+                }
+                break;
+            default:
                 return false;
         }
         state.regs[15] = nextPc;

@@ -66,6 +66,10 @@ enum class Op : uint16_t {
     B,
     Bl,
     Bx,
+    Cbz,
+    Cbnz,
+    Movw,
+    Movt,
 };
 
 struct Insn {
@@ -123,6 +127,12 @@ struct EmuState {
 // valid (halting cleanly on `bx`/pop-pc to 0 or outside code, or hitting
 // `maxSteps` with no decode/memory error).
 bool emulateArm32(const uint8_t* code, size_t codeLen, uint32_t baseAddr,
+                  EmuState& state, std::vector<uint8_t>& mem,
+                  uint32_t maxSteps = 256);
+
+// Execute Thumb-16 / Thumb-2 machine code in `[baseAddr, baseAddr + codeLen)`
+// for at most `maxSteps` instructions using `decodeThumb()`.
+bool emulateThumb(const uint8_t* code, size_t codeLen, uint32_t baseAddr,
                   EmuState& state, std::vector<uint8_t>& mem,
                   uint32_t maxSteps = 256);
 

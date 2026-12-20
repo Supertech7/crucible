@@ -3723,6 +3723,53 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
               st2.regs[2] == 5 && st2.regs[3] == 5 && st2.regs[13] == 0x10c0);
     }
 
+    // ---- Thumb-2 movw/movt, Thumb-16 cbz/cbnz, and emulateThumb -------------
+    {
+        auto emitH = [](std::vector<uint8_t>& buf, uint16_t h) {
+            buf.push_back(static_cast<uint8_t>(h & 0xffu));
+            buf.push_back(static_cast<uint8_t>((h >> 8u) & 0xffu));
+        };
+
+        // movw r0, #0x5678: imm4=5, i=0, imm3=6, Rd=0, imm8=0x78
+        //   hw1 = 0xf245, hw2 = 0x6078
+        // movt r0, #0x1234: imm4=1, i=0, imm3=2, Rd=0, imm8=0x34
+        //   hw1 = 0xf2c1, hw2 = 0x2034
+        std::vector<uint8_t> mwmt;
+        emitH(mwmt, 0xf245u); emitH(mwmt, 0x6078u);
+        emitH(mwmt, 0xf2c1u); emitH(mwmt, 0x2034u);
+        auto dMw = dc::arm32::decodeThumb(mwmt, 0x2000);
+        CHECK(dMw && dMw->op == dc::arm32::Op::Movw && dMw->rd == 0 &&
+              static_cast<uint32_t>(dMw->imm) == 0x5678u);
+        CHECK(dc::arm32::formatInsn(*dMw) == "movw r0, #22136");
+        auto dMt = dc::arm32::decodeThumb(
+            std::span<const uint8_t>(mwmt.data() + 4, 4), 0x2004);
+        CHECK(dMt && dMt->op == dc::arm32::Op::Movt && dMt->rd == 0 &&
+              static_cast<uint32_t>(dMt->imm) == 0x1234u);
+
+        // cbz r1, +4 (0xb111 -> target = pc+4+4) and cbnz r2, +4 (0xb912)
+        auto dCbz = dc::arm32::decodeThumb16(0xb111u, 0x2008);
+        CHECK(dCbz && dCbz->op == dc::arm32::Op::Cbz && dCbz->rn == 1 &&
+              dCbz->target == 0x2010);
+        auto dCbnz = dc::arm32::decodeThumb16(0xb912u, 0x200a);
+        CHECK(dCbnz && dCbnz->op == dc::arm32::Op::Cbnz && dCbnz->rn == 2 &&
+              dCbnz->target == 0x2012);
+
+        // Execute: movw r0,#0x5678; movt r0,#0x1234; movs r1,#0;
+        //          cbz r1, skip (to bx lr); movs r0,#0; bx lr
+        std::vector<uint8_t> tprog;
+        emitH(tprog, 0xf245u); emitH(tprog, 0x6078u);  // 0x2000: movw r0, #0x5678
+        emitH(tprog, 0xf2c1u); emitH(tprog, 0x2034u);  // 0x2004: movt r0, #0x1234
+        emitH(tprog, 0x2100u);                         // 0x2008: movs r1, #0
+        emitH(tprog, 0xb109u);                         // 0x200a: cbz r1, 0x2010 (skip movs+nop)
+        emitH(tprog, 0x2000u);                         // 0x200c: movs r0, #0 (skipped)
+        emitH(tprog, 0xbf00u);                         // 0x200e: nop
+        emitH(tprog, 0x4770u);                         // 0x2010: bx lr
+        dc::arm32::EmuState tst;
+        std::vector<uint8_t> tmem(256, 0);
+        CHECK(dc::arm32::emulateThumb(tprog.data(), tprog.size(), 0x2000, tst, tmem));
+        CHECK(tst.halted && tst.regs[0] == 0x12345678u && tst.regs[1] == 0);
+    }
+
     if (failures == 0) {
         std::printf("dc_arm_tests: all checks passed\n");
         return 0;
