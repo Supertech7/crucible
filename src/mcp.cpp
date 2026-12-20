@@ -25,6 +25,7 @@
 #include "dc/image.hpp"
 #include "dc/jsonutil.hpp"
 #include "dc/string_deobf.hpp"
+#include "dc/vm_dispatch.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -35,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -3645,6 +3647,115 @@ Json callTool(McpSession& s, const std::string& name, const Json& args,
             errMsg = "disasm requires \"function\" or \"all\": true";
             return Json{};
         }
+    } else if (name == "list_vm_targets") {
+        Json arr = Json::arrayV();
+        for (const std::string_view t : dc::vm::listVmTargets()) {
+            arr.arr.push_back(Json::stringV(std::string(t)));
+        }
+        Json out = Json::objectV();
+        out.set("targets", std::move(arr));
+        return debugTextResult(jsonDump(out), false);
+    } else if (name == "disassemble_vm") {
+        std::vector<uint8_t> bytes;
+        std::string vmPath;
+        std::string vmHex;
+        if (argString(args, "hex", vmHex) && !vmHex.empty()) {
+            constexpr size_t kMaxHexChars = 256 * 1024;
+            if (vmHex.size() > kMaxHexChars) {
+                errMsg = "disassemble_vm: hex input exceeds size cap";
+                return Json{};
+            }
+            std::string clean;
+            clean.reserve(vmHex.size());
+            for (char ch : vmHex) {
+                if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+                clean.push_back(ch);
+            }
+            if ((clean.size() % 2) != 0) {
+                errMsg = "disassemble_vm: hex string must have even length";
+                return Json{};
+            }
+            bytes.reserve(clean.size() / 2);
+            auto hexVal = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            for (size_t i = 0; i < clean.size(); i += 2) {
+                const int hi = hexVal(clean[i]);
+                const int lo = hexVal(clean[i + 1]);
+                if (hi < 0 || lo < 0) {
+                    errMsg = "disassemble_vm: invalid hex digit";
+                    return Json{};
+                }
+                bytes.push_back(static_cast<uint8_t>((hi << 4) | lo));
+            }
+        } else if (argString(args, "path", vmPath) && !vmPath.empty()) {
+            std::ifstream ifs(vmPath, std::ios::binary);
+            if (!ifs) {
+                errMsg = "disassemble_vm: cannot open '" + vmPath + "'";
+                return Json{};
+            }
+            constexpr size_t kMaxFileBytes = 1024 * 1024;
+            bytes.resize(kMaxFileBytes);
+            ifs.read(reinterpret_cast<char*>(bytes.data()),
+                     static_cast<std::streamsize>(kMaxFileBytes));
+            bytes.resize(static_cast<size_t>(ifs.gcount()));
+        } else {
+            errMsg = "disassemble_vm requires \"path\" or \"hex\"";
+            return Json{};
+        }
+
+        std::string vmArch;
+        argString(args, "arch", vmArch);
+        if (vmArch.empty()) {
+            const std::string_view sniffed =
+                dc::vm::detectVmContainer(bytes.data(), bytes.size());
+            if (sniffed.empty()) {
+                errMsg = "disassemble_vm: could not auto-detect VM arch; specify \"arch\"";
+                return Json{};
+            }
+            vmArch = std::string(sniffed);
+        }
+
+        dc::Addr baseAddr = 0;
+        std::string baseStr;
+        if (argString(args, "base", baseStr) && !baseStr.empty()) {
+            char* endp = nullptr;
+            errno = 0;
+            const unsigned long long v = std::strtoull(baseStr.c_str(), &endp, 0);
+            if (errno != 0 || endp == baseStr.c_str() || *endp != '\0') {
+                errMsg = "disassemble_vm: invalid \"base\" address";
+                return Json{};
+            }
+            baseAddr = static_cast<dc::Addr>(v);
+        }
+
+        std::string disasm;
+        if (!dc::vm::disassembleVm(vmArch, bytes.data(), bytes.size(),
+                                   baseAddr, disasm)) {
+            errMsg = "disassemble_vm: unknown arch '" + vmArch + "'";
+            return Json{};
+        }
+        constexpr size_t kMaxOutBytes = 64 * 1024;
+        if (disasm.size() > kMaxOutBytes) {
+            disasm.resize(kMaxOutBytes);
+            disasm += "\n... (truncated)\n";
+        }
+        dc::Function lifted;
+        dc::vm::liftVm(vmArch, bytes.data(), bytes.size(), baseAddr,
+                       vmArch + "_entry", lifted);
+        size_t stmtCount = 0;
+        for (const auto& bb : lifted.blocks) stmtCount += bb.stmts.size();
+
+        Json out = Json::objectV();
+        out.set("arch", Json::stringV(vmArch));
+        out.set("bytes", Json::numberV(static_cast<double>(bytes.size())));
+        out.set("blocks", Json::numberV(static_cast<double>(lifted.blocks.size())));
+        out.set("stmts", Json::numberV(static_cast<double>(stmtCount)));
+        out.set("disasm", Json::stringV(std::move(disasm)));
+        return debugTextResult(jsonDump(out), false);
     } else if (name == "get_cfg") {
         std::string f;
         argv = s.argvFor(args, err);
@@ -4412,6 +4523,22 @@ Json toolsList() {
         toolSchema({{"path", pathProp}, {"image", imageProp},
                     {"arch", archProp}, {"function", funcProp},
                     {"all", boolProp("disassemble every function")}}, {})));
+
+    tools.arr.push_back(makeTool(
+        "list_vm_targets",
+        "List supported standalone VM / bytecode architectures (eBPF, Wasm, "
+        "EVM, JVM, Dalvik, Lua 5.4, .NET CIL, CPython .pyc).",
+        toolSchema({}, {})));
+
+    tools.arr.push_back(makeTool(
+        "disassemble_vm",
+        "Disassemble and lift standalone VM bytecode from \"path\" or \"hex\". "
+        "If \"arch\" is omitted, auto-detects container magic (Wasm, Dalvik, "
+        "JVM .class, CPython 3.11-3.13 .pyc, ELF EM_BPF).",
+        toolSchema({{"path", pathProp},
+                    {"hex", strProp("raw bytecode bytes as hex string")},
+                    {"arch", strProp("VM target (ebpf|wasm|evm|jvm|dalvik|luavm|cil|pyc)")},
+                    {"base", strProp("optional base address (hex or decimal)")}}, {})));
 
     tools.arr.push_back(makeTool(
         "get_cfg",

@@ -2434,7 +2434,7 @@ int main() {
     // ---- Unified VM dispatcher (dc::vm) -------------------------------
     {
         const auto targets = dc::vm::listVmTargets();
-        CHECK(targets.size() == 6);
+        CHECK(targets.size() == 8);
         std::string dis;
         dc::Function fn;
 
@@ -2491,6 +2491,42 @@ int main() {
         CHECK(dis.find("LOADI") != std::string::npos);
         CHECK(dc::vm::liftVm("luavm", luaBytes.data(), luaBytes.size(), 0, "lua_fn", fn));
         CHECK(!fn.blocks.empty() && fn.blocks[0].term.kind == TermKind::Return);
+
+        // .NET CIL: ldc.i4.1; ret (17 2A)
+        const std::vector<uint8_t> cilBytes = {0x17, 0x2A};
+        CHECK(dc::vm::disassembleVm("cil", cilBytes.data(), cilBytes.size(), 0, dis));
+        CHECK(dis.find("ldc.i4 1") != std::string::npos);
+        CHECK(dc::vm::liftVm("cil", cilBytes.data(), cilBytes.size(), 0, "cil_fn", fn));
+        CHECK(!fn.blocks.empty() && fn.blocks[0].term.kind == TermKind::Return);
+
+        // CPython .pyc: RETURN_CONST 0 (79 00)
+        const std::vector<uint8_t> pycBytes = {0x79, 0x00};
+        CHECK(dc::vm::disassembleVm("pyc", pycBytes.data(), pycBytes.size(), 0, dis));
+        CHECK(dis.find("RETURN_CONST") != std::string::npos);
+        CHECK(dc::vm::liftVm("pyc", pycBytes.data(), pycBytes.size(), 0, "pyc_fn", fn));
+        CHECK(!fn.blocks.empty() && fn.blocks[0].term.kind == TermKind::Return);
+
+        // detectVmContainer() magic sniffing + Mach-O fat negative control.
+        const std::vector<uint8_t> wasmHdr = {0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00};
+        CHECK(dc::vm::detectVmContainer(wasmHdr.data(), wasmHdr.size()) == "wasm");
+        const std::vector<uint8_t> dexHdr = {'d', 'e', 'x', '\n', '0', '3', '9', 0x00};
+        CHECK(dc::vm::detectVmContainer(dexHdr.data(), dexHdr.size()) == "dalvik");
+        const std::vector<uint8_t> jvmHdr = {0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D};  // major 61 (Java 17)
+        CHECK(dc::vm::detectVmContainer(jvmHdr.data(), jvmHdr.size()) == "jvm");
+        const std::vector<uint8_t> machoFat = {0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x02};  // nfat_arch=2
+        CHECK(dc::vm::detectVmContainer(machoFat.data(), machoFat.size()).empty());
+        const std::vector<uint8_t> pyc311 = {0xA7, 0x0D, 0x0D, 0x0A};
+        const std::vector<uint8_t> pyc312 = {0xCB, 0x0D, 0x0D, 0x0A};
+        const std::vector<uint8_t> pyc313 = {0xF3, 0x0D, 0x0D, 0x0A};
+        CHECK(dc::vm::detectVmContainer(pyc311.data(), pyc311.size()) == "pyc");
+        CHECK(dc::vm::detectVmContainer(pyc312.data(), pyc312.size()) == "pyc");
+        CHECK(dc::vm::detectVmContainer(pyc313.data(), pyc313.size()) == "pyc");
+        std::vector<uint8_t> elfBpf(24, 0);
+        elfBpf[0] = 0x7F; elfBpf[1] = 'E'; elfBpf[2] = 'L'; elfBpf[3] = 'F';
+        elfBpf[5] = 1; elfBpf[18] = 247; elfBpf[19] = 0;  // ELFDATA2LSB, EM_BPF=247
+        CHECK(dc::vm::detectVmContainer(elfBpf.data(), elfBpf.size()) == "ebpf");
+        const std::vector<uint8_t> unknownHdr = {0xDE, 0xAD, 0xBE, 0xEF};
+        CHECK(dc::vm::detectVmContainer(unknownHdr.data(), unknownHdr.size()).empty());
     }
 
     if (failures == 0) {
