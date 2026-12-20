@@ -509,6 +509,338 @@ LiftedInsn liftInstruction32(Addr pc, std::span<const uint8_t> bytes) {
     }
 }
 
+namespace {
+
+bool memRead32(const std::vector<uint8_t>& mem, uint32_t baseAddr,
+               uint32_t addr, uint32_t width, uint32_t& out) {
+    if (addr < baseAddr) return false;
+    const uint64_t off = static_cast<uint64_t>(addr - baseAddr);
+    if (off + width > mem.size()) return false;
+    uint32_t v = 0;
+    for (uint32_t i = 0; i < width; ++i)
+        v |= static_cast<uint32_t>(mem[static_cast<size_t>(off + i)]) << (8u * i);
+    out = v;
+    return true;
+}
+
+bool memWrite32(std::vector<uint8_t>& mem, uint32_t baseAddr,
+                uint32_t addr, uint32_t width, uint32_t val) {
+    if (addr < baseAddr) return false;
+    const uint64_t off = static_cast<uint64_t>(addr - baseAddr);
+    if (off + width > mem.size()) return false;
+    for (uint32_t i = 0; i < width; ++i)
+        mem[static_cast<size_t>(off + i)] = static_cast<uint8_t>((val >> (8u * i)) & 0xFFu);
+    return true;
+}
+
+bool evalMemAddrEmu32(const ZydisDecodedOperand& op, const EmuState32& st,
+                      uint32_t nextEip, uint32_t& addrOut) {
+    uint32_t addr = 0;
+    if (op.mem.base == ZYDIS_REGISTER_EIP) {
+        addr = nextEip;
+    } else if (op.mem.base != ZYDIS_REGISTER_NONE) {
+        const uint32_t id = gprId32(op.mem.base);
+        if (id < 1 || id > 8) return false;
+        addr = st.gprs[id - 1];
+    }
+    if (op.mem.index != ZYDIS_REGISTER_NONE && op.mem.scale != 0) {
+        const uint32_t id = gprId32(op.mem.index);
+        if (id < 1 || id > 8) return false;
+        addr += st.gprs[id - 1] * static_cast<uint32_t>(op.mem.scale);
+    }
+    if (op.mem.disp.has_displacement) {
+        addr += static_cast<uint32_t>(static_cast<int32_t>(op.mem.disp.value));
+    }
+    addrOut = addr;
+    return true;
+}
+
+bool readOpEmu32(const ZydisDecodedOperand& op, const EmuState32& st,
+                 const std::vector<uint8_t>& mem, uint32_t baseAddr,
+                 uint32_t nextEip, uint32_t& out) {
+    switch (op.type) {
+        case ZYDIS_OPERAND_TYPE_REGISTER: {
+            if (x64::isHighByteReg(op.reg.value)) return false;
+            const uint32_t id = gprId32(op.reg.value);
+            if (id < 1 || id > 8) return false;
+            const uint32_t w = opBytes32(op);
+            const uint32_t mask = (w == 1) ? 0xFFu : (w == 2 ? 0xFFFFu : 0xFFFFFFFFu);
+            out = st.gprs[id - 1] & mask;
+            return true;
+        }
+        case ZYDIS_OPERAND_TYPE_IMMEDIATE:
+            out = op.imm.is_relative
+                ? nextEip + static_cast<uint32_t>(static_cast<int32_t>(op.imm.value.s))
+                : static_cast<uint32_t>(op.imm.value.u);
+            return true;
+        case ZYDIS_OPERAND_TYPE_MEMORY: {
+            uint32_t addr = 0;
+            if (!evalMemAddrEmu32(op, st, nextEip, addr)) return false;
+            return memRead32(mem, baseAddr, addr, opBytes32(op), out);
+        }
+        default:
+            return false;
+    }
+}
+
+bool writeOpEmu32(const ZydisDecodedOperand& op, uint32_t val, EmuState32& st,
+                  std::vector<uint8_t>& mem, uint32_t baseAddr,
+                  uint32_t nextEip) {
+    switch (op.type) {
+        case ZYDIS_OPERAND_TYPE_REGISTER: {
+            if (x64::isHighByteReg(op.reg.value)) return false;
+            const uint32_t id = gprId32(op.reg.value);
+            if (id < 1 || id > 8) return false;
+            const uint32_t w = opBytes32(op);
+            if (w == 1) st.gprs[id - 1] = (st.gprs[id - 1] & ~0xFFu) | (val & 0xFFu);
+            else if (w == 2) st.gprs[id - 1] = (st.gprs[id - 1] & ~0xFFFFu) | (val & 0xFFFFu);
+            else st.gprs[id - 1] = val;
+            return true;
+        }
+        case ZYDIS_OPERAND_TYPE_MEMORY: {
+            uint32_t addr = 0;
+            if (!evalMemAddrEmu32(op, st, nextEip, addr)) return false;
+            return memWrite32(mem, baseAddr, addr, opBytes32(op), val);
+        }
+        default:
+            return false;
+    }
+}
+
+void setZS32(EmuState32& st, uint32_t res) {
+    st.zf = (res == 0);
+    st.sf = (res & 0x80000000u) != 0;
+}
+
+bool condMet32(ZydisMnemonic m, const EmuState32& st) {
+    switch (m) {
+        case ZYDIS_MNEMONIC_JZ:   return st.zf;
+        case ZYDIS_MNEMONIC_JNZ:  return !st.zf;
+        case ZYDIS_MNEMONIC_JB:   return st.cf;
+        case ZYDIS_MNEMONIC_JNB:  return !st.cf;
+        case ZYDIS_MNEMONIC_JBE:  return st.cf || st.zf;
+        case ZYDIS_MNEMONIC_JNBE: return !st.cf && !st.zf;
+        case ZYDIS_MNEMONIC_JL:   return st.sf != st.of;
+        case ZYDIS_MNEMONIC_JNL:  return st.sf == st.of;
+        case ZYDIS_MNEMONIC_JLE:  return st.zf || (st.sf != st.of);
+        case ZYDIS_MNEMONIC_JNLE: return !st.zf && (st.sf == st.of);
+        case ZYDIS_MNEMONIC_JS:   return st.sf;
+        case ZYDIS_MNEMONIC_JNS:  return !st.sf;
+        case ZYDIS_MNEMONIC_JO:   return st.of;
+        case ZYDIS_MNEMONIC_JNO:  return !st.of;
+        default:                  return false;
+    }
+}
+
+}  // namespace
+
+bool emulateX86_32(const uint8_t* code, size_t codeLen, uint32_t baseAddr,
+                   EmuState32& state, std::vector<uint8_t>& mem,
+                   uint32_t maxSteps) {
+    if (!code || codeLen == 0) return false;
+    if (state.eip == 0) state.eip = baseAddr;
+    constexpr size_t kEsp = 4;  // gprs[4] = esp
+
+    for (uint32_t step = 0; step < maxSteps; ++step) {
+        if (state.eip < baseAddr) return false;
+        const uint64_t codeOff = static_cast<uint64_t>(state.eip - baseAddr);
+        if (codeOff >= codeLen) return false;
+
+        ZydisDecodedInstruction insn;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!decodeFull32(std::span<const uint8_t>(code + codeOff, codeLen - static_cast<size_t>(codeOff)),
+                          state.eip, insn, ops)) {
+            return false;
+        }
+        const uint32_t nextEip = state.eip + insn.length;
+        ++state.steps;
+
+        switch (insn.mnemonic) {
+            case ZYDIS_MNEMONIC_NOP:
+                state.eip = nextEip;
+                break;
+
+            case ZYDIS_MNEMONIC_MOV: {
+                uint32_t val = 0;
+                if (insn.operand_count < 2 ||
+                    !readOpEmu32(ops[1], state, mem, baseAddr, nextEip, val) ||
+                    !writeOpEmu32(ops[0], val, state, mem, baseAddr, nextEip))
+                    return false;
+                state.eip = nextEip;
+                break;
+            }
+
+            case ZYDIS_MNEMONIC_LEA: {
+                uint32_t addr = 0;
+                if (insn.operand_count < 2 || ops[1].type != ZYDIS_OPERAND_TYPE_MEMORY ||
+                    !evalMemAddrEmu32(ops[1], state, nextEip, addr) ||
+                    !writeOpEmu32(ops[0], addr, state, mem, baseAddr, nextEip))
+                    return false;
+                state.eip = nextEip;
+                break;
+            }
+
+            case ZYDIS_MNEMONIC_PUSH: {
+                uint32_t val = 0;
+                if (insn.operand_count < 1 ||
+                    !readOpEmu32(ops[0], state, mem, baseAddr, nextEip, val))
+                    return false;
+                state.gprs[kEsp] -= 4;
+                if (!memWrite32(mem, baseAddr, state.gprs[kEsp], 4, val))
+                    return false;
+                state.eip = nextEip;
+                break;
+            }
+
+            case ZYDIS_MNEMONIC_POP: {
+                uint32_t val = 0;
+                if (insn.operand_count < 1 ||
+                    !memRead32(mem, baseAddr, state.gprs[kEsp], 4, val))
+                    return false;
+                state.gprs[kEsp] += 4;
+                if (!writeOpEmu32(ops[0], val, state, mem, baseAddr, nextEip))
+                    return false;
+                state.eip = nextEip;
+                break;
+            }
+
+            case ZYDIS_MNEMONIC_ADD:
+            case ZYDIS_MNEMONIC_SUB:
+            case ZYDIS_MNEMONIC_CMP:
+            case ZYDIS_MNEMONIC_AND:
+            case ZYDIS_MNEMONIC_OR:
+            case ZYDIS_MNEMONIC_XOR:
+            case ZYDIS_MNEMONIC_TEST:
+            case ZYDIS_MNEMONIC_SHL:
+            case ZYDIS_MNEMONIC_SHR:
+            case ZYDIS_MNEMONIC_SAR: {
+                uint32_t a = 0, b = 0;
+                if (insn.operand_count < 2 ||
+                    !readOpEmu32(ops[0], state, mem, baseAddr, nextEip, a) ||
+                    !readOpEmu32(ops[1], state, mem, baseAddr, nextEip, b))
+                    return false;
+                uint32_t r = 0;
+                bool writeBack = true;
+                switch (insn.mnemonic) {
+                    case ZYDIS_MNEMONIC_ADD: {
+                        const uint64_t sum = static_cast<uint64_t>(a) + b;
+                        r = static_cast<uint32_t>(sum);
+                        state.cf = (sum >> 32) != 0;
+                        state.of = ((~(a ^ b) & (a ^ r)) & 0x80000000u) != 0;
+                        break;
+                    }
+                    case ZYDIS_MNEMONIC_CMP:
+                        writeBack = false;
+                        [[fallthrough]];
+                    case ZYDIS_MNEMONIC_SUB:
+                        r = a - b;
+                        state.cf = (a < b);
+                        state.of = (((a ^ b) & (a ^ r)) & 0x80000000u) != 0;
+                        break;
+                    case ZYDIS_MNEMONIC_TEST:
+                        writeBack = false;
+                        [[fallthrough]];
+                    case ZYDIS_MNEMONIC_AND:
+                        r = a & b; state.cf = false; state.of = false; break;
+                    case ZYDIS_MNEMONIC_OR:
+                        r = a | b; state.cf = false; state.of = false; break;
+                    case ZYDIS_MNEMONIC_XOR:
+                        r = a ^ b; state.cf = false; state.of = false; break;
+                    case ZYDIS_MNEMONIC_SHL:
+                        r = a << (b & 31u); break;
+                    case ZYDIS_MNEMONIC_SHR:
+                        r = a >> (b & 31u); break;
+                    case ZYDIS_MNEMONIC_SAR:
+                        r = static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31u)); break;
+                    default:
+                        break;
+                }
+                setZS32(state, r);
+                if (writeBack && !writeOpEmu32(ops[0], r, state, mem, baseAddr, nextEip))
+                    return false;
+                state.eip = nextEip;
+                break;
+            }
+
+            case ZYDIS_MNEMONIC_INC:
+            case ZYDIS_MNEMONIC_DEC: {
+                uint32_t a = 0;
+                if (insn.operand_count < 1 ||
+                    !readOpEmu32(ops[0], state, mem, baseAddr, nextEip, a))
+                    return false;
+                const uint32_t r = (insn.mnemonic == ZYDIS_MNEMONIC_INC) ? (a + 1u) : (a - 1u);
+                state.of = (insn.mnemonic == ZYDIS_MNEMONIC_INC) ? (a == 0x7FFFFFFFu) : (a == 0x80000000u);
+                setZS32(state, r);
+                if (!writeOpEmu32(ops[0], r, state, mem, baseAddr, nextEip))
+                    return false;
+                state.eip = nextEip;
+                break;
+            }
+
+            case ZYDIS_MNEMONIC_JMP: {
+                uint32_t target = 0;
+                if (insn.operand_count < 1 ||
+                    !readOpEmu32(ops[0], state, mem, baseAddr, nextEip, target))
+                    return false;
+                state.eip = target;
+                break;
+            }
+
+            case ZYDIS_MNEMONIC_JZ:
+            case ZYDIS_MNEMONIC_JNZ:
+            case ZYDIS_MNEMONIC_JB:
+            case ZYDIS_MNEMONIC_JNB:
+            case ZYDIS_MNEMONIC_JBE:
+            case ZYDIS_MNEMONIC_JNBE:
+            case ZYDIS_MNEMONIC_JL:
+            case ZYDIS_MNEMONIC_JNL:
+            case ZYDIS_MNEMONIC_JLE:
+            case ZYDIS_MNEMONIC_JNLE:
+            case ZYDIS_MNEMONIC_JS:
+            case ZYDIS_MNEMONIC_JNS:
+            case ZYDIS_MNEMONIC_JO:
+            case ZYDIS_MNEMONIC_JNO: {
+                uint32_t target = 0;
+                if (insn.operand_count < 1 ||
+                    !readOpEmu32(ops[0], state, mem, baseAddr, nextEip, target))
+                    return false;
+                state.eip = condMet32(insn.mnemonic, state) ? target : nextEip;
+                break;
+            }
+
+            case ZYDIS_MNEMONIC_CALL: {
+                uint32_t target = 0;
+                if (insn.operand_count < 1 ||
+                    !readOpEmu32(ops[0], state, mem, baseAddr, nextEip, target))
+                    return false;
+                state.gprs[kEsp] -= 4;
+                if (!memWrite32(mem, baseAddr, state.gprs[kEsp], 4, nextEip))
+                    return false;
+                state.eip = target;
+                break;
+            }
+
+            case ZYDIS_MNEMONIC_RET: {
+                uint32_t retAddr = 0;
+                if (!memRead32(mem, baseAddr, state.gprs[kEsp], 4, retAddr))
+                    return false;
+                state.gprs[kEsp] += 4;
+                state.eip = retAddr;
+                if (retAddr == 0 || retAddr < baseAddr ||
+                    static_cast<uint64_t>(retAddr - baseAddr) >= codeLen) {
+                    state.halted = true;
+                    return true;
+                }
+                break;
+            }
+
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
 }  // namespace x86
 
 // ---------------------------------------------------------------------------

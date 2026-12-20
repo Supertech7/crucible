@@ -12,6 +12,7 @@
 #include "dc/lua_vm.hpp"
 #include "dc/vm_dispatch.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -71,6 +72,19 @@ bool hasUnsupportedMarker(const LiftedInsn& l) {
 
 namespace dc {
 namespace x86 {
+struct EmuState32 {
+    std::array<uint32_t, 8> gprs{};
+    uint32_t eip = 0;
+    bool zf = false;
+    bool cf = false;
+    bool sf = false;
+    bool of = false;
+    bool halted = false;
+    uint32_t steps = 0;
+};
+bool emulateX86_32(const uint8_t* code, size_t codeLen, uint32_t baseAddr,
+                   EmuState32& state, std::vector<uint8_t>& mem,
+                   uint32_t maxSteps = 256);
 enum class X86CallConv { Cdecl, Stdcall, Fastcall, Thiscall };
 struct X86CallConvInfo {
     const char* name = "";
@@ -2527,6 +2541,51 @@ int main() {
         CHECK(dc::vm::detectVmContainer(elfBpf.data(), elfBpf.size()) == "ebpf");
         const std::vector<uint8_t> unknownHdr = {0xDE, 0xAD, 0xBE, 0xEF};
         CHECK(dc::vm::detectVmContainer(unknownHdr.data(), unknownHdr.size()).empty());
+    }
+
+    // ---- Bounded IA-32 emulator (dc::x86::emulateX86_32) --------------
+    {
+        // mov eax, 10; add eax, 32; ret
+        const std::vector<uint8_t> code = {
+            0xB8, 0x0A, 0x00, 0x00, 0x00,  // mov eax, 10
+            0x83, 0xC0, 0x20,              // add eax, 32
+            0xC3,                          // ret
+        };
+        std::vector<uint8_t> mem(256, 0);
+        dc::x86::EmuState32 st;
+        st.eip = 0x1000;
+        st.gprs[4] = 0x10F0;  // esp (return address slot holds 0 -> halt)
+        CHECK(dc::x86::emulateX86_32(code.data(), code.size(), 0x1000, st, mem));
+        CHECK(st.halted);
+        CHECK(st.gprs[0] == 42);
+        CHECK(st.steps == 3);
+
+        // push eax; pop ebx; cmp ebx, 7; je +5; mov eax, 99; ret
+        const std::vector<uint8_t> branchCode = {
+            0x50,                          // push eax
+            0x5B,                          // pop ebx
+            0x83, 0xFB, 0x07,              // cmp ebx, 7
+            0x74, 0x05,                    // je skip (past mov eax, 99)
+            0xB8, 0x63, 0x00, 0x00, 0x00,  // mov eax, 99
+            0xC3,                          // ret
+        };
+        std::vector<uint8_t> mem2(256, 0);
+        dc::x86::EmuState32 st2;
+        st2.eip = 0x2000;
+        st2.gprs[0] = 7;      // eax
+        st2.gprs[4] = 0x20F0; // esp
+        CHECK(dc::x86::emulateX86_32(branchCode.data(), branchCode.size(), 0x2000, st2, mem2));
+        CHECK(st2.halted);
+        CHECK(st2.gprs[0] == 7);   // mov eax, 99 skipped
+        CHECK(st2.gprs[3] == 7);   // ebx popped from push eax
+
+        // Bounds-checked stack fault returns false.
+        std::vector<uint8_t> tinyMem(4, 0);
+        dc::x86::EmuState32 bad;
+        bad.eip = 0x1000;
+        bad.gprs[4] = 0x1000;  // push decrements below baseAddr
+        const std::vector<uint8_t> pushOnly = {0x50};
+        CHECK(!dc::x86::emulateX86_32(pushOnly.data(), pushOnly.size(), 0x1000, bad, tinyMem));
     }
 
     if (failures == 0) {

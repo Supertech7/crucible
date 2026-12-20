@@ -17,6 +17,7 @@
 
 #include <Zydis.h>
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -217,6 +218,24 @@ struct X86CallConvInfo {
 };
 
 X86CallConvInfo x86CallConvInfo(X86CallConv cc);
+
+struct EmuState32 {
+    std::array<uint32_t, 8> gprs{};  // eax, ecx, edx, ebx, esp, ebp, esi, edi
+    uint32_t eip = 0;
+    bool zf = false;
+    bool cf = false;
+    bool sf = false;
+    bool of = false;
+    bool halted = false;
+    uint32_t steps = 0;
+};
+
+// Bounded IA-32 emulator executing core instructions directly via Zydis
+// LEGACY_32. `mem` is mapped at `baseAddr`. Returns true if execution halted
+// cleanly (ret to 0 or outside [baseAddr, baseAddr + codeLen)).
+bool emulateX86_32(const uint8_t* code, size_t codeLen, uint32_t baseAddr,
+                   EmuState32& state, std::vector<uint8_t>& mem,
+                   uint32_t maxSteps = 256);
 
 const ZydisDecoder& decoder32();
 bool decodeFull32(std::span<const uint8_t> bytes, Addr pc,

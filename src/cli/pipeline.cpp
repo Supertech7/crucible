@@ -2219,11 +2219,22 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
             (std::istreambuf_iterator<char>(ifs)),
             std::istreambuf_iterator<char>());
         const dc::Addr base = opt.rawBase.value_or(0);
+        std::string vmTarget = opt.vmArch;
+        if (vmTarget == "auto") {
+            const std::string_view sniffed =
+                dc::vm::detectVmContainer(bytes.data(), bytes.size());
+            if (sniffed.empty()) {
+                std::cerr << "error: --vm auto could not detect container format for '"
+                          << opt.path << "'\n";
+                return 2;
+            }
+            vmTarget = std::string(sniffed);
+        }
         std::string disasm;
-        if (!dc::vm::disassembleVm(opt.vmArch, bytes.data(), bytes.size(),
+        if (!dc::vm::disassembleVm(vmTarget, bytes.data(), bytes.size(),
                                    base, disasm)) {
-            std::cerr << "error: unknown --vm arch '" << opt.vmArch
-                      << "'; available:";
+            std::cerr << "error: unknown --vm arch '" << vmTarget
+                      << "'; available: auto";
             for (const std::string_view t : dc::vm::listVmTargets()) {
                 std::cerr << " " << t;
             }
@@ -2231,11 +2242,11 @@ int runCliParsed(CliOptions& opt, CliSessionCache* cache) {
             return 2;
         }
         dc::Function fn;
-        dc::vm::liftVm(opt.vmArch, bytes.data(), bytes.size(), base,
-                       opt.vmArch + "_entry", fn);
+        dc::vm::liftVm(vmTarget, bytes.data(), bytes.size(), base,
+                       vmTarget + "_entry", fn);
         size_t totalStmts = 0;
         for (const auto& bb : fn.blocks) totalStmts += bb.stmts.size();
-        std::cout << "; vm=" << opt.vmArch
+        std::cout << "; vm=" << vmTarget
                   << " bytes=" << bytes.size()
                   << " blocks=" << fn.blocks.size()
                   << " stmts=" << totalStmts << "\n"
