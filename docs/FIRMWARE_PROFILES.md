@@ -21,6 +21,27 @@ canonical load-base hints, alignment, endianness, pointer width, backend status
 | `mips32` | MIPS32 (BE) | big | 32 | `0x80000000` | 4 | SLEIGH (`--sleigh`) | Big-endian MIPS32 kseg0 base |
 | `mips32el` | MIPS32EL (LE) | little | 32 | `0x80000000` | 4 | SLEIGH (`--sleigh`) | Little-endian MIPS32 kseg0 base |
 | `ppc32` | PowerPC 32-bit (BE) | big | 32 | `0xFFF00000` | 4 | SLEIGH (`--sleigh`) | Big-endian boot ROM base |
+| `xtensa` | Xtensa (ESP32/ESP8266 LE) | little | 32 | `0x400D0000` | 1 | SLEIGH (`--sleigh`) | ESP32 flash IROM base |
+| `mips64` | MIPS64 (BE) | big | 64 | `0xFFFFFFFF80000000` | 4 | SLEIGH (`--sleigh`) | Big-endian 64-bit MIPS base |
+| `mips64el` | MIPS64EL (LE) | little | 64 | `0xFFFFFFFF80000000` | 4 | SLEIGH (`--sleigh`) | Little-endian 64-bit MIPS base |
+| `ppc64` | PowerPC 64-bit (BE) | big | 64 | `0x0000000010000000` | 4 | SLEIGH (`--sleigh`) | Big-endian 64-bit PowerPC base |
+| `ppc64le` | PowerPC 64-bit (LE) | little | 64 | `0x0000000010000000` | 4 | SLEIGH (`--sleigh`) | Little-endian 64-bit PowerPC base |
+| `m68k` | Motorola 68000 / ColdFire (BE) | big | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | Reset vector at 0x0 |
+| `avr` | AVR 8-bit Harvard (LE) | little | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | Harvard flash base at 0x0 |
+| `msp430` | TI MSP430 (LE) | little | 32 | `0x0000C000` | 2 | SLEIGH (`--sleigh`) | 16-bit ultra-low-power MCU |
+| `8051` | Intel 8051 / MCS-51 (BE) | big | 32 | `0x00000000` | 1 | SLEIGH (`--sleigh`) | Variable-length MCS-51 MCU |
+| `sh4` | SuperH SH-4 (LE) | little | 32 | `0x8C000000` | 2 | SLEIGH (`--sleigh`) | Fixed 2-byte instructions |
+| `tricore` | Infineon TriCore (LE) | little | 32 | `0x80000000` | 2 | SLEIGH (`--sleigh`) | Automotive ECU PFLASH base |
+| `loongarch64` | LoongArch64 (LE) | little | 64 | `0x000000001C000000` | 4 | SLEIGH (`--sleigh`) | 64-bit LoongArch boot base |
+| `sparc64` | SPARC64 / SPARCv9 (BE) | big | 64 | `0x0000000000100000` | 4 | SLEIGH (`--sleigh`) | 64-bit SPARCv9 |
+| `arc` | Synopsys ARC 32-bit (LE) | little | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | ARCompact encoding |
+| `v850` | Renesas V850 (LE) | little | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | Automotive MCU, reset at 0x0 |
+| `rx` | Renesas RX (LE) | little | 32 | `0xFFF80000` | 1 | SLEIGH (`--sleigh`) | Variable-length Renesas RX |
+| `blackfin` | Analog Devices Blackfin (LE) | little | 32 | `0xFFA00000` | 2 | SLEIGH (`--sleigh`) | DSP/MCU L1 instruction SRAM |
+| `s390x` | IBM Z s390x (BE) | big | 64 | `0x0000000001000000` | 2 | SLEIGH (`--sleigh`) | 64-bit IBM Z Linux |
+| `6502` | MOS 6502 (LE) | little | 32 | `0x00008000` | 1 | SLEIGH (`--sleigh`) | Retro/embedded 6502 ROM |
+| `z80` | Zilog Z80 (LE) | little | 32 | `0x00000000` | 1 | SLEIGH (`--sleigh`) | Retro/embedded Z80 |
+| `pic32` | Microchip PIC32 (LE) | little | 32 | `0x9D000000` | 4 | SLEIGH (`--sleigh`) | MIPS-based PIC32 flash base |
 
 ## Raw firmware examples (native backends)
 
@@ -58,6 +79,33 @@ crucible --image --raw 0x80000000 --sleigh mips32_le.slaspec firmware.bin
 
 # PowerPC 32-bit big-endian
 crucible --image --raw 0xfff00000 --sleigh ppc32_be.slaspec rom.bin
+
+# Xtensa (ESP32/ESP8266), MIPS64, PowerPC 64, M68k, AVR
+crucible --image --raw 0x400d0000 --sleigh xtensa_le.slaspec esp32.bin
+crucible --image --raw 0xffffffff80000000 --sleigh mips64_be.slaspec firmware.bin
+crucible --image --raw 0xffffffff80000000 --sleigh mips64_le.slaspec firmware.bin
+crucible --image --raw 0x10000000 --sleigh ppc64_be.slaspec firmware.bin
+crucible --image --raw 0x10000000 --sleigh ppc64_le.slaspec firmware.bin
+crucible --image --raw 0x0 --sleigh m68k_be.slaspec rom.bin
+crucible --image --raw 0x0 --sleigh avr_le.slaspec flash.bin
+
+# MSP430, 8051, SH-4, TriCore, LoongArch64, SPARC64
+crucible --image --raw 0xc000 --sleigh msp430_le.slaspec mcu.bin
+crucible --image --raw 0x0 --sleigh 8051_be.slaspec rom.bin
+crucible --image --raw 0x8c000000 --sleigh sh4_le.slaspec firmware.bin
+crucible --image --raw 0x80000000 --sleigh tricore_le.slaspec ecu.bin
+crucible --image --raw 0x1c000000 --sleigh loongarch64_le.slaspec firmware.bin
+crucible --image --raw 0x100000 --sleigh sparc64_be.slaspec firmware.bin
+
+# ARC, V850, RX, Blackfin, s390x, 6502, Z80, PIC32
+crucible --image --raw 0x0 --sleigh arc_le.slaspec firmware.bin
+crucible --image --raw 0x0 --sleigh v850_le.slaspec ecu.bin
+crucible --image --raw 0xfff80000 --sleigh rx_le.slaspec mcu.bin
+crucible --image --raw 0xffa00000 --sleigh blackfin_le.slaspec dsp.bin
+crucible --image --raw 0x1000000 --sleigh s390x_be.slaspec firmware.bin
+crucible --image --raw 0x8000 --sleigh 6502_le.slaspec rom.bin
+crucible --image --raw 0x0 --sleigh z80_le.slaspec rom.bin
+crucible --image --raw 0x9d000000 --sleigh pic32_le.slaspec firmware.bin
 ```
 
 For `.ldefs`-style multi-variant specs, add `--sleigh-variant VARIANT` and
