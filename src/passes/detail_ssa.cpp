@@ -207,88 +207,161 @@ void countStmtUses(const Stmt& stmt, int block, int stmtIdx, const SsaForm& ssa,
 // invalidateDependents semantics, expressed via the per-block def index).
 // When useCounts is provided, a non-trivial value (exprCost >= 3) read more
 // than once keeps its temporary instead of being duplicated at every use.
-ExprPtr substituteSsa(const ExprPtr& expr, int block, int stmtIdx, const SsaForm& ssa,
-                      const std::unordered_map<uint32_t, int>* useCounts,
-                      const std::vector<char>* memBarriers,
-                      int depth, const ArchInfo& arch) {
-    if (!expr || depth > 16) return expr;
+namespace {
+
+struct SubstKey {
+    const Expr* expr = nullptr;
+    int stmtIdx = 0;
+    bool operator==(const SubstKey& o) const {
+        return expr == o.expr && stmtIdx == o.stmtIdx;
+    }
+};
+
+struct SubstKeyHash {
+    size_t operator()(const SubstKey& k) const {
+        size_t h = std::hash<const void*>{}(k.expr);
+        h ^= std::hash<int>{}(k.stmtIdx) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+ExprPtr substituteSsaImpl(const ExprPtr& expr, int block, int stmtIdx,
+                          const SsaForm& ssa,
+                          const std::unordered_map<uint32_t, int>* useCounts,
+                          const std::vector<char>* memBarriers,
+                          int depth, int& budget,
+                          std::unordered_map<SubstKey, ExprPtr, SubstKeyHash>& memo,
+                          const ArchInfo& arch) {
+    if (!expr || depth > 16 || budget <= 0) return expr;
+    const SubstKey key{expr.get(), stmtIdx};
+    if (auto mit = memo.find(key); mit != memo.end()) return mit->second;
+    --budget;
+    ExprPtr result = expr;
     switch (expr->kind) {
         case Expr::Kind::Reg: {
             const uint32_t r = expr->reg;
-            if (r == arch.conv.zeroReg) return expr;
+            if (r == arch.conv.zeroReg) break;
             auto it = ssa.readVersion.find(std::make_tuple(block, stmtIdx, r));
-            if (it == ssa.readVersion.end()) return expr;
+            if (it == ssa.readVersion.end()) break;
             const SsaVersion& v = ssa.version(it->second);
             if (v.block != block || v.stmt < 0 || v.isPhi || v.stmt >= stmtIdx || !v.value)
-                return expr;
-            const ExprPtr sub = substituteSsa(v.value, block, v.stmt, ssa, useCounts, memBarriers, depth + 1, arch);
-            if (!withinInlineExprBudget(sub)) return expr;
-            if (exprReadsReg(sub, r)) return expr;
-            if (!isPure(sub)) {
-                // Impure values (contain loads) inline only when the version
-                // is read exactly once and no memory clobber sits between the
-                // def and this use — moving the load later must not change
-                // what it observes. Each use site is checked independently,
-                // so a missed use count costs code size, never correctness.
-                if (!useCounts || !memBarriers) return expr;
+                break;
+            // Early guard for impure defs: substitution cannot make a load pure,
+            // so reject multi-use or barrier-crossed impure defs before recursing.
+            if (!isPure(v.value)) {
+                if (!useCounts || !memBarriers) break;
                 const auto uit = useCounts->find(it->second);
-                if (uit == useCounts->end() || uit->second != 1) return expr;
+                if (uit == useCounts->end() || uit->second != 1) break;
                 const int lim = std::min<int>(stmtIdx,
                                               static_cast<int>(memBarriers->size()));
-                for (int k = v.stmt + 1; k < lim; ++k)
-                    if ((*memBarriers)[static_cast<size_t>(k)]) return expr;
-            } else if (useCounts && exprCost(sub) >= 3) {
-                // Multi-use non-trivial values keep their temporary: inlining
-                // would duplicate the expression at every read site.
+                bool blocked = false;
+                for (int k = v.stmt + 1; k < lim; ++k) {
+                    if ((*memBarriers)[static_cast<size_t>(k)]) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (blocked) break;
+            }
+            const ExprPtr sub = substituteSsaImpl(v.value, block, v.stmt, ssa,
+                                                  useCounts, memBarriers,
+                                                  depth + 1, budget, memo, arch);
+            if (!withinInlineExprBudget(sub)) break;
+            if (exprReadsReg(sub, r)) break;
+            if (!isPure(sub)) {
+                if (!useCounts || !memBarriers) break;
                 const auto uit = useCounts->find(it->second);
-                if (uit != useCounts->end() && uit->second > 1) return expr;
+                if (uit == useCounts->end() || uit->second != 1) break;
+                const int lim = std::min<int>(stmtIdx,
+                                              static_cast<int>(memBarriers->size()));
+                bool blocked = false;
+                for (int k = v.stmt + 1; k < lim; ++k) {
+                    if ((*memBarriers)[static_cast<size_t>(k)]) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (blocked) break;
+            } else if (useCounts && exprCost(sub) >= 3) {
+                const auto uit = useCounts->find(it->second);
+                if (uit != useCounts->end() && uit->second > 1) break;
             }
             // Invalidation: if any register the resolved value reads was
             // redefined between the definition and this use, the value is stale.
             std::unordered_set<uint32_t> reads;
             collectReads(sub, reads);
+            bool stale = false;
             for (uint32_t q : reads) {
                 auto dit = ssa.defStmts.find(std::make_pair(block, q));
                 if (dit != ssa.defStmts.end()) {
                     const auto& ds = dit->second;
                     auto ub = std::upper_bound(ds.begin(), ds.end(), v.stmt);
-                    if (ub != ds.end() && *ub < stmtIdx) return expr;
+                    if (ub != ds.end() && *ub < stmtIdx) {
+                        stale = true;
+                        break;
+                    }
                 }
             }
-            return sub;
+            if (!stale) result = sub;
+            break;
         }
         case Expr::Kind::Bin: {
-            ExprPtr out = Expr::makeBin(expr->binOp,
-                                        substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
-                                        substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch));
-            return withinInlineExprBudget(out) ? out : expr;
+            ExprPtr out = Expr::makeBin(
+                expr->binOp,
+                substituteSsaImpl(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, budget, memo, arch),
+                substituteSsaImpl(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, budget, memo, arch));
+            result = withinInlineExprBudget(out) ? out : expr;
+            break;
         }
         case Expr::Kind::Un: {
-            ExprPtr out = remakeUn(expr, substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch));
-            return withinInlineExprBudget(out) ? out : expr;
+            ExprPtr out = remakeUn(
+                expr,
+                substituteSsaImpl(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, budget, memo, arch));
+            result = withinInlineExprBudget(out) ? out : expr;
+            break;
         }
         case Expr::Kind::Load: {
-            ExprPtr out = Expr::makeLoad(substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
-                                         expr->width, expr->signExt, expr->fpSize);
-            return withinInlineExprBudget(out) ? out : expr;
+            ExprPtr out = Expr::makeLoad(
+                substituteSsaImpl(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, budget, memo, arch),
+                expr->width, expr->signExt, expr->fpSize);
+            result = withinInlineExprBudget(out) ? out : expr;
+            break;
         }
         case Expr::Kind::Select: {
             ExprPtr out = Expr::makeSelect(
-                substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
-                substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
-                substituteSsa(expr->selElse, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch));
-            return withinInlineExprBudget(out) ? out : expr;
+                substituteSsaImpl(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, budget, memo, arch),
+                substituteSsaImpl(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, budget, memo, arch),
+                substituteSsaImpl(expr->selElse, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, budget, memo, arch));
+            result = withinInlineExprBudget(out) ? out : expr;
+            break;
         }
         case Expr::Kind::Fma: {
-            ExprPtr out = Expr::makeFma(expr->fmaOp, expr->width,
-                substituteSsa(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
-                substituteSsa(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch),
-                substituteSsa(expr->selElse, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, arch));
-            return withinInlineExprBudget(out) ? out : expr;
+            ExprPtr out = Expr::makeFma(
+                expr->fmaOp, expr->width,
+                substituteSsaImpl(expr->lhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, budget, memo, arch),
+                substituteSsaImpl(expr->rhs, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, budget, memo, arch),
+                substituteSsaImpl(expr->selElse, block, stmtIdx, ssa, useCounts, memBarriers, depth + 1, budget, memo, arch));
+            result = withinInlineExprBudget(out) ? out : expr;
+            break;
         }
         default:
-            return expr;
+            break;
     }
+    memo.emplace(key, result);
+    return result;
+}
+
+}  // namespace
+
+ExprPtr substituteSsa(const ExprPtr& expr, int block, int stmtIdx, const SsaForm& ssa,
+                      const std::unordered_map<uint32_t, int>* useCounts,
+                      const std::vector<char>* memBarriers,
+                      int depth, const ArchInfo& arch) {
+    if (!expr || depth > 16) return expr;
+    int budget = 4096;
+    std::unordered_map<SubstKey, ExprPtr, SubstKeyHash> memo;
+    return substituteSsaImpl(expr, block, stmtIdx, ssa, useCounts, memBarriers,
+                             depth, budget, memo, arch);
 }
 
 // ---------------------------------------------------------------------------
