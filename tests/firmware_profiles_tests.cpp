@@ -33,11 +33,13 @@ void testRequiredProfilesPresent() {
         "sm83",     "65816",  "r5900",    "arm7tdmi",
         "cr16",     "tms320c6x", "68hc11", "6809",   "pic16",
         "cris",     "nios2",  "microblaze", "or1k",  "kvx",
+        "pdp11",    "m32r",   "mn10300",  "st10",    "hc12",
+        "z8000",    "propeller", "sbf",
     };
     for (const char* name : kExpected) {
         CHECK(dc::findFirmwareProfile(name) != nullptr);
     }
-    CHECK(dc::listFirmwareProfiles().size() == 54);
+    CHECK(dc::listFirmwareProfiles().size() == 62);
 }
 
 void testFieldsAndUniqueness() {
@@ -53,11 +55,13 @@ void testFieldsAndUniqueness() {
             p.name != "rl78" && p.name != "pic18" && p.name != "h8" &&
             p.name != "hexagon" && p.name != "hppa" && p.name != "vax" &&
             p.name != "cr16" && p.name != "pic16" && p.name != "cris" &&
-            p.name != "nios2" && p.name != "microblaze") {
+            p.name != "nios2" && p.name != "microblaze" &&
+            p.name != "m32r" && p.name != "mn10300" && p.name != "st10" &&
+            p.name != "z8000" && p.name != "propeller" && p.name != "sbf") {
             CHECK(p.defaultLoadBase != 0);
         }
         CHECK(p.alignment == 1 || p.alignment == 2 || p.alignment == 4 ||
-              p.alignment == 16);
+              p.alignment == 8 || p.alignment == 16);
         if (p.sleighRequired) {
             CHECK(!p.sleighSpecHint.empty());
         } else {
@@ -261,6 +265,14 @@ void testCliHintFormatting() {
         {"microblaze", "crucible --image --raw 0x0 --sleigh microblaze_be.slaspec fw.bin"},
         {"or1k", "crucible --image --raw 0x100 --sleigh or1k_be.slaspec fw.bin"},
         {"kvx", "crucible --image --raw 0x10000 --sleigh kvx_le.slaspec fw.bin"},
+        {"pdp11", "crucible --image --raw 0x1000 --sleigh pdp11_le.slaspec fw.bin"},
+        {"m32r", "crucible --image --raw 0x0 --sleigh m32r_be.slaspec fw.bin"},
+        {"mn10300", "crucible --image --raw 0x0 --sleigh mn10300_le.slaspec fw.bin"},
+        {"st10", "crucible --image --raw 0x0 --sleigh st10_le.slaspec fw.bin"},
+        {"hc12", "crucible --image --raw 0x8000 --sleigh hc12_be.slaspec fw.bin"},
+        {"z8000", "crucible --image --raw 0x0 --sleigh z8000_be.slaspec fw.bin"},
+        {"propeller", "crucible --image --raw 0x0 --sleigh propeller_le.slaspec fw.bin"},
+        {"sbf", "crucible --image --raw 0x0 --sleigh sbf_le.slaspec fw.bin"},
     };
     for (const auto& entry : kWave5) {
         const auto* p = dc::findFirmwareProfile(entry.name);

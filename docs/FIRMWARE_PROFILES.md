@@ -66,6 +66,14 @@ canonical load-base hints, alignment, endianness, pointer width, backend status
 | `microblaze` | Xilinx MicroBlaze (BE) | big | 32 | `0x00000000` | 4 | SLEIGH (`--sleigh`) | FPGA soft-core |
 | `or1k` | OpenRISC 1000 (BE) | big | 32 | `0x00000100` | 4 | SLEIGH (`--sleigh`) | OpenRISC 1000 |
 | `kvx` | Kalray MPPA VLIW (LE) | little | 64 | `0x0000000000010000` | 4 | SLEIGH (`--sleigh`) | 64-bit VLIW |
+| `pdp11` | DEC PDP-11 16-bit (LE) | little | 32 | `0x00001000` | 2 | SLEIGH (`--sleigh`) | DEC PDP-11 minicomputer |
+| `m32r` | Renesas M32R 32-bit (BE) | big | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | Renesas M32R embedded RISC |
+| `mn10300` | Panasonic MN10300 / AM33 (LE) | little | 32 | `0x00000000` | 1 | SLEIGH (`--sleigh`) | MN10300/AM33 MCU |
+| `st10` | STMicroelectronics ST10 / C166 (LE) | little | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | 16-bit automotive MCU |
+| `hc12` | Freescale 68HC12 / HCS12 (BE) | big | 32 | `0x00008000` | 1 | SLEIGH (`--sleigh`) | 68HC12/HCS12 16-bit MCU |
+| `z8000` | Zilog Z8000 16-bit (BE) | big | 32 | `0x00000000` | 2 | SLEIGH (`--sleigh`) | Zilog Z8000 16-bit CPU |
+| `propeller` | Parallax Propeller COG/HUB (LE) | little | 32 | `0x00000000` | 4 | SLEIGH (`--sleigh`) | Multicore MCU |
+| `sbf` | Solana SBF (eBPF fork, LE) | little | 64 | `0x00000000` | 8 | SLEIGH (`--sleigh`) | Sealevel Bytecode Format (BPF) |
 
 ## Raw firmware examples (native backends)
 
