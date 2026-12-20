@@ -15,6 +15,7 @@
 // pseudo-registers, not described by RegisterFile, and every predicate
 // returns false for them (matching isCallerSaved/isArgReg today).
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_set>
@@ -51,9 +52,54 @@ struct RegisterInfo {
 // find() returns nullptr for ids not in the file (pseudo-registers, other
 // architectures' ids). RV32 holds 64 entries: 32 integer + 32 FP.
 struct RegisterFile {
+    static constexpr uint32_t kDenseIntLimit = 128;
+    static constexpr uint32_t kDenseFpBase = 0x4000;
+    static constexpr uint32_t kDenseFpLimit = 64;
+
     std::vector<RegisterInfo> entries;
+    std::vector<uint32_t> intIdsCache_;
+    std::vector<uint32_t> fpIdsCache_;
+    std::array<int16_t, kDenseIntLimit> denseInt_{};
+    std::array<int16_t, kDenseFpLimit> denseFp_{};
+    bool indexed_ = false;
+    bool hasOverflow_ = false;
+
+    void buildIndex() {
+        denseInt_.fill(-1);
+        denseFp_.fill(-1);
+        intIdsCache_.clear();
+        fpIdsCache_.clear();
+        hasOverflow_ = false;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& r = entries[i];
+            if (r.isFp)
+                fpIdsCache_.push_back(r.id);
+            else
+                intIdsCache_.push_back(r.id);
+            if (r.id < kDenseIntLimit) {
+                denseInt_[r.id] = static_cast<int16_t>(i);
+            } else if (r.id >= kDenseFpBase &&
+                       r.id < kDenseFpBase + kDenseFpLimit) {
+                denseFp_[r.id - kDenseFpBase] = static_cast<int16_t>(i);
+            } else {
+                hasOverflow_ = true;
+            }
+        }
+        indexed_ = true;
+    }
 
     const RegisterInfo* find(uint32_t id) const {
+        if (indexed_) {
+            if (id < kDenseIntLimit) {
+                const int16_t idx = denseInt_[id];
+                return idx >= 0 ? &entries[static_cast<size_t>(idx)] : nullptr;
+            }
+            if (id >= kDenseFpBase && id < kDenseFpBase + kDenseFpLimit) {
+                const int16_t idx = denseFp_[id - kDenseFpBase];
+                return idx >= 0 ? &entries[static_cast<size_t>(idx)] : nullptr;
+            }
+            if (!hasOverflow_) return nullptr;
+        }
         for (const auto& r : entries)
             if (r.id == id) return &r;
         return nullptr;
@@ -96,18 +142,12 @@ struct RegisterFile {
     }
     // All FP-file register ids in file order — replaces `for (r = rv::F0;
     // r <= rv::F31; ++r)` loops over the contiguous RV32 FP id range.
-    std::vector<uint32_t> fpIds() const {
-        std::vector<uint32_t> out;
-        for (const auto& r : entries)
-            if (r.isFp) out.push_back(r.id);
-        return out;
+    const std::vector<uint32_t>& fpIds() const {
+        return fpIdsCache_;
     }
     // All integer-file register ids in file order.
-    std::vector<uint32_t> intIds() const {
-        std::vector<uint32_t> out;
-        for (const auto& r : entries)
-            if (!r.isFp) out.push_back(r.id);
-        return out;
+    const std::vector<uint32_t>& intIds() const {
+        return intIdsCache_;
     }
     size_t size() const { return entries.size(); }
     bool empty() const { return entries.empty(); }
@@ -155,11 +195,48 @@ struct CallingConv {
     // x0 (id 0) belongs to neither set, as today.
     std::unordered_set<uint32_t> callerSaved;
     std::unordered_set<uint32_t> calleeSaved;
+    uint64_t callerSavedLowMask_ = 0;
+    uint64_t callerSavedFpMask_ = 0;
+    uint64_t calleeSavedLowMask_ = 0;
+    uint64_t calleeSavedFpMask_ = 0;
+    bool masksBuilt_ = false;
+
+    void buildMasks() {
+        callerSavedLowMask_ = 0;
+        callerSavedFpMask_ = 0;
+        calleeSavedLowMask_ = 0;
+        calleeSavedFpMask_ = 0;
+        for (uint32_t r : callerSaved) {
+            if (r < 64)
+                callerSavedLowMask_ |= (uint64_t{1} << r);
+            else if (r >= 0x4000u && r < 0x4040u)
+                callerSavedFpMask_ |= (uint64_t{1} << (r - 0x4000u));
+        }
+        for (uint32_t r : calleeSaved) {
+            if (r < 64)
+                calleeSavedLowMask_ |= (uint64_t{1} << r);
+            else if (r >= 0x4000u && r < 0x4040u)
+                calleeSavedFpMask_ |= (uint64_t{1} << (r - 0x4000u));
+        }
+        masksBuilt_ = true;
+    }
 
     bool isCallerSaved(uint32_t reg) const {
+        if (masksBuilt_) {
+            if (reg < 64)
+                return (callerSavedLowMask_ & (uint64_t{1} << reg)) != 0;
+            if (reg >= 0x4000u && reg < 0x4040u)
+                return (callerSavedFpMask_ & (uint64_t{1} << (reg - 0x4000u))) != 0;
+        }
         return callerSaved.find(reg) != callerSaved.end();
     }
     bool isCalleeSaved(uint32_t reg) const {
+        if (masksBuilt_) {
+            if (reg < 64)
+                return (calleeSavedLowMask_ & (uint64_t{1} << reg)) != 0;
+            if (reg >= 0x4000u && reg < 0x4040u)
+                return (calleeSavedFpMask_ & (uint64_t{1} << (reg - 0x4000u))) != 0;
+        }
         return calleeSaved.find(reg) != calleeSaved.end();
     }
     // Integer argument registers only (mirrors isArgReg).
@@ -258,9 +335,16 @@ const ArchInfo& x64Arch();
 //   dc_arm-internal ids 0x600..0x603 (N/Z/C/V), same convention as dc_x86.
 const ArchInfo& arm64Arch();
 
+// The IA-32 (x86-32) descriptor: eax..edi (ids 1..8, matching the Zydis
+// GPR32/GPR64 order shared with x64Arch), xmm0..xmm7 (0x4000..0x4007).
+const ArchInfo& x86Arch();
+
+// The ARM32 (AAPCS32) descriptor: r0..r12 (ids 1..13), sp (14), lr (15),
+// pc (16). Id 0 stays unused so generic `reg != 0` tests keep working.
+const ArchInfo& arm32Arch();
+
 // Descriptor lookup by id. Returns nullptr for architectures that have no
-// descriptor yet (X86/ARM/AARCH64/SLEIGH at this slice; X64 is provided by
-// the dc_x86 backend work).
+// descriptor yet (SLEIGH).
 const ArchInfo* archById(ArchId id);
 
 // Address-width helpers. maskAddr truncates an Addr to the architecture's

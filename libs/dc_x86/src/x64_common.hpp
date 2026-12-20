@@ -196,4 +196,50 @@ constexpr uint32_t kX87FSW = 0x61c;
 constexpr uint32_t kUnsupportedSyscall = 0xffff;
 
 }  // namespace x64
+
+// ---------------------------------------------------------------------------
+// x86-32 (IA-32) decode & lift vertical slice reusing Zydis LEGACY_32.
+// ---------------------------------------------------------------------------
+namespace x86 {
+
+enum class X86CallConv {
+    Cdecl,
+    Stdcall,
+    Fastcall,
+    Thiscall,
+};
+
+struct X86CallConvInfo {
+    const char* name = "";
+    std::vector<uint32_t> intArgRegs;  // canonical ids (eax=1, ecx=2, edx=3, ...)
+    uint32_t retReg = x64::kRax;       // eax (1)
+    bool calleeCleansStack = false;
+};
+
+X86CallConvInfo x86CallConvInfo(X86CallConv cc);
+
+const ZydisDecoder& decoder32();
+bool decodeFull32(std::span<const uint8_t> bytes, Addr pc,
+                  ZydisDecodedInstruction& insn,
+                  ZydisDecodedOperand* operands);
+LiftedInsn liftInstruction32(Addr pc, std::span<const uint8_t> bytes);
+
+}  // namespace x86
+
+// ---------------------------------------------------------------------------
+// x86-16 (real mode / BIOS / DOS / MBR) decode & lift slice (Zydis LEGACY_16).
+// ---------------------------------------------------------------------------
+namespace x86_16 {
+
+const ZydisDecoder& decoder16();
+bool decodeFull16(std::span<const uint8_t> bytes, Addr pc,
+                  ZydisDecodedInstruction& insn,
+                  ZydisDecodedOperand* operands);
+std::string formatInstruction16(Addr pc, std::span<const uint8_t> bytes);
+LiftedInsn liftInstruction16(Addr pc, std::span<const uint8_t> bytes);
+
+}  // namespace x86_16
+
+const IArchBackend& x86Backend();
+
 }  // namespace dc

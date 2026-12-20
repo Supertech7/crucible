@@ -6,6 +6,7 @@
 
 #include "dc/arch_backend.hpp"
 #include "dc/cfg.hpp"
+#include "dc/ebpf_helpers.hpp"
 #include "dc/image.hpp"
 
 #include <cstdint>
@@ -65,6 +66,23 @@ bool hasUnsupportedMarker(const LiftedInsn& l) {
 
 }  // namespace
 
+namespace dc {
+namespace x86 {
+enum class X86CallConv { Cdecl, Stdcall, Fastcall, Thiscall };
+struct X86CallConvInfo {
+    const char* name = "";
+    std::vector<uint32_t> intArgRegs;
+    uint32_t retReg = 1;
+    bool calleeCleansStack = false;
+};
+X86CallConvInfo x86CallConvInfo(X86CallConv cc);
+}  // namespace x86
+namespace x86_16 {
+std::string formatInstruction16(Addr pc, std::span<const uint8_t> bytes);
+LiftedInsn liftInstruction16(Addr pc, std::span<const uint8_t> bytes);
+}  // namespace x86_16
+}  // namespace dc
+
 int main() {
     const dc::IArchBackend& be = dc::x64Backend();
 
@@ -86,9 +104,10 @@ int main() {
     CHECK(!be.canAssemble());
     CHECK(!be.assemble("nop", 0x1000).ok);
 
-    // Registry: the dc_x86 TU self-registers, so backendFor resolves.
+    // Registry: the dc_x86 TU self-registers both x64 and x86-32 backends.
     CHECK(dc::backendFor(dc::ArchId::X64) == &be);
-    CHECK(dc::backendFor(dc::ArchId::X86) == nullptr);
+    CHECK(dc::backendFor(dc::ArchId::X86) != nullptr);
+    CHECK(dc::backendFor(dc::ArchId::X86)->archId() == dc::ArchId::X86);
     CHECK(dc::backendFor(dc::ArchId::ARM) == nullptr);
 
     // ---- decode + format round-trips -------------------------------
@@ -2113,6 +2132,238 @@ int main() {
                 }
             }
         }
+    }
+
+    // ---- x86Arch(), arm32Arch(), archById(), and IA-32 slice ----------
+    {
+        const dc::ArchInfo& x86 = dc::x86Arch();
+        CHECK(x86.id == dc::ArchId::X86);
+        CHECK(x86.addrBits == 32);
+        CHECK(x86.name == "x86");
+        CHECK(dc::archById(dc::ArchId::X86) == &x86);
+        CHECK(x86.regs.size() == 16);
+        CHECK(x86.regs.find(1) != nullptr && x86.regs.find(1)->name == "eax");
+        CHECK(x86.regs.find(5) != nullptr && x86.regs.find(5)->name == "esp");
+        CHECK(x86.conv.isCallerSaved(1));   // eax
+        CHECK(x86.conv.isCalleeSaved(4));   // ebx
+        CHECK(x86.conv.isCalleeSaved(6));   // ebp
+        CHECK(x86.conv.isCalleeSaved(7));   // esi
+        CHECK(x86.conv.isCalleeSaved(8));   // edi
+
+        const dc::ArchInfo& arm32 = dc::arm32Arch();
+        CHECK(arm32.id == dc::ArchId::ARM);
+        CHECK(arm32.addrBits == 32);
+        CHECK(arm32.name == "arm32");
+        CHECK(dc::archById(dc::ArchId::ARM) == &arm32);
+        CHECK(arm32.regs.size() == 16);
+        CHECK(arm32.conv.intArgRegs.size() == 4);
+        CHECK(arm32.conv.retReg == 1);      // r0
+        CHECK(arm32.conv.stackPointer == 14); // sp
+        CHECK(arm32.conv.linkRegister == 15); // lr
+        CHECK(arm32.conv.isCallerSaved(1));
+        CHECK(arm32.conv.isCalleeSaved(5)); // r4
+
+        const dc::IArchBackend* be32 = dc::backendFor(dc::ArchId::X86);
+        CHECK(be32 != nullptr);
+        if (be32) {
+            // nop (90)
+            DecodedInsn dNop = dec(*be32, {0x90}, 0x1000);
+            CHECK(be32->formatDecoded(dNop, nullptr) == "nop");
+            LiftedInsn lNop = be32->liftDecoded(dNop);
+            CHECK(lNop.stmts.empty() && lNop.term.kind == TermKind::Fall);
+
+            // mov eax, 0x12345678 (B8 78 56 34 12)
+            DecodedInsn dMov = dec(*be32, {0xB8, 0x78, 0x56, 0x34, 0x12}, 0x1000);
+            LiftedInsn lMov = be32->liftDecoded(dMov);
+            CHECK(!hasUnsupportedMarker(lMov));
+            CHECK(lMov.stmts.size() == 1 && lMov.stmts[0].kind == StmtKind::Assign);
+            CHECK(lMov.stmts[0].dst == 1);
+
+            // push ebp (55) / pop ebp (5D)
+            LiftedInsn lPush = be32->liftDecoded(dec(*be32, {0x55}, 0x1005));
+            CHECK(!hasUnsupportedMarker(lPush) && lPush.stmts.size() == 2);
+            CHECK(lPush.stmts[1].kind == StmtKind::Store);
+            LiftedInsn lPop = be32->liftDecoded(dec(*be32, {0x5D}, 0x1006));
+            CHECK(!hasUnsupportedMarker(lPop) && lPop.stmts.size() == 2);
+            CHECK(lPop.stmts[0].kind == StmtKind::Assign && lPop.stmts[0].dst == 6);
+
+            // add eax, ebx (01 D8)
+            LiftedInsn lAdd = be32->liftDecoded(dec(*be32, {0x01, 0xD8}, 0x1007));
+            CHECK(!hasUnsupportedMarker(lAdd) && !lAdd.stmts.empty());
+            CHECK(lAdd.stmts[0].kind == StmtKind::Assign && lAdd.stmts[0].dst == 1);
+
+            // cmp eax, 0 (83 F8 00) + je +4 (74 04)
+            LiftedInsn lCmp = be32->liftDecoded(dec(*be32, {0x83, 0xF8, 0x00}, 0x1009));
+            CHECK(!hasUnsupportedMarker(lCmp) && !lCmp.stmts.empty());
+            LiftedInsn lJe = be32->liftDecoded(dec(*be32, {0x74, 0x04}, 0x100C));
+            CHECK(!hasUnsupportedMarker(lJe));
+            CHECK(lJe.term.kind == TermKind::CondJump);
+            CHECK(lJe.term.target == 0x1012);
+            CHECK(lJe.term.fallthrough == 0x100E);
+
+            // lea eax, [ebp - 4] (8D 45 FC)
+            LiftedInsn lLea = be32->liftDecoded(dec(*be32, {0x8D, 0x45, 0xFC}, 0x1010));
+            CHECK(!hasUnsupportedMarker(lLea) && lLea.stmts.size() == 1);
+            CHECK(lLea.stmts[0].dst == 1);
+
+            // inc ecx (41) / dec ecx (49)
+            LiftedInsn lInc = be32->liftDecoded(dec(*be32, {0x41}, 0x1013));
+            CHECK(!hasUnsupportedMarker(lInc) && lInc.stmts[0].dst == 2);
+            LiftedInsn lDec = be32->liftDecoded(dec(*be32, {0x49}, 0x1014));
+            CHECK(!hasUnsupportedMarker(lDec) && lDec.stmts[0].dst == 2);
+
+            // shl eax, 2 (C1 E0 02)
+            LiftedInsn lShl = be32->liftDecoded(dec(*be32, {0xC1, 0xE0, 0x02}, 0x1015));
+            CHECK(!hasUnsupportedMarker(lShl) && lShl.stmts[0].dst == 1);
+
+            // call +0x10 (E8 10 00 00 00) -> target 0x102D
+            LiftedInsn lCall = be32->liftDecoded(
+                dec(*be32, {0xE8, 0x10, 0x00, 0x00, 0x00}, 0x1018));
+            CHECK(!hasUnsupportedMarker(lCall));
+            CHECK(lCall.stmts.size() == 1 && lCall.stmts[0].kind == StmtKind::Call);
+            CHECK(lCall.stmts[0].callee->kind == dc::Expr::Kind::Imm);
+            CHECK(lCall.stmts[0].callee->imm == 0x102D);
+
+            // jmp +0x08 (EB 08) -> target 0x1027
+            LiftedInsn lJmp = be32->liftDecoded(dec(*be32, {0xEB, 0x08}, 0x101D));
+            CHECK(lJmp.term.kind == TermKind::Jump && lJmp.term.target == 0x1027);
+
+            // ret (C3)
+            LiftedInsn lRet = be32->liftDecoded(dec(*be32, {0xC3}, 0x101F));
+            CHECK(lRet.term.kind == TermKind::Return);
+            CHECK(lRet.term.retVal && lRet.term.retVal->kind == dc::Expr::Kind::Reg &&
+                  lRet.term.retVal->reg == 1);
+        }
+    }
+
+    // ---- x86-16 (real mode / BIOS / DOS / MBR) slice ----------------
+    {
+        // nop (90)
+        {
+            const std::vector<uint8_t> b = {0x90};
+            CHECK(dc::x86_16::formatInstruction16(0x7C00, b) == "nop");
+            LiftedInsn l = dc::x86_16::liftInstruction16(0x7C00, b);
+            CHECK(l.stmts.empty() && l.term.kind == TermKind::Fall);
+        }
+        // mov ax, 0x1234 (B8 34 12)
+        {
+            const std::vector<uint8_t> b = {0xB8, 0x34, 0x12};
+            LiftedInsn l = dc::x86_16::liftInstruction16(0x7C00, b);
+            CHECK(!hasUnsupportedMarker(l) && l.stmts.size() == 1);
+            CHECK(l.stmts[0].kind == StmtKind::Assign && l.stmts[0].dst == 1);
+            CHECK(l.stmts[0].value && l.stmts[0].value->kind == dc::Expr::Kind::Imm &&
+                  l.stmts[0].value->imm == 0x1234);
+        }
+        // push bp (55) / pop bp (5D) — 2-byte stack step in real mode
+        {
+            LiftedInsn lPush = dc::x86_16::liftInstruction16(0x7C03, std::vector<uint8_t>{0x55});
+            CHECK(!hasUnsupportedMarker(lPush) && lPush.stmts.size() == 2);
+            CHECK(lPush.stmts[1].kind == StmtKind::Store && lPush.stmts[1].width == 2);
+            LiftedInsn lPop = dc::x86_16::liftInstruction16(0x7C04, std::vector<uint8_t>{0x5D});
+            CHECK(!hasUnsupportedMarker(lPop) && lPop.stmts.size() == 2);
+            CHECK(lPop.stmts[0].kind == StmtKind::Assign && lPop.stmts[0].dst == 6);
+        }
+        // add ax, bx (01 D8)
+        {
+            LiftedInsn l = dc::x86_16::liftInstruction16(0x7C05, std::vector<uint8_t>{0x01, 0xD8});
+            CHECK(!hasUnsupportedMarker(l) && !l.stmts.empty());
+            CHECK(l.stmts[0].kind == StmtKind::Assign && l.stmts[0].dst == 1);
+        }
+        // cmp ax, 0 (83 F8 00) + jz +4 (74 04)
+        {
+            LiftedInsn lCmp = dc::x86_16::liftInstruction16(0x7C07, std::vector<uint8_t>{0x83, 0xF8, 0x00});
+            CHECK(!hasUnsupportedMarker(lCmp) && !lCmp.stmts.empty());
+            LiftedInsn lJz = dc::x86_16::liftInstruction16(0x7C0A, std::vector<uint8_t>{0x74, 0x04});
+            CHECK(lJz.term.kind == TermKind::CondJump && lJz.term.target == 0x7C10 &&
+                  lJz.term.fallthrough == 0x7C0C);
+        }
+        // lea ax, [bp - 2] (8D 46 FE)
+        {
+            LiftedInsn l = dc::x86_16::liftInstruction16(0x7C0C, std::vector<uint8_t>{0x8D, 0x46, 0xFE});
+            CHECK(!hasUnsupportedMarker(l) && l.stmts.size() == 1 && l.stmts[0].dst == 1);
+        }
+        // inc cx (41) / dec cx (49)
+        {
+            LiftedInsn lInc = dc::x86_16::liftInstruction16(0x7C0F, std::vector<uint8_t>{0x41});
+            CHECK(!hasUnsupportedMarker(lInc) && lInc.stmts[0].dst == 2);
+            LiftedInsn lDec = dc::x86_16::liftInstruction16(0x7C10, std::vector<uint8_t>{0x49});
+            CHECK(!hasUnsupportedMarker(lDec) && lDec.stmts[0].dst == 2);
+        }
+        // shl ax, 1 (D1 E0)
+        {
+            LiftedInsn l = dc::x86_16::liftInstruction16(0x7C11, std::vector<uint8_t>{0xD1, 0xE0});
+            CHECK(!hasUnsupportedMarker(l) && l.stmts[0].dst == 1);
+        }
+        // int 0x10 (CD 10)
+        {
+            LiftedInsn l = dc::x86_16::liftInstruction16(0x7C13, std::vector<uint8_t>{0xCD, 0x10});
+            CHECK(!hasUnsupportedMarker(l) && l.stmts.size() == 1);
+            CHECK(l.stmts[0].kind == StmtKind::Syscall && l.stmts[0].syscallNum == 0x10);
+        }
+        // call +0x0010 (E8 10 00) -> 0x7C28
+        {
+            LiftedInsn l = dc::x86_16::liftInstruction16(0x7C15, std::vector<uint8_t>{0xE8, 0x10, 0x00});
+            CHECK(!hasUnsupportedMarker(l) && l.stmts.size() == 1);
+            CHECK(l.stmts[0].kind == StmtKind::Call &&
+                  l.stmts[0].callee->kind == dc::Expr::Kind::Imm &&
+                  l.stmts[0].callee->imm == 0x7C28);
+        }
+        // jmp +0x06 (EB 06) -> 0x7C20
+        {
+            LiftedInsn l = dc::x86_16::liftInstruction16(0x7C18, std::vector<uint8_t>{0xEB, 0x06});
+            CHECK(l.term.kind == TermKind::Jump && l.term.target == 0x7C20);
+        }
+        // ret (C3), iret (CF), hlt (F4)
+        {
+            LiftedInsn lRet = dc::x86_16::liftInstruction16(0x7C1A, std::vector<uint8_t>{0xC3});
+            CHECK(lRet.term.kind == TermKind::Return && !lRet.term.trap);
+            LiftedInsn lIret = dc::x86_16::liftInstruction16(0x7C1B, std::vector<uint8_t>{0xCF});
+            CHECK(lIret.term.kind == TermKind::Return && !lIret.term.trap);
+            LiftedInsn lHlt = dc::x86_16::liftInstruction16(0x7C1C, std::vector<uint8_t>{0xF4});
+            CHECK(lHlt.term.kind == TermKind::Return && lHlt.term.trap);
+        }
+    }
+
+    // ---- ebpf_helpers.hpp + X86CallConvInfo ---------------------------
+    {
+        CHECK(std::string(dc::ebpf::bpfHelperName(1)) == "bpf_map_lookup_elem");
+        CHECK(std::string(dc::ebpf::bpfHelperName(2)) == "bpf_map_update_elem");
+        CHECK(std::string(dc::ebpf::bpfHelperName(6)) == "bpf_trace_printk");
+        CHECK(std::string(dc::ebpf::bpfHelperName(14)) == "bpf_get_current_pid_tgid");
+        CHECK(std::string(dc::ebpf::bpfHelperName(25)) == "bpf_perf_event_output");
+        CHECK(std::string(dc::ebpf::bpfHelperName(44)) == "bpf_xdp_adjust_head");
+        CHECK(std::string(dc::ebpf::bpfHelperName(131)) == "bpf_ringbuf_reserve");
+        CHECK(std::string(dc::ebpf::bpfHelperName(132)) == "bpf_ringbuf_submit");
+        CHECK(std::string(dc::ebpf::bpfHelperName(133)) == "bpf_ringbuf_discard");
+        CHECK(dc::ebpf::bpfHelperName(0) == nullptr);
+        CHECK(dc::ebpf::bpfHelperName(9999) == nullptr);
+        CHECK(dc::ebpf::formatHelperCall(1) == "bpf_map_lookup_elem");
+        CHECK(dc::ebpf::formatHelperCall(9999) == "bpf_helper_9999");
+
+        const auto cdeclInfo = dc::x86::x86CallConvInfo(dc::x86::X86CallConv::Cdecl);
+        CHECK(std::string(cdeclInfo.name) == "cdecl");
+        CHECK(cdeclInfo.intArgRegs.empty());
+        CHECK(cdeclInfo.retReg == 1);
+        CHECK(!cdeclInfo.calleeCleansStack);
+
+        const auto stdc = dc::x86::x86CallConvInfo(dc::x86::X86CallConv::Stdcall);
+        CHECK(std::string(stdc.name) == "stdcall");
+        CHECK(stdc.intArgRegs.empty());
+        CHECK(stdc.retReg == 1);
+        CHECK(stdc.calleeCleansStack);
+
+        const auto fastc = dc::x86::x86CallConvInfo(dc::x86::X86CallConv::Fastcall);
+        CHECK(std::string(fastc.name) == "fastcall");
+        CHECK(fastc.intArgRegs.size() == 2 &&
+              fastc.intArgRegs[0] == 2 && fastc.intArgRegs[1] == 3);
+        CHECK(fastc.retReg == 1);
+        CHECK(fastc.calleeCleansStack);
+
+        const auto thisc = dc::x86::x86CallConvInfo(dc::x86::X86CallConv::Thiscall);
+        CHECK(std::string(thisc.name) == "thiscall");
+        CHECK(thisc.intArgRegs.size() == 1 && thisc.intArgRegs[0] == 2);
+        CHECK(thisc.retReg == 1);
+        CHECK(thisc.calleeCleansStack);
     }
 
     if (failures == 0) {

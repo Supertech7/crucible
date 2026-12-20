@@ -30,6 +30,7 @@ RegisterFile buildRv32Regs() {
         file.entries.push_back({i, kIntNames[i], false});
     for (uint32_t i = 0; i < rv::FP_COUNT; ++i)
         file.entries.push_back({rv::fpRegAt(i), rvFpName(i), true});
+    file.buildIndex();
     return file;
 }
 
@@ -73,6 +74,7 @@ CallingConv buildRv32Conv() {
         else
             conv.callerSaved.insert(id);
     }
+    conv.buildMasks();
     return conv;
 }
 
@@ -144,6 +146,7 @@ RegisterFile buildX64Regs() {
         file.entries.push_back({i + 1, kGprNames[i], false});
     for (uint32_t i = 0; i < 16; ++i)
         file.entries.push_back({kX64Xmm0 + i, "xmm" + std::to_string(i), true});
+    file.buildIndex();
     return file;
 }
 
@@ -178,6 +181,7 @@ CallingConv buildX64Conv() {
     conv.calleeSaved.insert(kX64Rsp);
     conv.calleeSaved.insert(kX64Rbp);
     for (uint32_t r = kX64R12; r <= kX64R15; ++r) conv.calleeSaved.insert(r);
+    conv.buildMasks();
     return conv;
 }
 
@@ -218,6 +222,7 @@ RegisterFile buildArm64Regs() {
     file.entries.push_back({kA64Sp, "sp", false});
     for (uint32_t i = 0; i < 32; ++i)
         file.entries.push_back({kA64V0 + i, "v" + std::to_string(i), true});
+    file.buildIndex();
     return file;
 }
 
@@ -257,6 +262,7 @@ CallingConv buildArm64Conv() {
     // non-variadic calls; the v1 decoder rejects FP entirely, so keep the
     // conservative choice — every v reg caller-saved.
     for (uint32_t i = 0; i < 32; ++i) conv.callerSaved.insert(kA64V0 + i);
+    conv.buildMasks();
     return conv;
 }
 
@@ -275,13 +281,141 @@ const ArchInfo& arm64Arch() {
     return kA64;
 }
 
+// ---------------------------------------------------------------------------
+// IA-32 (x86-32) descriptor for the dc_x86 32-bit slice.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+RegisterFile buildX86Regs() {
+    static const char* kGprNames[8] = {
+        "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+    };
+    RegisterFile file;
+    file.entries.reserve(16);
+    for (uint32_t i = 0; i < 8; ++i)
+        file.entries.push_back({i + 1, kGprNames[i], false});
+    for (uint32_t i = 0; i < 8; ++i)
+        file.entries.push_back({kX64Xmm0 + i, "xmm" + std::to_string(i), true});
+    file.buildIndex();
+    return file;
+}
+
+CallingConv buildX86Conv() {
+    CallingConv conv;
+    // cdecl/stdcall pass arguments on the stack; return in eax / xmm0.
+    conv.retReg = kX64Rax;
+    conv.fpRetReg = kX64Xmm0;
+    conv.stackPointer = kX64Rsp;
+    conv.framePointer = kX64Rbp;
+    conv.linkRegister = 0;
+    conv.zeroReg = 0;
+    conv.intRegCount = 8;
+    conv.fpRegCount = 8;
+    conv.variadic = false;
+
+    // Caller-saved: eax, ecx, edx, xmm0..xmm7.
+    conv.callerSaved.insert(kX64Rax);
+    conv.callerSaved.insert(kX64Rcx);
+    conv.callerSaved.insert(kX64Rdx);
+    for (uint32_t i = 0; i < 8; ++i)
+        conv.callerSaved.insert(kX64Xmm0 + i);
+    // Callee-saved: ebx, esp, ebp, esi, edi.
+    conv.calleeSaved.insert(kX64Rbx);
+    conv.calleeSaved.insert(kX64Rsp);
+    conv.calleeSaved.insert(kX64Rbp);
+    conv.calleeSaved.insert(kX64Rsi);
+    conv.calleeSaved.insert(kX64Rdi);
+    conv.buildMasks();
+    return conv;
+}
+
+// ---------------------------------------------------------------------------
+// ARM32 (AAPCS32) descriptor for the dc_arm 32-bit / Thumb-2 slice.
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kA32R0 = 1;    // r0..r12 -> 1..13
+constexpr uint32_t kA32Sp = 14;
+constexpr uint32_t kA32Lr = 15;
+constexpr uint32_t kA32Pc = 16;
+
+RegisterFile buildArm32Regs() {
+    RegisterFile file;
+    file.entries.reserve(16);
+    for (uint32_t i = 0; i < 13; ++i)
+        file.entries.push_back({kA32R0 + i, "r" + std::to_string(i), false});
+    file.entries.push_back({kA32Sp, "sp", false});
+    file.entries.push_back({kA32Lr, "lr", false});
+    file.entries.push_back({kA32Pc, "pc", false});
+    file.buildIndex();
+    return file;
+}
+
+CallingConv buildArm32Conv() {
+    CallingConv conv;
+    // AAPCS32: integer args r0..r3, return r0.
+    for (uint32_t i = 0; i < 4; ++i)
+        conv.intArgRegs.push_back(kA32R0 + i);
+    conv.retReg = kA32R0;
+    conv.fpRetReg = 0;
+    conv.stackPointer = kA32Sp;
+    conv.framePointer = kA32R0 + 11;  // r11
+    conv.linkRegister = kA32Lr;
+    conv.zeroReg = 0;
+    conv.intRegCount = 16;
+    conv.fpRegCount = 0;
+    conv.variadic = false;
+
+    // Caller-saved: r0..r3, r12 (IP), lr. Callee-saved: r4..r11, sp.
+    for (uint32_t r = kA32R0; r <= kA32R0 + 3; ++r)
+        conv.callerSaved.insert(r);
+    conv.callerSaved.insert(kA32R0 + 12);  // r12
+    conv.callerSaved.insert(kA32Lr);
+    for (uint32_t r = kA32R0 + 4; r <= kA32R0 + 11; ++r)
+        conv.calleeSaved.insert(r);
+    conv.calleeSaved.insert(kA32Sp);
+    conv.scratchRegs.push_back(kA32R0 + 12);
+    conv.buildMasks();
+    return conv;
+}
+
+}  // namespace
+
+const ArchInfo& x86Arch() {
+    static const ArchInfo kX86 = [] {
+        ArchInfo a;
+        a.id = ArchId::X86;
+        a.addrBits = 32;
+        a.name = "x86";
+        a.regs = buildX86Regs();
+        a.conv = buildX86Conv();
+        return a;
+    }();
+    return kX86;
+}
+
+const ArchInfo& arm32Arch() {
+    static const ArchInfo kArm32 = [] {
+        ArchInfo a;
+        a.id = ArchId::ARM;
+        a.addrBits = 32;
+        a.name = "arm32";
+        a.regs = buildArm32Regs();
+        a.conv = buildArm32Conv();
+        return a;
+    }();
+    return kArm32;
+}
+
 const ArchInfo* archById(ArchId id) {
     switch (id) {
         case ArchId::RV32: return &rv32Info();
         case ArchId::RV64: return &rv64Arch();
+        case ArchId::X86: return &x86Arch();
         case ArchId::X64: return &x64Arch();
+        case ArchId::ARM: return &arm32Arch();
         case ArchId::AARCH64: return &arm64Arch();
-        default: return nullptr;  // X86/ARM/SLEIGH: TBD
+        default: return nullptr;  // SLEIGH: TBD
     }
 }
 

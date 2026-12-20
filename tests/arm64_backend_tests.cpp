@@ -5,6 +5,7 @@
 // Built as its own executable (dc_arm_tests) like dc_x86_tests.
 
 #include "dc/arch_backend.hpp"
+#include "dc/arm32.hpp"
 #include "dc/arm64.hpp"
 #include "dc/arm64_asm.hpp"
 
@@ -3582,6 +3583,107 @@ expectDisasm(be, 0x6EC02420u, "fcmgt v0.8h, v1.8h, v0.8h");
 
     // ---- backendFor() self-registration --------------------------------------
     CHECK(dc::backendFor(dc::ArchId::AARCH64) == &be);
+
+    // ---- ARM32 (A32) & Thumb-16/Thumb-2 vertical slice -----------------------
+    {
+        // A32 nop (0xe320f000)
+        auto nop = dc::arm32::decodeArm32(0xe320f000u, 0x1000);
+        CHECK(nop && nop->op == dc::arm32::Op::Nop);
+        CHECK(dc::arm32::formatInsn(*nop) == "nop");
+        CHECK(dc::arm32::liftArm32(*nop).stmts.empty());
+
+        // A32 mov r0, #42 (0xe3a0002a)
+        auto mov = dc::arm32::decodeArm32(0xe3a0002au, 0x1004);
+        CHECK(mov && mov->op == dc::arm32::Op::Mov && mov->hasImm && mov->imm == 42);
+        CHECK(dc::arm32::formatInsn(*mov) == "mov r0, #42");
+        auto movL = dc::arm32::liftArm32(*mov);
+        CHECK(movL.stmts.size() == 1 &&
+              movL.stmts[0].dst == dc::arm32::gprId(0));
+
+        // A32 add r2, r0, r1 (0xe0802001)
+        auto add = dc::arm32::decodeArm32(0xe0802001u, 0x1008);
+        CHECK(add && add->op == dc::arm32::Op::Add && !add->hasImm &&
+              add->rd == 2 && add->rn == 0 && add->rm == 1);
+        CHECK(dc::arm32::formatInsn(*add) == "add r2, r0, r1");
+        auto addL = dc::arm32::liftArm32(*add);
+        CHECK(addL.stmts.size() == 1 &&
+              addL.stmts[0].dst == dc::arm32::gprId(2));
+
+        // A32 ldr r3, [sp, #4] (0xe59d3004) / str r3, [sp, #4] (0xe58d3004)
+        auto ldr = dc::arm32::decodeArm32(0xe59d3004u, 0x100c);
+        CHECK(ldr && ldr->op == dc::arm32::Op::Ldr && ldr->rd == 3 &&
+              ldr->rn == 13 && ldr->imm == 4);
+        CHECK(dc::arm32::formatInsn(*ldr) == "ldr r3, [sp, #4]");
+        auto str = dc::arm32::decodeArm32(0xe58d3004u, 0x1010);
+        CHECK(str && str->op == dc::arm32::Op::Str && str->rd == 3 &&
+              str->rn == 13 && str->imm == 4);
+        auto strL = dc::arm32::liftArm32(*str);
+        CHECK(strL.stmts.size() == 1 &&
+              strL.stmts[0].kind == dc::StmtKind::Store);
+
+        // A32 push {r4, lr} (0xe92d4010) / pop {r4, pc} (0xe8bd8010)
+        auto push = dc::arm32::decodeArm32(0xe92d4010u, 0x1014);
+        CHECK(push && push->op == dc::arm32::Op::Push &&
+              push->regMask == 0x4010u);
+        auto pushL = dc::arm32::liftArm32(*push);
+        CHECK(pushL.stmts.size() == 3);  // sp adjust + 2 stores
+        auto pop = dc::arm32::decodeArm32(0xe8bd8010u, 0x1018);
+        CHECK(pop && pop->op == dc::arm32::Op::Pop && pop->regMask == 0x8010u);
+        auto popL = dc::arm32::liftArm32(*pop);
+        CHECK(popL.term.kind == dc::TermKind::Return);
+
+        // A32 b +0x10 (0xea000004 -> target = pc + 8 + 16 = 0x1034)
+        auto br = dc::arm32::decodeArm32(0xea000004u, 0x101c);
+        CHECK(br && br->op == dc::arm32::Op::B && br->target == 0x1034);
+        CHECK(dc::arm32::liftArm32(*br).term.kind == dc::TermKind::Jump);
+
+        // A32 bx lr (0xe12fff1e) -> Return
+        auto bxlr = dc::arm32::decodeArm32(0xe12fff1eu, 0x1020);
+        CHECK(bxlr && bxlr->op == dc::arm32::Op::Bx && bxlr->rn == 14);
+        CHECK(dc::arm32::liftArm32(*bxlr).term.kind == dc::TermKind::Return);
+
+        // A32 beq target (0x0a000002 -> CondJump)
+        auto beq = dc::arm32::decodeArm32(0x0a000002u, 0x1024);
+        CHECK(beq && beq->op == dc::arm32::Op::B &&
+              beq->cond == dc::arm32::Cond::EQ);
+        CHECK(dc::arm32::liftArm32(*beq).term.kind == dc::TermKind::CondJump);
+
+        // Thumb-16 movs r0, #7 (0x2007)
+        auto tmov = dc::arm32::decodeThumb16(0x2007u, 0x2000);
+        CHECK(tmov && tmov->op == dc::arm32::Op::Mov && tmov->isThumb &&
+              tmov->setFlags && tmov->rd == 0 && tmov->imm == 7);
+        CHECK(dc::arm32::formatInsn(*tmov) == "movs r0, #7");
+        CHECK(dc::arm32::liftArm32(*tmov).stmts.size() == 3);  // assign + N + Z
+
+        // Thumb-16 push {r4, lr} (0xb510) / pop {r4, pc} (0xbd10)
+        auto tpush = dc::arm32::decodeThumb16(0xb510u, 0x2002);
+        CHECK(tpush && tpush->op == dc::arm32::Op::Push &&
+              tpush->regMask == 0x4010u);
+        auto tpop = dc::arm32::decodeThumb16(0xbd10u, 0x2004);
+        CHECK(tpop && tpop->op == dc::arm32::Op::Pop &&
+              tpop->regMask == 0x8010u);
+        CHECK(dc::arm32::liftArm32(*tpop).term.kind == dc::TermKind::Return);
+
+        // Thumb-16 bne +4 (0xd102 -> target = 0x2006 + 4 + 4 = 0x200e)
+        auto tbne = dc::arm32::decodeThumb16(0xd102u, 0x2006);
+        CHECK(tbne && tbne->op == dc::arm32::Op::B &&
+              tbne->cond == dc::arm32::Cond::NE && tbne->target == 0x200e);
+        CHECK(dc::arm32::liftArm32(*tbne).term.kind == dc::TermKind::CondJump);
+
+        // Thumb-16 bx lr (0x4770) -> Return
+        auto tbxlr = dc::arm32::decodeThumb16(0x4770u, 0x2008);
+        CHECK(tbxlr && tbxlr->op == dc::arm32::Op::Bx && tbxlr->rn == 14);
+        CHECK(dc::arm32::liftArm32(*tbxlr).term.kind == dc::TermKind::Return);
+
+        // Thumb-2 32-bit BL +0x10 (hw1=0xf000, hw2=0xf808 -> target=0x200c+4+16=0x2020)
+        const uint8_t tblBytes[4] = {0x00, 0xf0, 0x08, 0xf8};
+        auto tbl = dc::arm32::decodeThumb(tblBytes, 0x200c);
+        CHECK(tbl && tbl->op == dc::arm32::Op::Bl && tbl->length == 4 &&
+              tbl->target == 0x2020);
+        auto tblL = dc::arm32::liftArm32(*tbl);
+        CHECK(tblL.stmts.size() == 1 &&
+              tblL.stmts[0].kind == dc::StmtKind::Call);
+    }
 
     if (failures == 0) {
         std::printf("dc_arm_tests: all checks passed\n");
