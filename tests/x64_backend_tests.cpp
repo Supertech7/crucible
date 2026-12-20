@@ -2660,6 +2660,80 @@ int main() {
         // Raw buffer fallback returns extracted == false.
         const auto raw = dc::vm::extractVmCode("ebpf", bpfCode.data(), bpfCode.size());
         CHECK(!raw.extracted);
+
+        // Minimal valid Java .class (Java 17, CP[1] = "Code", 1 method with Code attr).
+        const std::vector<uint8_t> jvmClass = {
+            0xCA, 0xFE, 0xBA, 0xBE,  // magic
+            0x00, 0x00,              // minor = 0
+            0x00, 0x3D,              // major = 61 (Java 17)
+            0x00, 0x02,              // cp_count = 2 (slot 1)
+            0x01, 0x00, 0x04, 'C', 'o', 'd', 'e',  // CP[1] Utf8 "Code"
+            0x00, 0x01,              // access_flags
+            0x00, 0x00,              // this_class
+            0x00, 0x00,              // super_class
+            0x00, 0x00,              // interfaces_count = 0
+            0x00, 0x00,              // fields_count = 0
+            0x00, 0x01,              // methods_count = 1
+            0x00, 0x01,              // method access_flags
+            0x00, 0x01,              // method name_index
+            0x00, 0x01,              // method desc_index
+            0x00, 0x01,              // method attributes_count = 1
+            0x00, 0x01,              // attr_name_index = 1 ("Code")
+            0x00, 0x00, 0x00, 0x0E,  // attr_length = 14 (2+2+4+2+2+2)
+            0x00, 0x01,              // max_stack = 1
+            0x00, 0x01,              // max_locals = 1
+            0x00, 0x00, 0x00, 0x02,  // code_length = 2
+            0x04, 0xAC,              // iconst_1; ireturn
+            0x00, 0x00,              // exception_table_length = 0
+            0x00, 0x00,              // code attributes_count = 0
+        };
+        const auto jex = dc::vm::extractVmCode("jvm", jvmClass.data(), jvmClass.size());
+        CHECK(jex.extracted);
+        CHECK(jex.label == "jvm.method[0].Code");
+        CHECK(jex.bytes.size() == 2 && jex.bytes[0] == 0x04 && jex.bytes[1] == 0xAC);
+
+        // Minimal synthetic DEX with 1 class_def -> class_data -> code_item.
+        std::vector<uint8_t> dex(176, 0);
+        auto putDexU32 = [&](size_t o, uint32_t v) {
+            for (size_t i = 0; i < 4; ++i)
+                dex[o + i] = static_cast<uint8_t>((v >> (8u * i)) & 0xFFu);
+        };
+        dex[0] = 'd'; dex[1] = 'e'; dex[2] = 'x'; dex[3] = '\n';
+        dex[4] = '0'; dex[5] = '3'; dex[6] = '9'; dex[7] = 0;
+        putDexU32(96, 1);    // class_defs_size = 1
+        putDexU32(100, 112); // class_defs_off = 112
+        putDexU32(112 + 24, 144); // class_data_off = 144
+        // class_data_item at 144: 0 static, 0 instance, 1 direct, 0 virtual
+        dex[144] = 0; dex[145] = 0; dex[146] = 1; dex[147] = 0;
+        // method: diff=0, access=1, code_off=152
+        dex[148] = 0; dex[149] = 1; dex[150] = 0x98; dex[151] = 0x01; // ULEB128(152) = 0x98, 0x01
+        // code_item at 152: insns_size = 2 units (4 bytes) at 168
+        putDexU32(152 + 12, 2);
+        dex[168] = 0x12; dex[169] = 0x10; // const/4 v0, #1
+        dex[170] = 0x0F; dex[171] = 0x00; // return v0
+        const auto dexEx = dc::vm::extractVmCode("dalvik", dex.data(), dex.size());
+        CHECK(dexEx.extracted);
+        CHECK(dexEx.label == "dex.code[0]");
+        CHECK(dexEx.baseOffset == 168);
+        CHECK(dexEx.bytes.size() == 4 &&
+              dexEx.bytes[0] == 0x12 && dexEx.bytes[2] == 0x0F);
+
+        // Minimal synthetic CPython 3.12 .pyc with marshaled TYPE_CODE + co_code.
+        std::vector<uint8_t> pyc(16, 0);
+        pyc[0] = 0xCB; pyc[1] = 0x0D; pyc[2] = 0x0D; pyc[3] = 0x0A;
+        pyc.push_back(static_cast<uint8_t>('c' | 0x80));  // TYPE_CODE | FLAG_REF
+        pyc.resize(16 + 1 + 20, 0);                        // 5 x u32 header fields
+        pyc.push_back('s');                                // TYPE_STRING (co_code)
+        pyc.push_back(2); pyc.push_back(0); pyc.push_back(0); pyc.push_back(0); // len = 2
+        pyc.push_back(0x79); pyc.push_back(0x00);          // RETURN_CONST 0
+        const auto pycEx = dc::vm::extractVmCode("pyc", pyc.data(), pyc.size());
+        CHECK(pycEx.extracted);
+        CHECK(pycEx.label == "pyc.co_code[0]");
+        CHECK(pycEx.bytes.size() == 2 && pycEx.bytes[0] == 0x79 && pycEx.bytes[1] == 0x00);
+
+        // Malformed .pyc falls back cleanly (extracted == false).
+        const std::vector<uint8_t> badPyc = {0xCB, 0x0D, 0x0D, 0x0A};
+        CHECK(!dc::vm::extractVmCode("pyc", badPyc.data(), badPyc.size()).extracted);
     }
 
     if (failures == 0) {
