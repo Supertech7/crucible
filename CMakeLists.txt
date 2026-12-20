@@ -84,6 +84,18 @@ add_library(dc
     src/smt.cpp
     src/smt_expr.cpp
 )
+option(DC_USE_PCH "Enable precompiled headers for core dc library" OFF)
+if(DC_USE_PCH)
+    target_precompile_headers(dc PRIVATE
+        <memory>
+        <string>
+        <vector>
+        <unordered_map>
+        <unordered_set>
+        <cstdint>
+    )
+endif()
+
 target_include_directories(dc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
 

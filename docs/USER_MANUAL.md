@@ -162,6 +162,8 @@ rejected.
 | `--all` | Decompile every function symbol. |
 | `--dump-ir` | Print the lifted IR before the C output. |
 | `--dump-cfg` | Print the control-flow graph before the C output. |
+| `--dump-cfg-dot` | Print each function's control-flow graph as Graphviz DOT (colored branch/switch edges, block ranges, statement counts). |
+| `--vm ARCH\|auto` | Disassemble and lift a raw bytecode/VM blob (`ebpf`, `wasm`, `evm`, `jvm`, `dalvik`, `luavm`, `cil`, `pyc`, or `auto` container detection via `dc::vm::detectVmContainer`). Combine with `--dump-ir` for lifted IR. |
 | `--dump-disasm` | Print the disassembly before the C output. |
 | `--no-structure` | Emit labels/`goto` instead of structured `if`/`else`/loops/`switch`. |
 | `--with-callees` | Include direct callees recursively (bounded export). |
@@ -863,6 +865,26 @@ Decompilation backends (decode → lift → shared IR pipeline):
 - **x86-64** — `--image` ELF64 `EM_X86_64`, PE x64, Mach-O x86_64 slices,
   or `--raw --arch x64` (Zydis decode, EVEX/AVX-512 lift).
 - **AArch64** — `--image` ELF64 `EM_AARCH64`, PE ARM64, Mach-O arm64
+
+### Expanded profiles, VM bytecode slices & metrics
+
+- **Firmware ISA profile catalog (`--profiles`, `--profile NAME`)**: 62 built-in
+  profiles (4 native Tier-1: `rv32`, `rv64`, `x64`, `aarch64`; 58 Tier-2
+  `--sleigh` profiles covering embedded/DSP, enterprise/legacy, retro/console,
+  FPGA soft-cores, and niche targets). See [`FIRMWARE_PROFILES.md`](FIRMWARE_PROFILES.md).
+- **VM / bytecode dispatch (`--vm <arch|auto>`)**: header-only decode, format,
+  and IR lift slices for `ebpf`, `wasm`, `evm`, `jvm`, `dalvik`, `luavm`,
+  `cil`, and `pyc` (CPython 3.11–3.13) via `include/dc/vm_dispatch.hpp`, with
+  container auto-detection (`\x00asm`, `dex\n`, JVM `.class`, `.pyc` magic,
+  ELF `EM_BPF`).
+- **MCP VM tools**: `list_vm_targets` enumerates the 8 VM targets;
+  `disassemble_vm` accepts `path` or `hex` (plus optional `arch`/`base`) and
+  returns disassembly text plus lifted block/statement counts.
+- **Per-function metrics (`include/dc/metrics.hpp`)**:
+  `dc::computeFunctionMetrics(fn)` computes cyclomatic complexity (`E - N + 2`),
+  block/edge/statement counts, direct/indirect/tail calls, switches, unresolved
+  indirect jumps, syscalls, loads, stores, and returns;
+  `dc::formatFunctionMetricsJson(...)` serializes results as JSON.
   slices, or `--raw --arch arm64` (ARMv8 decode/lift).
 - **SLEIGH specs** — `--image --sleigh spec.sl` decodes/lifts any ISA
   described by a `.slaspec` file (with `.sinc` includes, `.cspec`

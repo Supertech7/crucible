@@ -40,9 +40,9 @@ int main(int argc, char** argv) {
   (rewind over an undo ring), a GDB-remote stub with reverse-execution
   support, and native process debugging on Windows (win32) and Linux
   (ptrace).
-- **MCP server** — 78 Model Context Protocol tools (`--mcp`) exposing
-  decompilation, xrefs, signatures, project editing, and live debug
-  sessions to AI agents.
+- **MCP server** — 80 Model Context Protocol tools (`--mcp`) exposing
+  decompilation, xrefs, signatures, project editing, VM/bytecode disassembly,
+  and live debug sessions to AI agents.
 - **Collaboration** — Qt 6 GUI front-end (`re-gui`), a `.reproj` SQLite
   project database with undo/redo and comments, and a sync server
   (`re-server` / `re-collab`) for shared analysis.
@@ -50,8 +50,15 @@ int main(int argc, char** argv) {
   files and lifts a bounded p-code subset, plus a plugin SDK for custom
   architecture backends (C ABI).
 - **Analysis inventory** — function/string/object discovery, entropy and
-  unpacking analysis, FID/bsim binary similarity, signature matching,
-  binary diffing, SARIF reporting, and a headless batch runner for CI.
+  unpacking analysis, per-function CFG complexity metrics (`dc::metrics`),
+  per-function Graphviz DOT export (`--dump-cfg-dot`), FID/bsim binary
+  similarity, signature matching, binary diffing, SARIF reporting (including
+  indirect-flow and syscall findings), and a headless batch runner for CI.
+- **Broad ISA & VM coverage** — 62 built-in firmware profiles (`--profiles`),
+  native/header-only slices for x86-32, x86-16, ARM32/Thumb-2, eBPF,
+  WebAssembly, EVM, JVM, Dalvik, Lua 5.4, .NET CIL, and Python `.pyc`
+  (3.11–3.13), plus unified `--vm <arch|auto>` dispatch with container
+  auto-detection.
 
 ## Input formats
 
@@ -141,7 +148,7 @@ Pseudo-C goes to stdout; diagnostics, stats, and progress go to stderr, so
 
 ## MCP & AI Assistant Integration
 
-Crucible's 78-tool MCP server (`crucible --mcp sample.elf`) connects directly
+Crucible's 80-tool MCP server (`crucible --mcp sample.elf`) connects directly
 to AI coding and security agents (Claude Code, Codex CLI, Cursor, Cline,
 OpenCode) backed by **OrcaRouter** (200+ models, `orcarouter/free`,
 `orcarouter/auto`, and `orca/orcacyber-ultra-1.0`), **OpenAI**, or local
