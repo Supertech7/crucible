@@ -5222,8 +5222,7 @@ public:
     // approximation; call-site clamping must agree with the final prototypes.
     void adoptProgramCalleeTypes(
         const std::unordered_map<Addr, CalleeTypes::Info>& infos) {
-        for (const auto& [addr, info] : infos)
-            calleeTypes_.infos[addr] = info;
+        calleeTypes_.finalInfos = &infos;
 
         // Constructor-time callee queries are sometimes still unknown: the
         // authoritative whole-program prototypes are fixed only after every

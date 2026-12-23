@@ -952,6 +952,10 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 // division the guard excluded). Track and exclude them;
                 // Select conditions themselves are unconditional.
                 std::pmr::unordered_set<const Expr*> condNodes(&scratch);
+                // First-visit position of each node. useCount is keyed by
+                // pointer, so its iteration order varies between runs;
+                // candidates of equal size are ranked by this instead.
+                std::pmr::unordered_map<const Expr*, uint32_t> visitOrder(&scratch);
                 const std::function<void(const ExprPtr&, bool)> walk =
                     [&](const ExprPtr& e, bool underArm) {
                         if (!e) return;
@@ -959,6 +963,8 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                         nodeRef[e.get()] = e;
                         if (underArm) condNodes.insert(e.get());
                         if (!visited.insert(e.get()).second) return;
+                        visitOrder.emplace(e.get(),
+                                           static_cast<uint32_t>(visitOrder.size()));
                         const bool arm =
                             underArm || e->kind == Expr::Kind::Select;
                         if (e->kind == Expr::Kind::Select) {
@@ -1091,6 +1097,7 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                 for (;;) {
                     const Expr* best = nullptr;
                     uint64_t bestSize = 0;
+                    uint32_t bestOrder = 0;
                     for (const auto& [p, c] : useCount) {
                         if (c < 2 || !hoistable(p)) continue;
                         if (condNodes.count(p) &&
@@ -1104,9 +1111,13 @@ std::string stmtText(const Stmt& stmt, const ProgramView& elf, const TypeMap* ty
                         // text across the temps (the load printed once per
                         // byte-extraction temp); hoisting inner-first makes
                         // every composite print small against the temp.
-                        if (sz >= 3 && (!best || sz < bestSize)) {
+                        if (sz < 3) continue;
+                        const uint32_t ord = visitOrder[p];
+                        if (!best || sz < bestSize ||
+                            (sz == bestSize && ord < bestOrder)) {
                             best = p;
                             bestSize = sz;
+                            bestOrder = ord;
                         }
                     }
                     if (!best || dagTemps >= 24) break;

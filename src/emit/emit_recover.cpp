@@ -68,6 +68,10 @@ const CalleeTypes::Info* CalleeTypes::info(const ProgramView& elf, Addr addr) {
     const ArchInfo* viewAi = archById(elf.arch());
     const ArchInfo& ai = this->arch ? *this->arch
                           : (viewAi ? *viewAi : rv32Arch());
+    if (finalInfos) {
+        const auto fit = finalInfos->find(addr);
+        if (fit != finalInfos->end()) return &fit->second;
+    }
     const auto it = infos.find(addr);
     if (it != infos.end()) return &it->second;
     // Frozen program-wide snapshot fallback: any target the serial scan
