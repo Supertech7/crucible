@@ -8,16 +8,48 @@ namespace dc {
 // released by ~SmtSolver), so they are non-const: they mutate owned_.
 // Queries that do not mint new terms (toString/modelBvU64) stay const.
 
+namespace {
+
+// One idle Z3 context per thread, handed back by releaseAll() and reused
+// by the next create() on that thread. Z3_mk_context costs milliseconds,
+// which dominated passes that make one solver per function. A context is
+// only ever used by the thread currently owning its SmtSolver, so the
+// cache needs no locking. Z3_mk_context contexts keep every ast alive
+// until deletion, hence the reuse cap.
+constexpr unsigned kMaxCtxUses = 64;
+
+struct IdleCtx {
+    Z3_config cfg = nullptr;
+    Z3_context ctx = nullptr;
+    unsigned uses = 0;
+    ~IdleCtx() {
+        if (ctx) Z3_del_context(ctx);
+        if (cfg) Z3_del_config(cfg);
+    }
+};
+
+thread_local IdleCtx tlsIdleCtx;
+
+}  // namespace
+
 Result<SmtSolver> SmtSolver::create() {
     SmtSolver s;
-    s.cfg_ = Z3_mk_config();
-    // Model construction is on by default for Z3_mk_solver; model
-    // validation is a shell-only parameter and is left at its default.
-    s.ctx_ = Z3_mk_context(s.cfg_);
-    if (!s.ctx_) {
-        if (s.cfg_) Z3_del_config(s.cfg_);
-        return Result<SmtSolver>::failure("Z3_mk_context failed");
+    if (tlsIdleCtx.ctx) {
+        s.cfg_ = std::exchange(tlsIdleCtx.cfg, nullptr);
+        s.ctx_ = std::exchange(tlsIdleCtx.ctx, nullptr);
+        s.ctxUses_ = tlsIdleCtx.uses;
+    } else {
+        s.cfg_ = Z3_mk_config();
+        // Model construction is on by default for Z3_mk_solver; model
+        // validation is a shell-only parameter and is left at its default.
+        s.ctx_ = Z3_mk_context(s.cfg_);
+        if (!s.ctx_) {
+            if (s.cfg_) Z3_del_config(s.cfg_);
+            s.cfg_ = nullptr;
+            return Result<SmtSolver>::failure("Z3_mk_context failed");
+        }
     }
+    ++s.ctxUses_;
     s.solver_ = Z3_mk_solver(s.ctx_);
     if (!s.solver_) {
         Z3_del_context(s.ctx_);
@@ -39,6 +71,8 @@ SmtSolver::SmtSolver(SmtSolver&& o) noexcept
       ctx_(std::exchange(o.ctx_, nullptr)),
       solver_(std::exchange(o.solver_, nullptr)),
       model_(std::exchange(o.model_, nullptr)),
+      modelPending_(std::exchange(o.modelPending_, false)),
+      ctxUses_(std::exchange(o.ctxUses_, 0u)),
       owned_(std::move(o.owned_)),
       sorts_(std::move(o.sorts_)) {}
 
@@ -49,6 +83,8 @@ SmtSolver& SmtSolver::operator=(SmtSolver&& o) noexcept {
         ctx_ = std::exchange(o.ctx_, nullptr);
         solver_ = std::exchange(o.solver_, nullptr);
         model_ = std::exchange(o.model_, nullptr);
+        modelPending_ = std::exchange(o.modelPending_, false);
+        ctxUses_ = std::exchange(o.ctxUses_, 0u);
         owned_ = std::move(o.owned_);
         sorts_ = std::move(o.sorts_);
     }
@@ -56,6 +92,7 @@ SmtSolver& SmtSolver::operator=(SmtSolver&& o) noexcept {
 }
 
 void SmtSolver::releaseAll() {
+    modelPending_ = false;
     if (model_) {
         Z3_model_dec_ref(ctx_, model_);
         model_ = nullptr;
@@ -68,8 +105,15 @@ void SmtSolver::releaseAll() {
         for (Z3_ast a : owned_) Z3_dec_ref(ctx_, a);
         owned_.clear();
         sorts_.clear();
-        Z3_del_context(ctx_);
+        if (cfg_ && !tlsIdleCtx.ctx && ctxUses_ < kMaxCtxUses) {
+            tlsIdleCtx.cfg = std::exchange(cfg_, nullptr);
+            tlsIdleCtx.ctx = ctx_;
+            tlsIdleCtx.uses = ctxUses_;
+        } else {
+            Z3_del_context(ctx_);
+        }
         ctx_ = nullptr;
+        ctxUses_ = 0;
     } else {
         owned_.clear();
         sorts_.clear();
@@ -200,11 +244,22 @@ Z3_ast SmtSolver::implies(Z3_ast a, Z3_ast b) {
 // Solving
 // ---------------------------------------------------------------------------
 
+void SmtSolver::fetchModel() const {
+    if (!modelPending_) return;
+    modelPending_ = false;
+    model_ = Z3_solver_get_model(ctx_, solver_);
+    if (model_) Z3_model_inc_ref(ctx_, model_);
+}
+
 void SmtSolver::assertFormula(Z3_ast formula) {
+    fetchModel();  // the documented model lifetime outlives new assertions
     Z3_solver_assert(ctx_, solver_, formula);
 }
 
-void SmtSolver::push() { Z3_solver_push(ctx_, solver_); }
+void SmtSolver::push() {
+    fetchModel();
+    Z3_solver_push(ctx_, solver_);
+}
 
 void SmtSolver::setTimeoutMs(unsigned ms) {
     if (!ctx_ || !solver_) return;
@@ -220,6 +275,7 @@ void SmtSolver::setTimeoutMs(unsigned ms) {
 void SmtSolver::pop() {
     Z3_solver_pop(ctx_, solver_, 1);
     // Popped scopes invalidate the previous model.
+    modelPending_ = false;
     if (model_) {
         Z3_model_dec_ref(ctx_, model_);
         model_ = nullptr;
@@ -232,11 +288,9 @@ SmtSolver::Status SmtSolver::check() {
         Z3_model_dec_ref(ctx_, model_);
         model_ = nullptr;
     }
-    if (r == Z3_L_TRUE) {
-        model_ = Z3_solver_get_model(ctx_, solver_);
-        if (model_) Z3_model_inc_ref(ctx_, model_);
-        return Status::Sat;
-    }
+    // Most callers only want the verdict; the model is fetched on demand.
+    modelPending_ = (r == Z3_L_TRUE);
+    if (r == Z3_L_TRUE) return Status::Sat;
     if (r == Z3_L_FALSE) return Status::Unsat;
     return Status::Unknown;
 }
@@ -251,6 +305,7 @@ std::string SmtSolver::toString(Z3_ast term) const {
 // ---------------------------------------------------------------------------
 
 Z3_ast SmtSolver::modelAst(Z3_ast term) {
+    fetchModel();
     if (!model_) return nullptr;
     Z3_ast v = nullptr;
     if (!Z3_model_eval(ctx_, model_, term, true, &v) || !v) return nullptr;
@@ -258,6 +313,7 @@ Z3_ast SmtSolver::modelAst(Z3_ast term) {
 }
 
 Result<uint64_t> SmtSolver::modelBvU64(Z3_ast var) const {
+    fetchModel();
     if (!model_) {
         return Result<uint64_t>::failure("no model (check() did not return Sat)");
     }
