@@ -3960,3 +3960,42 @@ compression additional -14.1% (`e53996b`). Residual composition is now
 semantic content: 46% ordinary assignments, 14% vector lane decomposition
 (real lane trees, not ceremony), 6.5% goto lines. Big-line pathology is
 dead: 95.8%+ of bytes live in sub-800-char lines.
+
+## probeRet single-line early accounting (VALIDATED)
+
+`Structurer::probeRet` (src/emit/emit_emit.cpp) re-emits a candidate arm
+region transactionally just to test whether it collapses to one
+`return <expr>;` line — and ~91% of emitSeq entries on large static
+binaries happen inside such doomed probes (rolled back). gprof showed
+`stmtText` at ~36% of runtime almost entirely from this re-emission.
+
+The `specLineProbe_`/`specLineCount_`/`specLineBad_` fields now track
+line shape inside `line()`: once a probe emits a second line or a
+non-`return ...;` first line it can never succeed, so `specLineBad_`
+suppresses further `line()` output and `emitStmts` skips `stmtText`
+(the dominant cost) for the rest of that probe.
+
+**Invariants — do not "optimize" these away:**
+
+- emitSeq/advance/emitCond/emitLoop/emitGuardedWhile/emitElseIf/
+  tryGuardedCont must NOT early-return on `specLineBad_`. They keep
+  walking so every emitSeq entry still decrements `specBudget_` and
+  every control-flow decision is made on real IR state exactly as the
+  unaborted probe would. Early-abort variants were tried and rejected:
+  they conserve budget, which flips budget-bound structuring decisions
+  downstream (observed: nested-ternary vs nested-if divergence on the
+  600-block `check_branch_chain` fixture, ~220-line diffs on
+  hello_static_x64_O2).
+- `probeRet` saves/restores all three specLine fields around its
+  `emitSeq`, and the three other transactional emitters (switch-arm
+  duplication, `emitElseIf`, `tryGuardedCont`) restore
+  `specLineCount_`/`specLineBad_` inside their `rollback()` lambdas —
+  rolled-back speculative lines must not poison an enclosing probe's
+  line count.
+- Nested `probeRet` calls reset the window (`specLineProbe_=true,
+  count=0, bad=false`) and see real appended output, so inner probes
+  make identical accept/reject decisions.
+- Verified: hello_static_x64_O2 output byte-identical, ~27-35% faster
+  (44.7s -> 32.6s MSVC, 90.4s -> 59.0s WSL -pg build); rv64 identical;
+  aarch64 identical modulo a pre-existing run-to-run nondeterminism in
+  one condition expression (reproduces on the unpatched binary).
