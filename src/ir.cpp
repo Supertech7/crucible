@@ -1897,8 +1897,49 @@ bool isPure(const ExprPtr& expr) {
 
 namespace {
 
+// Open-addressed pointer set for expr-walk `visited` marks. Expr DAGs are
+// small in practice, so a 128-slot linear-probe table on the stack avoids
+// the unordered_set's per-node heap allocation on every walk. Past ~75%
+// load the live entries migrate into a heap unordered_set and the table
+// is bypassed, so arbitrarily large exprs still dedup correctly.
+// insert() returns true when the pointer was not already present.
+struct ExprPtrSet {
+    static constexpr size_t kCap = 128;
+    const Expr* slots[kCap]{};
+    size_t count = 0;
+    std::unique_ptr<std::unordered_set<const Expr*>> big;
+
+    ExprPtrSet() = default;
+    ExprPtrSet(const ExprPtrSet&) = delete;
+    ExprPtrSet& operator=(const ExprPtrSet&) = delete;
+
+    bool insert(const Expr* p) {
+        if (big) return big->insert(p).second;
+        size_t i = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) >> 4) *
+                       0x9E3779B97F4A7C15ull >>
+                   (64 - 7);
+        i &= kCap - 1;
+        while (slots[i]) {
+            if (slots[i] == p) return false;
+            i = (i + 1) & (kCap - 1);
+        }
+        slots[i] = p;
+        if (++count * 4 >= kCap * 3) spill();
+        return true;
+    }
+
+    void spill() {
+        big = std::make_unique<std::unordered_set<const Expr*>>();
+        big->reserve(kCap * 2);
+        for (const Expr* s : slots)
+            if (s) big->insert(s);
+        std::fill(std::begin(slots), std::end(slots), nullptr);
+        count = 0;
+    }
+};
+
 bool exprReadsRegImpl(const ExprPtr& expr, uint32_t reg,
-                      std::unordered_set<const Expr*>& visited) {
+                      ExprPtrSet& visited) {
     if (!expr) return false;
     switch (expr->kind) {
         case Expr::Kind::Reg:
@@ -1911,7 +1952,7 @@ bool exprReadsRegImpl(const ExprPtr& expr, uint32_t reg,
         default:
             break;
     }
-    if (!visited.insert(expr.get()).second) return false;
+    if (!visited.insert(expr.get())) return false;
     switch (expr->kind) {
         case Expr::Kind::Bin:
             return exprReadsRegImpl(expr->lhs, reg, visited) ||
@@ -1956,7 +1997,7 @@ bool exprReadsReg(const ExprPtr& expr, uint32_t reg) {
         default:
             break;
     }
-    std::unordered_set<const Expr*> visited;
+    ExprPtrSet visited;
     return exprReadsRegImpl(expr, reg, visited);
 }
 
@@ -2065,7 +2106,7 @@ ExprPtr resolveRegExprs(const ExprPtr& e,
 namespace {
 
 void collectReadsImpl(const ExprPtr& expr, std::unordered_set<uint32_t>& reads,
-                      std::unordered_set<const Expr*>& visited) {
+                      ExprPtrSet& visited) {
     if (!expr) return;
     switch (expr->kind) {
         case Expr::Kind::Reg:
@@ -2079,7 +2120,7 @@ void collectReadsImpl(const ExprPtr& expr, std::unordered_set<uint32_t>& reads,
         default:
             break;
     }
-    if (!visited.insert(expr.get()).second) return;
+    if (!visited.insert(expr.get())) return;
     switch (expr->kind) {
         case Expr::Kind::Bin:
         case Expr::Kind::Concat:
@@ -2125,7 +2166,7 @@ void collectReads(const ExprPtr& expr, std::unordered_set<uint32_t>& reads) {
         default:
             break;
     }
-    std::unordered_set<const Expr*> visited;
+    ExprPtrSet visited;
     collectReadsImpl(expr, reads, visited);
 }
 
@@ -2412,7 +2453,7 @@ void collectTermReadsAll(const Terminator& term, std::unordered_set<uint32_t>& r
 namespace {
 
 void collectExprImmsImpl(const ExprPtr& expr, std::unordered_set<Addr>& imms,
-                         std::unordered_set<const Expr*>& visited) {
+                         ExprPtrSet& visited) {
     if (!expr) return;
     switch (expr->kind) {
         case Expr::Kind::Imm:
@@ -2426,7 +2467,7 @@ void collectExprImmsImpl(const ExprPtr& expr, std::unordered_set<Addr>& imms,
         default:
             break;
     }
-    if (!visited.insert(expr.get()).second) return;
+    if (!visited.insert(expr.get())) return;
     switch (expr->kind) {
         case Expr::Kind::Bin:
         case Expr::Kind::Concat:
@@ -2478,7 +2519,7 @@ void collectExprImms(const ExprPtr& expr, std::unordered_set<Addr>& imms) {
         default:
             break;
     }
-    std::unordered_set<const Expr*> visited;
+    ExprPtrSet visited;
     collectExprImmsImpl(expr, imms, visited);
 }
 

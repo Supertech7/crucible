@@ -3999,3 +3999,17 @@ suppresses further `line()` output and `emitStmts` skips `stmtText`
   (44.7s -> 32.6s MSVC, 90.4s -> 59.0s WSL -pg build); rv64 identical;
   aarch64 identical modulo a pre-existing run-to-run nondeterminism in
   one condition expression (reproduces on the unpatched binary).
+
+
+## ExprPtrSet visited-mark table in ir.cpp walkers (VALIDATED)
+
+src/ir.cpp expr walkers (exprReadsRegImpl, collectReadsImpl,
+collectExprImmsImpl) share an ExprPtrSet for cycle/de-dup marks instead of
+std::unordered_set<const Expr*>: a 128-slot open-addressed linear-probe table
+on the stack (golden-ratio hash of the pointer, 75% load factor) that spills
+into a heap unordered_set for large exprs. Do NOT revert to per-call
+unordered_set (tens of millions of node allocs; ~25% of hsx64_O2 runtime) and
+do NOT shrink kCap below ~96 without re-measuring - small exprs dominate.
+insert() returns true when newly inserted (replaces
+!set.insert(p).second). Verified byte-identical output on
+hello_static_x64_O2; 153/153 decompile/difftest/ir tests pass.
