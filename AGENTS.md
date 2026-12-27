@@ -4013,3 +4013,9 @@ do NOT shrink kCap below ~96 without re-measuring - small exprs dominate.
 insert() returns true when newly inserted (replaces
 !set.insert(p).second). Verified byte-identical output on
 hello_static_x64_O2; 153/153 decompile/difftest/ir tests pass.
+
+Expr also has explicit move ctor/assignment (moveFrom in ir.cpp): intern()
+takes Expr by value and every factory passes std::move(node); without move
+ops each intern paid a full copyFrom plus shared_ptr refcount churn on
+lhs/rhs/selElse/args (~15M copies per hsx64_O2 run). moveFrom poisons the
+source to Kind::Opaque so a reused husk cannot alias moved children.

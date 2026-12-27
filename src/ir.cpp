@@ -925,6 +925,39 @@ void Expr::copyFrom(const Expr& o) noexcept {
                     std::memory_order_relaxed);
 }
 
+void Expr::moveFrom(Expr&& o) noexcept {
+    kind = o.kind;
+    imm = o.imm;
+    reg = o.reg;
+    ssa = o.ssa;
+    binOp = o.binOp;
+    unOp = o.unOp;
+    lhs = std::move(o.lhs);
+    rhs = std::move(o.rhs);
+    selElse = std::move(o.selElse);
+    width = o.width;
+    signExt = o.signExt;
+    fpSize = o.fpSize;
+    fmaOp = o.fmaOp;
+    bits = o.bits;
+    concatHiBits = o.concatHiBits;
+    concatLoBits = o.concatLoBits;
+    srcBits = o.srcBits;
+    countBits = o.countBits;
+    loBit = o.loBit;
+    depth = o.depth;
+    expandedCost = o.expandedCost;
+    auxOp = o.auxOp;
+    args = std::move(o.args);
+    pureCache.store(o.pureCache.load(std::memory_order_relaxed),
+                    std::memory_order_relaxed);
+    // Poison the husk: its children are gone, so leaving a composite kind
+    // would let an accidental reuse build on null operands.
+    o.kind = Kind::Opaque;
+    o.depth = 1;
+    o.expandedCost = 1;
+}
+
 ExprPtr Expr::intern(Expr e) {
     uint32_t maxChildDepth = 0;
     uint64_t expanded = 1;

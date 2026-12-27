@@ -228,6 +228,18 @@ struct Expr {
         if (this != &o) copyFrom(o);
         return *this;
     }
+    // Move ops: intern(Expr) takes its argument by value and every factory
+    // passes std::move(node), so without these the by-value parameter and
+    // the make_shared<Expr>(std::move(e)) store each pay a full copyFrom
+    // (shared_ptr refcount churn on lhs/rhs/selElse/args) per intern call.
+    // Scalar fields copy; the child pointers move. The moved-from husk is
+    // poisoned to Kind::Opaque so an accidental reuse cannot alias the
+    // moved children (Opaque is never interned/merged anyway).
+    Expr(Expr&& o) noexcept { moveFrom(std::move(o)); }
+    Expr& operator=(Expr&& o) noexcept {
+        if (this != &o) moveFrom(std::move(o));
+        return *this;
+    }
 
     // Hash-consing entry point: returns the canonical shared_ptr for `e`.
     // Structurally identical expressions (per sameExpr) that were built
@@ -284,6 +296,7 @@ struct Expr {
 
 private:
     void copyFrom(const Expr& o) noexcept;
+    void moveFrom(Expr&& o) noexcept;
 };
 
 // Width SignExt sign-extends FROM. New nodes carry srcBits explicitly;
