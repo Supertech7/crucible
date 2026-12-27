@@ -4006,10 +4006,13 @@ suppresses further `line()` output and `emitStmts` skips `stmtText`
 src/ir.cpp expr walkers (exprReadsRegImpl, collectReadsImpl,
 collectExprImmsImpl) share an ExprPtrSet for cycle/de-dup marks instead of
 std::unordered_set<const Expr*>: a 128-slot open-addressed linear-probe table
-on the stack (golden-ratio hash of the pointer, 75% load factor) that spills
-into a heap unordered_set for large exprs. Do NOT revert to per-call
-unordered_set (tens of millions of node allocs; ~25% of hsx64_O2 runtime) and
-do NOT shrink kCap below ~96 without re-measuring - small exprs dominate.
+on the stack (golden-ratio hash of the pointer, 75% load factor) whose
+occupancy is a 128-bit bitmap (only 16B initialized per call; slots stay
+uninitialized). Past ~75% load entries migrate into a growable flat heap
+table (power-of-two cap, linear probe) - NOT an unordered_set: large expr
+DAGs are common enough on static binaries that unordered_set spill cost
+~28M node inserts per hsx64_O2 run. Do NOT revert to per-call
+unordered_set and do NOT shrink kCap below ~96 without re-measuring.
 insert() returns true when newly inserted (replaces
 !set.insert(p).second). Verified byte-identical output on
 hello_static_x64_O2; 153/153 decompile/difftest/ir tests pass.

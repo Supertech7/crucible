@@ -1932,42 +1932,96 @@ namespace {
 
 // Open-addressed pointer set for expr-walk `visited` marks. Expr DAGs are
 // small in practice, so a 128-slot linear-probe table on the stack avoids
-// the unordered_set's per-node heap allocation on every walk. Past ~75%
-// load the live entries migrate into a heap unordered_set and the table
-// is bypassed, so arbitrarily large exprs still dedup correctly.
+// the unordered_set's per-node heap allocation on every walk. Occupancy is
+// tracked by a 128-bit bitmap so the only per-call initialization is 16
+// bytes (slots stay uninitialized; they are read only where the bit is
+// set). Past ~75% load the live entries migrate into a growable flat
+// heap table (power-of-two cap, linear probe) — still no per-element
+// heap nodes — so arbitrarily large exprs dedup correctly.
 // insert() returns true when the pointer was not already present.
 struct ExprPtrSet {
     static constexpr size_t kCap = 128;
-    const Expr* slots[kCap]{};
+    static constexpr uint64_t kPhi = 0x9E3779B97F4A7C15ull;
+
+    const Expr* slots[kCap];
+    uint64_t used[2]{};  // occupancy bitmap: bit i of used[i>>6]
     size_t count = 0;
-    std::unique_ptr<std::unordered_set<const Expr*>> big;
+    // Spilled table: big[i] occupied iff non-null. bigShift = 64-log2(cap).
+    std::unique_ptr<const Expr*[]> big;
+    size_t bigCap = 0;
+    unsigned bigShift = 0;
+    size_t bigCount = 0;
 
     ExprPtrSet() = default;
     ExprPtrSet(const ExprPtrSet&) = delete;
     ExprPtrSet& operator=(const ExprPtrSet&) = delete;
 
+    static size_t mix(const Expr* p) {
+        return static_cast<size_t>(
+            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) >> 4) * kPhi);
+    }
+
     bool insert(const Expr* p) {
-        if (big) return big->insert(p).second;
-        size_t i = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) >> 4) *
-                       0x9E3779B97F4A7C15ull >>
-                   (64 - 7);
-        i &= kCap - 1;
-        while (slots[i]) {
+        if (big) return bigInsert(p);
+        size_t i = mix(p) >> (64 - 7);  // top 7 bits -> 0..127
+        for (;;) {
+            const uint64_t m = 1ull << (i & 63);
+            if (!(used[i >> 6] & m)) {
+                slots[i] = p;
+                used[i >> 6] |= m;
+                if (++count * 4 >= kCap * 3) spill();
+                return true;
+            }
             if (slots[i] == p) return false;
             i = (i + 1) & (kCap - 1);
         }
-        slots[i] = p;
-        if (++count * 4 >= kCap * 3) spill();
-        return true;
     }
 
     void spill() {
-        big = std::make_unique<std::unordered_set<const Expr*>>();
-        big->reserve(kCap * 2);
-        for (const Expr* s : slots)
-            if (s) big->insert(s);
-        std::fill(std::begin(slots), std::end(slots), nullptr);
+        bigCap = 512;
+        bigShift = 64 - 9;
+        big = std::make_unique<const Expr*[]>(bigCap);
+        for (size_t i = 0; i < kCap; ++i) {
+            if (used[i >> 6] & (1ull << (i & 63))) bigInsertRaw(slots[i]);
+        }
         count = 0;
+    }
+
+    size_t bigIndex(const Expr* p) const {
+        return mix(p) >> bigShift;
+    }
+
+    void bigInsertRaw(const Expr* p) {
+        size_t i = bigIndex(p);
+        while (big[i]) i = (i + 1) & (bigCap - 1);
+        big[i] = p;
+        ++bigCount;
+    }
+
+    void bigGrow() {
+        const size_t ncap = bigCap * 2;
+        auto nb = std::make_unique<const Expr*[]>(ncap);
+        for (size_t i = 0; i < bigCap; ++i)
+            if (big[i]) {
+                size_t j = mix(big[i]) >> (bigShift - 1);
+                while (nb[j]) j = (j + 1) & (ncap - 1);
+                nb[j] = big[i];
+            }
+        big = std::move(nb);
+        bigCap = ncap;
+        --bigShift;
+    }
+
+    bool bigInsert(const Expr* p) {
+        if ((bigCount + 1) * 10 >= bigCap * 7) bigGrow();
+        size_t i = bigIndex(p);
+        while (big[i]) {
+            if (big[i] == p) return false;
+            i = (i + 1) & (bigCap - 1);
+        }
+        big[i] = p;
+        ++bigCount;
+        return true;
     }
 };
 
