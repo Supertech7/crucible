@@ -45,7 +45,10 @@ static void ssaPropagateSweep(Function& fn, const ArchInfo& arch) {
         // load observes the low bytes of the stored value, extended per its
         // own width/sign. Calls/syscalls and register redefinitions invalidate.
         std::vector<MemFact> mem;
-        const std::function<ExprPtr(const ExprPtr&)> forwardLoads = [&](const ExprPtr& e) -> ExprPtr {
+        // auto, not std::function: this is invoked once per expression
+        // node per statement (tens of millions of times on large
+        // binaries) and the type-erased dispatch dominated the pass.
+        const auto forwardLoads = [&](const ExprPtr& e) -> ExprPtr {
             return forwardLoadsWithFacts(e, mem);
         };
         const auto invalidate = [&](uint32_t dst) { killFactReads(mem, dst, arch); };
@@ -817,6 +820,140 @@ void foldPathConditions(Function& fn, const ArchInfo& arch) {
 }
 
 
+namespace {
+
+// Exact bitvector evaluator for the syscall-number register used by
+// annotateSyscallArgCounts' must-constant dataflow. Deliberately exact
+// rather than reusing the legacy RV32-oriented evalConst helper:
+// truncating 0x1_000000ac to 0xac would falsely prove getpid/exit-style
+// syscall numbers on 64-bit targets. It is small but exact for pure
+// bitvector shapes in register context; unsupported or impure shapes
+// simply make the number unknown. Narrow 32-bit writes are explicit
+// (Extract/ZeroExt) in the 64-bit lifters, so those nodes carry the
+// width information needed below. RV32 constants are already
+// XLEN-canonical, so the wider evaluator is conservative there.
+// A plain function (not std::function): the worklist calls it once per
+// Assign-to-nrReg per iteration, and the recursive case visits every
+// node of the expression — tens of millions of indirect std::function
+// dispatches per large binary.
+bool evalSyscallNr64(const ExprPtr& e,
+                     const std::unordered_map<uint32_t, uint64_t>& env,
+                     uint64_t& out, int depth) {
+    if (!e || depth > 24) return false;
+    const auto rec = [&](const ExprPtr& sub, uint64_t& v) {
+        return evalSyscallNr64(sub, env, v, depth + 1);
+    };
+    const auto mask = [](unsigned bits) -> uint64_t {
+        return bits >= 64 ? ~0ull : ((1ull << bits) - 1ull);
+    };
+    switch (e->kind) {
+        case Expr::Kind::Imm:
+            out = static_cast<uint64_t>(e->imm);
+            return true;
+        case Expr::Kind::Reg: {
+            const auto it = env.find(e->reg);
+            if (it == env.end()) return false;
+            out = it->second;
+            return true;
+        }
+        case Expr::Kind::ZeroExt: {
+            uint64_t v = 0;
+            if (!rec(e->lhs, v)) return false;
+            unsigned src = e->lhs->bits ? e->lhs->bits : 32;
+            if (src > 64) src = 64;
+            out = v & mask(src);
+            return true;
+        }
+        case Expr::Kind::SignExt: {
+            uint64_t v = 0;
+            if (!rec(e->lhs, v)) return false;
+            unsigned src = e->srcBits ? e->srcBits
+                                      : (e->lhs->bits ? e->lhs->bits : 32);
+            if (src == 0 || src > 64) return false;
+            v &= mask(src);
+            if (src < 64 && (v & (1ull << (src - 1)))) v |= ~mask(src);
+            out = v;
+            return true;
+        }
+        case Expr::Kind::Extract: {
+            uint64_t v = 0;
+            if (!rec(e->lhs, v) || e->bits == 0 || e->bits > 64 ||
+                e->loBit >= 64 || e->bits > 64 - e->loBit)
+                return false;
+            out = (v >> e->loBit) & mask(e->bits);
+            return true;
+        }
+        case Expr::Kind::Concat: {
+            uint64_t hi = 0, lo = 0;
+            if (!rec(e->lhs, hi) || !rec(e->rhs, lo)) return false;
+            unsigned loBits = e->concatLoBits ? e->concatLoBits : e->rhs->bits;
+            unsigned hiBits = e->concatHiBits ? e->concatHiBits : e->lhs->bits;
+            if (!loBits || !hiBits || loBits > 64 || hiBits > 64) return false;
+            lo &= mask(loBits);
+            hi &= mask(hiBits);
+            out = loBits >= 64 ? lo : ((hi << loBits) | lo);
+            return true;
+        }
+        case Expr::Kind::Un: {
+            uint64_t v = 0;
+            if (!rec(e->lhs, v)) return false;
+            switch (e->unOp) {
+                case UnOp::Neg: out = 0ull - v; return true;
+                case UnOp::BitNot: out = ~v; return true;
+                case UnOp::LogNot: out = v == 0 ? 1 : 0; return true;
+                default: return false;
+            }
+        }
+        case Expr::Kind::Bin: {
+            uint64_t a = 0, b = 0;
+            if (!rec(e->lhs, a) || !rec(e->rhs, b)) return false;
+            const uint64_t sh = b & 63;
+            switch (e->binOp) {
+                case BinOp::Add: out = a + b; return true;
+                case BinOp::Sub: out = a - b; return true;
+                case BinOp::Mul: out = a * b; return true;
+                case BinOp::And: out = a & b; return true;
+                case BinOp::Or:  out = a | b; return true;
+                case BinOp::Xor: out = a ^ b; return true;
+                case BinOp::Shl: out = a << sh; return true;
+                case BinOp::Shr: out = a >> sh; return true;
+                case BinOp::Sar:
+                    out = static_cast<uint64_t>(
+                        static_cast<int64_t>(a) >> sh);
+                    return true;
+                case BinOp::Eq: out = a == b ? 1 : 0; return true;
+                case BinOp::Ne: out = a != b ? 1 : 0; return true;
+                case BinOp::Lt:
+                    out = static_cast<int64_t>(a) < static_cast<int64_t>(b) ? 1 : 0;
+                    return true;
+                case BinOp::Le:
+                    out = static_cast<int64_t>(a) <= static_cast<int64_t>(b) ? 1 : 0;
+                    return true;
+                case BinOp::Gt:
+                    out = static_cast<int64_t>(a) > static_cast<int64_t>(b) ? 1 : 0;
+                    return true;
+                case BinOp::Ge:
+                    out = static_cast<int64_t>(a) >= static_cast<int64_t>(b) ? 1 : 0;
+                    return true;
+                case BinOp::LtU: out = a < b ? 1 : 0; return true;
+                case BinOp::LeU: out = a <= b ? 1 : 0; return true;
+                case BinOp::GtU: out = a > b ? 1 : 0; return true;
+                case BinOp::GeU: out = a >= b ? 1 : 0; return true;
+                default: return false;
+            }
+        }
+        case Expr::Kind::Select: {
+            uint64_t c = 0;
+            if (!rec(e->lhs, c)) return false;
+            return rec(c != 0 ? e->rhs : e->selElse, out);
+        }
+        default:
+            return false;
+    }
+}
+
+}  // namespace
+
 void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
     const bool isA64 = arch.id == ArchId::AARCH64;
     const bool isX64 = arch.id == ArchId::X64;
@@ -869,133 +1006,9 @@ void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
                 .push_back(static_cast<int>(i));
         }
 
-    // x8 on AArch64 / rax on x86-64 / a7 on RISC-V. The evaluator is
-    // deliberately exact rather than reusing the legacy RV32-oriented
-    // evalConst helper: truncating 0x1_000000ac to 0xac would falsely prove
-    // getpid/exit-style syscall numbers on 64-bit targets. It is small but
-    // exact for pure bitvector shapes in register context; unsupported or
-    // impure shapes simply make the number unknown. Narrow 32-bit writes
-    // are explicit (Extract/ZeroExt) in the 64-bit lifters, so those nodes
-    // carry the width information needed below. RV32 constants are already
-    // XLEN-canonical, so the wider evaluator is conservative there.
+    // x8 on AArch64 / rax on x86-64 / a7 on RISC-V: the register carrying
+    // the syscall number for the must-constant dataflow below.
     const uint32_t nrReg = isA64 ? 9u : (isX64 ? 1u : rv::A7);
-    const std::function<bool(const ExprPtr&,
-                             const std::unordered_map<uint32_t, uint64_t>&,
-                             uint64_t&, int)> evalNr64 =
-        [&](const ExprPtr& e, const std::unordered_map<uint32_t, uint64_t>& env,
-            uint64_t& out, int depth) -> bool {
-        if (!e || depth > 24) return false;
-        const auto rec = [&](const ExprPtr& sub, uint64_t& v) {
-            return evalNr64(sub, env, v, depth + 1);
-        };
-        const auto mask = [](unsigned bits) -> uint64_t {
-            return bits >= 64 ? ~0ull : ((1ull << bits) - 1ull);
-        };
-        switch (e->kind) {
-            case Expr::Kind::Imm:
-                out = static_cast<uint64_t>(e->imm);
-                return true;
-            case Expr::Kind::Reg: {
-                const auto it = env.find(e->reg);
-                if (it == env.end()) return false;
-                out = it->second;
-                return true;
-            }
-            case Expr::Kind::ZeroExt: {
-                uint64_t v = 0;
-                if (!rec(e->lhs, v)) return false;
-                unsigned src = e->lhs->bits ? e->lhs->bits : 32;
-                if (src > 64) src = 64;
-                out = v & mask(src);
-                return true;
-            }
-            case Expr::Kind::SignExt: {
-                uint64_t v = 0;
-                if (!rec(e->lhs, v)) return false;
-                unsigned src = e->srcBits ? e->srcBits
-                                          : (e->lhs->bits ? e->lhs->bits : 32);
-                if (src == 0 || src > 64) return false;
-                v &= mask(src);
-                if (src < 64 && (v & (1ull << (src - 1)))) v |= ~mask(src);
-                out = v;
-                return true;
-            }
-            case Expr::Kind::Extract: {
-                uint64_t v = 0;
-                if (!rec(e->lhs, v) || e->bits == 0 || e->bits > 64 ||
-                    e->loBit >= 64 || e->bits > 64 - e->loBit)
-                    return false;
-                out = (v >> e->loBit) & mask(e->bits);
-                return true;
-            }
-            case Expr::Kind::Concat: {
-                uint64_t hi = 0, lo = 0;
-                if (!rec(e->lhs, hi) || !rec(e->rhs, lo)) return false;
-                unsigned loBits = e->concatLoBits ? e->concatLoBits : e->rhs->bits;
-                unsigned hiBits = e->concatHiBits ? e->concatHiBits : e->lhs->bits;
-                if (!loBits || !hiBits || loBits > 64 || hiBits > 64) return false;
-                lo &= mask(loBits);
-                hi &= mask(hiBits);
-                out = loBits >= 64 ? lo : ((hi << loBits) | lo);
-                return true;
-            }
-            case Expr::Kind::Un: {
-                uint64_t v = 0;
-                if (!rec(e->lhs, v)) return false;
-                switch (e->unOp) {
-                    case UnOp::Neg: out = 0ull - v; return true;
-                    case UnOp::BitNot: out = ~v; return true;
-                    case UnOp::LogNot: out = v == 0 ? 1 : 0; return true;
-                    default: return false;
-                }
-            }
-            case Expr::Kind::Bin: {
-                uint64_t a = 0, b = 0;
-                if (!rec(e->lhs, a) || !rec(e->rhs, b)) return false;
-                const uint64_t sh = b & 63;
-                switch (e->binOp) {
-                    case BinOp::Add: out = a + b; return true;
-                    case BinOp::Sub: out = a - b; return true;
-                    case BinOp::Mul: out = a * b; return true;
-                    case BinOp::And: out = a & b; return true;
-                    case BinOp::Or:  out = a | b; return true;
-                    case BinOp::Xor: out = a ^ b; return true;
-                    case BinOp::Shl: out = a << sh; return true;
-                    case BinOp::Shr: out = a >> sh; return true;
-                    case BinOp::Sar:
-                        out = static_cast<uint64_t>(
-                            static_cast<int64_t>(a) >> sh);
-                        return true;
-                    case BinOp::Eq: out = a == b ? 1 : 0; return true;
-                    case BinOp::Ne: out = a != b ? 1 : 0; return true;
-                    case BinOp::Lt:
-                        out = static_cast<int64_t>(a) < static_cast<int64_t>(b) ? 1 : 0;
-                        return true;
-                    case BinOp::Le:
-                        out = static_cast<int64_t>(a) <= static_cast<int64_t>(b) ? 1 : 0;
-                        return true;
-                    case BinOp::Gt:
-                        out = static_cast<int64_t>(a) > static_cast<int64_t>(b) ? 1 : 0;
-                        return true;
-                    case BinOp::Ge:
-                        out = static_cast<int64_t>(a) >= static_cast<int64_t>(b) ? 1 : 0;
-                        return true;
-                    case BinOp::LtU: out = a < b ? 1 : 0; return true;
-                    case BinOp::LeU: out = a <= b ? 1 : 0; return true;
-                    case BinOp::GtU: out = a > b ? 1 : 0; return true;
-                    case BinOp::GeU: out = a >= b ? 1 : 0; return true;
-                    default: return false;
-                }
-            }
-            case Expr::Kind::Select: {
-                uint64_t c = 0;
-                if (!rec(e->lhs, c)) return false;
-                return rec(c != 0 ? e->rhs : e->selElse, out);
-            }
-            default:
-                return false;
-        }
-    };
 
     const auto xfer = [&](NrState st, const Stmt& stmt) {
         if (st.lat == Lat::Bottom) return st;
@@ -1003,7 +1016,7 @@ void annotateSyscallArgCounts(Function& fn, const ArchInfo& arch) {
             std::unordered_map<uint32_t, uint64_t> env;
             if (st.lat == Lat::Const) env[nrReg] = st.value;
             uint64_t v = 0;
-            if (stmt.value && evalNr64(stmt.value, env, v, 0)) {
+            if (stmt.value && evalSyscallNr64(stmt.value, env, v, 0)) {
                 st.lat = Lat::Const;
                 st.value = v;
             } else {

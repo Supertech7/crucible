@@ -4022,3 +4022,11 @@ takes Expr by value and every factory passes std::move(node); without move
 ops each intern paid a full copyFrom plus shared_ptr refcount churn on
 lhs/rhs/selElse/args (~15M copies per hsx64_O2 run). moveFrom poisons the
 source to Kind::Opaque so a reused husk cannot alias moved children.
+
+std::function must not wrap hot recursive expr walkers: annotateSyscallArgCounts'
+evalNr64 and ssaPropagateSweep's forwardLoads each paid a type-erased
+dispatch per node visit (~30M calls each on hsx64_O2; their _M_manager
+symbols were top-5 profile entries). evalNr64 is now the file-local
+evalSyscallNr64(); forwardLoads is a plain auto lambda over
+forwardLoadsWithFacts. When converting a recursive std::function lambda,
+hoist it to a named function - auto lambdas cannot self-recurse by name.
