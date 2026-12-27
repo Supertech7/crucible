@@ -874,13 +874,13 @@ bool detectVarArgs(const Function& fn, const ArchInfo& arch) {
     // overflow_arg_area). Ordinary stack indexing `p = sp + i` uses a
     // register-computed index, so requiring a load-derived operand keeps
     // plain frame arrays from false-positiving.
-    const std::function<bool(const ExprPtr&, int)> containsLoad =
-        [&](const ExprPtr& e, int depth) -> bool {
+    const auto containsLoad = [&](const auto& self, const ExprPtr& e,
+                                  int depth) -> bool {
         if (!e || depth > 16) return false;
         if (e->kind == Expr::Kind::Load) return true;
-        return containsLoad(e->lhs, depth + 1) ||
-               containsLoad(e->rhs, depth + 1) ||
-               containsLoad(e->selElse, depth + 1);
+        return self(self, e->lhs, depth + 1) ||
+               self(self, e->rhs, depth + 1) ||
+               self(self, e->selElse, depth + 1);
     };
     // Precompute per-def reads and load presence once for the fixpoints below.
     struct DefInfo {
@@ -895,7 +895,7 @@ bool detectVarArgs(const Function& fn, const ArchInfo& arch) {
         for (const ExprPtr& e : es) {
             DefInfo info;
             collectReads(e, info.reads);
-            info.hasLoad = containsLoad(e, 0);
+            info.hasLoad = containsLoad(containsLoad, e, 0);
             vec.push_back(std::move(info));
         }
     }
@@ -989,26 +989,25 @@ bool detectVarArgs(const Function& fn, const ArchInfo& arch) {
         for (uint32_t q : r)
             if (computedFrame.count(q)) { vaWalk = true; return; }
     };
-    const std::function<void(const ExprPtr&)> walkExpr =
-        [&](const ExprPtr& e) {
+    const auto walkExpr = [&](const auto& self, const ExprPtr& e) {
         if (!e || vaWalk) return;
         switch (e->kind) {
             case Expr::Kind::Load:
                 checkAddr(e->lhs);
-                walkExpr(e->lhs);
+                self(self, e->lhs);
                 break;
             case Expr::Kind::Bin:
-                walkExpr(e->lhs);
-                walkExpr(e->rhs);
+                self(self, e->lhs);
+                self(self, e->rhs);
                 break;
             case Expr::Kind::Un:
-                walkExpr(e->lhs);
+                self(self, e->lhs);
                 break;
             case Expr::Kind::Select:
             case Expr::Kind::Fma:
-                walkExpr(e->lhs);
-                walkExpr(e->rhs);
-                walkExpr(e->selElse);
+                self(self, e->lhs);
+                self(self, e->rhs);
+                self(self, e->selElse);
                 break;
             default:
                 break;
@@ -1019,29 +1018,29 @@ bool detectVarArgs(const Function& fn, const ArchInfo& arch) {
         for (const auto& s : block.stmts) {
             switch (s.kind) {
                 case StmtKind::Assign:
-                    walkExpr(s.value);
+                    walkExpr(walkExpr, s.value);
                     break;
                 case StmtKind::Store:
                     checkAddr(s.addr);
-                    walkExpr(s.addr);
-                    walkExpr(s.value);
-                    walkExpr(s.mask);
+                    walkExpr(walkExpr, s.addr);
+                    walkExpr(walkExpr, s.value);
+                    walkExpr(walkExpr, s.mask);
                     break;
                 case StmtKind::Call:
-                    walkExpr(s.cond);
-                    walkExpr(s.callee);
-                    for (const auto& a : s.args) walkExpr(a);
+                    walkExpr(walkExpr, s.cond);
+                    walkExpr(walkExpr, s.callee);
+                    for (const auto& a : s.args) walkExpr(walkExpr, a);
                     break;
                 case StmtKind::Syscall:
                     break;
             }
         }
         const Terminator& t = block.term;
-        walkExpr(t.cond);
-        walkExpr(t.targetExpr);
-        walkExpr(t.switchIndex);
-        walkExpr(t.retVal);
-        for (const auto& a : t.tailArgs) walkExpr(a);
+        walkExpr(walkExpr, t.cond);
+        walkExpr(walkExpr, t.targetExpr);
+        walkExpr(walkExpr, t.switchIndex);
+        walkExpr(walkExpr, t.retVal);
+        for (const auto& a : t.tailArgs) walkExpr(walkExpr, a);
     }
 
     // Self-stepping frame pointer: `p = p +/- k` / `p = p +/- r` where p is

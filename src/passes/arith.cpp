@@ -1143,8 +1143,8 @@ void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
     for (int bi = 0; bi < nb; ++bi) {
         auto& b = fn.blocks[static_cast<size_t>(bi)];
         const int n = static_cast<int>(b.stmts.size());
-        const std::function<ExprPtr(const ExprPtr&, int)> rw =
-            [&](const ExprPtr& e, int at) -> ExprPtr {
+        const auto rw =
+            [&](const auto& self, const ExprPtr& e, int at) -> ExprPtr {
             if (!e) return e;
             switch (e->kind) {
                 case Expr::Kind::Imm:
@@ -1162,29 +1162,29 @@ void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
             switch (e->kind) {
                 case Expr::Kind::Bin: {
                     Expr m(*e);
-                    m.lhs = rw(e->lhs, at);
-                    m.rhs = rw(e->rhs, at);
+                    m.lhs = self(self, e->lhs, at);
+                    m.rhs = self(self, e->rhs, at);
                     out = Expr::intern(std::move(m));
                     break;
                 }
                 case Expr::Kind::Un: {
                     Expr m(*e);
-                    m.lhs = rw(e->lhs, at);
+                    m.lhs = self(self, e->lhs, at);
                     out = Expr::intern(std::move(m));
                     break;
                 }
                 case Expr::Kind::Load: {
                     Expr m(*e);
-                    m.lhs = rw(e->lhs, at);
+                    m.lhs = self(self, e->lhs, at);
                     out = Expr::intern(std::move(m));
                     break;
                 }
                 case Expr::Kind::Select:
                 case Expr::Kind::Fma: {
                     Expr m(*e);
-                    m.lhs = rw(e->lhs, at);
-                    m.rhs = rw(e->rhs, at);
-                    m.selElse = rw(e->selElse, at);
+                    m.lhs = self(self, e->lhs, at);
+                    m.rhs = self(self, e->rhs, at);
+                    m.selElse = self(self, e->selElse, at);
                     out = Expr::intern(std::move(m));
                     break;
                 }
@@ -1220,28 +1220,28 @@ void recoverArithIdioms(Function& fn, const ArchInfo& arch) {
             Stmt& stmt = b.stmts[static_cast<size_t>(i)];
             switch (stmt.kind) {
                 case StmtKind::Assign:
-                    stmt.value = rw(stmt.value, i);
+                    stmt.value = rw(rw, stmt.value, i);
                     break;
                 case StmtKind::Store:
-                    stmt.addr = rw(stmt.addr, i);
-                    stmt.value = rw(stmt.value, i);
-                    stmt.mask = rw(stmt.mask, i);
+                    stmt.addr = rw(rw, stmt.addr, i);
+                    stmt.value = rw(rw, stmt.value, i);
+                    stmt.mask = rw(rw, stmt.mask, i);
                     break;
                 case StmtKind::Call:
-                    stmt.callee = rw(stmt.callee, i);
-                    stmt.cond = rw(stmt.cond, i);
-                    for (auto& a : stmt.args) a = rw(a, i);
+                    stmt.callee = rw(rw, stmt.callee, i);
+                    stmt.cond = rw(rw, stmt.cond, i);
+                    for (auto& a : stmt.args) a = rw(rw, a, i);
                     break;
                 case StmtKind::Syscall:
                     break;
             }
         }
         Terminator& t = b.term;
-        t.cond = rw(t.cond, n);
-        t.targetExpr = rw(t.targetExpr, n);
-        t.switchIndex = rw(t.switchIndex, n);
-        t.retVal = rw(t.retVal, n);
-        for (auto& a : t.tailArgs) a = rw(a, n);
+        t.cond = rw(rw, t.cond, n);
+        t.targetExpr = rw(rw, t.targetExpr, n);
+        t.switchIndex = rw(rw, t.switchIndex, n);
+        t.retVal = rw(rw, t.retVal, n);
+        for (auto& a : t.tailArgs) a = rw(rw, a, n);
     }
 
     // Drop assigns whose pure value is dead — idiom rewrites can orphan the
