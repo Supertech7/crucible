@@ -7,6 +7,9 @@ Pairing Crucible's MCP server with **OrcaRouter** lets you run those 78 tools ag
 Get an OrcaRouter API key (free models available to start):
 <https://www.orcarouter.ai/ref/ref_0c78ce8ee87ba029a826>
 
+Running coding or security agents (Claude Code, Codex CLI, Cursor, Cline, OpenCode) or authorized red teaming? Check out **OrcaPod** (Agentic Red Teaming, isolated Cloud Workers & Coding Agent Connect):
+<https://www.orcarouter.ai/ref/ref_0c78ce8ee87ba029a826/pod>
+
 ---
 
 ## 1. Register Crucible's MCP Server
