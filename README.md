@@ -1,5 +1,10 @@
 # Crucible
 
+<p align="center">
+  <img src="docs/images/crucible-hero.png" alt="Crucible — multi-architecture binary decompiler" width="760">
+</p>
+
+
 A multi-architecture binary decompiler that melts machine code down to its
 essence: it lifts binaries to an internal IR, runs SSA construction and
 optimization passes, recovers control flow, and emits readable pseudo-C.
