@@ -161,6 +161,7 @@ OpenCode) backed by **OrcaRouter** (200+ models, `orcarouter/free`,
 
 - **MCP setup & config:** [`docs/MCP_ORCAROUTER.md`](docs/MCP_ORCAROUTER.md) and [`docs/mcp-orcarouter.json`](docs/mcp-orcarouter.json)
 - **Get an OrcaRouter API key (free models to start):** <https://www.orcarouter.ai/ref/ref_0c78ce8ee87ba029a826>
+- **OrcaPod workspace plan (Agentic Red Teaming, Cloud Workers & Coding Agent Connect):** <https://www.orcarouter.ai/ref/ref_0c78ce8ee87ba029a826/pod>
 - **CLI helper (`tools/crucible_ai.py`, zero dependencies):** reads `tools/ai_providers.json` to `explain`, `rename`, or `audit` decompiled pseudo-C:
 
 ```bash
