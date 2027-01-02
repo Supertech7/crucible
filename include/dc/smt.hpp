@@ -32,8 +32,11 @@ public:
     // Solver check outcome.
     enum class Status { Sat, Unsat, Unknown };
 
-    // Creates a solver with a fresh Z3 context/config. Fails only if Z3
-    // cannot allocate the context (OOM) — surfaced via Result::error.
+    // Creates a solver. The Z3 context/config behind it is recycled from
+    // a per-thread cache when one is idle (context construction dominates
+    // short queries); the Z3_solver itself is always fresh, so no
+    // assertions carry over. Fails only if Z3 cannot allocate the context
+    // (OOM) — surfaced via Result::error.
     static Result<SmtSolver> create();
 
     // Default-constructs an EMPTY solver (needed by Result<SmtSolver>'s
@@ -164,13 +167,18 @@ public:
 private:
     void releaseAll();
     Z3_ast track(Z3_ast a);   // inc_ref + remember for releaseAll
+    // check() defers Z3_solver_get_model until a model is actually read
+    // (or the solver state is about to change under it).
+    void fetchModel() const;
     // Shared body for the binary BV ops, all shaped (ctx, l, r) -> ast.
     Z3_ast mk(Z3_ast (*fn)(Z3_context, Z3_ast, Z3_ast), Z3_ast a, Z3_ast b);
 
     Z3_config cfg_ = nullptr;
     Z3_context ctx_ = nullptr;
     Z3_solver solver_ = nullptr;
-    Z3_model model_ = nullptr;  // last Sat model; inc_ref'ed while held
+    mutable Z3_model model_ = nullptr;  // last Sat model; inc_ref'ed while held
+    mutable bool modelPending_ = false; // last check() was Sat, model not fetched
+    unsigned ctxUses_ = 0;      // solvers this context has served (cache cap)
     std::vector<Z3_ast> owned_; // every ast handed out by this wrapper
     // Cached bv sorts keyed by width (Z3 sorts are context-owned handles,
     // not independently refcounted).

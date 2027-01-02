@@ -231,6 +231,12 @@ struct CalleeTypes {
     // recomputing the callee pipeline in every per-emitter local cache.
     // Semantically identical to constructor seeding, just complete.
     const std::unordered_map<Addr, Info>* sharedInfos = nullptr;
+    // Authoritative whole-program signatures emitProgram finally emitted.
+    // Once set they take precedence over every local entry — the same
+    // result as overwriting `infos` with them, without copying the whole
+    // program table into each emitter. Owned by emitProgram and frozen
+    // before it is published here.
+    const std::unordered_map<Addr, Info>* finalInfos = nullptr;
     // Entry the snapshot must not serve: the emitter's own function. Its
     // shared entry predates constructor-time canonicalization; the
     // constructor publishes the final self-signature into the local cache.

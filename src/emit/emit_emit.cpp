@@ -989,6 +989,21 @@ private:
     // unaffected — C's continue passes through switches).
     int swArmDepth_ = 0;
     long specBudget_ = 0;
+    // Single-line probe accounting (probeRet): while specLineProbe_ is
+    // set, line() counts emitted lines and sets specLineBad_ as soon as
+    // the emission can no longer collapse to one `return <expr>;` line
+    // (a second line, or a first line of any other shape). Once bad,
+    // line() suppresses further output and emitStmts skips stmtText —
+    // the expensive part of re-emission — while emitSeq/advance/emitCond
+    // keep walking so speculation-budget consumption and every
+    // control-flow decision stay identical to the unaborted probe (the
+    // post-hoc tail check in probeRet remains authoritative and the
+    // whole probe rolls back on failure anyway). The three transactional
+    // emitters save/restore specLineCount_/specLineBad_ alongside out_
+    // so rolled-back lines don't poison the enclosing probe's count.
+    bool specLineProbe_ = false;
+    int specLineCount_ = 0;
+    bool specLineBad_ = false;
     // Structural profiling counters (reported only through progress_).
     long emitSeqEntries_ = 0;
     long specSeqEntries_ = 0;
@@ -1491,7 +1506,20 @@ private:
     // record a SourceSpan mark (with DWARF file:line resolved through
     // lineMarks_ when available) for EmitDocument::sources.
     void line(const std::string& s, Addr insnAddr = 0) {
-        if (s.empty()) return;  // suppressed statements (e.g. spill self-assigns)
+        if (s.empty() || specLineBad_) return;  // suppressed statements (e.g. spill self-assigns)
+        if (specLineProbe_) {
+            ++specLineCount_;
+            // Mirror probeRet's post-hoc check: the (single) emitted line
+            // must be `return <expr>;` — first non-space char starts the
+            // keyword and the line ends with ';'.
+            const size_t first = s.find_first_not_of(' ');
+            if (specLineCount_ > 1 || first == std::string::npos ||
+                s.size() < first + 8 ||
+                s.compare(first, 7, "return ") != 0 || s.back() != ';') {
+                specLineBad_ = true;
+                return;
+            }
+        }
         out_.append(static_cast<size_t>(depth_) * 2, ' ');
         const size_t off = out_.size();
         out_ += s;
@@ -1545,6 +1573,7 @@ private:
         ScopedTimer timer(emitStmtsMs_);
         const BasicBlock& block = fn_.blocks[blockId];
         for (size_t i = 0; i < block.stmts.size(); ++i) {
+            if (specLineBad_) return;
             if (cip_) {
                 // Payload lines implement the covered store run anchored
                 // at this statement — attribute them to its insnAddr.
@@ -2386,6 +2415,8 @@ private:
                         const auto savedCtx = ctx_;
                         const int savedDepth = depth_;
                         const size_t savedMarks = stmtMarks_.size();
+                        const int savedLineCount = specLineCount_;
+                        const bool savedLineBad = specLineBad_;
                         const auto rollback = [&]() {
                             out_ = savedOut;
                             blockPos_ = savedPos;
@@ -2398,6 +2429,8 @@ private:
                             ctx_ = savedCtx;
                             depth_ = savedDepth;
                             stmtMarks_.resize(savedMarks);
+                            specLineCount_ = savedLineCount;
+                            specLineBad_ = savedLineBad;
                         };
                         for (int x : region) consumed_[x] = false;
                         line(body.isDefault ? "default:"
@@ -2954,6 +2987,8 @@ private:
         const auto savedCtx = ctx_;
         const int savedDepth = depth_;
         const size_t savedMarks = stmtMarks_.size();
+        const int savedLineCount = specLineCount_;
+        const bool savedLineBad = specLineBad_;
         const auto rollback = [&]() {
             out_ = savedOut;
             blockPos_ = savedPos;
@@ -2966,6 +3001,8 @@ private:
             ctx_ = savedCtx;
             depth_ = savedDepth;
             stmtMarks_.resize(savedMarks);
+            specLineCount_ = savedLineCount;
+            specLineBad_ = savedLineBad;
         };
 
         out_.append(static_cast<size_t>(depth_) * 2, ' ');
@@ -3260,11 +3297,21 @@ private:
                 const auto savedMerged = guardMerged_;
                 const size_t savedMarks = stmtMarks_.size();
                 ++specDepth_;
+                const bool savedLineProbe = specLineProbe_;
+                const int savedLineCount = specLineCount_;
+                const bool savedLineBad = specLineBad_;
+                specLineProbe_ = true;
+                specLineCount_ = 0;
+                specLineBad_ = false;
                 emitSeq(b, stop);
                 --specDepth_;
+                const bool lineOverflow = specLineBad_;
+                specLineProbe_ = savedLineProbe;
+                specLineCount_ = savedLineCount;
+                specLineBad_ = savedLineBad;
                 const std::string tail = out_.substr(savedOut.size());
                 const size_t nl = tail.find('\n');
-                bool ok = nl != std::string::npos &&
+                bool ok = !lineOverflow && nl != std::string::npos &&
                           tail.find('\n', nl + 1) == std::string::npos;
                 std::string text;
                 if (ok) {
@@ -3511,6 +3558,8 @@ private:
             const auto savedCtx = ctx_;
             const int savedDepth = depth_;
             const size_t savedMarks = stmtMarks_.size();
+            const int savedLineCount = specLineCount_;
+            const bool savedLineBad = specLineBad_;
             const auto rollback = [&]() {
                 out_ = savedOut;
                 blockPos_ = savedPos;
@@ -3523,6 +3572,8 @@ private:
                 ctx_ = savedCtx;
                 depth_ = savedDepth;
                 stmtMarks_.resize(savedMarks);
+                specLineCount_ = savedLineCount;
+                specLineBad_ = savedLineBad;
             };
 
             const std::set<int> innerCont = stopPlus(stop, cont);
@@ -5222,8 +5273,7 @@ public:
     // approximation; call-site clamping must agree with the final prototypes.
     void adoptProgramCalleeTypes(
         const std::unordered_map<Addr, CalleeTypes::Info>& infos) {
-        for (const auto& [addr, info] : infos)
-            calleeTypes_.infos[addr] = info;
+        calleeTypes_.finalInfos = &infos;
 
         // Constructor-time callee queries are sometimes still unknown: the
         // authoritative whole-program prototypes are fixed only after every

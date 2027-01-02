@@ -925,6 +925,39 @@ void Expr::copyFrom(const Expr& o) noexcept {
                     std::memory_order_relaxed);
 }
 
+void Expr::moveFrom(Expr&& o) noexcept {
+    kind = o.kind;
+    imm = o.imm;
+    reg = o.reg;
+    ssa = o.ssa;
+    binOp = o.binOp;
+    unOp = o.unOp;
+    lhs = std::move(o.lhs);
+    rhs = std::move(o.rhs);
+    selElse = std::move(o.selElse);
+    width = o.width;
+    signExt = o.signExt;
+    fpSize = o.fpSize;
+    fmaOp = o.fmaOp;
+    bits = o.bits;
+    concatHiBits = o.concatHiBits;
+    concatLoBits = o.concatLoBits;
+    srcBits = o.srcBits;
+    countBits = o.countBits;
+    loBit = o.loBit;
+    depth = o.depth;
+    expandedCost = o.expandedCost;
+    auxOp = o.auxOp;
+    args = std::move(o.args);
+    pureCache.store(o.pureCache.load(std::memory_order_relaxed),
+                    std::memory_order_relaxed);
+    // Poison the husk: its children are gone, so leaving a composite kind
+    // would let an accidental reuse build on null operands.
+    o.kind = Kind::Opaque;
+    o.depth = 1;
+    o.expandedCost = 1;
+}
+
 ExprPtr Expr::intern(Expr e) {
     uint32_t maxChildDepth = 0;
     uint64_t expanded = 1;
@@ -1897,8 +1930,103 @@ bool isPure(const ExprPtr& expr) {
 
 namespace {
 
+// Open-addressed pointer set for expr-walk `visited` marks. Expr DAGs are
+// small in practice, so a 128-slot linear-probe table on the stack avoids
+// the unordered_set's per-node heap allocation on every walk. Occupancy is
+// tracked by a 128-bit bitmap so the only per-call initialization is 16
+// bytes (slots stay uninitialized; they are read only where the bit is
+// set). Past ~75% load the live entries migrate into a growable flat
+// heap table (power-of-two cap, linear probe) — still no per-element
+// heap nodes — so arbitrarily large exprs dedup correctly.
+// insert() returns true when the pointer was not already present.
+struct ExprPtrSet {
+    static constexpr size_t kCap = 128;
+    static constexpr uint64_t kPhi = 0x9E3779B97F4A7C15ull;
+
+    const Expr* slots[kCap];
+    uint64_t used[2]{};  // occupancy bitmap: bit i of used[i>>6]
+    size_t count = 0;
+    // Spilled table: big[i] occupied iff non-null. bigShift = 64-log2(cap).
+    std::unique_ptr<const Expr*[]> big;
+    size_t bigCap = 0;
+    unsigned bigShift = 0;
+    size_t bigCount = 0;
+
+    ExprPtrSet() = default;
+    ExprPtrSet(const ExprPtrSet&) = delete;
+    ExprPtrSet& operator=(const ExprPtrSet&) = delete;
+
+    static size_t mix(const Expr* p) {
+        return static_cast<size_t>(
+            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) >> 4) * kPhi);
+    }
+
+    bool insert(const Expr* p) {
+        if (big) return bigInsert(p);
+        size_t i = mix(p) >> (64 - 7);  // top 7 bits -> 0..127
+        for (;;) {
+            const uint64_t m = 1ull << (i & 63);
+            if (!(used[i >> 6] & m)) {
+                slots[i] = p;
+                used[i >> 6] |= m;
+                if (++count * 4 >= kCap * 3) spill();
+                return true;
+            }
+            if (slots[i] == p) return false;
+            i = (i + 1) & (kCap - 1);
+        }
+    }
+
+    void spill() {
+        bigCap = 512;
+        bigShift = 64 - 9;
+        big = std::make_unique<const Expr*[]>(bigCap);
+        for (size_t i = 0; i < kCap; ++i) {
+            if (used[i >> 6] & (1ull << (i & 63))) bigInsertRaw(slots[i]);
+        }
+        count = 0;
+    }
+
+    size_t bigIndex(const Expr* p) const {
+        return mix(p) >> bigShift;
+    }
+
+    void bigInsertRaw(const Expr* p) {
+        size_t i = bigIndex(p);
+        while (big[i]) i = (i + 1) & (bigCap - 1);
+        big[i] = p;
+        ++bigCount;
+    }
+
+    void bigGrow() {
+        const size_t ncap = bigCap * 2;
+        auto nb = std::make_unique<const Expr*[]>(ncap);
+        for (size_t i = 0; i < bigCap; ++i)
+            if (big[i]) {
+                size_t j = mix(big[i]) >> (bigShift - 1);
+                while (nb[j]) j = (j + 1) & (ncap - 1);
+                nb[j] = big[i];
+            }
+        big = std::move(nb);
+        bigCap = ncap;
+        --bigShift;
+    }
+
+    bool bigInsert(const Expr* p) {
+        if ((bigCount + 1) * 10 >= bigCap * 7) bigGrow();
+        size_t i = bigIndex(p);
+        while (big[i]) {
+            if (big[i] == p) return false;
+            i = (i + 1) & (bigCap - 1);
+        }
+        big[i] = p;
+        ++bigCount;
+        return true;
+    }
+};
+
 bool exprReadsRegImpl(const ExprPtr& expr, uint32_t reg,
-                      std::unordered_set<const Expr*>& visited) {
+                      ExprPtrSet& visited) {
     if (!expr) return false;
     switch (expr->kind) {
         case Expr::Kind::Reg:
@@ -1911,7 +2039,7 @@ bool exprReadsRegImpl(const ExprPtr& expr, uint32_t reg,
         default:
             break;
     }
-    if (!visited.insert(expr.get()).second) return false;
+    if (!visited.insert(expr.get())) return false;
     switch (expr->kind) {
         case Expr::Kind::Bin:
             return exprReadsRegImpl(expr->lhs, reg, visited) ||
@@ -1956,7 +2084,7 @@ bool exprReadsReg(const ExprPtr& expr, uint32_t reg) {
         default:
             break;
     }
-    std::unordered_set<const Expr*> visited;
+    ExprPtrSet visited;
     return exprReadsRegImpl(expr, reg, visited);
 }
 
@@ -2065,7 +2193,7 @@ ExprPtr resolveRegExprs(const ExprPtr& e,
 namespace {
 
 void collectReadsImpl(const ExprPtr& expr, std::unordered_set<uint32_t>& reads,
-                      std::unordered_set<const Expr*>& visited) {
+                      ExprPtrSet& visited) {
     if (!expr) return;
     switch (expr->kind) {
         case Expr::Kind::Reg:
@@ -2079,7 +2207,7 @@ void collectReadsImpl(const ExprPtr& expr, std::unordered_set<uint32_t>& reads,
         default:
             break;
     }
-    if (!visited.insert(expr.get()).second) return;
+    if (!visited.insert(expr.get())) return;
     switch (expr->kind) {
         case Expr::Kind::Bin:
         case Expr::Kind::Concat:
@@ -2125,7 +2253,7 @@ void collectReads(const ExprPtr& expr, std::unordered_set<uint32_t>& reads) {
         default:
             break;
     }
-    std::unordered_set<const Expr*> visited;
+    ExprPtrSet visited;
     collectReadsImpl(expr, reads, visited);
 }
 
@@ -2412,7 +2540,7 @@ void collectTermReadsAll(const Terminator& term, std::unordered_set<uint32_t>& r
 namespace {
 
 void collectExprImmsImpl(const ExprPtr& expr, std::unordered_set<Addr>& imms,
-                         std::unordered_set<const Expr*>& visited) {
+                         ExprPtrSet& visited) {
     if (!expr) return;
     switch (expr->kind) {
         case Expr::Kind::Imm:
@@ -2426,7 +2554,7 @@ void collectExprImmsImpl(const ExprPtr& expr, std::unordered_set<Addr>& imms,
         default:
             break;
     }
-    if (!visited.insert(expr.get()).second) return;
+    if (!visited.insert(expr.get())) return;
     switch (expr->kind) {
         case Expr::Kind::Bin:
         case Expr::Kind::Concat:
@@ -2478,7 +2606,7 @@ void collectExprImms(const ExprPtr& expr, std::unordered_set<Addr>& imms) {
         default:
             break;
     }
-    std::unordered_set<const Expr*> visited;
+    ExprPtrSet visited;
     collectExprImmsImpl(expr, imms, visited);
 }
 
